@@ -54,6 +54,14 @@ enum LiveOp {
   LIVE_OP_CLOSE = 4;
 }
 
+// A pane program's microphone stream query (TSP `mic-open`, `mic-close`;
+// level 89).
+enum MicOp {
+  MIC_OP_UNSPECIFIED = 0;
+  MIC_OP_OPEN = 1;
+  MIC_OP_CLOSE = 2;
+}
+
 // What a tray asks a window on the daemon's machine to show
 // (`Request.Show`, `Reply.Show`; level 49).
 message Show {
@@ -977,6 +985,39 @@ message Request {
       Ended ended = 4;
     }
   }
+  // The recording viewer's answer to `Reply.MicCall` `op` of pane `pane`'s
+  // microphone stream `stream` (level 89), written to the program as the
+  // query's `r`.
+  message MicReply {
+    uint64 pane = 1;
+    // The program's token for the stream.
+    string stream = 2;
+    MicOp op = 3;
+    // The sample rate it records at (`MIC_OP_OPEN` only).
+    uint32 rate = 4;
+    // Why it failed.
+    optional string error = 5;
+  }
+  // What the recording viewer of pane `pane`'s microphone stream `stream`
+  // sends its program (level 89); dropped from any other client.
+  message MicEvent {
+    // The next of the recording: 16-bit little-endian mono PCM at the
+    // stream's rate, and its RMS level in [0, 1].
+    message Audio {
+      bytes pcm = 1;
+      float level = 2;
+    }
+    // The stream ended on its own (its microphone failed).
+    message Ended {
+      optional string error = 1;
+    }
+    uint64 pane = 1;
+    string stream = 2;
+    oneof event {
+      Audio audio = 3;
+      Ended ended = 4;
+    }
+  }
 
   oneof kind {
     Hello hello = 1;
@@ -1108,6 +1149,9 @@ message Request {
     RestartPane restart_pane = 92;
     // Level 85.
     PluginMessage plugin_message = 93;
+    // Level 89.
+    MicReply mic_reply = 94;
+    MicEvent mic_event = 95;
   }
   // 71: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 23, 29, 71;
@@ -1592,6 +1636,18 @@ message Reply {
     string sdp = 4;
     // Muted (`LIVE_OP_MUTE`).
     bool muted = 5;
+  }
+  // Pane `pane`'s program asks this viewer, which records its microphone
+  // stream `stream`, to start or stop it (level 89; only to a client at
+  // that level that said `Request.LiveAudio`): answer with
+  // `Request.MicReply`.
+  message MicCall {
+    uint64 pane = 1;
+    // The program's token for the stream.
+    string stream = 2;
+    MicOp op = 3;
+    // The sample rate to record at (`MIC_OP_OPEN`).
+    uint32 rate = 4;
   }
   // A browser automation op for this window to run and answer with
   // `Request.BrowserAnswer` carrying `call`.
@@ -2101,6 +2157,8 @@ message Reply {
     SleepState sleep_state = 74;
     // Level 85.
     PluginAnswer plugin_answer = 75;
+    // Level 89.
+    MicCall mic_call = 76;
   }
   // 59: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 17, 21, 59;
