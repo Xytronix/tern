@@ -17,6 +17,10 @@ versions (`src/changelog.rs`).
 
 - **Session films**: turn a local `tern record` session into a video with `tern film DIR`, or direct a Lua film with camera moves, lifted controls and music. Preview and export from the DevTools Recorder, or render stills and contact sheets from the command line. Recordings can include private terminal output and typed text; review the result before sharing it
 
+#### iOS & Android
+
+- On iPhone and iPad, talk to omp on another computer with `/live` using your device's microphone and speaker or a headset
+
 ### Fixed
 
 - Scrolling or animating a view with finely detailed vector graphics could make Tern stutter
