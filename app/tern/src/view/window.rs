@@ -2025,11 +2025,17 @@ impl HasSystem for Tern {
 				return;
 			},
 			// A phone's app came to the front or left it: what posts follows,
-			// and dictation ends out of sight.
+			// and dictation ends out of sight. Its hosts hear at once that it
+			// shows its panes again: a program answers only a viewer that does.
 			SystemEvent::AppPhase(phase) => {
-				#[cfg(any(desktop, target_os = "ios"))]
-				if *phase == stencil_platform::AppPhase::Background {
-					self.session.end_dictation();
+				match phase {
+					#[cfg(any(desktop, target_os = "ios"))]
+					stencil_platform::AppPhase::Background => self.session.end_dictation(),
+					stencil_platform::AppPhase::Active => {
+						self.session.set_window_shown(true);
+						self.session.publish();
+					},
+					_ => {},
 				}
 				super::notices::phase(self, *phase);
 				return;

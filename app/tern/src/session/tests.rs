@@ -1312,6 +1312,58 @@ fn dictation_ends_as_the_app_enters_the_background() {
 	assert!(!client.take_mic_gesture(7), "an earlier press opens nothing on return");
 }
 
+/// An app back in front tells its hosts right away which panes it shows,
+/// not with the next news: until then no program there can use its
+/// microphone.
+#[cfg(desktop)]
+#[test]
+fn an_app_back_in_front_tells_its_hosts_what_it_shows() {
+	use stencil_window::system::{AppPhase, HasSystem as _, SystemEvent};
+
+	use crate::{
+		daemon::{
+			client::{self, Welcome},
+			identity::Identity,
+			wire::{Request, VERSION},
+		},
+		view::Tern,
+	};
+
+	let mut app = Tern::new(session());
+	let (client, sent) = client::recording(VERSION, None);
+	let host = app
+		.session
+		.attach_client("box", client, Welcome {
+			ids:      1 << 20,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::from("2")),
+		})
+		.expect("a host");
+	app.session.new_space_on(host, None);
+	let shown = || {
+		std::mem::take(&mut *sent.lock())
+			.into_iter()
+			.filter_map(|r| match r {
+				Request::Shown { panes } => Some(panes),
+				_ => None,
+			})
+			.next_back()
+	};
+	app.session.publish();
+	let panes = shown().expect("the pane in front");
+	assert_eq!(panes.len(), 1);
+	app.session.set_window_shown(false);
+	app.session.publish();
+	assert_eq!(shown(), Some(Vec::new()), "out of sight");
+	app.system_event(&SystemEvent::AppPhase(AppPhase::Active));
+	assert_eq!(shown(), Some(panes), "back in front");
+}
+
 /// One TSP message.
 fn tsp(verb: &str, body: serde_json::Value) -> String {
 	format!("\x1b_tsp;{verb};{body}\x1b\\")
