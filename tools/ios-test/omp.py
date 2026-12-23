@@ -38,12 +38,8 @@ modelRoles:
     (work / "omp").write_text(f"#!/bin/sh\ncd {project}\nHOME={work}/home PI_CODING_AGENT_DIR={agent} exec {os.environ['BUN']} {source}/packages/coding-agent/src/cli.ts\n")
     (work / "home").mkdir(exist_ok=True)
     os.chmod(work / "omp", 0o755)
-    for _ in range(3):  # a loaded simulator can drop the first key
-        typed(f"{work}/omp"); time.sleep(6)
-        if "no such file" not in json.dumps(terminal()):
-            break
-        note("typed command arrived damaged", None, terminal())
-        ctl("key Ctrl+l")
+    # omp takes the probe's place in the pane, so no shell comes between them.
+    tell(f"exec {work}/omp"); time.sleep(8)
 
     def mic():
         found = [n for n in nodes(lambda n: "ictation" in str(n.get("name", "")) + str(n.get("description", ""))) if n.get("bounds")]
@@ -54,10 +50,10 @@ modelRoles:
         time.sleep(1)
     shot("20-omp"); (out / "omp.a11y.json").write_text(json.dumps(ctl("a11y")))
     note("omp offers its dictation button", bool(mic()), mic() or terminal()[:1])
-    x, y = mic(); touch(f"tap {x} {y}"); time.sleep(4); shot("21-omp-recording")
-    x, y = mic(); touch(f"tap {x} {y}"); time.sleep(5); shot("22-omp-transcript")
+    x, y = mic(); touch(f"tap {x} {y}"); time.sleep(5); shot("21-omp-recording")
+    x, y = mic(); touch(f"tap {x} {y}"); time.sleep(8); shot("22-omp-transcript")
     got = [json.loads(l) for l in (out / "mock.log").read_text().splitlines() if "transcriptions" in l]
-    text = json.dumps(ctl("tree"))
+    text = json.dumps(ctl("tree")) + json.dumps(ctl("a11y"))
     note("omp receives the recording", bool(got) and got[-1]["samples"] > 16000, got)
     note("the transcript lands in omp's composer", "mock heard" in text, "text in the pane")
     mock.terminate()

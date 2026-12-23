@@ -100,6 +100,10 @@ def command(line):
         send("q", {"q": "live-close", "call": state["call"]})
     elif line == "count":
         log("count", samples=state["samples"], stream=state["stream"])
+    elif line.startswith("exec "):
+        send("x", {"id": "mic"})
+        termios.tcsetattr(0, termios.TCSADRAIN, saved)
+        os.execv("/bin/sh", ["/bin/sh", line[5:]])
     elif line == "quit":
         raise SystemExit
 
