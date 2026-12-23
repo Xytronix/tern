@@ -2363,6 +2363,16 @@ impl Session {
 		}
 	}
 
+	/// Ends a dictation recording and forgets a press that has not started
+	/// one yet, as its app leaves the screen. Live calls go on.
+	#[cfg(any(desktop, target_os = "ios"))]
+	pub(crate) fn end_dictation(&self) {
+		for client in self.clients() {
+			client.drop_mic_gesture();
+		}
+		self.live.revoke_mic();
+	}
+
 	/// The user typed or pressed in this window: the programs it shows
 	/// take its sizes again on every host, where another window (a phone,
 	/// a browser) may have taken them while this one kept its focus

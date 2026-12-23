@@ -2459,6 +2459,12 @@ impl Client {
 			.is_some_and(|(at, when)| at == pane && when.elapsed() < Duration::from_secs(30))
 	}
 
+	/// Forget a dictation gesture that has not opened the microphone yet.
+	#[cfg(any(desktop, target_os = "ios"))]
+	pub(crate) fn drop_mic_gesture(&self) {
+		self.shared.session.lock().mic_gesture = None;
+	}
+
 	/// Keep a local stop control for the lifetime of this recording only.
 	pub(crate) fn bind_mic(&self, pane: u64, stop: &Arc<AtomicBool>) {
 		self.shared.session.lock().mic_stop = Some((pane, Arc::downgrade(stop)));

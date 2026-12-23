@@ -1202,6 +1202,116 @@ fn a_window_out_of_sight_tells_its_panes_programs() {
 	assert_eq!(visible(), [true], "back");
 }
 
+/// A phone app that may record in the background still ends dictation there,
+/// as switching the setting off does, and a press from before it left opens
+/// nothing. An interruption (the microphone prompt itself) ends neither.
+#[cfg(desktop)]
+#[test]
+fn dictation_ends_as_the_app_enters_the_background() {
+	use std::time::Duration;
+
+	use stencil_window::system::{AppPhase, HasSystem as _, SystemEvent};
+
+	use crate::{
+		daemon::{
+			client::{self, Update, Welcome},
+			identity::Identity,
+			wire::{MicAsk, MicEvent, MicOp, Reply, Request, VERSION},
+		},
+		live_audio::Media,
+		view::Tern,
+	};
+
+	let mut app = Tern::new(session());
+	let (client, sent) = client::recording(VERSION, None);
+	let host = app
+		.session
+		.attach_client("box", client.clone(), Welcome {
+			ids:      1 << 20,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::from("2")),
+		})
+		.expect("a host");
+	let env = stencil_term::SurfaceEnv { enabled: true, ..Default::default() };
+	client.surfaces(env);
+	let mut screen = stencil_term::Screen::new(80, 24);
+	screen.set_surface_env(env);
+	screen.feed(tsp("o", serde_json::json!({"id": "s"})).as_bytes());
+	client.hear(Reply::Snapshot {
+		pane:       7,
+		cols:       80,
+		rows:       24,
+		exited:     None,
+		keep_open:  false,
+		screen:     screen.save().into(),
+		instance:   0,
+		restart_id: 0,
+	});
+	let mut term = client
+		.take_terminal(7, stencil_term::Config::default())
+		.expect("the pane's terminal");
+	let mut press = || {
+		let hold = serde_json::json!({
+			"ev": "hold", "sf": "s", "id": "composer", "key": "space", "on": true,
+		});
+		term.respond(|s| s.surface_event(&hold));
+	};
+	let heard = |what: &dyn Fn(&Request) -> bool| {
+		let end = Instant::now() + Duration::from_secs(2);
+		while Instant::now() < end {
+			if sent.lock().iter().any(what) {
+				return true;
+			}
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		false
+	};
+
+	press();
+	app.system_event(&SystemEvent::AppPhase(AppPhase::Inactive));
+	assert!(client.take_mic_gesture(7), "an interruption keeps the press");
+
+	press();
+	client.hear(Reply::MicCall {
+		pane:   7,
+		stream: String::from("speech"),
+		ask:    MicAsk::Open { rate: stencil_term::MIC_RATE },
+	});
+	let (ids, ask) = client
+		.updates()
+		.into_iter()
+		.find_map(|update| match update {
+			Update::MicCall { pane, stream, ask, conn } => Some(((pane, stream, conn), ask)),
+			_ => None,
+		})
+		.expect("the program's query");
+	let media = Media::of(&app.session.settings);
+	app.session
+		.live
+		.mic_with(host, &client, ids, ask, &media, true, |_, tap| Ok(tap));
+	assert!(
+		heard(&|r| matches!(r, Request::MicReply { op: MicOp::Open, error: None, .. })),
+		"it records"
+	);
+	app.system_event(&SystemEvent::AppPhase(AppPhase::Background));
+	assert!(
+		heard(&|r| {
+			matches!(r, Request::MicEvent { event: MicEvent::Ended { error: Some(why) }, .. }
+				if why == "Microphone access ended.")
+		}),
+		"the program hears that its recording ended"
+	);
+
+	press();
+	app.system_event(&SystemEvent::AppPhase(AppPhase::Background));
+	assert!(!client.take_mic_gesture(7), "an earlier press opens nothing on return");
+}
+
 /// One TSP message.
 fn tsp(verb: &str, body: serde_json::Value) -> String {
 	format!("\x1b_tsp;{verb};{body}\x1b\\")

@@ -2024,8 +2024,13 @@ impl HasSystem for Tern {
 				super::stage::shed(self);
 				return;
 			},
-			// A phone's app came to the front or left it: what posts follows.
+			// A phone's app came to the front or left it: what posts follows,
+			// and dictation ends out of sight.
 			SystemEvent::AppPhase(phase) => {
+				#[cfg(any(desktop, target_os = "ios"))]
+				if *phase == stencil_platform::AppPhase::Background {
+					self.session.end_dictation();
+				}
 				super::notices::phase(self, *phase);
 				return;
 			},
