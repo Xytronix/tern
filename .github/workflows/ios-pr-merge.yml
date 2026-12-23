@@ -11,8 +11,14 @@ concurrency:
    cancel-in-progress: true
 jobs:
    test:
+      name: ${{ matrix.name }}
       runs-on: ubuntu-latest
-      timeout-minutes: 180
+      timeout-minutes: 240
+      strategy:
+         fail-fast: false
+         matrix:
+            # The fix on the merged branch, and alone on the change it belongs to.
+            name: [merged, alone]
       env:
          CARGO_INCREMENTAL: 0
          CARGO_TERM_COLOR: never
@@ -20,6 +26,15 @@ jobs:
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
            with:
               persist-credentials: false
+         - name: Put the fix on the open change
+           if: matrix.name == 'alone'
+           run: |
+              git fetch -q --depth 2 origin 5bb3cebbe398aa985de0536a8cc1ddf344dfa8e7
+              git diff FETCH_HEAD^ FETCH_HEAD >"$RUNNER_TEMP/fix.patch"
+              git fetch -q --depth 1 https://github.com/stencil-hq/tern 360d0f75b52891c21eaaea0379825c5c6efa57f1
+              git checkout -q FETCH_HEAD
+              git apply --index "$RUNNER_TEMP/fix.patch"
+              git diff --cached --stat
          - name: Prepare
            run: |
               sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -34,4 +49,17 @@ jobs:
            run: cargo test -p stencil-term --lib --locked surface
          - name: tern
            run: |
-              cargo test -p tern --lib --locked -- daemon::client:: daemon::server::live daemon::wire:: live_audio --test-threads 4
+              cargo test -p tern --lib --locked -- daemon::client:: daemon::server::live daemon::wire:: live_audio session::tests:: view::notices:: view::push:: --test-threads 4
+         - name: The new test fails without the fix
+           if: matrix.name == 'alone'
+           run: |
+              git checkout -q HEAD -- app/tern/src/view/window.rs
+              if cargo test -p tern --lib --locked -- dictation_ends_as_the_app_enters_the_background >"$RUNNER_TEMP/before.log" 2>&1; then
+                 cat "$RUNNER_TEMP/before.log"; exit 1
+              fi
+              tail -n 25 "$RUNNER_TEMP/before.log"
+              grep -q "the program hears that its recording ended" "$RUNNER_TEMP/before.log"
+              git apply --include=app/tern/src/view/window.rs "$RUNNER_TEMP/fix.patch"
+         - name: Lints
+           if: matrix.name == 'alone'
+           run: cargo clippy -p tern --lib --tests --locked

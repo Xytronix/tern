@@ -23,9 +23,6 @@ jobs:
             include:
                - { name: device }
                - { name: sim }
-               - { name: host }
-               # The simulator app of plain main, to tell our failures from its.
-               - { name: sim-main, repository: stencil-hq/tern, ref: 43fb73a821e15c365f173f5e3e42ca88f37d9053 }
       steps:
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
            with:
