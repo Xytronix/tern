@@ -1,4 +1,4 @@
-# Throwaway: runs the built test apps in simulators against a host on the runner.
+# Throwaway: the simulator checks on an iPhone, apart from the iPad so neither waits for the other.
 name: iPhone simulator test
 on:
    push:

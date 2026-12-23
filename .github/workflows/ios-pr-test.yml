@@ -19,7 +19,6 @@ jobs:
          fail-fast: false
          matrix:
             include:
-               - { name: iphone, os: xcode-27, app: sim, devices: "iPhone 17=iphone" }
                - { name: ipad, os: xcode-27, app: sim, devices: "iPad Air 11-inch (M4)=ipad" }
       steps:
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
