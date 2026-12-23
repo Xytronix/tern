@@ -52,10 +52,12 @@ def setting(on):
             break
         ctl(f"move {x} {height / 2}"); ctl(f"wheel 0 {200 if y > height / 2 else -200}"); ctl("wait 400")
     was = "checked" in row()["states"]
-    if was != on:
-        touch(f"tap {x} {y}"); ctl("wait 600")
+    # The iPad's Settings sheet has another origin than its terminal: try both.
+    for up in (0, 32) if name.startswith("ipad") else (0,):
         if ("checked" in row()["states"]) != on:
-            raise RuntimeError(f"the switch did not turn {'on' if on else 'off'}")
+            touch(f"tap {x} {y - 32 + up if name.startswith('ipad') else y}"); ctl("wait 600")
+    if ("checked" in row()["states"]) != on:
+        raise RuntimeError(f"the switch did not turn {'on' if on else 'off'}")
     shot(f"setting-{'on' if on else 'off'}")
     ctl("prefs close"); ctl("wait 700")
     return was
