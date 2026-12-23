@@ -1,0 +1,91 @@
+# Throwaway: the same simulator checks on the macOS 26 image, which has more free runners.
+name: Simulator test on macOS 26
+on:
+   push:
+      branches: [test/ios-pr-41-42]
+      paths: [".github/workflows/ios-pr-test26.yml"]
+permissions:
+   contents: read
+   actions: read
+concurrency:
+   group: ios-pr-test26
+   cancel-in-progress: true
+jobs:
+   test:
+      name: ${{ matrix.name }}
+      runs-on: ${{ matrix.os }}
+      timeout-minutes: 100
+      strategy:
+         fail-fast: false
+         matrix:
+            include:
+               - { name: iphone-26, os: macos-26, app: sim, devices: "iPhone 17 Pro=iphone" }
+               - { name: ipad-26, os: macos-26, app: sim, devices: "iPad Air 11-inch (M4)=ipad" }
+      steps:
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           with:
+              persist-credentials: false
+              sparse-checkout: tools/ios-test
+         - id: build
+           run: |
+              echo "run=$(<tools/ios-test/BUILD_RUN)" >>"$GITHUB_OUTPUT"
+              echo "host=$(<tools/ios-test/HOST_RUN)" >>"$GITHUB_OUTPUT"
+         - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+           with:
+              name: ${{ matrix.app }}
+              path: in
+              run-id: ${{ steps.build.outputs.run }}
+              github-token: ${{ github.token }}
+         - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+           with:
+              name: host
+              path: in
+              run-id: ${{ steps.build.outputs.host }}
+              github-token: ${{ github.token }}
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           if: matrix.app == 'sim'
+           with:
+              repository: Xytronix/oh-my-pi-upstream
+              ref: c308a325a7b075f5387985464595ecd96dde6cf0
+              path: omp
+              persist-credentials: false
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+           if: matrix.app == 'sim'
+           with:
+              bun-version: 1.4.4
+         # The released addon of the version the branch is based on.
+         - name: Install the companion omp
+           if: matrix.app == 'sim'
+           working-directory: omp
+           run: |
+              bun install --frozen-lockfile
+              mkdir -p "$RUNNER_TEMP/natives" && cd "$RUNNER_TEMP/natives"
+              npm pack --silent @oh-my-pi/pi-natives-darwin-arm64@19.8.6 && tar xzf ./*.tgz
+              cp package/*.node "$GITHUB_WORKSPACE/omp/packages/natives/native/"
+              cd "$GITHUB_WORKSPACE/omp" && bun packages/coding-agent/src/cli.ts --version
+              echo "OMP_SOURCE=$PWD" >>"$GITHUB_ENV"; echo "BUN=$(command -v bun)" >>"$GITHUB_ENV"
+         - name: Test
+           env:
+              DEVICES: ${{ matrix.devices }}
+           run: |
+              ditto -x -k "in/${{ matrix.app }}.zip" in && ditto -x -k in/host.zip in
+              which xcodegen >/dev/null || brew install --quiet xcodegen
+              (cd tools/ios-test/ui && xcodegen generate --quiet &&
+                 xcodebuild build-for-testing -quiet -project TernTouch.xcodeproj -scheme TernTouch \
+                    -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/ui")
+              IFS=';' read -ra devices <<<"$DEVICES"
+              for entry in "${devices[@]}"; do
+                 udid=$(xcrun simctl list devices available -j | jq -r --arg n "${entry%=*}" '[.devices|to_entries|sort_by(.key)|reverse[]|.value[]|select(.name==$n)][0].udid // empty')
+                 [[ -n $udid ]] || udid=$(xcrun simctl list devices available -j | jq -r '[.devices[][]|select(.name|startswith("iPhone"))][-1].udid')
+                 xcrun simctl list devices available | grep "$udid"
+                 xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid" -b
+                 python3 tools/ios-test/drive.py in/Tern.app "$PWD/in/tern" "$udid" out "${entry#*=}" "$(ls "$RUNNER_TEMP"/ui/Build/Products/TernTouch*.xctestrun)" ${{ matrix.flags }} || failed=1
+                 xcrun simctl shutdown "$udid"; sleep 5
+              done
+              exit "${failed:-0}"
+         - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+           if: always()
+           with:
+              name: result-${{ matrix.name }}
+              path: out
+              retention-days: 14
