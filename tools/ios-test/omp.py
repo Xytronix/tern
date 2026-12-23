@@ -39,7 +39,7 @@ modelRoles:
     (work / "home").mkdir(exist_ok=True)
     os.chmod(work / "omp", 0o755)
     tell("quit"); time.sleep(2)
-    ctl(f'type "{work}/omp"'); ctl("key Enter")
+    typed(f"{work}/omp")
 
     def mic():
         found = [n for n in nodes(lambda n: "ictation" in str(n.get("name", "")) + str(n.get("description", ""))) if n.get("bounds")]

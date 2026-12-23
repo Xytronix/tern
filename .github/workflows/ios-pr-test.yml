@@ -73,9 +73,8 @@ jobs:
          fail-fast: false
          matrix:
             include:
-               - { name: iphone, app: sim, device: iPhone 17 Pro }
-               - { name: ipad, app: sim, device: iPad Air 11-inch (M4) }
-               - { name: iphone-main, app: sim-main, device: iPhone 17 Pro, flags: --main }
+               - { name: ours, app: sim, devices: "iPhone 17 Pro=iphone;iPad Air 11-inch (M4)=ipad" }
+               - { name: main, app: sim-main, devices: "iPhone 17 Pro=iphone-main", flags: --main }
       steps:
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
            with:
@@ -118,17 +117,21 @@ jobs:
               echo "OMP_SOURCE=$PWD" >>"$GITHUB_ENV"; echo "BUN=$(command -v bun)" >>"$GITHUB_ENV"
          - name: Test
            env:
-              DEVICE: ${{ matrix.device }}
-              NAME: ${{ matrix.name }}
+              DEVICES: ${{ matrix.devices }}
            run: |
               ditto -x -k "in/${{ matrix.app }}.zip" in && ditto -x -k in/host.zip in
               which xcodegen >/dev/null || brew install --quiet xcodegen
               (cd tools/ios-test/ui && xcodegen generate --quiet &&
                  xcodebuild build-for-testing -quiet -project TernTouch.xcodeproj -scheme TernTouch \
                     -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/ui")
-              udid=$(xcrun simctl list devices available -j | jq -r --arg n "$DEVICE" '[.devices|to_entries|sort_by(.key)|reverse[]|.value[]|select(.name==$n)][0].udid')
-              xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid" -b
-              python3 tools/ios-test/drive.py in/Tern.app "$PWD/in/tern" "$udid" out "$NAME" "$(ls "$RUNNER_TEMP"/ui/Build/Products/*.xctestrun)" ${{ matrix.flags }}
+              IFS=';' read -ra devices <<<"$DEVICES"
+              for entry in "${devices[@]}"; do
+                 udid=$(xcrun simctl list devices available -j | jq -r --arg n "${entry%=*}" '[.devices|to_entries|sort_by(.key)|reverse[]|.value[]|select(.name==$n)][0].udid')
+                 xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid" -b
+                 python3 tools/ios-test/drive.py in/Tern.app "$PWD/in/tern" "$udid" out "${entry#*=}" "$(ls "$RUNNER_TEMP"/ui/Build/Products/TernTouch*.xctestrun)" ${{ matrix.flags }} || failed=1
+                 xcrun simctl shutdown "$udid"; sleep 5
+              done
+              exit "${failed:-0}"
          - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
            if: always()
            with:

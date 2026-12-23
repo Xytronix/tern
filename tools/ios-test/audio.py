@@ -143,6 +143,21 @@ def _():
     note("nothing arrives after the stop", not [e for e in heard(n) if e["what"] == "first-audio"], heard(n))
 
 
+@section("access revoked in iOS Settings")
+def _():
+    if plain:
+        return
+    sim("privacy", udid, "revoke", "microphone", BUNDLE); again()
+    n = len(heard()); dictate()
+    entry = until("the refusal", n, lambda e: e["what"] == "mic-open"); shot("14b-revoked")
+    note("revoked access: refused without a prompt", "iOS Settings" in (entry.get("error") or ""), entry)
+    sim("privacy", udid, "grant", "microphone", BUNDLE); again()
+    n = len(heard()); dictate()
+    entry = until("the open", n, lambda e: e["what"] == "mic-open")
+    note("granted access: records without a prompt", not entry.get("error"), entry)
+    dictate(); until("mic-close", n, lambda e: e["what"] in ("mic-close", "mic-ended"))
+
+
 @section("app in the background")
 def _():
     if plain:
@@ -173,7 +188,8 @@ def _():
 def _():
     n = len(heard()); tell("offer")
     entry = until("the offer's answer", n, lambda e: e["what"] == "reply" and e["body"].get("r") == "live-offer", 40)
-    note("a live call offer is answered", not entry["body"].get("error"), entry); shot("16-live")
+    note("main: a live call has no iOS endpoint" if plain else "a live call offer is answered",
+         bool(entry["body"].get("error")) == plain, entry); shot("16-live")
     tell("live-close")
 
 

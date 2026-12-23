@@ -92,21 +92,40 @@ def alive(pid):
         return False
 
 
-def touch(what, check=True):
-    """A real UIKit touch or system alert tap through XCUITest."""
-    run = plistlib.loads(pathlib.Path(xctestrun).read_bytes())
-    for config in run["TestConfigurations"]:
-        for target in config["TestTargets"]:
-            target.setdefault("EnvironmentVariables", {})["TOUCH"] = what
+touches = 0
+
+
+def start_touch():
+    """Starts the XCUITest that touches the screen for us."""
+    plan = plistlib.loads(pathlib.Path(xctestrun).read_bytes())
+    targets = [t for c in plan["TestConfigurations"] for t in c["TestTargets"]] if "TestConfigurations" in plan \
+        else [t for k, t in plan.items() if not k.startswith("__")]
+    for target in targets:
+        for key in ("EnvironmentVariables", "TestingEnvironmentVariables"):
+            target.setdefault(key, {})["TOUCH_DIR"] = str(work)
     mine = pathlib.Path(xctestrun).with_name(f"touch-{name}.xctestrun")
-    mine.write_bytes(plistlib.dumps(run))
-    done = subprocess.run(["xcodebuild", "test-without-building", "-xctestrun", str(mine), "-destination", f"id={udid}"],
-                          text=True, capture_output=True, timeout=400)
-    with open(out / "touch.log", "a") as log:
-        log.write(f"== {what}\n{done.stdout[-6000:]}\n{done.stderr[-2000:]}\n")
-    if check and done.returncode:
-        raise RuntimeError(f"touch {what} failed: {done.stdout[-1200:]}")
-    return done.returncode == 0
+    mine.write_bytes(plistlib.dumps(plan))
+    subprocess.Popen(["xcodebuild", "test-without-building", "-xctestrun", str(mine), "-destination", f"id={udid}"],
+                     stdout=open(out / "touch.log", "w"), stderr=subprocess.STDOUT)
+    touch("front", seconds=300)
+
+
+def touch(what, check=True, seconds=90):
+    """A real UIKit touch, or a tap on a system alert's button."""
+    global touches
+    with open(work / "in", "a") as lines:
+        lines.write(what + "\n")
+    answer = work / f"out.{touches}"
+    touches += 1
+    end = time.time() + seconds
+    while not answer.exists():
+        if time.time() > end:
+            raise RuntimeError(f"touch {what!r} went unanswered")
+        time.sleep(0.05)
+    said = answer.read_text()
+    if check and not said.startswith("ok"):
+        raise RuntimeError(f"touch {what!r}: {said}")
+    return said
 
 
 def heard(since=0):
@@ -129,8 +148,10 @@ def tell(line):
         commands.write(line + "\n")
 
 
-def find(selector):
-    return ctl(f"tree {selector}")
+def typed(line):
+    """Taps the pane for its keys and types a command there."""
+    touch("tap 200 420"); ctl("wait 900")
+    ctl(f'type "{line}"'); ctl("key Enter")
 
 
 def section(title):
@@ -213,19 +234,27 @@ def _():
 
 @section("probe runs in the remote pane")
 def _():
-    ctl("wait 1500")
-    ctl(f'type "{work}/probe"'); ctl("key Enter")
+    start_touch()
+    note("notification permission alert", None, touch("alert Don\u2019t Allow", check=False))
+    shot("06b-terminal")
+    typed(f"{work}/probe")
+    if plain:
+        entry = until("audio-endpoints", 0, lambda e: e["what"] in ("audio-endpoints", "hello"))
+        time.sleep(3); shot("07-probe")
+        offered = [e for e in heard() if e["what"] == "audio-endpoints" and e["endpoints"]]
+        note("main: no iOS viewer is offered for audio", not offered, offered or entry)
+        return
     entry = until("audio-endpoints", 0, lambda e: e["what"] == "audio-endpoints" and e["endpoints"])
     time.sleep(1); shot("07-probe")
     note("viewer offered as an audio endpoint", True, entry)
     note("offered for microphone streams", any(entry["mic"]) != plain, entry["mic"])
 
 
-(out / "stage1.a11y.json").write_text(json.dumps(ctl("a11y", must=False)))
-ctl("tree", must=False)
+(out / "probe.a11y.json").write_text(json.dumps(ctl("a11y", must=False)))
 exec((here / "audio.py").read_text())
 
 (out / "app-alive.txt").write_text(str(alive(pid)))
+(work / "in").open("a").write("quit\n")
 for path in ("probe.log", "serve.err", "serve.out"):
     if (work / path).exists():
         (out / path).write_text((work / path).read_text().replace(getpass.getuser(), "user"))
