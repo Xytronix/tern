@@ -24,9 +24,8 @@ jobs:
            run: |
               sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
               sudo apt-get update -q
-              sudo apt-get install -qy clang lld cmake pkg-config libdbus-1-dev libfontconfig-dev libfreetype-dev \
-                 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
-                 libgtk-3-dev libwebkit2gtk-4.1-dev libasound2-dev libudev-dev libssl-dev
+              sudo apt-get install -qy build-essential pkg-config clang lld llvm cmake ninja-build zlib1g-dev libbz2-dev \
+                 mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri fonts-dejavu-core mold
               python3 tools/assets/assets.py fetch lib app
               df -h /
          - name: Format
@@ -34,4 +33,5 @@ jobs:
          - name: stencil-term
            run: cargo test -p stencil-term --lib --locked surface
          - name: tern
-           run: cargo test -p tern --lib --locked -- daemon::client:: daemon::server::live daemon::wire:: live_audio --test-threads 4
+           run: |
+              cargo test -p tern --lib --locked -- daemon::client:: daemon::server::live daemon::wire:: live_audio --test-threads 4
