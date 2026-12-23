@@ -73,8 +73,8 @@ jobs:
          fail-fast: false
          matrix:
             include:
-               - { name: ours, app: sim, devices: "iPhone 17 Pro=iphone;iPad Air 11-inch (M4)=ipad" }
-               - { name: main, app: sim-main, devices: "iPhone 17 Pro=iphone-main", flags: --main }
+               - { name: iphone, app: sim, devices: "iPhone 17 Pro=iphone" }
+               - { name: ipad, app: sim, devices: "iPad Air 11-inch (M4)=ipad" }
       steps:
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
            with:

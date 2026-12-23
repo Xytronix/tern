@@ -38,7 +38,6 @@ modelRoles:
     (work / "omp").write_text(f"#!/bin/sh\ncd {project}\nHOME={work}/home PI_CODING_AGENT_DIR={agent} exec {os.environ['BUN']} {source}/packages/coding-agent/src/cli.ts\n")
     (work / "home").mkdir(exist_ok=True)
     os.chmod(work / "omp", 0o755)
-    tell("quit"); time.sleep(2)
     typed(f"{work}/omp")
 
     def mic():
@@ -49,7 +48,7 @@ modelRoles:
             break
         time.sleep(1)
     shot("20-omp"); (out / "omp.a11y.json").write_text(json.dumps(ctl("a11y")))
-    note("omp offers its dictation button", bool(mic()), mic())
+    note("omp offers its dictation button", bool(mic()), mic() or terminal()[:1])
     x, y = mic(); touch(f"tap {x} {y}"); time.sleep(4); shot("21-omp-recording")
     x, y = mic(); touch(f"tap {x} {y}"); time.sleep(5); shot("22-omp-transcript")
     got = [json.loads(l) for l in (out / "mock.log").read_text().splitlines() if "transcriptions" in l]

@@ -98,6 +98,8 @@ def command(line):
         send("q", {"q": "live-offer", "call": state["call"], "endpoint": state["endpoint"] or ""})
     elif line == "live-close":
         send("q", {"q": "live-close", "call": state["call"]})
+    elif line == "count":
+        log("count", samples=state["samples"], stream=state["stream"])
     elif line == "quit":
         raise SystemExit
 

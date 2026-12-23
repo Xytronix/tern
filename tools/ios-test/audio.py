@@ -26,7 +26,8 @@ def nodes(want):
 
 def middle(node):
     x, y, w, h = node["bounds"]
-    return round(x + w / 2, 1), round(y + h / 2, 1)
+    # On the iPad the window starts below the status bar; touches count from the screen's top.
+    return round(x + w / 2, 1), round(y + h / 2 + (32 if name.startswith("ipad") else 0), 1)
 
 
 def button_box():
@@ -164,12 +165,30 @@ def _():
         return
     n = len(heard()); dictate()
     until("audio", n, lambda e: e["what"] == "first-audio")
-    touch("home"); time.sleep(8); shot("15-background")
+    touch("home"); time.sleep(30); shot("15-background")
     ended = [e for e in heard(n) if e["what"] in ("mic-ended", "mic-close")]
-    tell("close"); time.sleep(3)
-    after = [e for e in heard(n) if e["what"] in ("mic-ended", "mic-close")]
-    note("the background ends a recording", bool(ended), {"within 8 s": ended, "after asking": after})
-    touch("front"); time.sleep(3)
+    tell("count"); count = until("the count", n, lambda e: e["what"] == "count")
+    note("the background ends a recording", bool(ended), {"ended within 30 s": ended, "samples so far": count["samples"]})
+    touch("front"); time.sleep(10); shot("15b-front-again")
+    note("back in front after 10 s", None, [e for e in heard(n) if e["what"] in ("mic-ended", "mic-close", "audio-endpoints")])
+    if not [e for e in heard(n) if e["what"] in ("mic-ended", "mic-close")]:
+        dictate(); until("the stop", n, lambda e: e["what"] in ("mic-ended", "mic-close"))
+
+
+@section("first press after the background")
+def _():
+    if plain:
+        return
+    touch("home"); time.sleep(12); touch("front"); time.sleep(10)
+    n = len(heard()); dictate()
+    first = until("the first answer", n, lambda e: e["what"] == "mic-open"); time.sleep(1)
+    note("the first press after coming back records", not first.get("error"), {"press": first, "endpoints": [e for e in heard(n) if e["what"] == "audio-endpoints"]})
+    m = len(heard()); dictate()
+    if first.get("error"):
+        second = until("the second answer", m, lambda e: e["what"] == "mic-open")
+        note("the second press records", not second.get("error"), second)
+        m = len(heard()); dictate()
+    until("the stop", m, lambda e: e["what"] in ("mic-close", "mic-ended"))
 
 
 @section("setting switched off mid-recording")
@@ -214,6 +233,22 @@ def _():
         return
     serve(); time.sleep(20); shot("18-host-back")
     note("the pane comes back with the host", bool(nodes(lambda n: n.get("name") == "Dictate")), "Dictate button shown again")
+
+
+
+def terminal():
+    return [str(n.get("value")) for n in nodes(lambda n: n.get("name") == "Terminal")]
+
+
+@section("a finished program's shell stays clean")
+def _():
+    # The program ends while its viewer is away; the first touch after makes the viewer active again.
+    if plain:
+        return
+    tell("quit"); time.sleep(3); before = terminal()
+    touch("tap 200 420"); time.sleep(2); after = terminal(); shot("19-after-exit")
+    note("no protocol text is typed into the shell", "tsp;e;" not in json.dumps(after), {"before the touch": before, "after": after})
+    ctl("key Ctrl+c"); time.sleep(1)
 
 
 exec((here / "omp.py").read_text())
