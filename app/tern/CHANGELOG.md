@@ -13,6 +13,18 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### omp & agent chats
+
+- Click the Spotlight total beside "Worked for" to choose among all the results it saved tokens on and open their comparisons (needs an omp version that supports it)
+
+### Fixed
+
+#### omp & agent chats
+
+- The Spotlight total beside "Worked for" no longer counts tokens that held-out results only would have saved
+
 ## 1.0.3
 
 ### Added

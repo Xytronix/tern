@@ -78,7 +78,9 @@
 //! the line reads their star and the tokens they saved together ("★ 2.2k",
 //! [`Spot`]), always shown, and a click on it runs the first note's click
 //! action. The head shows the sum for the whole run, whether its steps are
-//! folded or shown.
+//! folded or shown, without what held-back notes would have saved
+//! ([`Spot::total`]); a click on it runs a note's `run` action, naming all the
+//! run's notes ([`spotlight_run`]).
 //! Which steps show ([`Projection::update`]):
 //! - a run shows its last [`RECENT`] + 1 steps, working or not, holding the
 //!   ones before them only when two or more (else they show); a thought reading
@@ -225,6 +227,26 @@ impl HeadDom {
 				ui.remove(el);
 			}
 		}
+	}
+
+	/// Draws the Spotlight total of `steps`, a button while one of their notes
+	/// takes a click for the whole run. Reports a change to the count.
+	fn draw_spot(&mut self, ui: &mut UiDocument, steps: &[Step]) -> bool {
+		let changed = self.spot.draw(ui, Spot::total(steps));
+		let el = self.spot.el;
+		let opens = !self.spot.value.is_empty() && opens_run(steps);
+		ui.toggle_class(el, "sf-act", opens);
+		if opens {
+			ui.set_attr(el, "role", "button");
+			ui.set_attr(el, "tabindex", "0");
+			ui.set_attr(el, "aria-haspopup", "dialog");
+			ui.set_attr(el, "aria-label", format!("Spotlight {}", self.spot.value));
+		} else {
+			for attr in ["role", "tabindex", "aria-haspopup", "aria-label"] {
+				ui.remove_attr(el, attr);
+			}
+		}
+		changed
 	}
 
 	/// Refreshes the mounted head and its accessible label when the model
@@ -1053,6 +1075,9 @@ struct Step {
 	act:    Act,
 	/// The Spotlight note on it, as its line shows it.
 	spot:   Option<Spot>,
+	/// One of its Spotlight notes takes a click for the whole run
+	/// (`actions.run`).
+	runs:   bool,
 	/// A thought still streaming: it shows whole, folding into no line until
 	/// it ends ([`Projection::update`]).
 	live:   bool,
@@ -1087,19 +1112,22 @@ const SPOTLIGHT_SHOOTING_TOKENS: f64 = 10_000.0;
 #[derive(PartialEq)]
 struct Spot {
 	/// The notes' node ids: their blocks stay folded.
-	ids:   Vec<String>,
+	ids:     Vec<String>,
 	/// The first note with a click action, and the action: a click on the
 	/// figure runs it. Read from the document, as the notes stay folded,
 	/// never mounted, so no handler holds their actions.
-	click: Option<(String, String)>,
+	click:   Option<(String, String)>,
 	/// The leading note's star, if any.
-	star:  Option<Span>,
+	star:    Option<Span>,
 	/// Tokens saved, summed (negative: reshaping cost more).
-	saved: f64,
+	saved:   f64,
+	/// [`Self::saved`] of the notes whose shaping applied, without what the
+	/// held-back ones would have saved; none when all were held back.
+	applied: Option<f64>,
 	/// `accent` when any note's shaping applied, else the first's `tone`.
-	tone:  Option<String>,
+	tone:    Option<String>,
 	/// The notes' words, for the tooltip.
-	title: String,
+	title:   String,
 }
 
 impl Spot {
@@ -1107,7 +1135,7 @@ impl Spot {
 	/// blocks and a note without a figure in its words.
 	fn of(node: &Node) -> Option<Self> {
 		let p = Props(node.props());
-		if p.str("role") != Some("omp.tool.spotlight") {
+		if !spotlight_note(node) {
 			return None;
 		}
 		let spans = p.spans_or_text();
@@ -1121,11 +1149,14 @@ impl Spot {
 			.obj("actions")
 			.and_then(|a| a.str("click"))
 			.map(|act| (node.id().to_owned(), act.to_owned()));
+		// The accessible name has the exact count where the words round it.
+		let saved = p.str("aria").and_then(saved).or_else(|| saved(&words))?;
 		Some(Self {
 			ids: vec![node.id().to_owned()],
 			click,
 			star: spans.into_iter().find(|s| icon(&s)),
-			saved: saved(&words)?,
+			saved,
+			applied: (!words.contains("would save")).then_some(saved),
 			tone: p.tone().map(str::to_owned),
 			title: words.trim().to_owned(),
 		})
@@ -1140,6 +1171,7 @@ impl Spot {
 		self.ids.extend(other.ids);
 		self.click = self.click.take().or(other.click);
 		self.saved += other.saved;
+		self.applied = sum(self.applied, other.applied);
 		self.title = format!("{} · {}", self.title, other.title);
 	}
 
@@ -1150,19 +1182,55 @@ impl Spot {
 			|| (accent(current) == accent(self) && current.star.is_none() && self.star.is_some())
 	}
 
-	/// The run's total and the step that lends it a star and tone.
+	/// The run's total and the step that lends it a star and tone. Held-back
+	/// notes saved nothing: they count only in a run without any other.
 	fn total(steps: &[Step]) -> Option<(&Self, f64)> {
 		let mut spots = steps.iter().filter_map(|step| step.spot.as_ref());
 		let first = spots.next()?;
-		let (mut star, mut saved) = (first, first.saved);
+		let (mut star, mut saved, mut applied) = (first, first.saved, first.applied);
 		for spot in spots {
 			saved += spot.saved;
+			applied = sum(applied, spot.applied);
 			if spot.leads(star) {
 				star = spot;
 			}
 		}
-		Some((star, saved))
+		Some((star, applied.unwrap_or(saved)))
 	}
+}
+
+/// Whether `node` is omp's Spotlight note.
+fn spotlight_note(node: &Node) -> bool {
+	Props(node.props()).str("role") == Some("omp.tool.spotlight")
+}
+
+/// The action note `node` runs for its whole run, if any.
+fn run_act(node: &Node) -> Option<&str> {
+	Props(node.props()).obj("actions")?.str("run")
+}
+
+/// Whether the total of `steps` takes a click.
+fn opens_run(steps: &[Step]) -> bool {
+	steps.iter().any(|step| step.runs)
+}
+
+/// The click on the Spotlight total of a run of blocks `ids`: the first note
+/// with a `run` action, the action, and the `key`s of all the run's notes in
+/// order, those without a figure too, so the program knows which run it is.
+pub(crate) fn spotlight_run<'d>(
+	doc: &'d Document,
+	ids: &[String],
+) -> Option<(&'d Node, &'d str, Vec<&'d str>)> {
+	let notes = || {
+		ids.iter()
+			.filter_map(|id| doc.get(id))
+			.filter(|n| spotlight_note(n))
+	};
+	let (node, act) = notes().find_map(|n| Some((n, run_act(n)?)))?;
+	let keys = notes()
+		.filter_map(|n| Props(n.props()).str("key"))
+		.collect();
+	Some((node, act, keys))
 }
 
 /// The Spotlight star and figure on a run's head or a step's line.
@@ -1915,7 +1983,7 @@ fn draw_run(cx: &mut Cx<'_>, key: &str, run: Run) {
 		head.opens.retain(|id, _| firsts.contains(id.as_str()));
 		head.steps = run.steps;
 		if let Some(dom) = &mut head.dom {
-			spot_changed = dom.spot.draw(cx.ui, Spot::total(&head.steps));
+			spot_changed = dom.draw_spot(cx.ui, &head.steps);
 		}
 		for step in &head.steps {
 			let Some(line) = head.lines.get_mut(&step.ids[0]) else {
@@ -1977,7 +2045,7 @@ fn mount_head(cx: &mut Cx<'_>, key: &str, region: NodeId) {
 	if let Some(head) = cx.st.transcript.folds.get_mut(key) {
 		head.dom = Some(dom);
 		if let Some(dom) = &mut head.dom {
-			let spot_changed = dom.spot.draw(cx.ui, Spot::total(&head.steps));
+			let spot_changed = dom.draw_spot(cx.ui, &head.steps);
 			if let Some(header) = head.header {
 				dom.draw_header(cx.ui, header, spot_changed);
 			}
@@ -2025,6 +2093,27 @@ fn build_dom(cx: &mut Cx<'_>, key: &str) -> HeadDom {
 			st.dirty = true;
 			let now = ui.now;
 			ui.wake_at(now);
+		});
+	}
+	for kind in [EventKind::Click, EventKind::KeyDown] {
+		let key = key.to_owned();
+		cx.on(spot.el, kind, move |st, ui, ev| {
+			let Some(head) = st.transcript.folds.get(&key) else {
+				return;
+			};
+			// Without results to open, the figure is part of the head.
+			if !opens_run(&head.steps)
+				|| (kind == EventKind::KeyDown && !matches!(ev.key, Some(Key::Enter | Key::Space)))
+			{
+				return;
+			}
+			ev.stop();
+			ev.prevent();
+			if kind == EventKind::Click && view::click_selected(ui) {
+				return;
+			}
+			let ids = head.steps.iter().flat_map(|s| &s.ids).cloned().collect();
+			view::run_spotlight(st, ui, &key, ids, ev.mods);
 		});
 	}
 	let more = More::build(cx, key);
@@ -3071,6 +3160,7 @@ fn runs(
 			None => match (cur.last_mut(), node) {
 				(Some(step), Some(node)) if carried(doc, node) => {
 					step.ids.push((**id).to_owned());
+					step.runs |= spotlight_note(node) && run_act(node).is_some();
 					if let Some(note) = Spot::of(node) {
 						match &mut step.spot {
 							Some(spot) => spot.join(note),
@@ -3204,6 +3294,7 @@ impl Step {
 			took,
 			act,
 			spot: None,
+			runs: false,
 			live: false,
 			bodies: Vec::new(),
 			waits: Vec::new(),

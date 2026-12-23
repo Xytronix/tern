@@ -247,7 +247,7 @@
 	:scope.sf-main .sf-work-head:hover {
 		color: var(--t3);
 	}
-	:scope.sf-main :is(.sf-work-label, .sf-work-counter):focus-visible {
+	:scope.sf-main :is(.sf-work-label, .sf-work-counter, .sf-work-spot):focus-visible {
 		box-shadow: 0 0 0 2px var(--accent-ring);
 		border-radius: 3px;
 	}
