@@ -60,4 +60,14 @@ modelRoles:
     text = json.dumps(ctl("tree")) + json.dumps(ctl("a11y"))
     note("omp receives the recording", bool(got) and got[-1]["samples"] > 16000, got)
     note("the transcript lands in omp's composer", "mock heard" in text, "text in the pane")
+    # Leaves omp while it records: what does the user see on return?
+    if not mic():
+        ctl("key Enter"); time.sleep(8)
+    if mic():
+        x, y = mic(); touch(f"tap {x} {y}"); time.sleep(5); shot("23-omp-recording-again")
+        touch("home"); time.sleep(12); touch("front"); time.sleep(6); shot("24-omp-after-background")
+        (out / "omp-after-background.a11y.json").write_text(json.dumps(ctl("a11y")))
+        note("omp after the background (see the screenshot)", None, mic())
+    else:
+        note("omp after the background", None, "not tested: no dictation button after the transcript")
     mock.terminate()

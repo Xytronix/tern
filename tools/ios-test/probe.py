@@ -81,7 +81,9 @@ def heard(verb, body):
     elif ev == "action" and body.get("act") == "dictation.toggle":
         log("gesture")
         mic_close("button") if state["stream"] else mic_open("button")
-    elif ev in ("live-levels", "ack", "resize", "visible"):
+    elif ev == "live-levels":
+        state["levels"] = state.get("levels", 0) + 1
+    elif ev in ("ack", "resize", "visible"):
         pass
     else:
         log("event", body=body)
@@ -98,8 +100,10 @@ def command(line):
         send("q", {"q": "live-offer", "call": state["call"], "endpoint": state["endpoint"] or ""})
     elif line == "live-close":
         send("q", {"q": "live-close", "call": state["call"]})
+    elif line.startswith("live-mute "):
+        send("q", {"q": "live-mute", "call": state["call"], "muted": line.endswith("on")})
     elif line == "count":
-        log("count", samples=state["samples"], stream=state["stream"])
+        log("count", samples=state["samples"], stream=state["stream"], levels=state.get("levels", 0))
     elif line.startswith("exec "):
         send("x", {"id": "mic"})
         termios.tcsetattr(0, termios.TCSADRAIN, saved)

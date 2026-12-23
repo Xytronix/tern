@@ -161,36 +161,54 @@ def _():
     dictate(); until("mic-close", n, lambda e: e["what"] in ("mic-close", "mic-ended"))
 
 
+def counted():
+    n = len(heard()); tell("count")
+    return until("the count", n, lambda e: e["what"] == "count")
+
+
+ENDED = ("mic-ended", "mic-close")
+
+
 @section("app in the background")
 def _():
     if plain:
         return
     n = len(heard()); dictate()
-    until("audio", n, lambda e: e["what"] == "first-audio")
-    touch("home"); time.sleep(30); shot("15-background")
-    ended = [e for e in heard(n) if e["what"] in ("mic-ended", "mic-close")]
-    tell("count"); count = until("the count", n, lambda e: e["what"] == "count")
-    note("the background ends a recording", bool(ended), {"ended within 30 s": ended, "samples so far": count["samples"]})
+    until("audio", n, lambda e: e["what"] == "first-audio"); time.sleep(3)
+    left = time.time(); touch("home"); time.sleep(30); shot("15-background")
+    ended = [e for e in heard(n) if e["what"] in ENDED]
+    count = counted()
+    note("the background ends a recording", bool(ended), {"ended": ended, "seconds after the home press began": ended and round(ended[0]["t"] - left, 2), "samples after 30 s": count["samples"]})
+    note("no samples after that end", bool(ended) and count["samples"] == ended[0]["samples"], count)
     touch("front"); time.sleep(10); shot("15b-front-again")
-    note("back in front after 10 s", None, [e for e in heard(n) if e["what"] in ("mic-ended", "mic-close", "audio-endpoints")])
-    if not [e for e in heard(n) if e["what"] in ("mic-ended", "mic-close")]:
-        dictate(); until("the stop", n, lambda e: e["what"] in ("mic-ended", "mic-close"))
+    note("coming back does not record by itself", bool(ended) and counted()["samples"] == count["samples"], [e for e in heard(n) if e["what"] in ENDED + ("mic-open", "audio-endpoints")])
+    if not [e for e in heard(n) if e["what"] in ENDED]:
+        dictate(); until("the stop", n, lambda e: e["what"] in ENDED)
 
 
-@section("first press after the background")
-def _():
-    if plain:
-        return
-    touch("home"); time.sleep(12); touch("front"); time.sleep(10)
+def first_press(round, away, back):
     n = len(heard()); dictate()
-    first = until("the first answer", n, lambda e: e["what"] == "mic-open"); time.sleep(1)
-    note("the first press after coming back records", not first.get("error"), {"press": first, "endpoints": [e for e in heard(n) if e["what"] == "audio-endpoints"]})
+    until("audio", n, lambda e: e["what"] == "first-audio")
+    touch("home"); time.sleep(away); touch("front"); time.sleep(back)
+    if not [e for e in heard(n) if e["what"] in ENDED]:
+        dictate(); until("the stop", n, lambda e: e["what"] in ENDED)
+    m = len(heard()); dictate()
+    first = until("the first answer", m, lambda e: e["what"] == "mic-open"); time.sleep(1); shot(f"15c-first-press-{round}")
+    note(f"round {round}: the first press records, {back} s after coming back from {away} s away", not first.get("error"),
+         {"press": first, "endpoints": [e for e in heard(n) if e["what"] == "audio-endpoints"]})
     m = len(heard()); dictate()
     if first.get("error"):
         second = until("the second answer", m, lambda e: e["what"] == "mic-open")
-        note("the second press records", not second.get("error"), second)
+        note(f"round {round}: the second press records", not second.get("error"), second)
         m = len(heard()); dictate()
-    until("the stop", m, lambda e: e["what"] in ("mic-close", "mic-ended"))
+    until("the stop", m, lambda e: e["what"] in ENDED)
+
+
+for spec in ((1, 12, 10), (2, 35, 5), (3, 60, 3)):
+    @section(f"first press after the background, round {spec[0]}")
+    def _():
+        if not plain:
+            first_press(*spec)
 
 
 @section("setting switched off mid-recording")
@@ -211,7 +229,22 @@ def _():
     entry = until("the offer's answer", n, lambda e: e["what"] == "reply" and e["body"].get("r") == "live-offer", 40)
     note("main: a live call has no iOS endpoint" if plain else "a live call offer is answered",
          bool(entry["body"].get("error")) == plain, entry); shot("16-live")
-    tell("live-close")
+    if plain:
+        tell("live-close")
+        return
+
+    def muted(on):
+        n = len(heard()); tell(f"live-mute {'on' if on else 'off'}")
+        return until("the mute's answer", n, lambda e: e["what"] == "reply" and e["body"].get("r") == "live-mute")["body"]
+    before = counted()["levels"]; touch("home"); time.sleep(15)
+    away = muted(True); during = counted()["levels"]; time.sleep(3); later = counted()["levels"]
+    touch("front"); time.sleep(5); back = muted(False)
+    ended = [e for e in heard(n) if e["what"] == "event" and e["body"].get("ev") == "live-ended"]
+    note("the call goes on in the background and on return", not (ended or away.get("error") or back.get("error")),
+         {"mute answered in the background": away, "unmute answered on return": back, "live-ended": ended, "level reports before, during, 3 s later": [before, during, later]})
+    n = len(heard()); tell("live-close")
+    closed = until("the close", n, lambda e: e["what"] == "reply" and e["body"].get("r") == "live-close")
+    note("the call closes", not closed["body"].get("error"), closed["body"])
 
 
 @section("host disconnects")
