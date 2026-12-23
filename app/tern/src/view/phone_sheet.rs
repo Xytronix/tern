@@ -98,6 +98,9 @@ const MEDIUM_MIN: f32 = 300.0;
 /// How far under Large Medium must sit to be a detent of its own (px): a
 /// short window (the keyboard up) keeps Large only.
 const DISTINCT: f32 = 48.0;
+/// The most the system's bars take off a turned window's height (px): less
+/// than any keyboard does.
+const BARS: f32 = 100.0;
 /// How far below its lowest detent a released sheet must be, as a share of
 /// its height there, to close.
 const DISMISS: f32 = 0.3;
@@ -163,6 +166,8 @@ pub struct Spec {
 	detent:   Detent,
 	/// Whether it offers Medium.
 	medium:   bool,
+	/// Whether its first page keeps the sheet low ([`Self::stay_low`]).
+	stay_low: bool,
 	/// A class for the consumer's own styles.
 	class:    Option<&'static str>,
 	/// Additional styles for the controls mounted in this sheet.
@@ -180,6 +185,7 @@ impl Spec {
 			dismiss:  Dismiss::Done,
 			detent:   Detent::Large,
 			medium:   true,
+			stay_low: false,
 			class:    None,
 			skins:    &[],
 			on_close: None,
@@ -205,6 +211,15 @@ impl Spec {
 	/// Opens at `detent`.
 	pub const fn at(mut self, detent: Detent) -> Self {
 		self.detent = detent;
+		self
+	}
+
+	/// Rests at Medium once its first page fits under it (after the keyboard
+	/// it opened over has gone, too) or is made to ([`lower`]): as the page
+	/// outgrows that, the sheet stays there rather than rising to Large by
+	/// itself.
+	pub const fn stay_low(mut self) -> Self {
+		self.stay_low = true;
 		self
 	}
 
@@ -278,8 +293,15 @@ struct Open {
 	dismiss:  Dismiss,
 	/// Whether it offers Medium.
 	medium:   bool,
+	/// Whether its first page keeps the sheet low ([`Spec::stay_low`]).
+	stay_low: bool,
 	/// The detent it rests at, or is landing on.
 	detent:   Detent,
+	/// Where its first page belongs, whatever raised the sheet since.
+	home:     Home,
+	/// The window's width and height before the keyboard raised the sheet to
+	/// Large.
+	raised:   Option<[f32; 2]>,
 	/// Where it is: its offset below Large (px).
 	at:       f32,
 	/// Its detents' offsets.
@@ -299,6 +321,80 @@ struct Open {
 	drag:     Option<Drag>,
 	/// The springs moving it: the sheet, its foot and the scrim.
 	runs:     Vec<SpringRun>,
+}
+
+impl Open {
+	/// Where the sheet rests as measured: a [`Spec::stay_low`] sheet's first
+	/// page at its [`Home`], unless the keyboard that raised it is still up.
+	fn rest(&mut self) -> Detent {
+		let Geom { vw, vh, h, content, fit, .. } = self.geom;
+		// Turned, the window is as tall as it was wide, less the system's bars.
+		let typing = self
+			.raised
+			.is_some_and(|[w, full]| vh < if vw == w { full } else { w - BARS });
+		if !self.stay_low || self.pages.len() > 1 || typing {
+			return self.detent;
+		}
+		self.raised = None;
+		let short = match &mut self.home {
+			Home::Low => true,
+			Home::Picked(_, picked) => fit && content < *picked,
+			Home::Unjudged(least) => {
+				*least = least.min(content);
+				Geom::of(vw, vh, h, *least, self.medium).fit
+			},
+		};
+		if short {
+			self.home = Home::Low;
+		}
+		match self.home {
+			Home::Low => Detent::Medium,
+			Home::Picked(detent, _) => detent,
+			Home::Unjudged(_) => Detent::Large,
+		}
+	}
+
+	/// The user chose `detent`.
+	const fn pick(&mut self, detent: Detent) {
+		self.home = Home::Picked(detent, self.geom.content);
+		self.raised = None;
+	}
+
+	/// The detent a release at `at` moving `v` px/s lands on ([`Geom::land`]):
+	/// the user's choice where it is another one. A [`Spec::stay_low`] sheet
+	/// with a single detent offers no choice: it keeps the one it had.
+	fn release(&mut self, at: f32, v: f32) -> Option<Detent> {
+		let to = self.geom.land(at, v)?;
+		if self.geom.fit || self.geom.medium.is_none() {
+			return Some(if self.stay_low { self.detent } else { to });
+		}
+		if to != self.detent {
+			self.pick(to);
+		}
+		Some(to)
+	}
+}
+
+/// Where a [`Spec::stay_low`] sheet's first page belongs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Home {
+	/// Medium: the page fit under it, or was put there ([`lower`]).
+	Low,
+	/// The detent the user chose with a page asking for this height
+	/// ([`Geom::content`]), until a shorter one fits under Medium.
+	Picked(Detent, f32),
+	/// Large: it has had no room to fit under Medium since it opened, asking
+	/// for this height at the least. A taller window judges that again.
+	Unjudged(f32),
+}
+
+/// Where a sheet's first page belonged ([`height`]), for Undo to put it back
+/// ([`restore_height`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Height {
+	/// The sheet's `.ps-sheet`.
+	root: NodeId,
+	home: Home,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -594,7 +690,7 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 	super::phone::close(app);
 	let prev = app.ui.focused();
 	let typing = softkeys::engaged(app);
-	let Spec { title, sub, dismiss, detent, medium, class, skins, on_close } = spec;
+	let Spec { title, sub, dismiss, detent, medium, stay_low, class, skins, on_close } = spec;
 	let ui = &mut app.ui;
 	let body = ui.body();
 	let scrim = scrim_node(ui);
@@ -725,7 +821,13 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 		pages: vec![Page { title, sub, scroll: 0.0, leave: None }],
 		dismiss,
 		medium,
+		stay_low,
 		detent,
+		home: match detent {
+			Detent::Medium => Home::Low,
+			Detent::Large => Home::Unjudged(f32::INFINITY),
+		},
+		raised: None,
 		at: 0.0,
 		geom: Geom::default(),
 		field: None,
@@ -754,6 +856,7 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 	let Some(o) = app.phone_ui.sheet.open.as_mut() else {
 		return;
 	};
+	let detent = o.rest();
 	// It rises from below the window's foot.
 	o.at = o.geom.out();
 	let nodes = sheet_nodes(&app.ui, o.root);
@@ -796,6 +899,34 @@ pub fn set_detent(app: &mut Tern, detent: Detent) {
 		return;
 	}
 	settle(app, Some(detent), 0.0);
+}
+
+/// Puts a [`Spec::stay_low`] sheet's first page at Medium, whether it fits
+/// there or not, until the user drags it up.
+pub fn lower(app: &mut Tern) {
+	if let Some(o) = app.phone_ui.sheet.open.as_mut() {
+		o.home = Home::Low;
+		schedule_refit(&mut app.ui, o.root, false);
+	}
+}
+
+/// Where the open sheet's first page belongs, to take before an action that
+/// shortens it and can be undone.
+pub fn height(app: &Tern) -> Option<Height> {
+	let o = app.phone_ui.sheet.open.as_ref()?;
+	Some(Height { root: o.root, home: o.home })
+}
+
+/// Undo brought the first page back: so does its sheet's `height`, unless the
+/// user chose another since. Call before the page is patched.
+pub fn restore_height(app: &mut Tern, height: Option<Height>) {
+	if let Some(o) = app.phone_ui.sheet.open.as_mut()
+		&& let Some(height) = height
+		&& o.root == height.root
+		&& o.home == Home::Low
+	{
+		o.home = height.home;
+	}
 }
 
 /// Pushes a page titled `title` over the shown one, `build` filling it; the
@@ -863,8 +994,15 @@ fn refit(app: &mut Tern, focus: bool) {
 		let top = ui.scrolled_offset_in(f.node, body).y;
 		top < 0.0 || top + f.h > f.room - o.geom.offset(o.detent)
 	});
-	let grow = !o.geom.fit && (covered || (typing.is_some() && o.geom.vh < was.vh));
-	let detent = if grow { Detent::Large } else { o.detent };
+	// A window that turned got lower without a keyboard.
+	let turned = o.stay_low && o.geom.vw != was.vw;
+	let grow = !o.geom.fit && (covered || (typing.is_some() && o.geom.vh < was.vh && !turned));
+	let detent = if grow {
+		o.raised.get_or_insert([was.vw, was.vh]);
+		Detent::Large
+	} else {
+		o.rest()
+	};
 	if resized {
 		stop(ui, o);
 		o.detent = detent;
@@ -1226,14 +1364,16 @@ fn remove(ui: &mut Document, root: NodeId, scrim: NodeId) {
 
 /// Scrolling the body at Medium grows the sheet to Large first.
 fn wheel(app: &mut Tern, dy: f32) {
-	if app
-		.phone_ui
-		.sheet
-		.open
-		.as_ref()
-		.is_some_and(|o| o.detent == Detent::Medium && o.geom.medium.is_some() && !o.geom.fit)
+	if let Some(o) = app.phone_ui.sheet.open.as_mut()
+		&& o.detent == Detent::Medium
+		&& o.geom.medium.is_some()
+		&& !o.geom.fit
 		&& dy > 0.0
 	{
+		// Reading on in a pushed page says nothing about the one under it.
+		if o.pages.len() == 1 {
+			o.pick(Detent::Large);
+		}
 		set_detent(app, Detent::Large);
 	}
 }
@@ -1316,14 +1456,14 @@ fn up(app: &mut Tern, time: f64) {
 	o.press = None;
 	let Some(drag) = o.drag.take() else {
 		if o.runs.is_empty() && o.at != o.geom.offset(o.detent) {
-			let to = o.geom.land(o.at, 0.0).unwrap_or(o.detent);
+			let to = o.release(o.at, 0.0).unwrap_or(o.detent);
 			settle(app, Some(to), 0.0);
 		}
 		return;
 	};
 	app.ui.remove_class(o.root, "ps-drag");
 	let v = drag.tracker.velocity(time).y as f32;
-	match o.geom.land(drag.at, v) {
+	match o.release(drag.at, v) {
 		Some(to) => settle(app, Some(to), v),
 		None => leave(app, v),
 	}

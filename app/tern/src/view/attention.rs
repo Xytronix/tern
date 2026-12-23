@@ -49,7 +49,7 @@ use super::{
 	deck::{self, Card, Deck},
 	inbox::{Row, look, plan_icon},
 	menus, phone,
-	phone_sheet::{self, Detent, Spec},
+	phone_sheet::{self, Height, Spec},
 	reactive::{self, Change, Phase, Reaction},
 	stage,
 	touch::{self, Haptic},
@@ -137,6 +137,8 @@ struct Sheet {
 	root:   NodeId,
 	/// The page retained beneath the detail and answer pages.
 	page:   NodeId,
+	/// No notification is listed.
+	empty:  bool,
 	/// The entry whose page shows.
 	entry:  Option<Row>,
 	/// Carly's page shows.
@@ -237,26 +239,35 @@ pub const fn holds_carly(app: &Tern) -> bool {
 	is_open(app)
 }
 
-/// Opens the Attention sheet (phone shell only); `ask`: with Carly's field
-/// focused, the keyboard up.
+/// Opens the Attention sheet (phone shell only).
+///
+/// `ask`: with Carly's field focused, the keyboard up. A list opens at Large,
+/// or at its own height where that is short of Medium; with no notification
+/// listed the sheet stays low ([`fill`]).
 pub fn open(app: &mut Tern, ask: bool) {
 	if !phone::on(app) {
 		return;
 	}
 	super::banners::stow(app);
-	if !is_open(app) {
+	if is_open(app) {
+		sync_sheet(app);
+	} else {
 		phone_sheet::open(
 			app,
 			Spec::new(tr!("phone.attention.needs_you"))
 				.class("at-sheet")
 				.skins(&[super::banners::SHEET, ATTENTION])
-				.at(Detent::Medium)
+				// A notification arriving over a short list must not throw it to Large.
+				.stay_low()
 				.on_close(closed),
-			build,
+			|app, parts| {
+				build(app, parts);
+				let listed = list(app);
+				fill(app, &listed);
+			},
 		);
 		touch::haptic(app, Haptic::Light);
 	}
-	sync_sheet(app);
 	if ask {
 		carly::open(app);
 	}
@@ -329,6 +340,7 @@ fn build(app: &mut Tern, parts: phone_sheet::Parts) {
 	app.phone_ui.attention.sheet = Some(Sheet {
 		root: parts.root,
 		page: parts.page,
+		empty: false,
 		entry: None,
 		carly: false,
 		turns: carly::turns(app),
@@ -420,7 +432,8 @@ fn list(app: &Tern) -> List {
 	List { groups, plans, spaces: spaces.len() }
 }
 
-/// Builds the list from `want`, keeping its scroll.
+/// Builds the list from `want`, keeping its scroll. Emptied, it lowers the
+/// sheet: the next notifications start a new, short list.
 fn fill(app: &mut Tern, want: &List) {
 	let Some(sheet) = app.phone_ui.attention.sheet.as_mut() else {
 		return;
@@ -435,6 +448,11 @@ fn fill(app: &mut Tern, want: &List) {
 	sheet.opened = sheet.opened.filter(|&(seq, _)| contains(seq));
 	sheet.swipe = sheet.swipe.filter(|s| contains(s.seq));
 	let total: usize = want.groups.iter().map(|(_, items)| items.len()).sum();
+	let emptied = total == 0 && !sheet.empty;
+	sheet.empty = total == 0;
+	if emptied {
+		phone_sheet::lower(app);
+	}
 	let ui = &mut app.ui;
 	if let Some(clear) = ui.get_element_by_id("tn-at-clear") {
 		ui.set_attr(clear, "disabled", total == 0);
@@ -823,6 +841,7 @@ fn mute(app: &mut Tern, pane: u64) {
 	else {
 		return;
 	};
+	let height = phone_sheet::height(app);
 	let taken = app.session.mute_tab(tab, true);
 	touch::haptic(app, Haptic::Rigid);
 	app.render();
@@ -831,6 +850,7 @@ fn mute(app: &mut Tern, pane: u64) {
 		app.session.mute_tab(tab, false);
 		if let Some(taken) = taken.borrow_mut().take() {
 			app.session.restore_entries(taken);
+			phone_sheet::restore_height(app, height);
 		}
 		app.render();
 	});
@@ -842,18 +862,22 @@ fn clear_all(app: &mut Tern) {
 	if seqs.is_empty() {
 		return;
 	}
+	let height = phone_sheet::height(app);
 	let taken = app.session.take_entries(&seqs);
 	touch::haptic(app, Haptic::Rigid);
 	app.render();
-	restore_toast(app, &tr!("phone.attention.cleared_count", count = taken.len()), taken);
+	let text = tr!("phone.attention.cleared_count", count = taken.len());
+	restore_toast(app, &text, taken, height);
 }
 
-/// An Undo toast saying `text` that brings `taken` back.
-fn restore_toast(app: &mut Tern, text: &str, taken: Vec<Entry>) {
+/// An Undo toast saying `text` that brings `taken` back, and the sheet to the
+/// `height` it had with them.
+fn restore_toast(app: &mut Tern, text: &str, taken: Vec<Entry>, height: Option<Height>) {
 	let taken = Rc::new(RefCell::new(Some(taken)));
 	phone_sheet::undo_toast(app, text, move |app| {
 		if let Some(taken) = taken.borrow_mut().take() {
 			app.session.restore_entries(taken);
+			phone_sheet::restore_height(app, height);
 		}
 		app.render();
 	});
@@ -878,7 +902,8 @@ fn open_pane(app: &mut Tern, pane: u64) {
 	app.render();
 	stage::focus_grid(app);
 	if !taken.is_empty() {
-		restore_toast(app, &tr!("phone.attention.cleared_item", label = &label), taken);
+		// The sheet it was opened from is gone.
+		restore_toast(app, &tr!("phone.attention.cleared_item", label = &label), taken, None);
 	}
 }
 
@@ -892,6 +917,7 @@ fn copy(app: &mut Tern, text: String) {
 /// Stops Carly watching task `id`: it goes at once and can come back while
 /// the Undo toast shows; then it's cancelled for good.
 fn stop_watch(app: &mut Tern, id: tern_carly::schedule::TaskId) {
+	let height = phone_sheet::height(app);
 	carly::tasks::set_paused(app, id, true);
 	touch::haptic(app, Haptic::Rigid);
 	app.render();
@@ -900,6 +926,7 @@ fn stop_watch(app: &mut Tern, id: tern_carly::schedule::TaskId) {
 	phone_sheet::undo_toast(app, &tr!("phone.attention.carly_stopped_watching"), move |app| {
 		back.set(true);
 		carly::tasks::set_paused(app, id, false);
+		phone_sheet::restore_height(app, height);
 		app.render();
 	});
 	let top = phone::top_bar(app);
@@ -1177,14 +1204,14 @@ fn push_carly(app: &mut Tern) {
 	if let Some(sheet) = app.phone_ui.attention.sheet.as_mut() {
 		sheet.carly = true;
 	}
-	phone_sheet::push(app, tr!("phone.attention.carly"), |_, _| {});
+	// Marked before the sheet measures: her answer fills its height.
+	phone_sheet::push(app, tr!("phone.attention.carly"), |app, _| mark_page(app));
 	phone_sheet::on_leave(app, |app| {
 		if let Some(sheet) = app.phone_ui.attention.sheet.as_mut() {
 			sheet.carly = false;
 		}
 		mark_page(app);
 	});
-	mark_page(app);
 	touch::haptic(app, Haptic::Light);
 }
 

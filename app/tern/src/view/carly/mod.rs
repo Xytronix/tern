@@ -2135,6 +2135,7 @@ fn run_in(app: &mut Tern, fences: Vec<Fence>) {
 			fence.head,
 			Button::default()
 				.label(format!("Run in {}", clip(&name, 16)))
+				.label_slot(true)
 				.icon(Some(Icon::Play))
 				.title(stencil_i18n::tr!(
 					"files_carly.carly_mod.run_in_name",

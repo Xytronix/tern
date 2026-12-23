@@ -13,9 +13,21 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Changed
+
+#### iOS & Android
+
+- Needs you opens at full height when it has more than a few notifications, and stays at the height you drag it to
+
 ### Fixed
 
 - Idle omp and agent chats could end at a bare shell prompt instead of going to sleep (Settings › Agents › Hibernate idle panes)
+
+#### iOS & Android
+
+- Notifications in Needs you no longer cover the Ask Carly bar or open when you tap it
+- Carly's answer in Needs you no longer covers Back, Chat and Done when the sheet is half open
+- Buttons in Needs you are easier to tap
 
 ## 1.0.3
 
