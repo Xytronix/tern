@@ -6,7 +6,8 @@
 //! blurred chat with its actions under it, so the transcript itself shows no
 //! buttons at rest. The press arrives as the engine's secondary press
 //! ([`press`]); the menu is built from the document on the next sync
-//! ([`sync`]):
+//! ([`sync`]). A finger held on a word of a message selects it instead, under
+//! the host's own menu ([`crate::select`]), whose More opens this one:
 //!
 //! - a prompt: the turn's actions omp lists for a long press (`actions.hold`:
 //!   Copy message, Edit & resend, Retry turn, Rewind to here…, Fork from here),
@@ -132,7 +133,13 @@ fn press(st: &mut State, ui: &UiDocument, ev: &mut Event) {
 		return;
 	}
 	ev.stop();
-	st.chrome.press = Some(Press { ids, el: ev.target });
+	ask(st, ids, ev.target);
+}
+
+/// Has the next [`sync`] open the menu for the innermost of nodes `ids` that
+/// has one, `el` being where it was held.
+pub fn ask(st: &mut State, ids: Vec<String>, el: NodeId) {
+	st.chrome.press = Some(Press { ids, el });
 	st.dirty = true;
 }
 
@@ -300,14 +307,24 @@ fn hold_rows(node: &Node) -> Vec<Row> {
 		.collect()
 }
 
+/// The id and copy action of `node`'s `actions.hold` list.
+pub fn copy_entry(node: &Node) -> Option<(String, String)> {
+	hold_rows(node)
+		.into_iter()
+		.find_map(|row| match row.choice {
+			Choice::Act { id, act } if act.starts_with("copy") => Some((id, act)),
+			_ => None,
+		})
+}
+
 /// A code block of a markdown text, as kit draws it.
-struct CodeAt {
+pub struct CodeAt {
 	/// Its language, or empty.
-	lang: String,
+	pub lang: String,
 	/// Its code.
-	code: String,
+	pub code: String,
 	/// Its Run, when the chat can run it ([`kinds::run`]).
-	run:  Option<NodeId>,
+	pub run:  Option<NodeId>,
 }
 
 /// The code block (`div.code > div.code-head + pre`) that `el` is in,
@@ -318,6 +335,11 @@ fn code_at(ui: &UiDocument, el: NodeId, md: NodeId) -> Option<CodeAt> {
 		.inclusive_ancestors(el)
 		.take_while(|&n| n != md)
 		.find(|&n| ui.has_class(n, "code"))?;
+	code_in(ui, card)
+}
+
+/// What code block `card` (`div.code`) holds.
+pub fn code_in(ui: &UiDocument, card: NodeId) -> Option<CodeAt> {
 	let kids = ui.children(card);
 	let head = kids
 		.iter()
@@ -653,7 +675,7 @@ pub fn feel(node: &Node, act: &str) -> Option<Haptic> {
 
 /// Visits `node`'s descendants depth first; `f` returning false skips a
 /// node's own children.
-fn walk<'d>(doc: &'d Document, node: &'d Node, f: &mut impl FnMut(&'d Node) -> bool) {
+pub fn walk<'d>(doc: &'d Document, node: &'d Node, f: &mut impl FnMut(&'d Node) -> bool) {
 	for child in doc.children(node) {
 		if f(child) {
 			walk(doc, child, f);

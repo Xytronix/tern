@@ -832,7 +832,7 @@ pub fn reply(app: &mut Tern, id: u64, quoted: &str) {
 /// `text` as a Markdown quote to reply under: `> ` before each line, `>`
 /// alone for a blank one, then a blank line; trailing spaces and the blank
 /// lines around the text dropped. Empty for blank text.
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
 	let mut out = String::with_capacity(text.len() + text.len() / 8 + 4);
 	let mut blanks = 0;
 	for line in text.lines().map(str::trim_end) {

@@ -5931,6 +5931,124 @@ fn a_long_press_on_text_selects_its_word_and_offers_copy() {
 	assert_eq!(app.ui.input.edit_menu, None);
 }
 
+/// An end scrolled out of its scroll container shows no handle over what is
+/// beside it, and takes no press there; scrolled back, it does.
+#[test]
+fn a_handle_scrolled_out_of_its_container_is_gone() {
+	let mut app = app();
+	let errors = app.ui.add_sheet(
+		"select.css",
+		"html,body,p{ margin:0 } .bar{ height:50px } .list{ height:100px; overflow-y:auto } .tail{ \
+		 height:400px }",
+	);
+	assert!(errors.is_empty(), "{errors:?}");
+	let body = app.ui.body();
+	let bar = el(&mut app, body, Tag::Div);
+	app.ui.add_class(bar, "bar");
+	let list = el(&mut app, body, Tag::Div);
+	app.ui.add_class(list, "list");
+	let p = el(&mut app, list, Tag::P);
+	let text = app.ui.append_text(p, "hello brave new world");
+	let tail = el(&mut app, list, Tag::Div);
+	app.ui.add_class(tail, "tail");
+	app.ui.host.caps.selection_handles = crate::SelectionHandles::Lollipop;
+	app.ui.update(0.0);
+	app.ui
+		.select_text(super::TextPos::new(&app.ui, text, 0), super::TextPos::new(&app.ui, text, 5));
+	super::handles::pressed(&mut app.ui, true);
+	let shown = |app: &App| super::handles::ends_shown(&app.ui);
+	assert_eq!(shown(&app), [true, true]);
+	app.ui.node_mut(list).scroll[1] = 30.0;
+	app.ui.update(16.0);
+	assert_eq!(shown(&app), [false, false]);
+}
+
+/// Text redrawn under a dragged handle clears the selection; selected again,
+/// the drag goes on moving the same end, from the other one.
+#[test]
+fn a_dragged_handle_goes_on_in_redrawn_text() {
+	let mut app = app();
+	let errors = app.ui.add_sheet("select.css", "html,body,p{ margin:0 }");
+	assert!(errors.is_empty(), "{errors:?}");
+	let body = app.ui.body();
+	let p = el(&mut app, body, Tag::P);
+	let text = app.ui.append_text(p, "hello brave new world");
+	app.ui.host.caps.selection_handles = crate::SelectionHandles::Lollipop;
+	app.ui.update(0.0);
+	let at = |app: &App, offset| super::TextPos::new(&app.ui, text, offset);
+	let x = |app: &App, offset| app.ui.caret_rect(at(app, offset)).expect("laid out").x;
+	app.ui.select_text(at(&app, 6), at(&app, 11));
+	super::handles::pressed(&mut app.ui, true);
+	let start = app.ui.caret_rect(at(&app, 6)).expect("laid out");
+	let grip = gfx::Vec2::new(start.x, start.y - 5.0);
+	send(&mut app, touch_down(1, grip[0], grip[1]), Some(p));
+	let to = x(&app, 0);
+	send(&mut app, touch_move(1, to, grip[1]), Some(p));
+	assert_eq!(selection_text(&app.ui), "hello brave");
+
+	app.ui.commit_text(text, "hello brave new world again");
+	app.ui.update(16.0);
+	assert_eq!(selection_text(&app.ui), "");
+	send(&mut app, touch_move(1, to + 1.0, grip[1]), Some(p));
+	assert_eq!(selection_text(&app.ui), "", "nothing to move an end of");
+	app.ui.select_text(at(&app, 11), at(&app, 0));
+	let to = x(&app, 6);
+	send(&mut app, touch_move(1, to, grip[1]), Some(p));
+	assert_eq!(selection_text(&app.ui), "brave");
+	send(&mut app, touch_up(1, to, grip[1]), Some(p));
+	let to = x(&app, 0);
+	send(&mut app, touch_move(1, to, grip[1]), Some(p));
+	assert_eq!(selection_text(&app.ui), "brave", "let go");
+}
+
+/// A view that takes the touch selection's moments shows its own menu: the
+/// lift asks the host for none, a handle's drag tells it twice, and chrome
+/// over the text (`data-preserve-focus`) keeps presses from the handles.
+#[test]
+fn a_view_can_answer_a_touch_selection_with_its_own_menu() {
+	#[derive(Default)]
+	struct Told(Vec<super::TouchText>);
+	let mut app = app();
+	let errors = app.ui.add_sheet(
+		"select.css",
+		"html,body,p{ margin:0 } div{ position:absolute; left:0; top:0; width:300px; height:200px }",
+	);
+	assert!(errors.is_empty(), "{errors:?}");
+	let body = app.ui.body();
+	let p = el(&mut app, body, Tag::P);
+	app.ui.append_text(p, "hello brave new world");
+	app.ui.set_state(p, Told::default());
+	app.ui
+		.receive_action::<super::TouchText>(p, |doc, node, what| {
+			doc.state_mut::<Told>(node).expect("told").0.push(*what);
+			true
+		});
+	app.ui.update(0.0);
+	app.ui.host.caps.edit_menus = true;
+	app.ui.host.caps.selection_handles = crate::SelectionHandles::Lollipop;
+	send(&mut app, touch_down(1, 2.0, 5.0), Some(p));
+	app.ui.update(tuning().long_press_ms);
+	app.ui.run_callbacks();
+	send(&mut app, touch_up(1, 2.0, 5.0), Some(p));
+	assert_eq!(app.ui.input.edit_menu, None);
+	let end = app.ui.input.selection().expect("a selection").focus;
+	let caret = app.ui.caret_rect(end).expect("laid out");
+	let grip = gfx::Vec2::new(caret.x, caret.bottom() + 5.0);
+	send(&mut app, touch_down(2, grip[0], grip[1]), Some(p));
+	send(&mut app, touch_up(2, grip[0], grip[1]), Some(p));
+	assert_eq!(app.ui.input.edit_menu, None);
+	use super::TouchText::{Grabbed, Offered, Selected};
+	assert_eq!(app.ui.state::<Told>(p).expect("told").0, [Selected, Offered, Grabbed, Offered]);
+
+	let chrome = el(&mut app, body, Tag::Div);
+	app.ui.set_attr(chrome, "data-preserve-focus", "");
+	app.ui.update(tuning().long_press_ms * 2.0);
+	send(&mut app, touch_down(3, grip[0], grip[1]), Some(chrome));
+	send(&mut app, touch_up(3, grip[0], grip[1]), Some(chrome));
+	assert_eq!(app.ui.state::<Told>(p).expect("told").0.len(), 4, "the press is the chrome's");
+	assert_eq!(selection_text(&app.ui), "hello");
+}
+
 /// Dragging the end handle of a selection a long press made moves that end
 /// to the text the handle aims at and keeps the start; the press reaches
 /// nothing under the handle, the loupe follows the drag and goes with the
@@ -6060,6 +6178,38 @@ fn a_long_press_in_a_field_selects_its_word_where_handles_show() {
 		.expect("the field's edit menu");
 	assert!(menu.copy && menu.cut && menu.paste && menu.select_all, "{menu:?}");
 	assert_eq!(caret(&app, input), (0, 5));
+}
+
+/// A field inside an accessory (an address capsule, `data-preserve-focus`)
+/// keeps its handles over the capsule; an accessory beside it takes its own
+/// presses.
+#[test]
+fn a_field_in_an_accessory_keeps_its_handles() {
+	let mut app = app();
+	let body = app.ui.body();
+	let capsule = el(&mut app, body, Tag::Div);
+	app.ui.set_attr(capsule, "data-preserve-focus", "");
+	let input = el(&mut app, capsule, Tag::Input);
+	let chrome = el(&mut app, body, Tag::Div);
+	app.ui.set_attr(chrome, "data-preserve-focus", "");
+	app.ui.set_input_value(input, "hello brave");
+	app.ui.update(0.0);
+	app.ui.host.caps.selection_handles = crate::SelectionHandles::Teardrop;
+	send(&mut app, touch_down(1, 2.0, 5.0), Some(input));
+	app.ui.update(tuning().long_press_ms);
+	app.ui.run_callbacks();
+	send(&mut app, touch_up(1, 2.0, 5.0), Some(input));
+	assert_eq!(caret(&app, input), (0, 5));
+	let end = app.ui.input.caret().expect("the caret");
+	let grip = gfx::Vec2::new(end.x + 11.0, end.bottom() + 11.0);
+	send(&mut app, touch_down(2, grip[0], grip[1]), Some(chrome));
+	assert_eq!(app.ui.input.loupe, super::Loupe::Unchanged, "the chrome's press");
+	send(&mut app, touch_up(2, grip[0], grip[1]), Some(chrome));
+	send(&mut app, touch_down(3, grip[0], grip[1]), Some(capsule));
+	assert!(matches!(app.ui.input.loupe, super::Loupe::Show(_)), "the handle is grabbed");
+	send(&mut app, touch_move(3, 600.0, grip[1]), Some(capsule));
+	send(&mut app, touch_up(3, 600.0, grip[1]), Some(capsule));
+	assert_eq!(caret(&app, input), (0, 11), "its end moved");
 }
 
 /// Where the host's text interaction edits the focused field (iOS), a

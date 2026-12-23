@@ -990,6 +990,21 @@ impl std::fmt::Debug for dyn SourceCopy {
 	}
 }
 
+/// What a finger did to the document text selection.
+///
+/// Emitted ([`Document::emit`]) from the selected text. A view that consumes
+/// [`TouchText::Offered`] shows its own menu over the selection, in place of
+/// the host's edit menu or the context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchText {
+	/// Its long press selected the word under it; it is still down.
+	Selected,
+	/// It took one of the selection's drag handles.
+	Grabbed,
+	/// It lifted off the selection it made or whose handle it dragged.
+	Offered,
+}
+
 /// The system edit menu of a document.
 ///
 /// The system edit menu a document asks the host to show
@@ -1394,6 +1409,11 @@ impl InputState {
 	/// Views that pan under a finger leave its moves to the selection.
 	pub const fn selecting_text(&self) -> bool {
 		matches!(self.drag, Some(Drag::Text { .. }))
+	}
+
+	/// Whether a finger drags one of a selection's handles.
+	pub const fn dragging_handle(&self) -> bool {
+		self.handles.dragging()
 	}
 
 	/// Whether the fingers of the touch sequence in progress go to the
@@ -2072,7 +2092,11 @@ fn handle(doc: &mut Document, event: InputEvent, hit_test: HitTest<'_>) -> bool 
 			// Selection handles take a finger's press before anything under
 			// them.
 			let direct = touch::takes(doc, &p, true) && button == PointerButton::Primary;
-			if direct && handles::grab(doc, pointer.id, gfx::Vec2::new(x, y)) {
+			let covered = direct && {
+				let under = hit(doc, x, y);
+				handles::covered(doc, under)
+			};
+			if direct && !covered && handles::grab(doc, pointer.id, gfx::Vec2::new(x, y)) {
 				return finish(doc, true);
 			}
 			handles::pressed(doc, direct);

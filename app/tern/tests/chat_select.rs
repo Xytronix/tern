@@ -1,0 +1,757 @@
+//! Text selected with a finger in a chat message on the phone: what its menu
+//! offers and does, where it stands, and what ends it.
+
+use serde_json::{Value, json};
+use stencil_harness::{Session, Viewport};
+use stencil_i18n::LanguagePref;
+use stencil_math::Vec2;
+use stencil_ui::{TextPos, input::selection_text};
+use tern::view::Tern;
+
+struct Chat {
+	session: Session<Tern>,
+	dir:     tempfile::TempDir,
+}
+
+impl Chat {
+	/// The recorded chat up to surface frame `frame`, on a phone. Text sits
+	/// where the finger is told to go.
+	fn at(frame: u32) -> Self {
+		let mut chat = Self::new();
+		chat.play(&format!("until s:1#{frame}"));
+		chat
+	}
+
+	/// A chat of role `role` showing `main`.
+	fn of(role: &str, main: &Value) -> Self {
+		let mut chat = Self::new();
+		let path = chat.dir.path().join("chat.jsonl");
+		let line =
+			|verb: &str, body: Value| json!({"t": 0, "dir": "out", "verb": verb, "body": body});
+		let open = json!({"id": "s:1", "mode": "inline", "role": role, "chat": true});
+		let frame = json!({"sf": "s:1", "s": 1, "ops": [
+			["add", "main", "s:1", null, {"id": "main", "k": "col", "c": main}],
+		]});
+		let lines = [line("o", open), line("f", frame)].map(|l| format!("{l}\n"));
+		std::fs::write(&path, lines.concat()).expect("write the chat");
+		chat.run(&format!("surface-play \"{}\" until 1", path.display()));
+		chat.run("wait 700");
+		chat
+	}
+
+	fn new() -> Self {
+		let dir = tempfile::tempdir().expect("shots");
+		let args = vec![String::from("--dir"), dir.path().to_string_lossy().into_owned()];
+		let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
+		let viewport = Viewport { width: 390.0, height: 844.0, scale: 3.0 };
+		session
+			.open("chat-select", dir.path().to_path_buf(), viewport, false, "")
+			.expect("tern boots");
+		let mut chat = Self { session, dir };
+		for line in ["phone handles", "phone", "home-indicator 34", "ready"] {
+			chat.run(line);
+		}
+		chat
+	}
+
+	fn run(&mut self, line: &str) -> Option<Value> {
+		let (result, _) = self.session.control(line);
+		result.unwrap_or_else(|e| panic!("{line}: {e}"))
+	}
+
+	fn play(&mut self, range: &str) {
+		self.run(&format!(r#"surface-play "goldens/fixtures/phone-chat-select.jsonl" {range}"#));
+		self.run("wait 700");
+	}
+
+	/// The program streams `text` onto the end of Markdown `id`, as frame `s`.
+	fn append(&mut self, id: &str, text: &str, s: u32) {
+		let path = self.dir.path().join("append.jsonl");
+		let line = json!({"t": 0, "dir": "out", "verb": "f", "body": {"sf": "s:1", "s": s, "ops": [
+			["text", id, "append", text],
+		]}});
+		std::fs::write(&path, format!("{line}\n")).expect("write the piece");
+		self.run(&format!("surface-play \"{}\"", path.display()));
+		self.run("wait 100");
+	}
+
+	/// Where the finger takes the handle at the selection's end, else its
+	/// start.
+	fn grip(&mut self, end: bool) -> Vec2 {
+		let ui = &self.session.app().ui;
+		let s = ui.input().selection().expect("selected");
+		let caret = ui
+			.caret_rect(if end { s.focus } else { s.anchor })
+			.expect("drawn");
+		let y = if end {
+			caret.bottom() + 5.0
+		} else {
+			caret.y - 5.0
+		};
+		Vec2::new(caret.x, y)
+	}
+
+	/// Where `word` is drawn in node `id`.
+	fn word(&mut self, id: &str, word: &str) -> Vec2 {
+		self.run("wait 50");
+		let ui = &self.session.app().ui;
+		let root = ui
+			.query_all(&format!("[data-id='{id}']"))
+			.expect("selector")[0];
+		let mut stack = vec![root];
+		while let Some(n) = stack.pop() {
+			if let stencil_ui::NodeKind::Text(text) = &ui.node(n).kind
+				&& let Some(at) = text.find(word)
+			{
+				let ends = [at, at + word.len()].map(|at| TextPos::new(ui, n, at));
+				return ui.text_rects(ends[0], ends[1])[0].center();
+			}
+			stack.extend(ui.children(n).iter().rev());
+		}
+		panic!("{word} is not drawn in {id}");
+	}
+
+	fn hold(&mut self, at: Vec2) {
+		self.run(&format!("touch down 1 {} {}", at.x, at.y));
+		self.run("wait 650");
+		self.run(&format!("touch up 1 {} {}", at.x, at.y));
+		self.run("wait 400");
+	}
+
+	fn tap_at(&mut self, at: Vec2) {
+		self.run(&format!("touch tap 1 {} {}", at.x, at.y));
+		self.run("wait 500");
+	}
+
+	/// Taps `selector`, which has to be in reach.
+	fn tap(&mut self, selector: &str) {
+		let ui = &self.session.app().ui;
+		let node = *ui
+			.query_all(selector)
+			.expect("selector")
+			.iter()
+			.find(|&&n| ui.rect_now(n).raw().w > 0.0)
+			.unwrap_or_else(|| panic!("no {selector}"));
+		let at = ui.rect_now(node).raw().center();
+		assert!(
+			ui.hit_test(at.x, at.y)
+				.is_some_and(|hit| ui.inclusive_ancestors(hit).any(|el| el == node)),
+			"{selector} is not tappable at {at:?}"
+		);
+		self.tap_at(at);
+	}
+
+	fn selected(&mut self) -> String {
+		selection_text(&self.session.app().ui)
+	}
+
+	/// The accessible names of the items on each page of the menu, arrows
+	/// left out.
+	fn pages(&mut self) -> Vec<Vec<String>> {
+		let ui = &self.session.app().ui;
+		ui.query_all(".ts-page")
+			.expect("selector")
+			.iter()
+			.map(|&page| {
+				ui.children(page)
+					.iter()
+					.filter(|&&b| !ui.has_class(b, "ts-arrow"))
+					.map(|&b| {
+						ui.attr(b, "aria-label")
+							.and_then(|v| v.text().map(std::borrow::Cow::into_owned))
+							.unwrap_or_else(|| ui.text_content(b))
+					})
+					.collect()
+			})
+			.collect()
+	}
+
+	fn count(&mut self, selector: &str) -> usize {
+		self
+			.session
+			.app()
+			.ui
+			.query_all(selector)
+			.expect("selector")
+			.len()
+	}
+
+	fn events(&mut self) -> Vec<Value> {
+		let state = self.run("state").expect("state");
+		state["focused"]["surface_events"]
+			.as_array()
+			.cloned()
+			.unwrap_or_default()
+	}
+
+	fn sent(&mut self, act: &str) -> bool {
+		self.events().iter().any(|e| e["act"] == act)
+	}
+
+	/// Ends the pane's program; its transcript stays.
+	fn exit(&mut self) {
+		let app = self.session.app();
+		let id = app.session.focus_id().expect("the chat");
+		// Takes the terminal back from the grid it is lent to between frames.
+		app.paste_into(id, "", Vec::new());
+		let term = app.session.pane_mut(id).and_then(|p| p.term.as_mut());
+		term.expect("it runs").write(b"\x03");
+		self.run("exited");
+		self.run("wait 700");
+	}
+
+	fn copied(&mut self) -> Option<String> {
+		self.session.app().ui.copied().map(str::to_owned)
+	}
+}
+
+/// One hold and one tap copy the whole response from plain text, a link and
+/// code, and the user's own message.
+#[test]
+fn a_hold_and_a_tap_copy_the_whole_message_from_any_word() {
+	for (node, word, held, label, act) in [
+		("r1", "removed", "removed", "Copy Response", "copy-answer"),
+		("r2", "guide", "guide", "Copy Response", "copy-answer"),
+		("r2", "read_rows", "read_rows", "Copy Response", "copy-answer"),
+		("u2", "test", "test", "Copy Message", "copy-message"),
+	] {
+		let mut chat = Chat::at(2);
+		if node == "r1" {
+			chat.run("touch down 1 200 200");
+			chat.run("touch move 1 200 700 steps 10");
+			chat.run("wait 200");
+			chat.run("touch up 1 200 700");
+			chat.run("wait 600");
+		}
+		let at = chat.word(node, word);
+		chat.hold(at);
+		assert_eq!(chat.selected(), held, "the hold selects the word");
+		let first = &chat.pages()[0];
+		assert_eq!((first[0].as_str(), first[1].as_str()), ("Copy", label), "{word}");
+		assert_eq!(first.last().map(String::as_str), Some("More Actions"), "{word}");
+		chat.tap(".ts-whole");
+		assert!(chat.sent(act), "{word}: {:?}", chat.events());
+		assert_eq!(chat.selected(), "", "{word}: the copy is done");
+		assert_eq!(chat.count(".ts-menu"), 0);
+	}
+}
+
+#[test]
+fn the_pages_hold_the_items_in_order_with_a_links_and_a_code_blocks_own() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	assert_eq!(chat.pages()[0], ["Copy", "Copy Response", "Quote", "More Actions"]);
+	let rest = chat.pages()[1..].concat();
+	assert_eq!(rest[..4], ["Ask Aside", "Select Paragraph", "Select Message", "Find"]);
+	let beside = chat.word("r2", "First row");
+	chat.tap_at(beside);
+	assert_eq!(chat.count(".ts-menu"), 0);
+	let at = chat.word("r2", "guide");
+	chat.hold(at);
+	assert_eq!(chat.pages().concat()[..2], ["Copy", "Copy Response"]);
+	if chat.pages()[0].iter().all(|i| i != "Copy Link") {
+		chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+	}
+	chat.tap(".ts-link");
+	assert_eq!(chat.copied().as_deref(), Some("https://example.com/import"));
+	let at = chat.word("r2", "read_rows");
+	chat.hold(at);
+	assert!(
+		chat
+			.pages()
+			.concat()
+			.iter()
+			.any(|i| i == "Open full screen")
+	);
+	if chat.pages()[0].iter().all(|i| i != "Copy Block") {
+		chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+	}
+	chat.tap(".ts-code");
+	assert_eq!(
+		chat.copied().as_deref().map(str::trim_end),
+		Some("rows = read_rows(path)\nif has_header(rows):\n    rows = rows[1:]\ntotal = len(rows)")
+	);
+	let at = chat.word("r2", "guide");
+	chat.hold(at);
+	chat.tap(".ts-open");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// ⋯ is the third touch at most, and a hold beside the text opens the same
+/// menu at once.
+#[test]
+fn more_opens_the_whole_message_menu_and_a_hold_beside_the_text_still_does() {
+	let rows = |chat: &mut Chat| {
+		let ui = &chat.session.app().ui;
+		ui.query_all(".sf-hold-row .sf-hold-label")
+			.expect("selector")
+			.iter()
+			.map(|&n| ui.text_content(n))
+			.collect::<Vec<_>>()
+	};
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	chat.tap(".ts-more");
+	let from_more = rows(&mut chat);
+	assert_eq!(from_more, [
+		"Copy reply",
+		"Retry turn",
+		"Rewind to here…",
+		"Fork from here",
+		"Select text…"
+	]);
+	chat.tap(".sf-hold-row:nth-child(2)");
+	assert!(chat.sent("retry-turn"));
+	let at = chat.word("r2", "merge");
+	chat.hold(Vec2::new(350.0, at.y));
+	assert_eq!(chat.count(".ts-menu"), 0);
+	assert_eq!(rows(&mut chat), from_more);
+}
+
+#[test]
+fn a_tap_beside_the_menu_only_drops_the_selection_and_a_pan_keeps_it() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	chat.run("touch down 1 200 300");
+	chat.run("touch move 1 200 330");
+	chat.run("touch move 1 200 360");
+	chat.run("touch up 1 200 360");
+	chat.run("wait 900");
+	assert_ne!(chat.word("r2", "merge"), at, "it panned");
+	assert_eq!(chat.selected(), "merge", "a pan keeps it");
+	assert_eq!(chat.count(".ts-menu"), 1);
+	chat.tap("[data-id='r2'] .code-copy");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+	assert_eq!(chat.copied(), None, "the tap presses nothing");
+	chat.tap("[data-id='r2'] .code-copy");
+	assert!(chat.copied().is_some(), "the next one does");
+}
+
+/// The way back does not make a pan a tap.
+#[test]
+fn a_pan_back_to_where_it_started_keeps_the_selection() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	chat.run("touch down 1 200 300");
+	chat.run("touch move 1 200 350");
+	chat.run("touch move 1 200 400");
+	assert_ne!(chat.word("r2", "merge"), at, "it panned");
+	chat.run("touch move 1 200 350");
+	chat.run("touch move 1 200 304");
+	chat.run("wait 100");
+	chat.run("touch up 1 200 304");
+	chat.run("wait 900");
+	assert_eq!(chat.selected(), "merge");
+	assert_eq!(chat.count(".ts-menu"), 1);
+}
+
+/// A hold that moves first scrolls, selecting nothing.
+#[test]
+fn a_hold_that_turns_into_a_scroll_selects_nothing() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.run(&format!("touch down 1 {} {}", at.x, at.y));
+	chat.run("wait 300");
+	chat.run(&format!("touch move 1 {} {}", at.x, at.y + 40.0));
+	chat.run("wait 600");
+	chat.run(&format!("touch up 1 {} {}", at.x, at.y + 40.0));
+	chat.run("wait 300");
+	assert_eq!(chat.selected(), "");
+	assert_eq!(chat.count(".ts-menu") + chat.count(".sf-hold"), 0);
+}
+
+/// The held message stays its size under the finger.
+#[test]
+fn a_held_word_does_not_press_its_message_in() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	let size = |chat: &mut Chat| {
+		let ui = &chat.session.app().ui;
+		ui.rect_now(ui.query_all("[data-id='r2']").expect("selector")[0])
+			.raw()
+			.w
+	};
+	let rest = size(&mut chat);
+	chat.run(&format!("touch down 1 {} {}", at.x, at.y));
+	chat.run("wait 400");
+	assert_eq!(size(&mut chat), rest);
+	chat.run(&format!("touch up 1 {} {}", at.x, at.y));
+}
+
+/// The end handle reaches no further than its message, and the menu goes
+/// while it is dragged.
+#[test]
+fn a_dragged_handle_stays_inside_the_message() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("u2", "test");
+	chat.hold(at);
+	let ui = &chat.session.app().ui;
+	let end = ui.input().selection().expect("selected").focus;
+	let grip = ui.caret_rect(end).expect("drawn");
+	let (x, y) = (grip.x, grip.bottom() + 5.0);
+	chat.run(&format!("touch down 1 {x} {y}"));
+	chat.run(&format!("touch move 1 {x} {}", y + 60.0));
+	chat.run(&format!("touch move 1 200 {}", y + 200.0));
+	chat.run("wait 100");
+	assert_eq!(chat.count(".ts-menu"), 0);
+	chat.run(&format!("touch up 1 200 {}", y + 200.0));
+	chat.run("wait 400");
+	assert!(!chat.selected().is_empty());
+	assert!("Can you fix it and add a test?".contains(&chat.selected()), "{}", chat.selected());
+	assert_eq!(chat.count(".ts-menu"), 1);
+}
+
+#[test]
+fn paragraph_and_message_widen_the_selection() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+	chat.tap(".ts-paragraph");
+	assert_eq!(chat.selected(), "Two things to know before you merge:");
+	chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+	chat.tap(".ts-message");
+	let all = chat.selected();
+	assert!(all.starts_with("Done. The count") && all.contains("“First row”."), "{all}");
+	assert!(!all.contains("Can you fix it"), "{all}");
+}
+
+/// Text streaming in under the selection leaves it, a finished reply gains
+/// its copy, and a redrawn or removed one takes the menu along.
+#[test]
+fn a_selection_outlives_the_stream_and_goes_with_its_text() {
+	let mut chat = Chat::at(3);
+	let at = chat.word("r3", "nightly");
+	chat.hold(at);
+	assert_eq!(chat.pages()[0], ["Copy", "Quote", "More Actions"], "no copy of half a reply");
+	chat.play("from s:1#3 until s:1#4");
+	assert_eq!(chat.selected(), "nightly");
+	assert_eq!(chat.count(".ts-menu"), 1);
+	chat.play("from s:1#4 until s:1#5");
+	assert_eq!(chat.selected(), "nightly");
+	assert_eq!(chat.pages()[0][1], "Copy Response");
+	chat.play("from s:1#5 until s:1#6");
+	assert_eq!(chat.selected(), "");
+	assert_eq!(chat.count(".ts-menu"), 0);
+	let at = chat.word("r3", "Replaced");
+	chat.hold(at);
+	assert_eq!(chat.count(".ts-menu"), 1);
+	chat.play("from s:1#6 until s:1#7");
+	assert_eq!(chat.count(".ts-menu"), 0);
+}
+
+/// Text streaming into the paragraph while a handle is held leaves the
+/// selection, the handle goes on moving its end, and the lift brings the menu
+/// back.
+#[test]
+fn a_held_handle_outlives_the_stream() {
+	for (end, to, further) in [(true, "reads", "job"), (false, "nightly", "job")] {
+		let mut chat = Chat::at(3);
+		let at = chat.word("r3", if end { "nightly" } else { "reads" });
+		chat.hold(at);
+		let grip = chat.grip(end);
+		let aim = |chat: &mut Chat, word: &str| {
+			let x = chat.word("r3", word).x;
+			chat.run(&format!("touch move 1 {x} {} steps 4", grip.y));
+			chat.run("wait 50");
+			chat.selected()
+		};
+		chat.run(&format!("touch down 1 {} {}", grip.x, grip.y));
+		let held = aim(&mut chat, to);
+		assert!(held.contains("job"), "dragged over the words between: {held}");
+		chat.append("r3.t", " It also", 4);
+		assert_eq!(chat.selected(), held, "the piece leaves it");
+		assert_eq!(chat.count(".ts-menu"), 0, "the finger is still down");
+		let less = aim(&mut chat, further);
+		assert!(!less.is_empty() && less.len() < held.len() && held.contains(&less), "{less}");
+		chat.append("r3.t", " runs", 5);
+		assert_eq!(aim(&mut chat, to), held, "the other end stayed");
+		chat.append("r3.t", " daily", 6);
+		let x = chat.word("r3", to).x;
+		chat.run(&format!("touch up 1 {x} {}", grip.y));
+		chat.run("wait 400");
+		assert_eq!((chat.selected(), chat.count(".ts-menu")), (held, 1));
+	}
+}
+
+/// The finger that selected a word goes on extending it by words after text
+/// streamed into the paragraph.
+#[test]
+fn a_hold_goes_on_extending_through_the_stream() {
+	for (word, to, all) in
+		[("nightly", "reads", "nightly job reads"), ("reads", "nightly", "nightly job reads")]
+	{
+		let mut chat = Chat::at(3);
+		let at = chat.word("r3", word);
+		chat.run(&format!("touch down 1 {} {}", at.x, at.y));
+		chat.run("wait 650");
+		let job = chat.word("r3", "job");
+		chat.run(&format!("touch move 1 {} {} steps 4", job.x, job.y));
+		chat.append("r3.t", " It also", 4);
+		let to = chat.word("r3", to);
+		chat.run(&format!("touch move 1 {} {} steps 4", to.x, to.y));
+		assert_eq!(chat.selected(), all);
+		chat.run(&format!("touch move 1 {} {} steps 4", at.x, at.y));
+		assert_eq!(chat.selected(), word, "back on the word it took");
+		chat.run(&format!("touch up 1 {} {}", at.x, at.y));
+		chat.run("wait 400");
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), (word, 1));
+	}
+}
+
+/// The items that extend the selection show the noun their accessible names
+/// say, in languages with several words for "message".
+#[test]
+fn the_extending_items_show_a_word_of_their_accessible_names() {
+	for language in ["pl", "vi", "zh-Hans", "zh-Hant"] {
+		let mut chat = Chat::new();
+		chat
+			.session
+			.app()
+			.set_language(LanguagePref::parse(language));
+		chat.play("until s:1#2");
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		let ui = &chat.session.app().ui;
+		for class in [".ts-paragraph", ".ts-message"] {
+			let item = ui.query_all(class).expect("selector")[0];
+			let name = ui.attr(item, "aria-label").expect("named");
+			let name = name.text().expect("text").to_lowercase();
+			let label = ui.text_content(item).to_lowercase();
+			assert!(name.contains(&label), "{language}: {label} is not in {name}");
+		}
+	}
+}
+
+/// Long labels and narrow phones shorten the copies: every item of page one
+/// is inside the pill, its label in line with the icons.
+#[test]
+fn page_one_fits_the_pill_in_long_languages_and_narrow_phones() {
+	for (language, width) in [("el", 360), ("ru", 320), ("si", 360), ("si", 390), ("en", 260)] {
+		let mut chat = Chat::new();
+		chat
+			.session
+			.app()
+			.set_language(LanguagePref::parse(language));
+		chat.run(&format!("size {width} 844 3"));
+		chat.play("until s:1#2");
+		let at = chat.word("r2", "read_rows");
+		chat.hold(at);
+		let ui = &chat.session.app().ui;
+		let rect = |n| ui.rect_now(n).raw();
+		let one = |selector: &str| {
+			ui.query_all(&format!(".ts-page:not([hidden]) {selector}"))
+				.expect("selector")
+		};
+		let pill = rect(ui.query_all(".ts-pill").expect("selector")[0]);
+		let items = one(".ts-item");
+		assert!(items.len() >= 4, "{language} {width}: {} items", items.len());
+		for &item in &items {
+			let r = rect(item);
+			assert!(
+				r.w >= 40.0 && r.x >= pill.x - 0.5 && r.right() <= pill.right() + 0.5,
+				"{language} {width}: {r:?} in {pill:?}"
+			);
+		}
+		let middle = rect(one(".ts-arrow svg")[0]).center().y;
+		for class in [".ts-copy", ".ts-whole"] {
+			let mut n = one(class)[0];
+			while let Some(&inner) = ui.children(n).first() {
+				n = inner;
+			}
+			let len = ui.text_content(n).len();
+			let label = ui.text_rects(TextPos::new(ui, n, 0), TextPos::new(ui, n, len))[0];
+			let off = label.center().y - middle;
+			assert!(off.abs() <= 1.0, "{language} {width} {class}: {off} px off the icons");
+		}
+	}
+}
+
+/// The transcript an exited program leaves still copies, by the word and
+/// whole, without the program's own copy action.
+#[test]
+fn a_chat_whose_program_exited_still_offers_its_text() {
+	let mut chat = Chat::at(2);
+	chat.exit();
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	assert_eq!(chat.selected(), "merge");
+	assert_eq!(chat.pages()[0], ["Copy", "Copy Response", "More Actions"]);
+	assert_eq!(chat.count("#panel.ph-typing"), 0, "the keyboard stays down");
+	chat.tap(".ts-copy");
+	assert_eq!(chat.copied().as_deref(), Some("merge"));
+	chat.hold(at);
+	chat.tap(".ts-whole");
+	let whole = chat.copied().expect("copied");
+	assert!(whole.starts_with("Done. The count"), "{whole}");
+}
+
+/// A program that exits under the menu leaves a Copy Response that copies.
+#[test]
+fn a_program_exiting_under_the_menu_leaves_a_working_copy() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	chat.exit();
+	assert_eq!(chat.selected(), "merge");
+	chat.tap(".ts-whole");
+	let whole = chat.copied().expect("copied");
+	assert!(whole.starts_with("Done. The count"), "{whole}");
+}
+
+/// Selecting the composer's draft from a keyboard replaces the chat's
+/// selection, and its menu goes. The finger is still down: its lift takes the
+/// keys from the composer.
+#[test]
+fn selecting_the_draft_replaces_the_chats_selection() {
+	let mut chat = Chat::at(2);
+	// Folded, the composer opens from the bar over it.
+	let ui = &chat.session.app().ui;
+	let editor = ui.query_all(".sf-editor").expect("selector")[0];
+	let at = ui.rect_now(editor).raw().center();
+	chat.tap_at(at);
+	let path = chat.dir.path().join("draft.jsonl");
+	let draft = json!({"t": 0, "dir": "out", "verb": "f", "body": {"sf": "s:1", "s": 3, "ops": [
+		["set", "k.line/input", {"text": "a draft", "cursor": 7}],
+	]}});
+	std::fs::write(&path, format!("{draft}\n")).expect("write the draft");
+	chat.run(&format!("surface-play \"{}\"", path.display()));
+	chat.run("wait 300");
+	let at = chat.word("r2", "merge");
+	chat.run(&format!("touch down 1 {} {}", at.x, at.y));
+	chat.run("wait 650");
+	assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("merge", 1));
+	chat.run("key Meta+a");
+	chat.run("wait 300");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+	chat.run(&format!("touch up 1 {} {}", at.x, at.y));
+	chat.run("wait 400");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// Ask Aside sends the program the draft with the quote ahead of it, and no
+/// Return.
+#[test]
+fn ask_aside_edits_the_draft_and_sends_nothing() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+	chat.tap(".ts-aside");
+	let edits: Vec<Value> = chat
+		.events()
+		.into_iter()
+		.filter(|e| e["ev"] == "edit")
+		.collect();
+	assert_eq!(edits.len(), 1, "{edits:?}");
+	assert_eq!(edits[0]["text"], "/btw > merge\n\n", "{edits:?}");
+	assert_eq!(chat.selected(), "");
+}
+
+/// Agent chats copy a turn whole from any of its replies, an omp from before
+/// the long-press list copies through its toolbar, and only omp is asked
+/// aside.
+#[test]
+fn agent_chats_and_an_older_omp_copy_through_their_own_buttons() {
+	let copy = |id: &str, role: &str, act: &str| json!({"id": id, "k": "icon", "p": {"name": "copy", "role": role, "actions": {"click": act}}});
+	let main = json!([
+		{"id": "u", "k": "card", "p": {"role": "omp.user", "tone": "user"}, "c": [
+			{"id": "u.tools", "k": "row", "p": {"role": "omp.user.tools"}, "c": [
+				copy("u.copy", "omp.user.tool", "copy-message"),
+			]},
+			{"id": "u.body", "k": "md", "p": {"text": "Please look"}},
+		]},
+		{"id": "a", "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": "a.body", "k": "md", "p": {"text": "Looking around"}},
+		]},
+		{"id": "b", "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": "b.body", "k": "md", "p": {"text": "Found nothing"}},
+			{"id": "b.usage", "k": "row", "p": {"role": "omp.turn.usage"}, "c": [
+				copy("b.copy", "omp.turn.copy", "copy-answer"),
+			]},
+		]},
+	]);
+	for (role, node, word, taps) in [
+		("agent.session", "u", "look", Some("u.copy")),
+		("agent.session", "a", "around", Some("b.copy")),
+		("agent.session", "b", "nothing", Some("b.copy")),
+		("omp.session", "b", "nothing", Some("b.copy")),
+		("omp.session", "a", "around", None),
+	] {
+		let mut chat = Chat::of(role, &main);
+		let at = chat.word(node, word);
+		chat.hold(at);
+		assert_eq!(chat.selected(), word);
+		assert!(!chat.pages().concat().iter().any(|i| i == "Ask Aside"), "no composer to ask in");
+		chat.tap(".ts-whole");
+		match taps {
+			Some(id) => {
+				let events = chat.events();
+				assert!(events.iter().any(|e| e["id"] == id), "{role} {node}: {events:?}");
+			},
+			None => assert_eq!(chat.copied().as_deref(), Some("Looking around")),
+		}
+	}
+}
+
+/// The menu stands clear of the top bar and the composer wherever the text
+/// is, in every chat style.
+#[test]
+fn the_menu_stays_in_sight_in_every_chat_style() {
+	for style in ["Reader", "Spine", "Console"] {
+		let mut chat = Chat::new();
+		chat.run(&format!(r#"palette "Chat style: {style}""#));
+		chat.run("key Enter");
+		chat.play("until s:1#2");
+		for word in ["import", "row", "merge", "guide"] {
+			let node = if word == "import" || word == "row" {
+				"u1"
+			} else {
+				"r2"
+			};
+			let word = if word == "row" { "why" } else { word };
+			if node == "u1" {
+				chat.run("touch down 1 200 200");
+				chat.run("touch move 1 200 760 steps 10");
+				chat.run("wait 200");
+				chat.run("touch up 1 200 760");
+			} else {
+				chat.run("touch down 1 200 600");
+				chat.run("touch move 1 200 100 steps 10");
+				chat.run("wait 200");
+				chat.run("touch up 1 200 100");
+			}
+			chat.run("wait 900");
+			let at = chat.word(node, word);
+			chat.hold(at);
+			assert_eq!(chat.selected(), word, "{style}");
+			let ui = &chat.session.app().ui;
+			let pill = ui
+				.rect_now(ui.query_all(".ts-pill").expect("selector")[0])
+				.raw();
+			let dock = ui
+				.rect_now(ui.query_all(".tv-dock").expect("selector")[0])
+				.raw();
+			assert!(pill.x >= 0.0 && pill.right() <= 390.0, "{style} {word}: {pill:?}");
+			assert!(pill.y >= 52.0 && pill.bottom() <= dock.y, "{style} {word}: {pill:?}");
+			assert!(!pill.contains_inclusive(at), "{style} {word}: over the word");
+			chat.tap(".ts-copy");
+			assert_eq!(chat.copied().as_deref(), Some(word));
+		}
+	}
+}
+
+/// Turning the phone leaves its shell, and the menu with it.
+#[test]
+fn turning_the_phone_ends_the_selection() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	chat.run("size 844 390 3");
+	chat.run("wait 700");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}

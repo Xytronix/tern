@@ -224,7 +224,7 @@ fn has_draft(app: &Tern, pane: u64) -> bool {
 
 /// Pane `pane`'s composer draft, when its live or hibernated surface has one to
 /// edit.
-fn draft(app: &Tern, pane: u64) -> Option<tern_surface::Draft> {
+pub(super) fn draft(app: &Tern, pane: u64) -> Option<tern_surface::Draft> {
 	let term = app.session.pane(pane)?.term.as_ref()?;
 	let surface = term.screen().surfaces().active_inline()?;
 	app.stage

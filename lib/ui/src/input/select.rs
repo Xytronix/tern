@@ -540,7 +540,8 @@ pub(super) fn pointer_down(
 /// Pointer moved to `pos` over `element` while selecting. A selection whose
 /// anchor lies inside a `user-select: contain` root stays inside it: the
 /// moving end is placed at the nearest selectable position in the root
-/// while the pointer is outside it.
+/// while the pointer is outside it. With its text redrawn under it, the drag
+/// goes on once that is selected again ([`Document::select_text`]).
 pub(super) fn drag(
 	doc: &mut Document,
 	element: NodeId,
@@ -548,10 +549,15 @@ pub(super) fn drag(
 	origin: (TextPos, TextPos),
 	pos: gfx::Vec2,
 ) {
-	if !origin.0.is_current(doc) || !origin.1.is_current(doc) {
-		doc.input.drag = None;
-		return;
-	}
+	let origin = if origin.0.is_current(doc) && origin.1.is_current(doc) {
+		origin
+	} else {
+		let Some(origin) = selected_origin(doc, unit) else {
+			return;
+		};
+		doc.input.drag = Some(Drag::Text { unit, origin });
+		origin
+	};
 	let Some(at) = moving_position(doc, element, origin.0, pos) else {
 		return;
 	};
@@ -562,6 +568,29 @@ pub(super) fn drag(
 	};
 	set_selection(doc, Some(Selection { anchor, focus }));
 }
+
+/// The initial range of a drag by `unit` that made the selection: the unit at
+/// its anchor, on the side of its focus.
+fn selected_origin(doc: &Document, unit: Unit) -> Option<(TextPos, TextPos)> {
+	let Selection { anchor, focus } = doc
+		.input
+		.selection
+		.filter(|s| s.anchor.is_current(doc) && s.focus.is_current(doc))?;
+	let mut at = anchor;
+	if cmp_pos(doc, focus, anchor) == Ordering::Less
+		&& let Some(last) = text_of(doc, anchor.node)
+			.and_then(|text| text.get(..anchor.offset))
+			.and_then(|text| text.char_indices().next_back())
+	{
+		at.offset = last.0;
+	}
+	Some(match unit {
+		Unit::Char => (anchor, anchor),
+		Unit::Word => word_range(doc, at),
+		Unit::Paragraph => paragraph_range(doc, at),
+	})
+}
+
 /// Extends a text selection drag to what lies under the pointer after the
 /// content scrolled beneath it (a wheel, its glide or momentum while the
 /// button is held), as a move there would.
@@ -1471,6 +1500,47 @@ impl Document {
 	/// `getSelection().removeAllRanges()`).
 	pub fn clear_selection(&mut self) {
 		set_selection(self, None);
+	}
+
+	/// Selects the text between `anchor` and `focus` (DOM
+	/// `getSelection().setBaseAndExtent()`); nothing when one is stale. A
+	/// finger or a mouse still dragging a selection whose text was redrawn goes
+	/// on from `anchor`.
+	pub fn select_text(&mut self, anchor: TextPos, focus: TextPos) {
+		set_selection(self, Some(Selection { anchor, focus }));
+	}
+
+	/// Widens the document selection to the whole paragraphs its ends are in.
+	/// Does nothing without one.
+	pub fn select_paragraphs(&mut self) {
+		if let Some((start, end)) = self.input.ordered
+			&& start.is_current(self)
+			&& end.is_current(self)
+		{
+			let anchor = paragraph_range(self, start).0;
+			let focus = paragraph_range(self, end).1;
+			self.select_text(anchor, focus);
+		}
+	}
+
+	/// Selects all the selectable text under `node` (DOM
+	/// `getSelection().selectAllChildren()`). Does nothing when it has none.
+	pub fn select_all_in(&mut self, node: NodeId) {
+		let mut ends: Option<(TextPos, TextPos)> = None;
+		let mut stack = vec![node];
+		while let Some(n) = stack.pop() {
+			if let Some(text) = text_of(self, n) {
+				if !text.is_empty() && selectable(self, n) {
+					let start = ends.map_or_else(|| TextPos::new(self, n, 0), |(start, _)| start);
+					ends = Some((start, TextPos::new(self, n, text.len())));
+				}
+				continue;
+			}
+			stack.extend(self.children(n).iter().rev());
+		}
+		if let Some((anchor, focus)) = ends {
+			self.select_text(anchor, focus);
+		}
 	}
 
 	/// Makes a selection covering element `node` whole copy `text` in place
