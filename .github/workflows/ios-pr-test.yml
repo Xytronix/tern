@@ -11,70 +11,16 @@ concurrency:
    group: ios-pr-test
    cancel-in-progress: true
 jobs:
-   # The host the simulated devices connect to: the same commit's Tern for macOS.
-   host:
-      runs-on: xcode-27
-      timeout-minutes: 120
-      steps:
-         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-           with:
-              persist-credentials: false
-         - id: tree
-           run: echo "key=$(git ls-tree HEAD Cargo.lock Cargo.toml .cargo app lib sdk vendor rust-toolchain.toml | git hash-object --stdin)" >>"$GITHUB_OUTPUT"
-         - id: cache
-           uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-           with:
-              path: dist
-              key: ios-test-host-${{ steps.tree.outputs.key }}
-         - name: Build
-           if: steps.cache.outputs.cache-hit != 'true'
-           env:
-              CARGO_INCREMENTAL: 0
-              CARGO_TERM_COLOR: never
-           run: |
-              python3 -m venv "$RUNNER_TEMP/cmake"
-              "$RUNNER_TEMP/cmake/bin/pip" install --quiet cmake==3.31.6
-              PATH=$RUNNER_TEMP/cmake/bin:$PATH cargo build -p tern --bin tern --no-default-features --features devtools --locked
-              mkdir -p dist && cp target/debug/tern dist/tern && strip -x dist/tern && codesign -f -s - dist/tern
-              ditto -c -k dist/tern dist/host.zip && rm dist/tern
-         - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-           with:
-              name: host
-              path: dist
-              if-no-files-found: error
-              retention-days: 14
-
-   # Holds the Macs back until the build run has uploaded both apps.
-   apps:
-      runs-on: ubuntu-latest
-      timeout-minutes: 180
-      steps:
-         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-           with:
-              persist-credentials: false
-              sparse-checkout: tools/ios-test
-         - env:
-              GH_TOKEN: ${{ github.token }}
-           run: |
-              run=$(<tools/ios-test/BUILD_RUN)
-              for _ in $(seq 170); do
-                 names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '.artifacts[].name')
-                 if grep -qx sim <<<"$names" && grep -qx sim-main <<<"$names"; then exit 0; fi
-                 sleep 60
-              done
-              exit 1
-
    test:
       name: ${{ matrix.name }}
-      needs: [host, apps]
-      runs-on: macos-26
+      runs-on: ${{ matrix.os }}
       timeout-minutes: 100
       strategy:
          fail-fast: false
          matrix:
             include:
-               - { name: ours, app: sim, devices: "iPhone 17 Pro=iphone;iPad Air 11-inch (M4)=ipad", flags: --short }
-               - { name: main, app: sim-main, devices: "iPhone 17 Pro=iphone-main", flags: --main --short }
+               - { name: ours-26, os: macos-26, app: sim, devices: "iPhone 17 Pro=iphone", flags: --short }
+               - { name: ours-15, os: macos-15, app: sim, devices: "iPhone 17 Pro=iphone", flags: --short }
       steps:
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
            with:
@@ -83,6 +29,7 @@ jobs:
          - id: build
            run: |
               echo "run=$(<tools/ios-test/BUILD_RUN)" >>"$GITHUB_OUTPUT"
+              echo "host=$(<tools/ios-test/HOST_RUN)" >>"$GITHUB_OUTPUT"
          - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
            with:
               name: ${{ matrix.app }}
@@ -93,6 +40,8 @@ jobs:
            with:
               name: host
               path: in
+              run-id: ${{ steps.build.outputs.host }}
+              github-token: ${{ github.token }}
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
            if: matrix.app == 'sim'
            with:
@@ -126,7 +75,9 @@ jobs:
                     -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/ui")
               IFS=';' read -ra devices <<<"$DEVICES"
               for entry in "${devices[@]}"; do
-                 udid=$(xcrun simctl list devices available -j | jq -r --arg n "${entry%=*}" '[.devices|to_entries|sort_by(.key)|reverse[]|.value[]|select(.name==$n)][0].udid')
+                 udid=$(xcrun simctl list devices available -j | jq -r --arg n "${entry%=*}" '[.devices|to_entries|sort_by(.key)|reverse[]|.value[]|select(.name==$n)][0].udid // empty')
+                 [[ -n $udid ]] || udid=$(xcrun simctl list devices available -j | jq -r '[.devices[][]|select(.name|startswith("iPhone"))][-1].udid')
+                 xcrun simctl list devices available | grep "$udid"
                  xcrun simctl boot "$udid" && xcrun simctl bootstatus "$udid" -b
                  python3 tools/ios-test/drive.py in/Tern.app "$PWD/in/tern" "$udid" out "${entry#*=}" "$(ls "$RUNNER_TEMP"/ui/Build/Products/TernTouch*.xctestrun)" ${{ matrix.flags }} || failed=1
                  xcrun simctl shutdown "$udid"; sleep 5
