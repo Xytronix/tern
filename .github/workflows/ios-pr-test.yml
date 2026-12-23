@@ -19,11 +19,13 @@ jobs:
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
            with:
               persist-credentials: false
+         - id: tree
+           run: echo "key=$(git ls-tree HEAD Cargo.lock Cargo.toml .cargo app lib sdk vendor rust-toolchain.toml | git hash-object --stdin)" >>"$GITHUB_OUTPUT"
          - id: cache
            uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
            with:
               path: dist
-              key: ios-test-host-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml', 'app/**', 'lib/**', 'sdk/**', 'vendor/**') }}
+              key: ios-test-host-${{ steps.tree.outputs.key }}
          - name: Build
            if: steps.cache.outputs.cache-hit != 'true'
            env:
