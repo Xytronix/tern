@@ -24,7 +24,7 @@ final class Touch: XCTestCase {
 				app.coordinate(withNormalizedOffset: .zero)
 					.withOffset(CGVector(dx: Double(words[1])!, dy: Double(words[2])!)).tap()
 			case "alert":
-				let button = springboard.alerts.buttons[words.dropFirst().joined(separator: " ")]
+				let button = springboard.alerts.buttons[words.dropFirst().joined(separator: " ")].firstMatch
 				if button.waitForExistence(timeout: 10) {
 					reply = "ok " + springboard.alerts.firstMatch.label
 					button.tap()

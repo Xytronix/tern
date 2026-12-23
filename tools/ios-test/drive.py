@@ -268,3 +268,4 @@ for p in found:
 note("no crash reports", not found, [p.name for p in found])
 if serving:
     serving.terminate()
+sys.exit(any(r["result"] == "FAIL" for r in results))
