@@ -20,7 +20,7 @@ jobs:
          matrix:
             include:
                - { name: ours-26, os: macos-26, app: sim, devices: "iPhone 17 Pro=iphone", flags: --short }
-               - { name: ours-15, os: macos-15, app: sim, devices: "iPhone 17 Pro=iphone", flags: --short }
+               - { name: ours-27, os: xcode-27, app: sim, devices: "iPhone 17=iphone", flags: --short }
       steps:
          - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
            with:
