@@ -166,6 +166,8 @@ stencil-thread = { workspace = true, features = ["ureq"] }
 
 # Desktop and iOS viewers.
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
+sonora.workspace = true
+
 # The live audio a viewer hosts for an omp on another machine (`live_audio`).
 omp-voice.workspace = true
 # omp-voice's libopus, built without SIMD: its NEON paths fail under clang-cl

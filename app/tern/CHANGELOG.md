@@ -371,6 +371,10 @@ versions (`src/changelog.rs`).
 
 - Double-click a tab in the tab bar, Rail or vertical tab list to rename it
 
+#### omp & agent chats
+
+- **Remote dictation**: turn it on in Settings › Agents › Chat to use this device's microphone for push-to-talk in omp on another machine
+
 #### Windows
 
 - Command lenses for `git status`, `git log`, `ls` and plugins now work in terminals

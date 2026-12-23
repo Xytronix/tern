@@ -4324,6 +4324,10 @@ impl Session {
 
 	/// Puts settings just read or taken on in effect.
 	fn apply_reloaded(&mut self) {
+		#[cfg(any(desktop, target_os = "ios"))]
+		if !self.settings.remote_dictation {
+			self.live.revoke_mic();
+		}
 		self.repos.configure(&self.settings.git);
 		#[cfg(desktop)]
 		self.agents.configure(&self.settings.agents);
@@ -4378,6 +4382,10 @@ impl Session {
 	/// thread); a failure becomes an error toast, at once or from
 	/// [`Self::poll`] once the write fails.
 	pub fn save_settings(&mut self) {
+		#[cfg(any(desktop, target_os = "ios"))]
+		if !self.settings.remote_dictation {
+			self.live.revoke_mic();
+		}
 		self.touch();
 		self.repos.configure(&self.settings.git);
 		#[cfg(desktop)]

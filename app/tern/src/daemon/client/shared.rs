@@ -381,39 +381,44 @@ impl Panes {
 /// The session's queues, feeds and the settings the window last gave.
 #[derive(Default)]
 pub(super) struct SessionState {
+	/// One local push-to-talk gesture authorizes at most one recording.
+	pub(super) mic_gesture: Option<(u64, Instant)>,
+	/// Stop locally on release, even if the program has stalled or the link is
+	/// slow.
+	pub(super) mic_stop:    Option<(u64, Weak<AtomicBool>)>,
 	/// Updates for the session.
-	pub(super) updates:   Vec<Update>,
+	pub(super) updates:     Vec<Update>,
 	/// What panes' programs were typed while the session holds input
 	/// ([`Client::hold_input`]): kept here, counted, until the link is back.
-	pub(super) held:      Held,
+	pub(super) held:        Held,
 	/// The look the window last told the daemon ([`Client::theme`] and
 	/// the rest): the screens this connection hands out take its surfaces
 	/// and shown prompt ([`Client::spawn`], [`Client::take_terminal`]).
-	pub(super) looks:     Looks,
+	pub(super) looks:       Looks,
 	/// The daemon's machine as its last welcome said: the most a tab's
 	/// resource ceilings can be there.
-	pub(super) room:      Option<Room>,
+	pub(super) room:        Option<Room>,
 	/// What the remote host's Tern service said it is at the link's last
 	/// login ([`Client::service`]); unset over a local socket.
-	pub(super) service:   Option<crate::daemon::remote::Service>,
+	pub(super) service:     Option<crate::daemon::remote::Service>,
 	/// The events subscribed to and where they go.
-	pub(super) feed:      Option<(Events, Sender<Event>)>,
+	pub(super) feed:        Option<(Events, Sender<Event>)>,
 	/// Where the panes' attention summaries go while they are followed
 	/// ([`Client::attend`]).
-	pub(super) attention: Option<Sender<Summary>>,
+	pub(super) attention:   Option<Sender<Summary>>,
 	/// Who else views the window's sessions, as this connection's daemon
 	/// last said ([`Client::viewers`]).
-	pub(super) viewers:   wire::Viewers,
+	pub(super) viewers:     wire::Viewers,
 	/// Where file hub replies and link news go (`crate::files::client`).
-	pub(super) files:     Option<crate::files::client::LinkSink>,
+	pub(super) files:       Option<crate::files::client::LinkSink>,
 	/// Where canvas hub replies and link news go (`crate::canvas::client`).
-	pub(super) canvases:  Option<crate::canvas::client::LinkSink>,
+	pub(super) canvases:    Option<crate::canvas::client::LinkSink>,
 	/// The recordings that ended for the window ([`Client::take_recorded`]).
-	pub(super) recorded:  Vec<Recorded>,
+	pub(super) recorded:    Vec<Recorded>,
 	/// The remote host as its new key names it, when connecting moved it
 	/// there ([`Client::moved_to`]).
 	#[cfg(native)]
-	pub(super) moved:     Option<crate::daemon::remote::HostSpec>,
+	pub(super) moved:       Option<crate::daemon::remote::HostSpec>,
 }
 
 /// State shared by the client, its reader and every link.
@@ -565,6 +570,15 @@ impl Shared {
 	pub(in crate::daemon) fn send(&self, request: &Request) {
 		crate::record::request(self.recording, request);
 		self.transport.send(request);
+	}
+
+	/// A recording never leaves the link that opened it. Do not log samples.
+	pub(super) fn send_mic(&self, (conn, generation): (u64, u64), request: &Request) {
+		if self.meta.conn.load(Ordering::Relaxed) == conn
+			&& self.meta.pull_gen.load(Ordering::Relaxed) == generation
+		{
+			self.transport.send_pull(request, generation);
+		}
 	}
 
 	/// Sends a request bound to connection `generation` so a reconnect drops
@@ -1392,6 +1406,11 @@ impl Shared {
 				let conn = self.meta.conn.load(Ordering::Relaxed);
 				self.push(Update::LiveCall { pane, call, ask, conn });
 			},
+			Reply::MicCall { pane, stream, ask } => {
+				let conn =
+					(self.meta.conn.load(Ordering::Relaxed), self.meta.pull_gen.load(Ordering::Relaxed));
+				self.push(Update::MicCall { pane, stream, ask, conn });
+			},
 			Reply::Relaunch => self.push(Update::Relaunch),
 			Reply::RestartFailed { error } => self.push(Update::RestartFailed(error)),
 			// A tray reading its summaries hears through their feed ending,
@@ -1427,6 +1446,7 @@ impl Shared {
 	/// waited for a password or were recorded: that comes again with the
 	/// next welcome.
 	pub(in crate::daemon) fn end_pending(&self, error: &str) {
+		self.session.lock().mic_gesture = None;
 		let failed_restarts: Vec<(u64, u64)> = {
 			let mut panes = self.panes.lock();
 			panes.checkpoint = None;
@@ -1682,6 +1702,22 @@ impl Link for PaneLink {
 		self
 			.shared
 			.send(&Request::Input { pane: self.pane, bytes: Bytes::copy_from_slice(bytes) });
+	}
+
+	fn surface_input(&mut self, bytes: &[u8]) {
+		if let Some(on) = stencil_term::mic_gesture(bytes) {
+			let mut session = self.shared.session.lock();
+			if let Some((at, stop)) = &session.mic_stop
+				&& *at == self.pane
+				&& let Some(stop) = stop.upgrade()
+			{
+				stop.store(true, Ordering::Release);
+				session.mic_gesture = None;
+			} else {
+				session.mic_gesture = (on && !session.held.on).then(|| (self.pane, Instant::now()));
+			}
+		}
+		self.write(bytes);
 	}
 
 	fn holds_input(&self) -> bool {

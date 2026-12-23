@@ -579,6 +579,17 @@ pub enum Update {
 		/// The connection it came over ([`Client::conn_id`]).
 		conn: u64,
 	},
+	/// A remote pane's microphone query. Answer only on connection `conn`.
+	MicCall {
+		/// The pane.
+		pane:   u64,
+		/// The recording token, unique per program.
+		stream: String,
+		/// Open or close.
+		ask:    wire::MicAsk,
+		/// Connection id and transport generation it came over.
+		conn:   (u64, u64),
+	},
 	/// The daemon stops for its user ([`wire::Reply::Quit`]): the window
 	/// quits, every window of its process, keeping its sessions, and
 	/// starts neither Tern nor a daemon again.
@@ -1725,6 +1736,7 @@ impl Client {
 	/// requests all screens in the daemon's order. Mirrors already held
 	/// sync again after reconnecting even without a call here.
 	pub fn prioritize(&self, order: &[u64], shown: usize) {
+		self.drop_hidden_mic(&order[..shown]);
 		self.shared.schedule(|panes, out| {
 			panes.pull.prioritize(order, shown, order.is_empty(), out);
 		});
@@ -1734,9 +1746,28 @@ impl Client {
 	/// (every pane it can show) are pulled, so an empty layout pulls none,
 	/// not every pane in the daemon's order.
 	pub(crate) fn prioritize_layout(&self, order: &[u64], shown: usize) {
+		self.drop_hidden_mic(&order[..shown]);
 		self.shared.schedule(|panes, out| {
 			panes.pull.prioritize(order, shown, false, out);
 		});
+	}
+
+	/// A pane no longer `visible` loses its pending dictation gesture and
+	/// stops the recording it holds.
+	fn drop_hidden_mic(&self, visible: &[u64]) {
+		let mut session = self.shared.session.lock();
+		if session
+			.mic_gesture
+			.is_some_and(|(pane, _)| !visible.contains(&pane))
+		{
+			session.mic_gesture = None;
+		}
+		if let Some((pane, stop)) = &session.mic_stop
+			&& !visible.contains(pane)
+			&& let Some(stop) = stop.upgrade()
+		{
+			stop.store(true, Ordering::Release);
+		}
 	}
 
 	/// The view scrolled to the top of pane `pane`'s scrollback: its next
@@ -2415,6 +2446,44 @@ impl Client {
 	/// ([`Request::LiveEvent`]).
 	pub fn tell_live(&self, pane: u64, call: String, event: wire::LiveEvent) {
 		self.shared.send(&Request::LiveEvent { pane, call, event });
+	}
+
+	/// Consume one fresh, local dictation gesture, never a daemon message.
+	pub(crate) fn take_mic_gesture(&self, pane: u64) -> bool {
+		self
+			.shared
+			.session
+			.lock()
+			.mic_gesture
+			.take()
+			.is_some_and(|(at, when)| at == pane && when.elapsed() < Duration::from_secs(30))
+	}
+
+	/// Keep a local stop control for the lifetime of this recording only.
+	pub(crate) fn bind_mic(&self, pane: u64, stop: &Arc<AtomicBool>) {
+		self.shared.session.lock().mic_stop = Some((pane, Arc::downgrade(stop)));
+	}
+
+	/// The worker has stopped before the next local input can authorize an open.
+	pub(crate) fn unbind_mic(&self, pane: u64) {
+		self
+			.shared
+			.session
+			.lock()
+			.mic_stop
+			.take_if(|(at, _)| *at == pane);
+	}
+
+	/// Whether the connection still exists, even before the UI sees a lost link.
+	pub(crate) fn mic_current(&self, (conn, generation): (u64, u64)) -> bool {
+		self.conn_id() == conn && self.shared.meta.pull_gen.load(Ordering::Relaxed) == generation
+	}
+
+	/// Answers a microphone query or sends audio only over the link that
+	/// asked for it. Never replay microphone data onto a new connection or
+	/// put the samples into a developer recording.
+	pub(crate) fn send_mic(&self, conn: (u64, u64), request: &Request) {
+		self.shared.send_mic(conn, request);
 	}
 
 	/// Restarts Tern on this machine as it is installed now

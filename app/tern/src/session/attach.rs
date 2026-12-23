@@ -2878,6 +2878,7 @@ impl Session {
 					Update::Lost => "lost",
 					Update::BrowserCall { .. } => "browser_call",
 					Update::LiveCall { .. } => "live_call",
+					Update::MicCall { .. } => "mic_call",
 					Update::ControlCall { .. } => "control_call",
 					Update::Relaunch => "relaunch",
 					Update::RestartFailed(_) => "restart_failed",
@@ -3047,9 +3048,23 @@ impl Session {
 						.live
 						.call(host, &daemon, (pane, call, conn), ask, &media);
 				},
+				#[cfg(any(desktop, target_os = "ios"))]
+				Update::MicCall { pane, stream, ask, conn } => {
+					let media = crate::live_audio::Media::of(&self.settings);
+					self.live.mic(
+						host,
+						&daemon,
+						(pane, stream, conn),
+						ask,
+						&media,
+						host != LOCAL && self.settings.remote_dictation,
+					);
+				},
 				// Web and Android viewers never offer live audio.
 				#[cfg(not(any(desktop, target_os = "ios")))]
 				Update::LiveCall { .. } => {},
+				#[cfg(not(any(desktop, target_os = "ios")))]
+				Update::MicCall { .. } => {},
 				Update::BrowserCall { call, json, conn } => {
 					self.queue_browser_call(host, &daemon, (call, conn), json);
 				},

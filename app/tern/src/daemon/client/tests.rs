@@ -1759,6 +1759,41 @@ fn a_viewed_window_says_so_once_on_each_connection() {
 	assert_eq!(drain(&sent), [Request::FollowViewers, Request::Viewed]);
 }
 
+#[test]
+fn live_mic_needs_a_fresh_local_gesture_on_the_same_pane_and_connection() {
+	let shared = Arc::new(Shared::new(Recorder(Arc::default())));
+	let client = Client::from_shared(Arc::clone(&shared));
+	let mut link = PaneLink { pane: 7, shared: Arc::clone(&shared) };
+	let hold = b"\x1b_tsp;e;{\"ev\":\"hold\",\"on\":true}\x1b\\";
+	link.write(hold);
+	assert!(!client.take_mic_gesture(7), "typing alone cannot authorize capture");
+	link.surface_input(hold);
+	assert!(!client.take_mic_gesture(8));
+	link.surface_input(hold);
+	link.surface_input(b"\x1b_tsp;e;{\"ev\":\"hold\",\"on\":false}\x1b\\");
+	assert!(!client.take_mic_gesture(7), "release before the open");
+	link.surface_input(b"\x1b_tsp;e;{\"ev\":\"action\",\"act\":\"dictation.toggle\"}\x1b\\");
+	assert!(client.take_mic_gesture(7));
+	assert!(!client.take_mic_gesture(7), "cannot reuse approval");
+	link.surface_input(hold);
+	shared.end_pending("connection lost");
+	assert!(!client.take_mic_gesture(7), "a reconnect cannot inherit a previous hold");
+	let stop = Arc::new(AtomicBool::new(false));
+	client.bind_mic(7, &stop);
+	link.surface_input(b"\x1b_tsp;e;{\"ev\":\"hold\",\"on\":false}\x1b\\");
+	assert!(stop.load(Ordering::Acquire), "release stops capture without a server roundtrip");
+	let hide = Arc::new(AtomicBool::new(false));
+	client.bind_mic(7, &hide);
+	client.prioritize(&[8, 7], 1);
+	assert!(hide.load(Ordering::Acquire), "a hidden pane loses its grant");
+	let tab = Arc::new(AtomicBool::new(false));
+	client.bind_mic(7, &tab);
+	client.prioritize_layout(&[7, 8], 1);
+	assert!(!tab.load(Ordering::Acquire), "a shown pane keeps recording");
+	client.prioritize_layout(&[8, 7], 1);
+	assert!(tab.load(Ordering::Acquire), "a window's tab switch hides it too");
+}
+
 /// Takes what a recording client sent since the last call.
 fn drain(sent: &Mutex<Vec<Request>>) -> Vec<Request> {
 	std::mem::take(&mut *sent.lock())

@@ -382,3 +382,233 @@ fn a_call_outlives_its_viewer_leaving_the_pane_until_the_program_closes_it() {
 	]);
 	assert!(events(&said, "live-ended").is_empty(), "the program closed it");
 }
+
+fn mic_asks(rx: &Frames) -> Vec<wire::MicAsk> {
+	heard(rx)
+		.into_iter()
+		.filter_map(|reply| match reply {
+			Reply::MicCall { pane: 7, ask, .. } => Some(ask),
+			_ => None,
+		})
+		.collect()
+}
+
+#[test]
+fn microphone_follows_the_typist_but_a_recording_never_moves() {
+	let ((mut daemon, _wake), typed) = daemon();
+	let owner = viewer(&mut daemon, 2, wire::VERSION, &[7], true);
+	let other = viewer(&mut daemon, 3, wire::VERSION, &[7], true);
+	let old = viewer(&mut daemon, 4, wire::MIC_STREAM_LEVEL - 1, &[7], true);
+	let gesture = Request::Input {
+		pane:  7,
+		bytes: Bytes::from_static(b"\x1b_tsp;e;{\"ev\":\"hold\",\"on\":true}\x1b\\"),
+	};
+	let open = json!({"q":"mic-open","stream":"one","endpoint":"2"});
+	hello(&mut daemon, &["live-audio", "mic-stream"]);
+	daemon.note(Note::Request(2, gesture.clone()));
+	let endpoints = events(&told(&typed), "audio-endpoints");
+	let latest = endpoints.last().unwrap();
+	assert_eq!(latest["active"], "2");
+	assert_eq!(latest["endpoints"][0]["mic"], true);
+	assert!(latest["endpoints"][2].get("mic").is_none());
+	ask(&mut daemon, &json!({"q":"mic-open","stream":"bad","endpoint":"3"}));
+	assert!(answers(&told(&typed))[0]["error"].is_string());
+	ask(&mut daemon, &open);
+	assert_eq!(mic_asks(&owner), [wire::MicAsk::Open { rate: 16_000 }]);
+	let reply = Request::MicReply {
+		pane:   7,
+		stream: "one".into(),
+		op:     wire::MicOp::Open,
+		rate:   16_000,
+		error:  None,
+	};
+	let chunk = Request::MicEvent {
+		pane:   7,
+		stream: "one".into(),
+		event:  wire::MicEvent::Audio { pcm: Bytes::from_static(b"\x00\x40"), level: 0.5 },
+	};
+	daemon.note(Note::Request(3, reply.clone()));
+	daemon.note(Note::Request(2, chunk.clone()));
+	assert!(told(&typed).is_empty(), "only the owner may open; no audio before it answers");
+	daemon.note(Note::Request(2, reply));
+	daemon.note(Note::Request(3, chunk.clone()));
+	assert_eq!(told(&typed), [("r".into(), json!({"r":"mic-open","stream":"one","rate":16000}))]);
+	daemon.note(Note::Request(3, gesture));
+	assert_eq!(mic_asks(&owner), [wire::MicAsk::Close]);
+	assert!(mic_asks(&other).is_empty() && mic_asks(&old).is_empty());
+	assert_eq!(events(&told(&typed), "mic-ended")[0]["stream"], "one");
+	daemon.note(Note::Request(2, chunk));
+	assert!(told(&typed).is_empty(), "old audio must not reach the new typist");
+}
+
+#[test]
+fn a_lost_viewer_or_program_ends_even_a_pending_microphone_open() {
+	let ((mut daemon, _wake), typed) = daemon();
+	let owner = viewer(&mut daemon, 2, wire::VERSION, &[7], true);
+	hello(&mut daemon, &["mic-stream"]);
+	daemon.note(Note::Request(2, Request::Input { pane: 7, bytes: Bytes::from_static(b" ") }));
+	let open = json!({"q":"mic-open","stream":"pending","endpoint":"2"});
+	ask(&mut daemon, &open);
+	mic_asks(&owner);
+	told(&typed);
+	written(&mut daemon, 7, b"\x1b]133;A\x07$ ");
+	assert_eq!(mic_asks(&owner), [wire::MicAsk::Close]);
+	assert!(told(&typed).is_empty(), "no microphone replies for the shell");
+	hello(&mut daemon, &["mic-stream"]);
+	ask(&mut daemon, &open);
+	told(&typed);
+	daemon.note(Note::Gone(2));
+	assert!(answers(&told(&typed))[0]["error"].is_string());
+}
+
+#[test]
+fn release_during_a_permission_prompt_does_not_wait_for_the_viewer() {
+	let ((mut daemon, _wake), typed) = daemon();
+	let owner = viewer(&mut daemon, 2, wire::VERSION, &[7], true);
+	hello(&mut daemon, &["mic-stream"]);
+	daemon.note(Note::Request(2, Request::Input { pane: 7, bytes: Bytes::from_static(b" ") }));
+	told(&typed);
+	ask(&mut daemon, &json!({"q":"mic-open","stream":"pending","endpoint":"2"}));
+	ask(&mut daemon, &json!({"q":"mic-close","stream":"pending"}));
+	assert_eq!(mic_asks(&owner), [wire::MicAsk::Open { rate: 16_000 }, wire::MicAsk::Close]);
+	let replies = answers(&told(&typed));
+	assert_eq!(replies[0]["r"], "mic-open");
+	assert!(replies[0]["error"].is_string());
+	assert_eq!(replies[1], json!({"r":"mic-close","stream":"pending"}));
+	daemon.note(Note::Request(2, Request::MicReply {
+		pane:   7,
+		stream: "pending".into(),
+		op:     wire::MicOp::Open,
+		rate:   16_000,
+		error:  None,
+	}));
+	assert!(told(&typed).is_empty(), "late permission cannot reopen the recording");
+}
+
+/// The only substitute is the physical input. Both directions cross the
+/// daemon codec, including the final partial packet after release.
+#[cfg(desktop)]
+#[test]
+fn streamed_microphone_delivers_its_last_samples_before_the_close_reply() {
+	use std::{sync::Arc, time::Duration};
+
+	use crate::{
+		daemon::client::{self, Shared, Transport, Update},
+		live_audio::{LiveAudio, Media},
+	};
+
+	struct Link(flume::Sender<Bytes>);
+	impl Transport for Link {
+		fn send(&self, request: &Request) {
+			self.0.send(Bytes::from(request.encode())).unwrap();
+		}
+
+		fn close(&self) {}
+
+		fn rtt(&self) -> Option<Duration> {
+			None
+		}
+	}
+	let ((mut daemon, _wake), typed) = daemon();
+	let owner = viewer(&mut daemon, 2, wire::VERSION, &[7], true);
+	let (tx, rx) = flume::unbounded();
+	let shared = Arc::new(Shared::new(Link(tx)));
+	shared.welcomed(2, wire::VERSION, None);
+	let client = client::Client::from_shared(Arc::clone(&shared));
+	client.surfaces(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	let mut mirror = stencil_term::Screen::new(80, 24);
+	mirror.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	mirror.feed(b"\x1b_tsp;o;{\"id\":\"s\"}\x1b\\");
+	shared.apply(Reply::Snapshot {
+		pane:       7,
+		cols:       80,
+		rows:       24,
+		exited:     None,
+		keep_open:  false,
+		screen:     Bytes::from(mirror.save()),
+		instance:   0,
+		restart_id: 0,
+	});
+	let mut terminal = client
+		.take_terminal(7, stencil_term::Config::default())
+		.unwrap();
+	let window = LiveAudio::default();
+	let media = Media {
+		input:      Some("selected".into()),
+		output:     None,
+		processing: omp_voice::live::AudioProcessing::NONE,
+	};
+	let relay = |daemon: &mut Daemon| {
+		let bytes = rx
+			.recv_timeout(Duration::from_secs(2))
+			.expect("viewer response");
+		daemon.note(Note::Request(2, Request::decode(bytes).unwrap()));
+	};
+	let dispatch = |allowed| {
+		for reply in heard(&owner) {
+			shared.apply(reply);
+		}
+		for update in client.updates() {
+			if let Update::MicCall { pane, stream, conn, ask } = update {
+				window.mic_with(
+					1,
+					&client,
+					(pane, stream, conn),
+					ask,
+					&media,
+					allowed,
+					move |device, tap| {
+						assert!(allowed);
+						assert_eq!(device.as_deref(), Some("selected"));
+						tap.push(&[0.5; 317]);
+						tap.push(&[0.5; 483]);
+						tap.push(&[-1., 0., 1.]);
+						Ok(tap)
+					},
+				);
+			}
+		}
+	};
+	rx.try_iter().for_each(drop);
+	hello(&mut daemon, &["mic-stream"]);
+	let gesture = json!({"ev":"hold", "sf":"s", "id":"composer", "key":"space", "on":true});
+	terminal.respond(|s| s.surface_event(&gesture));
+	relay(&mut daemon);
+	told(&typed);
+	let open = json!({"q":"mic-open", "stream":"speech", "endpoint":"2", "rate":16000});
+	ask(&mut daemon, &open);
+	dispatch(false);
+	relay(&mut daemon);
+	assert!(answers(&told(&typed))[0]["error"].is_string(), "local opt-in is required");
+	terminal.respond(|s| s.surface_event(&gesture));
+	relay(&mut daemon);
+	told(&typed);
+	ask(&mut daemon, &open);
+	dispatch(true);
+	relay(&mut daemon);
+	relay(&mut daemon);
+	// Close before the last partial batch has been emitted by the worker.
+	ask(&mut daemon, &json!({"q":"mic-close", "stream":"speech"}));
+	dispatch(true);
+	relay(&mut daemon);
+	relay(&mut daemon);
+	let messages = told(&typed);
+	assert_eq!(messages[0].1, json!({"r":"mic-open", "stream":"speech", "rate":16000}));
+	assert_eq!(messages[1].1["level"], 0.5);
+	assert_eq!(messages[2].1["pcm"], "AIAAAP9/");
+	assert_eq!(messages[3].1, json!({"r":"mic-close", "stream":"speech"}));
+	// Disabling the viewer preference cuts off the recording locally.
+	terminal.respond(|s| s.surface_event(&gesture));
+	relay(&mut daemon);
+	told(&typed);
+	ask(&mut daemon, &json!({"q":"mic-open", "stream":"next", "endpoint":"2"}));
+	dispatch(true);
+	relay(&mut daemon);
+	relay(&mut daemon);
+	told(&typed);
+	window.revoke_mic();
+	relay(&mut daemon);
+	let ended = told(&typed);
+	assert_eq!(events(&ended, "mic-ended")[0]["stream"], "next");
+	assert!(events(&ended, "mic-audio").is_empty(), "no tail after revocation");
+}

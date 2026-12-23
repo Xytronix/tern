@@ -350,6 +350,17 @@ fn chat(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		|s| s.surface_chat,
 		|s, v| s.surface_chat = v,
 	);
+	#[cfg(any(desktop, target_os = "ios"))]
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.agents.remote_dictation"),
+		&stencil_i18n::tr!("prefs.agents.remote_dictation_detail"),
+		|s| s.remote_dictation,
+		|s, v| s.remote_dictation = v,
+	);
 	switch(
 		doc,
 		prefs,

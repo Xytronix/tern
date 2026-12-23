@@ -5342,13 +5342,17 @@ dependencies = [
 
 [[package]]
 name = "omp-voice"
-version = "19.8.3"
-source = "git+https://github.com/can1357/oh-my-pi#15fa4caa8e0e0d6ac55de904a615846b316f1ab0"
+version = "19.8.6"
+source = "git+https://github.com/Xytronix/oh-my-pi-upstream?rev=0bc525ad1073fc608bdd1494a317486b4ce38bc6#0bc525ad1073fc608bdd1494a317486b4ce38bc6"
 dependencies = [
  "async-trait",
+ "block2",
  "bytes",
  "flume",
  "libc",
+ "objc2",
+ "objc2-core-audio-types",
+ "objc2-foundation",
  "opus",
  "parking_lot",
  "rtc",
@@ -9839,6 +9843,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "smallvec",
+ "sonora",
  "stencil-acp",
  "stencil-archive",
  "stencil-ast",

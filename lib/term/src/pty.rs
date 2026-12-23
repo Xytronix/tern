@@ -250,6 +250,11 @@ pub trait DeferredInput: Send {
 pub trait Link: Send {
 	/// Sends input to the program.
 	fn write(&mut self, bytes: &[u8]);
+	/// Sends input from the viewer's surfaces. Keep local user gestures
+	/// distinct from arbitrary bytes typed or pasted into the terminal.
+	fn surface_input(&mut self, bytes: &[u8]) {
+		self.write(bytes);
+	}
 	/// Resizes the program's pseudoterminal to `cols`×`rows` cells covering
 	/// `width`×`height` pixels.
 	fn resize(&mut self, cols: u16, rows: u16, width: u16, height: u16);
@@ -2059,7 +2064,11 @@ impl Terminal {
 			self.send(&answers);
 		}
 		if !input.is_empty() {
-			self.send(&input);
+			match &mut self.backend {
+				#[cfg(native)]
+				Backend::Pty(local) => local.send(&input),
+				Backend::Remote { link, .. } => link.surface_input(&input),
+			}
 		}
 	}
 
