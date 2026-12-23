@@ -7,7 +7,7 @@ import getpass, json, os, pathlib, plistlib, re, socket, subprocess, sys, time, 
 
 app, host_tern, udid, out, name, xctestrun = sys.argv[1:7]
 plain = "--main" in sys.argv
-out = pathlib.Path(out, name); out.mkdir(parents=True, exist_ok=True)
+out = pathlib.Path(out, name).resolve(); out.mkdir(parents=True, exist_ok=True)
 here = pathlib.Path(__file__).resolve().parent
 BUNDLE = "so.stencil.tern"
 PORT = 18376
@@ -68,7 +68,19 @@ def launch():
     global ctl
     sim("terminate", udid, BUNDLE, check=False)
     env = {**os.environ, "SIMCTL_CHILD_TERN_DEVICE_KEY": str(work / "key"), "SIMCTL_CHILD_STENCIL_LOG": "info,tern=debug,omp_voice=debug,stencil_platform=debug"}
-    text = sim("launch", f"--stdout={out}/app.out", f"--stderr={out}/app.err", udid, BUNDLE, "--control", "18399", env=env)
+    for attempt in range(4):
+        try:
+            text = sim("launch", f"--stdout={out}/app.out", f"--stderr={out}/app.err", udid, BUNDLE, "--control", "18399", env=env)
+            break
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f"launch {attempt + 1}, load {os.getloadavg()}: {error}", flush=True)
+            shot(f"launch-refused-{attempt + 1}")
+            why = sim("spawn", udid, "log", "show", "--last", "5m", "--style", "compact", "--predicate",
+                      'eventMessage CONTAINS "so.stencil.tern"', check=False)
+            (out / f"launch-refused-{attempt + 1}.log").write_text(why[-300000:])
+            if attempt == 3:
+                raise
+            time.sleep(30)
     ctl = Control()
     return int(text.rsplit(":", 1)[1])
 
@@ -156,6 +168,11 @@ def serve():
 info = plistlib.loads(pathlib.Path(app, "Info.plist").read_bytes())
 note("Info.plist microphone text", bool(info.get("NSMicrophoneUsageDescription")), info.get("NSMicrophoneUsageDescription"))
 note("Info.plist background modes", None, info.get("UIBackgroundModes"))
+for _ in range(40):  # a booted simulator indexes for minutes on a small runner
+    if os.getloadavg()[0] < 12:
+        break
+    time.sleep(15)
+print("load before the install", os.getloadavg(), flush=True)
 sim("uninstall", udid, BUNDLE, check=False)
 sim("install", udid, app)
 sim("privacy", udid, "reset", "microphone", BUNDLE, check=False)
