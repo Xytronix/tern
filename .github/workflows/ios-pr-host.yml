@@ -1,0 +1,43 @@
+# Throwaway: the merged branch's Tern for Linux, as the host of a manual phone test.
+name: Linux test host
+on:
+   push:
+      branches: [test/ios-pr-41-42]
+      paths: [".github/workflows/ios-pr-host.yml"]
+permissions:
+   contents: read
+concurrency:
+   group: ios-pr-host
+   cancel-in-progress: true
+jobs:
+   host:
+      runs-on: ubuntu-24.04
+      timeout-minutes: 180
+      env:
+         CARGO_INCREMENTAL: 0
+         CARGO_TERM_COLOR: never
+      steps:
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           with:
+              persist-credentials: false
+         - name: Prepare
+           run: |
+              sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+              sudo apt-get update -q
+              sudo apt-get install -qy build-essential pkg-config clang lld llvm cmake ninja-build zlib1g-dev libbz2-dev \
+                 mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri fonts-dejavu-core mold
+              python3 tools/assets/assets.py fetch lib app
+         - name: Build
+           run: |
+              cargo build -p tern --bin tern --no-default-features --features devtools --locked
+              mkdir -p dist && cp target/debug/tern dist/tern && strip dist/tern
+              ldd dist/tern | awk '{print $1}' | tee dist/libraries.txt
+              dist/tern --version
+              tar -C dist -czf dist/tern-linux.tar.gz tern && rm dist/tern
+              sha256sum dist/tern-linux.tar.gz | awk '{print $1}' | tee dist/SHA256
+         - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+           with:
+              name: linux-host
+              path: dist
+              if-no-files-found: error
+              retention-days: 14
