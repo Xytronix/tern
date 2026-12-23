@@ -1,0 +1,13 @@
+name: TernTouch
+options: { deploymentTarget: { iOS: "17.0" } }
+settings: { base: { CODE_SIGNING_ALLOWED: "NO", GENERATE_INFOPLIST_FILE: "YES", SWIFT_VERSION: "5.0" } }
+targets:
+  TernTouch:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Touch.swift]
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: test.tern.touch } }
+schemes:
+  TernTouch:
+    build: { targets: { TernTouch: [test] } }
+    test: { targets: [TernTouch] }
