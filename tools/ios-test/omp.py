@@ -42,7 +42,7 @@ modelRoles:
     tell(f"exec {work}/omp"); time.sleep(8)
 
     def mic():
-        found = [n for n in nodes(lambda n: "ictation" in str(n.get("name", "")) + str(n.get("description", ""))) if n.get("bounds")]
+        found = [n for n in nodes(lambda n: re.search("dictation|(stop|finish).*record|record.*stop", str(n.get("name", "")) + str(n.get("description", "")), re.I)) if n.get("bounds")]
         return middle(found[-1]) if found else None
     for _ in range(60):
         if mic():
@@ -51,7 +51,11 @@ modelRoles:
     shot("20-omp"); (out / "omp.a11y.json").write_text(json.dumps(ctl("a11y")))
     note("omp offers its dictation button", bool(mic()), mic() or terminal()[:1])
     x, y = mic(); touch(f"tap {x} {y}"); time.sleep(5); shot("21-omp-recording")
-    x, y = mic(); touch(f"tap {x} {y}"); time.sleep(8); shot("22-omp-transcript")
+    (out / "omp-recording.a11y.json").write_text(json.dumps(ctl("a11y")))
+    # While it records the button may name itself otherwise; it stays at the composer's right end.
+    spot = mic() or middle([n for n in nodes(lambda n: n.get("role") == "Group" and n.get("bounds") and n["bounds"][0] > 180 and 380 < n["bounds"][1] < 500)][-1])
+    note("omp's stop button", None, spot)
+    x, y = spot; touch(f"tap {x} {y}"); time.sleep(8); shot("22-omp-transcript")
     got = [json.loads(l) for l in (out / "mock.log").read_text().splitlines() if "transcriptions" in l]
     text = json.dumps(ctl("tree")) + json.dumps(ctl("a11y"))
     note("omp receives the recording", bool(got) and got[-1]["samples"] > 16000, got)
