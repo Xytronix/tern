@@ -1,0 +1,112 @@
+# Throwaway: builds the test merge of two open changes for iPhone and iPad.
+name: iOS test build
+on:
+   push:
+      branches: [test/ios-pr-41-42]
+      paths-ignore: ["tools/ios-test/**", ".github/workflows/ios-pr-test.yml"]
+permissions:
+   contents: read
+concurrency:
+   group: ios-pr-build
+   cancel-in-progress: true
+env:
+   CARGO_INCREMENTAL: 0
+   CARGO_TERM_COLOR: never
+jobs:
+   build:
+      name: ${{ matrix.name }}
+      runs-on: xcode-27
+      timeout-minutes: 350
+      strategy:
+         fail-fast: false
+         matrix:
+            include:
+               - { name: device }
+               - { name: sim }
+               - { name: host }
+               # The simulator app of plain main, to tell our failures from its.
+               - { name: sim-main, repository: stencil-hq/tern, ref: 43fb73a821e15c365f173f5e3e42ca88f37d9053 }
+      steps:
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           with:
+              repository: ${{ matrix.repository || github.repository }}
+              ref: ${{ matrix.ref || github.sha }}
+              persist-credentials: false
+         - name: Select Xcode 27
+           run: |
+              xcode=$(realpath /Applications/Xcode_27*.app | grep -E '/Xcode_27(\.[0-9]+)*\.app$' | sort -V | tail -n 1)
+              echo "DEVELOPER_DIR=$xcode/Contents/Developer" >>"$GITHUB_ENV"
+              DEVELOPER_DIR=$xcode/Contents/Developer xcodebuild -version
+              sysctl -n hw.ncpu hw.memsize; df -h /
+         - id: cache
+           uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+           with:
+              path: |
+                 target
+                 ~/.cargo/registry
+                 ~/.cargo/git
+              key: ios-test-${{ matrix.name }}-${{ github.sha }}
+              restore-keys: ios-test-${{ matrix.name }}-
+         - name: Restore unchanged files' mtimes
+           if: hashFiles('target/source-tree.json') != ''
+           run: python3 tools/build/cache-mtimes.py apply
+         - name: Build the device app
+           if: matrix.name == 'device'
+           env:
+              # Named so build.sh makes the extensions; without an identity it
+              # reads none of them and signs nothing.
+              TERN_IOS_PROFILE_NOTIFY: unsigned
+              TERN_IOS_PROFILE_ACTIVITY: unsigned
+              TERN_IOS_PROFILE_SHARE: unsigned
+           run: |
+              tools/ios/build.sh device --profile ci -- --no-default-features --features devtools --locked
+              short=${GITHUB_SHA:0:10}
+              mkdir -p dist/full/Payload dist/plain/Payload
+              ditto target/ios/device/Tern.app dist/full/Payload/Tern.app
+              ditto target/ios/device/Tern.app dist/plain/Payload/Tern.app
+              rm -rf dist/plain/Payload/Tern.app/PlugIns
+              (cd dist/full && zip -qry -X "../Tern-$short-unsigned.ipa" Payload)
+              (cd dist/plain && zip -qry -X "../Tern-$short-unsigned-no-extensions.ipa" Payload)
+              rm -rf dist/full dist/plain
+              shasum -a 256 dist/*.ipa | tee dist/SHA256SUMS
+              ls -l dist
+         - name: Check the device app
+           if: matrix.name == 'device'
+           run: |
+              app=target/ios/device/Tern.app
+              {
+                 find "$app" -type f -exec ls -l {} + | awk '{print $5, $NF}'
+                 for exe in "$app/Tern" "$app"/PlugIns/*.appex/Tern*; do
+                    [[ -x $exe && -f $exe ]] || continue
+                    echo "== $exe"; xcrun lipo -archs "$exe"; xcrun vtool -show-build "$exe"; xcrun otool -L "$exe"
+                    codesign -dv "$exe" 2>&1 || true
+                 done
+                 for plist in "$app/Info.plist" "$app"/PlugIns/*/Info.plist; do echo "== $plist"; plutil -p "$plist"; done
+              } | tee dist/contents.txt
+         - name: Build the simulator app
+           if: startsWith(matrix.name, 'sim')
+           run: |
+              tools/ios/build.sh sim -- --no-default-features --features devtools --locked
+              mkdir -p dist
+              ditto -c -k --keepParent target/ios/sim/Tern.app "dist/${{ matrix.name }}.zip"
+         - name: Build the host
+           if: matrix.name == 'host'
+           run: |
+              cargo build -p tern --bin tern --no-default-features --features devtools --locked
+              mkdir -p dist && cp target/debug/tern dist/tern && strip -x dist/tern && codesign -f -s - dist/tern
+              ditto -c -k dist/tern dist/host.zip && rm dist/tern
+         - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+           with:
+              name: ${{ matrix.name }}
+              path: dist
+              if-no-files-found: error
+              retention-days: 14
+         - name: Record the cache's source tree
+           run: python3 tools/build/cache-mtimes.py record
+         - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+           with:
+              path: |
+                 target
+                 ~/.cargo/registry
+                 ~/.cargo/git
+              key: ios-test-${{ matrix.name }}-${{ github.sha }}
