@@ -39,7 +39,10 @@ modelRoles:
     (work / "home").mkdir(exist_ok=True)
     os.chmod(work / "omp", 0o755)
     # omp takes the probe's place in the pane, so no shell comes between them.
-    tell(f"exec {work}/omp"); time.sleep(8)
+    if heard()[-1]["what"] == "end":  # the probe quit: from its shell, past any text the touch types there
+        touch("tap 200 420"); time.sleep(2); ctl("key Ctrl+c"); time.sleep(1); typed(f"{work}/omp"); time.sleep(8)
+    else:
+        tell(f"exec {work}/omp"); time.sleep(8)
 
     def mic():
         found = [n for n in nodes(lambda n: re.search("dictation|(stop|finish).*record|record.*stop", str(n.get("name", "")) + str(n.get("description", "")), re.I)) if n.get("bounds")]

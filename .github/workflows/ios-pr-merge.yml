@@ -29,12 +29,15 @@ jobs:
          - name: Put the fix on the open change
            if: matrix.name == 'alone'
            run: |
-              git fetch -q --depth 2 origin 5bb3cebbe398aa985de0536a8cc1ddf344dfa8e7
-              git diff FETCH_HEAD^ FETCH_HEAD >"$RUNNER_TEMP/fix.patch"
+              : >"$RUNNER_TEMP/fix.patch"
+              for commit in 5bb3cebbe398aa985de0536a8cc1ddf344dfa8e7 f61e25bc1d24a6545d0ab3d7197a792548d05f4c; do
+                 git fetch -q --depth 2 origin "$commit"
+                 git format-patch -1 --stdout FETCH_HEAD >>"$RUNNER_TEMP/fix.patch"
+              done
               git fetch -q --depth 1 https://github.com/stencil-hq/tern 360d0f75b52891c21eaaea0379825c5c6efa57f1
               git checkout -q FETCH_HEAD
-              git apply --index "$RUNNER_TEMP/fix.patch"
-              git diff --cached --stat
+              git -c user.name=test -c user.email=test@example.invalid am -q "$RUNNER_TEMP/fix.patch"
+              git diff --stat 360d0f75b52891c21eaaea0379825c5c6efa57f1
          - name: Prepare
            run: |
               sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -50,16 +53,16 @@ jobs:
          - name: tern
            run: |
               cargo test -p tern --lib --locked -- daemon::client:: daemon::server::live daemon::wire:: live_audio session::tests:: view::notices:: view::push:: --test-threads 4
-         - name: The new test fails without the fix
+         - name: The new tests fail without the fixes
            if: matrix.name == 'alone'
            run: |
-              git checkout -q HEAD -- app/tern/src/view/window.rs
-              if cargo test -p tern --lib --locked -- dictation_ends_as_the_app_enters_the_background >"$RUNNER_TEMP/before.log" 2>&1; then
+              git checkout -q 360d0f75b52891c21eaaea0379825c5c6efa57f1 -- app/tern/src/view/window.rs
+              if cargo test -p tern --lib --locked -- dictation_ends_as_the_app_enters an_app_back_in_front >"$RUNNER_TEMP/before.log" 2>&1; then
                  cat "$RUNNER_TEMP/before.log"; exit 1
               fi
-              tail -n 25 "$RUNNER_TEMP/before.log"
-              grep -q "the program hears that its recording ended" "$RUNNER_TEMP/before.log"
-              git apply --include=app/tern/src/view/window.rs "$RUNNER_TEMP/fix.patch"
+              tail -n 45 "$RUNNER_TEMP/before.log"
+              grep -q "0 passed; 2 failed" "$RUNNER_TEMP/before.log"
+              git checkout -q HEAD -- app/tern/src/view/window.rs
          - name: Lints
            if: matrix.name == 'alone'
            run: cargo clippy -p tern --lib --tests --locked
