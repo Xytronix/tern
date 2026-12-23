@@ -251,7 +251,7 @@ def _():
 
 
 (out / "probe.a11y.json").write_text(json.dumps(ctl("a11y", must=False)))
-exec((here / "audio.py").read_text())
+exec((here / ("short.py" if "--short" in sys.argv else "audio.py")).read_text())
 
 (out / "app-alive.txt").write_text(str(alive(pid)))
 (work / "in").open("a").write("quit\n")

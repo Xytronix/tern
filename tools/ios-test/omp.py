@@ -38,7 +38,12 @@ modelRoles:
     (work / "omp").write_text(f"#!/bin/sh\ncd {project}\nHOME={work}/home PI_CODING_AGENT_DIR={agent} exec {os.environ['BUN']} {source}/packages/coding-agent/src/cli.ts\n")
     (work / "home").mkdir(exist_ok=True)
     os.chmod(work / "omp", 0o755)
-    typed(f"{work}/omp")
+    for _ in range(3):  # a loaded simulator can drop the first key
+        typed(f"{work}/omp"); time.sleep(6)
+        if "no such file" not in json.dumps(terminal()):
+            break
+        note("typed command arrived damaged", None, terminal())
+        ctl("key Ctrl+l")
 
     def mic():
         found = [n for n in nodes(lambda n: "ictation" in str(n.get("name", "")) + str(n.get("description", ""))) if n.get("bounds")]
