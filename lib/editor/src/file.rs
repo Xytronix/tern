@@ -1379,6 +1379,7 @@ impl FileView {
 		let now = self.git.shown;
 		let touch = self.touch.on;
 		ui.set_attr(self.head.git_steps, "hidden", !(touch && now.is_some()));
+		ui.toggle_class(self.head.bar, "has-changes", now.is_some());
 		if let Some((baseline, n)) = now {
 			let next_change = |ui: &UiDocument| {
 				stencil_code::chord_keys(ui, self.root, stencil_code::keys::Chord::StepChange(false))
@@ -2221,7 +2222,7 @@ fn mount_touch_parts(ui: &mut UiDocument, root: NodeId, lead: NodeId, bar: NodeI
 				on:click={move |ui, _| { ui.emit(root, EditorAction::File(FileAction::Info)); }}><i:info/></button>
 			<button ref={&mut save} class="ed-ph-save" hidden aria-label={tr!("file_actions.save")}
 				on:pointerdown={|_, ev| ev.stop()}
-				on:click={move |ui, _| { ui.emit(root, EditorAction::File(FileAction::Save)); }}>{tr!("file_actions.save")}</button>
+				on:click={move |ui, _| { ui.emit(root, EditorAction::File(FileAction::Save)); }}><i:save/>{tr!("file_actions.save")}</button>
 			<button ref={&mut edit} class="ed-ph-edit" hidden aria-label={tr!("file_toolbar.edit")}
 				on:pointerdown={|_, ev| ev.stop()}
 				on:click={move |ui, _| touch_edit(ui, root)}><i:pen/>{tr!("file_toolbar.edit")}</button>

@@ -778,6 +778,7 @@ impl FileView {
 		self.git.blame.clear();
 		self.git.shown = None;
 		ui.remove_class(self.head.git_chip, "on");
+		ui.remove_class(self.head.bar, "has-changes");
 	}
 
 	/// Starts over as a view just mounted ([`Self::mount`]) for a `kind`

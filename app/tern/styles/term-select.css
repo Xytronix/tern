@@ -71,6 +71,44 @@
 			transform: rotate(180deg);
 		}
 	}
+	/* on a phone a terminal's pages keep the arrow and ⋯ at their ends on
+	   screen. The labels' size and padding grow with the screen, from what
+	   fits at 320 to full size at 413, so no width between runs out of room;
+	   a label takes a second line first, Find's quoted word breaking where
+	   it must */
+	@media (max-width: 479px) {
+		:scope .ts-menu {
+			left: 0;
+			right: 4px;
+		}
+		:scope .ts-menu .ts-page {
+			min-width: 0;
+			/* a label of three lines or more makes the menu taller */
+			& > .ts-item {
+				height: auto;
+				min-height: var(--tp-row, 44px);
+			}
+			& > .ts-item:not(.ts-icon) {
+				--ts-in: clamp(3px, calc(5.38vw - 14.2px), 8px);
+				flex: 0 1 auto;
+				flex-direction: column;
+				min-width: auto;
+				padding: 0 var(--ts-in);
+				font-size: clamp(12px, calc(2.15vw + 5.1px), 14px);
+				line-height: 1.15;
+				text-align: center;
+				white-space: normal;
+				/* a label shorter than a finger's target keeps its width */
+				&::before {
+					content: '';
+					width: calc(44px - 2 * var(--ts-in));
+				}
+			}
+			& > .ts-find {
+				word-break: break-all;
+			}
+		}
+	}
 	:scope .tv-tsel-anchor.below > .ts-menu {
 		bottom: auto;
 		top: calc(100% + 34px);

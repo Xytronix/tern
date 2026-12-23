@@ -17,6 +17,13 @@ versions (`src/changelog.rs`).
 
 - Idle omp and agent chats could end at a bare shell prompt instead of going to sleep (Settings › Agents › Hibernate idle panes)
 
+#### iOS & Android
+
+- Done stays on screen while you edit a file on a narrow phone, also in a conflict or with a long file name
+- The keys above the keyboard in a file are full size: the ones that type swipe sideways, and Find stays on screen beside them
+- A file's view switch, Edit, Save and a picture's Share, and the choices in a file conflict, no longer overlap or get cut off; ‹ › beside the change count hide where they don't fit
+- Every page of the menu over text selected in a terminal is in reach on a narrow phone
+
 ## 1.0.3
 
 ### Added

@@ -20,7 +20,8 @@
 		/* the one opaque face a chat's composer and the list risen out of it share (below) */
 		--ph-rise: light-dark(var(--bg-4), var(--bg-5));
 		/* one floating foot bar (block pill, git, lightbox, canvas, files,
-	   Carly): concentric with the screen, the island off its sides and foot.
+	   Carly): concentric with the screen, the island off its sides and foot
+	   (the files bar nears the sides on a narrow screen, file-phone.css).
 	   Small glass (the pop glass, `--pop-fill` and `--pop-filter`). Each bar
 	   senses its backdrop and flips with it both ways, as Apple's small glass
 	   does: its `color-scheme` picks the glass and its inks */
