@@ -3,7 +3,7 @@ name: iOS test build
 on:
    push:
       branches: [test/ios-pr-41-42]
-      paths-ignore: ["tools/ios-test/**", ".github/workflows/ios-pr-test.yml"]
+      paths-ignore: ["tools/ios-test/**", ".github/workflows/ios-pr-*.yml"]
 permissions:
    contents: read
 concurrency:
