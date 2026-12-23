@@ -1300,6 +1300,10 @@ impl Session {
 	/// machine when it was there.
 	#[cfg(native)]
 	pub(super) fn drop_host_state(&mut self, id: HostId) {
+		// Disconnecting from Settings removes the client before a Lost update
+		// can reach us. Do not leave an iOS call recording in the background.
+		#[cfg(target_os = "ios")]
+		self.live.reconnected(id, None);
 		if let Some(host) = self.host_mut(id) {
 			host.git = None;
 		}

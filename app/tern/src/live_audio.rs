@@ -8,9 +8,9 @@
 //! The pane's daemon routes the program's `live-*` queries to this window
 //! as [`Update::LiveCall`](crate::daemon::client::Update::LiveCall)s, and
 //! only then does a call start: a `live-offer` starts omp-voice's
-//! [`LivePeerCore`], which opens the microphone and speaker Settings ›
-//! Agents › Live voice names and cleans the microphone with the processing
-//! it turns on (echo cancellation, noise suppression, auto gain: [`Media`]),
+//! [`LivePeerCore`], which opens the microphone and speaker from Settings ›
+//! Agents › Live voice (the system route on iOS) and applies those settings'
+//! echo cancellation, noise suppression and auto gain ([`Media`]),
 //! and answers with the peer's SDP offer; `live-answer` applies the remote
 //! answer, `live-mute` mutes, `live-close` closes the peer. While a call
 //! runs its microphone's and speaker's levels go to the program 20 times a
@@ -68,7 +68,9 @@ impl Media {
 	/// What `settings` says.
 	#[must_use]
 	pub fn of(settings: &Settings) -> Self {
-		let id = |id: &str| (!id.is_empty()).then(|| id.to_owned());
+		// iOS routes both ends together, even if settings were copied from a
+		// desktop.
+		let id = |id: &str| (cfg!(desktop) && !id.is_empty()).then(|| id.to_owned());
 		Self {
 			input:      id(&settings.live_input),
 			output:     id(&settings.live_output),

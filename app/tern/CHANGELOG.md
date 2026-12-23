@@ -72,6 +72,10 @@ versions (`src/changelog.rs`).
 
 - In plugin `keys` hints on PCs, `cmd` shows Ctrl; use `meta`, `super` or `win` for the Windows or Super key
 
+#### iOS & Android
+
+- On iPhone and iPad, talk to omp on another computer with `/live` using your device's microphone and speaker or a headset
+
 ### Fixed
 
 - Files pane: confirming a delete after the pane moved to another host deleted the files at those paths on the new host
