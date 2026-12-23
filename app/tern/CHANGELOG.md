@@ -13,6 +13,13 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Changed
+
+#### iOS & Android
+
+- **One composer box in chats**: it grows as you type, + holds files, the branch and session facts, and Send returns while the agent works once you type
+- Chats on a phone hide the microphone button, which recorded on the computer instead of the phone
+
 ## 1.0.3
 
 ### Added

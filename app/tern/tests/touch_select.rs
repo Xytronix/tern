@@ -8,7 +8,15 @@
 use serde_json::json;
 use stencil_harness::{Session, Viewport};
 use stencil_window::Json;
-use tern::view::Tern;
+use tern::{
+	daemon::{
+		client::{Client, Welcome},
+		identity::Identity,
+		wire,
+	},
+	session::hosts::native,
+	view::Tern,
+};
 
 /// Runs control line `line`; panics on an error.
 fn run(session: &mut Session<Tern>, line: &str) -> Option<Json> {
@@ -399,4 +407,128 @@ fn the_drawer_reveals_a_session_that_moved_to_the_top() {
 		let row = ui.rect_now(ui.query_all(selector).unwrap()[0]).raw();
 		assert!(row.y >= visible.y && row.bottom() <= visible.bottom(), "{selector} off screen");
 	}
+}
+
+/// A phone showing the demo chat, whose program takes pastes.
+fn phone_composer(dir: &tempfile::TempDir) -> Session<Tern> {
+	let mut session = phone(dir);
+	run(&mut session, r#"surface-play "goldens/fixtures/phone-composer.jsonl" until 1"#);
+	run(&mut session, r#"feed "goldens/fixtures/paste-events.txt""#);
+	run(&mut session, "wait 700");
+	session
+}
+
+fn has(session: &mut Session<Tern>, selector: &str) -> bool {
+	!session.app().ui.query_all(selector).unwrap().is_empty()
+}
+
+#[test]
+fn a_phone_composers_plus_opens_its_sheet_and_leaves_the_keyboard_as_it_was() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone_composer(&dir);
+	tap(&mut session, ".sf-attach");
+	run(&mut session, "wait 600");
+	assert!(!typing(&mut session), "a button is no wish to type");
+	for key in ["attach", "git", "folder", "effort", "fact"] {
+		assert!(has(&mut session, &format!(".ps-composer .ps-row[data-key={key}]")), "{key}");
+	}
+	tap(&mut session, ".ps-composer .ps-row[data-key=effort]");
+	run(&mut session, "wait 600");
+	assert!(has(&mut session, ".ps-composer .ps-row[data-key=level]"), "the levels to pick from");
+}
+
+/// A bar whose `hostChips` names none of Tern's own chips keeps them out of
+/// the sheet too.
+#[test]
+fn a_phone_composers_sheet_leaves_out_the_chips_its_program_does_not_take() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone_composer(&dir);
+	let fixture = std::fs::read_to_string("goldens/fixtures/phone-composer.jsonl").expect("fixture");
+	let bar = r#""role":"omp.composer.bar""#;
+	assert!(fixture.contains(bar));
+	let path = dir.path().join("no-chips.jsonl");
+	std::fs::write(&path, fixture.replace(bar, &format!(r#"{bar},"hostChips":[]"#)))
+		.expect("written");
+	run(&mut session, &format!("surface-play {:?} until 1", path.to_str().expect("UTF-8")));
+	run(&mut session, "wait 700");
+	tap(&mut session, ".sf-attach");
+	run(&mut session, "wait 600");
+	assert!(has(&mut session, ".ps-composer .ps-row[data-key=fact]"), "the program's own stay");
+	for key in ["pull", "folder"] {
+		assert!(!has(&mut session, &format!(".ps-composer .ps-row[data-key={key}]")), "{key}");
+	}
+}
+
+/// The + of a sleeping chat lists what its bar holds, and a row wakes the
+/// pane with its action, as the bar's own controls do.
+#[test]
+fn a_sleeping_composers_plus_lists_its_items_and_a_row_wakes_the_pane() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone_composer(&dir);
+	let app = session.app();
+	// A render hands the session its terminals back from the grids.
+	app.render();
+	let local = app.session.focus_id().expect("a pane");
+	let term = app.session.pane(local).expect("the pane").term.as_ref();
+	let screen = term.expect("its terminal").screen();
+	let (cols, rows, saved) = (screen.cols(), screen.rows(), screen.save());
+	// A daemon showing the same chat, which never answers the wake.
+	let client = Client::replaying(wire::VERSION);
+	app.session.attach(client.clone(), Welcome {
+		ids:      1,
+		layout:   None,
+		identity: Identity { hops: Vec::new() },
+		conn:     1,
+		build:    None,
+		version:  wire::VERSION,
+		plugins:  None,
+		window:   Some(String::new()),
+	});
+	app.render();
+	let id = app.session.focus_id().expect("a pane");
+	client.replay(wire::Reply::Snapshot {
+		pane: native(id),
+		cols,
+		rows,
+		exited: None,
+		keep_open: false,
+		screen: saved.into(),
+		instance: 1,
+		restart_id: 0,
+	});
+	app.session.poll();
+	app.render();
+	run(&mut session, "wait 700");
+	let app = session.app();
+	app.render();
+	let pane = app.session.pane_mut(id).expect("the pane");
+	let screen = pane.term.as_mut().expect("its terminal").screen_mut();
+	assert!(screen.hibernate_live_surfaces());
+	pane.hibernated = true;
+	app.render();
+	run(&mut session, "wait 700");
+	tap(&mut session, ".sf-attach");
+	run(&mut session, "wait 600");
+	let waking =
+		|session: &mut Session<Tern>| session.app().session.pane(id).expect("the pane").waking;
+	assert!(has(&mut session, ".ps-composer .ps-row[data-key=fact]"), "the bar's facts");
+	assert!(!waking(&mut session), "looking does not wake it");
+	tap(&mut session, ".ps-composer .ps-row[data-key=effort]");
+	run(&mut session, "wait 600");
+	tap(&mut session, ".ps-composer .ps-row[data-key=level]");
+	run(&mut session, "wait 600");
+	assert!(waking(&mut session), "the level picked wakes it");
+}
+
+#[test]
+fn stop_in_a_phones_folded_composer_opens_no_keyboard() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone_composer(&dir);
+	run(&mut session, r#"surface-play "goldens/fixtures/phone-composer.jsonl" from 1 until 3"#);
+	run(&mut session, "wait 700");
+	tap(&mut session, "[data-role='omp.composer.stop']");
+	assert!(!typing(&mut session));
+	assert!(has(&mut session, ".sf-dock.sf-folded"), "still one row");
+	tap(&mut session, ".sf-caption");
+	assert!(typing(&mut session), "a tap on the row's text types");
 }

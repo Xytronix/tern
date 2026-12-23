@@ -92,6 +92,25 @@ pub fn stays(node: &Node) -> bool {
 		.unwrap_or_else(|| node.role() == Some("omp.editor.btw"))
 }
 
+/// Whether composer container `node` takes the action `submit` while a turn
+/// runs, sending its draft into that turn.
+///
+/// `steer: true`, else omp's editor family (`omp.editor…`) where no
+/// `composerPart` names the container: Tern 1.0.3's ACP chats borrow omp's
+/// role beside a `composerPart` and drop that action.
+#[must_use]
+pub fn steers(node: &Node) -> bool {
+	node
+		.prop("steer")
+		.and_then(Value::as_bool)
+		.unwrap_or_else(|| {
+			text(node, "composerPart").is_none()
+				&& node
+					.role()
+					.is_some_and(|role| role.starts_with("omp.editor"))
+		})
+}
+
 /// Whether the field itself or an ancestor is a composer that [`stays`].
 #[must_use]
 pub fn in_staying_composer(doc: &Document, field: &Node) -> bool {

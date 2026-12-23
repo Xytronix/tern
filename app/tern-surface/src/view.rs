@@ -146,6 +146,7 @@ use crate::{
 mod acts;
 mod blocks;
 mod composer;
+mod composer_phone;
 mod cx;
 mod editing;
 mod fit;
@@ -164,6 +165,7 @@ pub(crate) use self::{
 	acts::*,
 	blocks::*,
 	composer::*,
+	composer_phone::*,
 	cx::{on_action_doc, on_doc},
 	editing::*,
 	fit::*,
@@ -175,6 +177,7 @@ pub(crate) use self::{
 pub use self::{
 	acts::{click_selected, run_action, run_item_action},
 	composer::FOLD_MS,
+	composer_phone::{COMPOSER_BUTTONS, ComposerAct, ComposerMenu, ComposerRow, EffortRow, Without},
 	editing::{Attachment, AttachmentKind, Draft, LocalDraft, commit_composition},
 	isolate::isolating,
 	queries::DoubleLeft,
@@ -672,6 +675,14 @@ impl Chat {
 			Self::Reader => Docking::Floating,
 			Self::Spine | Self::Console => Docking::Flush,
 		}
+	}
+
+	/// The style of the dock under this one's transcript: on a phone
+	/// ([`Env::phone`]) always the Reader's, whose composer is one floating
+	/// box.
+	#[must_use]
+	pub const fn dock(self, phone: bool) -> Self {
+		if phone { Self::Reader } else { self }
 	}
 
 	/// Whether this style frames the composer's prompt line alone (Console's
@@ -1666,11 +1677,6 @@ struct CaptionView {
 	draft:  String,
 	/// The composer's editor, which a click on the caption focuses.
 	editor: Option<String>,
-	/// The dock's status column it shows on a phone while folded
-	/// ([`port`]).
-	status: Option<String>,
-	/// The composer's usage it shows under the turn's time meanwhile.
-	usage:  Option<String>,
 }
 
 /// Everything the view keeps between syncs, shared with its handlers: the
@@ -1861,8 +1867,10 @@ pub(crate) struct Look {
 /// on the regions, its stylesheets and the document versions.
 #[derive(Default)]
 struct Synced {
-	/// The flags, chat skin, width and intro classes on all three regions.
-	classes:        [Option<&'static str>; 15],
+	/// The flags, width and intro classes on all three regions.
+	classes:        [Option<&'static str>; 14],
+	/// The chat skin's class on each region.
+	skins:          [Option<&'static str>; 3],
 	/// The `o` role the regions carry as `data-surface`.
 	role:           Option<String>,
 	/// The program's `hello` name (`omp`, `hermes`) the regions carry as
@@ -1898,9 +1906,6 @@ struct Walk {
 	/// While [`drop_node`] lets go of a removed element's subtree: that
 	/// element, whose removal takes its descendants' elements with it.
 	removing: Option<NodeId>,
-	/// Drawn nodes shown outside their parent's slot ([`port`]), and the
-	/// element each shows in: their parent's reconcile leaves them there.
-	ported:   HashMap<String, NodeId>,
 }
 
 /// What comes to and leaves the dock: exits playing out, arrivals to
@@ -1938,6 +1943,8 @@ pub(crate) struct Composer {
 	brand:          Option<(NodeId, String)>,
 	/// The composer bar's + button ([`sync_attach`]), while drawn.
 	attach:         Option<NodeId>,
+	/// What the view adds to a phone's row ([`sync_phone`]).
+	phone:          PhoneRow,
 	/// The expand button at the composer's top right ([`sync_expand`]), while
 	/// drawn.
 	expand:         Option<NodeId>,

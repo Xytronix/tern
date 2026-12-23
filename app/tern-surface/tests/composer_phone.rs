@@ -1,10 +1,10 @@
 //! A chat's composer on a phone: a finger held on it lists the session's
-//! agents on a menu rising out of it (Paste without agents), and folded to
-//! its pill it carries what omp is doing in place of the session's name.
+//! agents on a menu rising out of it (Paste without agents), and its one row
+//! holds +, the model with the context's ring, the microphone and Send or Stop.
 
 use serde_json::{Value, json};
-use stencil_ui::NodeId;
-use tern_surface::Output;
+use stencil_ui::{NodeId, css::Property};
+use tern_surface::{Chat, Output};
 
 use crate::support::Pane;
 
@@ -66,19 +66,6 @@ fn pill() -> Value {
 	]})
 }
 
-/// omp's activity line while a turn runs: its status column holding the
-/// working row (the turn's time, what it does).
-fn activity() -> Value {
-	json!({"id": "act", "k": "row", "p": {"role": "omp.hud.activity"}, "c": [
-		{"id": "act.status", "k": "col", "p": {"role": "omp.hud.status"}, "c": [
-			{"id": "w", "k": "row", "p": {"role": "omp.working"}, "c": [
-				{"id": "w.age", "k": "elapsed", "p": {"age": 2400}},
-				{"id": "w.label", "k": "shimmer", "p": {"role": "omp.working.label", "text": "Waiting on agents"}},
-			]},
-		]},
-	]})
-}
-
 /// A menu a hold raised: the node it is for, its rows' actions, and what it
 /// rises out of.
 struct Held {
@@ -90,7 +77,7 @@ struct Held {
 /// Holds the composer's bar and lifts; the menu that raised, if one did, and
 /// whether the field's menu (Paste) was asked for.
 fn hold(p: &mut Pane) -> (Option<Held>, bool) {
-	let at = p.middle(p.el("n.usage").expect("usage drawn"));
+	let at = p.middle(p.el("n.bar").expect("bar drawn"));
 	p.view.take();
 	p.hold_at(at);
 	p.lift(at);
@@ -112,22 +99,6 @@ fn listed(held: &Held) -> Vec<&str> {
 		.iter()
 		.filter_map(|a| a.strip_prefix("agent:open:"))
 		.collect()
-}
-
-/// Lets the pane have the keys (`focused`) or lose them, and the fold land.
-fn focus(p: &mut Pane, focused: bool) {
-	p.focused = focused;
-	p.sync();
-	p.now += 400.0;
-	p.app.ui.update(p.now);
-	p.sync();
-}
-
-/// Whether `el` shows, its middle inside `outer`'s box, top to bottom.
-fn inside(p: &mut Pane, el: NodeId, outer: NodeId) -> bool {
-	let (a, b) = (p.app.ui.rect(el).raw(), p.app.ui.rect(outer).raw());
-	let mid = a.center().y;
-	a.h > 0.0 && b.y <= mid && mid <= b.bottom()
 }
 
 #[test]
@@ -231,27 +202,388 @@ fn without_agents_the_hold_asks_for_paste() {
 	assert!(paste);
 }
 
-/// Folded, omp's status shows in the pill, not over it: it stays there as
-/// omp updates it, the line it left takes no room, and it goes back over
-/// the composer once the composer opens again.
-#[test]
-fn folded_the_pill_carries_omps_status_and_open_the_composer_gives_it_back() {
-	let mut p = phone(vec![activity()]);
-	let (composer, line, status) = (
-		p.el("n").expect("composer"),
-		p.el("act").expect("activity line"),
-		p.el("act.status").expect("status"),
-	);
-	assert!(!inside(&mut p, status, composer), "open, it stands over the composer");
+/// A phone pane whose composer has everything omp puts in it.
+fn full(text: &str) -> Pane {
+	let mut p = Pane::new();
+	p.phone = true;
+	p.run = true;
+	let root = p.app.ui.root();
+	p.app.ui.add_class(root, "tn-phone");
+	fill(&mut p, text);
+	p
+}
 
-	focus(&mut p, false);
-	assert!(inside(&mut p, status, composer), "folded, it shows in the pill");
-	assert_eq!(p.app.ui.rect(line).raw().h, 0.0, "the line it left takes no room");
-	p.frame(json!([["set", "w.label", {"text": "Reading credits"}]]));
+fn fill(p: &mut Pane, text: &str) {
+	let click = |act: &str| json!({"click": act});
+	p.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col"}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"role": "omp.editor"}, "c": [
+				{"id": "ctx", "k": "meter", "p": {"role": "omp.composer.context", "value": 0.6,
+					"label": "60%", "total": "200K", "title": "Context 60% used\n120K of 200K tokens",
+					"thresholds": {"warn": 0.5, "bad": 0.9}, "actions": click("status.context"),
+					"marks": [{"at": 0.3, "title": "Compacts on send", "act": "compaction.cancel"}]}},
+				{"id": "chips", "k": "row", "p": {"role": "omp.composer.chips", "hidden": true}},
+				{"id": "line", "k": "row", "p": {"role": "omp.composer.line"}, "c": [
+					{"id": "ed", "k": "editor", "p": {"text": text, "cursor": text.len(), "sendable": true}},
+				]},
+				{"id": "bar", "k": "row", "p": {"role": "omp.composer.bar"}, "c": [
+					{"id": "model", "k": "row", "p": {"role": "omp.composer.model", "actions": click("status.model")}, "c": [
+						{"id": "model.icon", "k": "icon", "p": {"name": "model"}},
+						{"id": "model.name", "k": "text", "p": {"text": "Demo Model"}},
+					]},
+					{"id": "fx", "k": "row", "p": {"role": "omp.composer.effort", "actions": click("thinking.cycle")}, "c": [
+						{"id": "fx.g", "k": "effort", "p": {"level": "high", "levels": ["off", "high"]}},
+					]},
+					{"id": "extras", "k": "status", "p": {"role": "omp.composer.extras"}, "c": [
+						{"id": "plan", "k": "seg", "p": {"text": "Plan"}},
+						{"id": "git", "k": "seg", "p": {"text": "main *1", "actions": click("status.git")}},
+					]},
+					{"id": "cost", "k": "text", "p": {"role": "omp.composer.usage", "text": "$0.24",
+						"title": "Session cost $0.24", "actions": click("status.cost")}},
+					{"id": "mic", "k": "row", "p": {"role": "omp.composer.dictation", "title": "Start dictation",
+						"actions": click("dictation.toggle")}, "c": [{"id": "mic.i", "k": "icon", "p": {"name": "mic"}}]},
+					{"id": "send", "k": "kbd", "p": {"role": "omp.composer.send", "keys": ["enter"],
+						"title": "Send", "actions": click("submit")}},
+				]},
+			]},
+		]}],
+		["focus", "ed"],
+	]));
+	settle(p);
+}
+
+/// Syncs, and lets the fold land.
+fn settle(p: &mut Pane) {
 	p.sync();
-	assert!(inside(&mut p, status, composer), "omp's next words stay in the pill");
+	p.now += 800.0;
+	p.app.ui.update(p.now);
+	p.sync();
+}
 
-	focus(&mut p, true);
-	assert!(!inside(&mut p, status, composer), "open again, back over the composer");
-	assert!(inside(&mut p, status, line), "in its own line");
+/// A turn starts: Stop in Send's place.
+fn work(p: &mut Pane) {
+	p.frame(json!([["del", "send"], ["add", "stop", "bar", null, {"id": "stop", "k": "text", "p": {
+		"role": "omp.composer.stop", "text": "Stop", "title": "Stop", "actions": {"click": "interrupt"}}}]]));
+	settle(p);
+}
+
+fn shows(p: &Pane, el: NodeId) -> bool {
+	p.app.ui.node(el).layout().has_box
+}
+
+fn find(p: &Pane, selector: &str) -> Option<NodeId> {
+	p.app
+		.ui
+		.query_all(selector)
+		.expect("selector")
+		.first()
+		.copied()
+}
+
+fn attr(p: &Pane, el: NodeId, name: &str) -> Option<String> {
+	Some(p.app.ui.attr(el, name)?.text()?.into_owned())
+}
+
+/// Taps `el`'s middle; the events that sent.
+fn tap(p: &mut Pane, el: NodeId) -> Vec<Value> {
+	p.events();
+	let at = p.middle(el);
+	p.tap_at(at);
+	p.sync();
+	p.events()
+}
+
+fn sent(events: &[Value], id: &str, act: &str) -> bool {
+	events.iter().any(|e| e["id"] == id && e["act"] == act)
+}
+
+#[test]
+fn send_waits_for_text_or_an_attachment() {
+	let mut p = full("");
+	let send = p.el("send").expect("send");
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("true"));
+	let events = tap(&mut p, send);
+	assert!(!sent(&events, "send", "submit"), "nothing to send: {events:?}");
+
+	p.frame(json!([["set", "ed", {"text": "Fix it", "cursor": 6}]]));
+	settle(&mut p);
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("false"));
+	let events = tap(&mut p, send);
+	assert!(sent(&events, "send", "submit"), "{events:?}");
+
+	p.frame(json!([
+		["set", "ed", {"text": "", "cursor": 0}],
+		["add", "c1", "chips", null, {"id": "c1", "k": "text", "p": {"text": "notes.txt"}}],
+		["set", "chips", {"hidden": null}],
+	]));
+	settle(&mut p);
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("false"), "an attachment is enough");
+}
+
+/// Outside the phone's layout Send takes a screen reader's press again.
+#[test]
+fn leaving_the_phones_layout_enables_send_again() {
+	let mut p = full("");
+	let send = p.el("send").expect("send");
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("true"));
+	p.phone = false;
+	settle(&mut p);
+	assert_eq!(attr(&p, send, "aria-disabled"), None);
+}
+
+/// What an input method still composes is something to send: Send commits it
+/// first, and takes Stop's place for it while a turn runs.
+#[test]
+fn a_composition_in_an_empty_draft_can_be_sent() {
+	let kana = stencil_ui::input::Preedit { text: "にほん".into(), cursor: None };
+	let mut p = full("");
+	let send = p.el("send").expect("send");
+	p.view.compose(&mut p.app.ui, Some(&kana));
+	settle(&mut p);
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("false"));
+	let events = tap(&mut p, send);
+	assert!(sent(&events, "send", "submit"), "{events:?}");
+	p.view.compose(&mut p.app.ui, None);
+	settle(&mut p);
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("true"), "cancelled: blank again");
+
+	work(&mut p);
+	p.view.compose(&mut p.app.ui, Some(&kana));
+	settle(&mut p);
+	assert!(!shows(&p, p.el("stop").expect("stop")), "a tap there would interrupt the turn");
+	let send = find(&p, ".sf-send").expect("Send");
+	let events = tap(&mut p, send);
+	assert!(sent(&events, "n", "submit"), "{events:?}");
+}
+
+/// Tern 1.0.3's ACP chats name their composer's part and take no `submit` on
+/// it: a Send there would do nothing, in the place of the button that stops
+/// the turn.
+#[test]
+fn stop_stays_while_the_program_takes_no_send_in_its_place() {
+	let mut p = full("Then test");
+	p.frame(json!([["set", "n", {"composerPart": "composer"}]]));
+	work(&mut p);
+	let stop = p.el("stop").expect("stop");
+	assert!(shows(&p, stop) && find(&p, ".sf-send").is_none());
+	let events = tap(&mut p, stop);
+	assert!(sent(&events, "stop", "interrupt"), "{events:?}");
+
+	p.frame(json!([["set", "n", {"steer": true}]]));
+	settle(&mut p);
+	assert!(!shows(&p, stop), "one button in the slot");
+	let send = find(&p, ".sf-send").expect("Send");
+	let events = tap(&mut p, send);
+	assert!(sent(&events, "n", "submit"), "{events:?}");
+}
+
+/// A new session has no usage to show until its agent reports some.
+#[test]
+fn the_models_icon_is_back_once_the_context_is_unknown() {
+	let mut p = full("one");
+	let icon = p.el("model.icon").expect("icon");
+	assert!(find(&p, ".sf-ctx").is_some() && !shows(&p, icon), "the ring in its place");
+	p.frame(json!([["del", "ctx"]]));
+	settle(&mut p);
+	assert!(find(&p, ".sf-ctx").is_none() && shows(&p, icon));
+}
+
+#[test]
+fn a_running_turn_shows_stop_until_there_is_something_to_send() {
+	let mut p = full("");
+	work(&mut p);
+	let stop = p.el("stop").expect("stop");
+	assert!(shows(&p, stop) && find(&p, ".sf-send").is_none());
+	let events = tap(&mut p, stop);
+	assert!(sent(&events, "stop", "interrupt"), "{events:?}");
+
+	p.frame(json!([["set", "ed", {"text": "Then test", "cursor": 9}]]));
+	settle(&mut p);
+	let send = find(&p, ".sf-send").expect("Send");
+	assert!(!shows(&p, stop), "one button in the slot");
+	assert!(attr(&p, send, "aria-label").is_some_and(|l| !l.is_empty()));
+	let events = tap(&mut p, send);
+	assert!(sent(&events, "n", "submit"), "it steers the turn: {events:?}");
+
+	p.frame(json!([["set", "ed", {"text": "", "cursor": 0}]]));
+	settle(&mut p);
+	let stop = p.el("stop").expect("stop");
+	assert!(shows(&p, stop) && find(&p, ".sf-send").is_none(), "sent: Stop again");
+}
+
+#[test]
+fn the_box_is_one_row_until_somebody_types_then_grows_with_the_draft() {
+	let mut p = full("one");
+	let (col, model) = (p.el("n").expect("composer"), p.el("model").expect("model"));
+	let height = |p: &mut Pane| p.app.ui.rect(col).raw().h;
+	let one = height(&mut p);
+	assert!(shows(&p, model));
+	p.frame(json!([["set", "ed", {"text": "one\ntwo\nthree", "cursor": 13}]]));
+	settle(&mut p);
+	assert!(height(&mut p) > one + 30.0, "two more lines");
+	p.focused = false;
+	settle(&mut p);
+	assert!(height(&mut p) < one, "folded, the row alone");
+	assert!(!shows(&p, model));
+	for button in [find(&p, ".sf-attach"), p.el("mic"), p.el("send")] {
+		let r = p.app.ui.rect(button.expect("a button")).raw();
+		assert!(r.w >= 40.0 && r.h >= 40.0, "a finger's target: {r:?}");
+	}
+}
+
+#[test]
+fn the_models_button_carries_how_full_the_context_is() {
+	let mut p = full("one");
+	let ring = find(&p, ".sf-ctx").expect("the ring");
+	let model = p.el("model").expect("model");
+	assert_eq!(p.app.ui.parent(ring), Some(model));
+	assert_eq!(attr(&p, ring, "data-level").as_deref(), Some("warn"));
+	assert_eq!(attr(&p, ring, "aria-label").as_deref(), Some("Context 60% used"));
+	assert!(!shows(&p, p.el("ctx").expect("meter")), "one marker for it");
+	let events = tap(&mut p, model);
+	assert!(sent(&events, "model", "status.model"), "{events:?}");
+	p.frame(json!([["set", "ctx", {"value": 0.95}]]));
+	p.sync();
+	assert_eq!(attr(&p, ring, "data-level").as_deref(), Some("bad"));
+	for (at, level) in [(0.5, "warn"), (0.9, "bad")] {
+		p.frame(json!([["set", "ctx", {"value": at}]]));
+		p.sync();
+		let meter = p.el("ctx").expect("meter");
+		assert_eq!(attr(&p, meter, "data-level").as_deref(), Some(level));
+		assert_eq!(attr(&p, ring, "data-level").as_deref(), Some(level), "at {at}, as the meter");
+	}
+}
+
+#[test]
+fn the_microphone_shows_only_where_the_program_records_here() {
+	let mut p = full("");
+	let mic = p.el("mic").expect("mic");
+	assert!(shows(&p, mic));
+	p.run = false;
+	settle(&mut p);
+	assert!(!shows(&p, mic), "another machine's microphone is not this one's");
+	p.frame(json!([["set", "mic", {"tone": "error"}]]));
+	settle(&mut p);
+	assert!(shows(&p, mic), "one that records can be stopped");
+}
+
+/// omp takes no Send until what was said is in the draft: its Send then has
+/// no click, and a button there would ignore the tap.
+#[test]
+fn send_leaves_the_row_while_dictation_holds_the_draft() {
+	let mut p = full("Fix it");
+	p.run = false;
+	p.frame(json!([
+		["set", "ed", {"sendable": false}],
+		["set", "mic", {"tone": "error", "title": "Stop recording and transcribe"}],
+		["set", "send", {"tone": "muted", "title": "Finish dictation before sending", "actions": null}],
+	]));
+	for focused in [true, false] {
+		p.focused = focused;
+		settle(&mut p);
+		assert!(!shows(&p, p.el("send").expect("send")), "focused: {focused}");
+		assert!(shows(&p, p.el("mic").expect("mic")), "focused: {focused}");
+	}
+
+	p.focused = true;
+	p.frame(json!([
+		["set", "ed", {"sendable": true}],
+		["set", "mic", {"tone": null}],
+		["set", "send", {"tone": null, "title": "Send", "actions": {"click": "submit"}}],
+	]));
+	settle(&mut p);
+	let send = p.el("send").expect("send");
+	let events = tap(&mut p, send);
+	assert!(sent(&events, "send", "submit"), "{events:?}");
+}
+
+/// omp's question stands in the composer's place, not on its glass: the
+/// transcript behind it is not seen through it.
+#[test]
+fn a_question_and_its_parked_bar_keep_an_opaque_face() {
+	for role in ["omp.editor.ask", "omp.editor.ask.hidden", "omp.editor.ask.approval"] {
+		let mut p = full("");
+		let style = |p: &Pane, id: &str, property: Property| {
+			let el = p.el(id).expect("drawn");
+			p.app.ui.node(el).style().computed.get(property).clone()
+		};
+		let none = style(&p, "bar", Property::BackdropFilter);
+		assert_ne!(style(&p, "n", Property::BackdropFilter), none, "the composer is glass");
+		let ring = style(&p, "n", Property::BoxShadow);
+
+		p.frame(json!([["del", "n"], ["add", "ask", "dock", null, {"id": "ask", "k": "col",
+		"p": {"role": role}, "c": [
+			{"id": "q", "k": "md", "p": {"role": "omp.ask.question", "text": "Which one?"}},
+			{"id": "acts", "k": "row", "p": {"role": "omp.actions"}},
+		]}]]));
+		settle(&mut p);
+		assert_eq!(style(&p, "ask", Property::BackdropFilter), none, "{role}");
+		assert_ne!(style(&p, "ask", Property::BoxShadow), ring, "{role}: its own edge");
+	}
+}
+
+#[test]
+fn plus_lists_what_the_row_has_no_room_for() {
+	let mut p = full("");
+	let surface = p.screen.surfaces().live().expect("live");
+	let menu = p.view.composer_menu(surface).expect("a composer");
+	let labels: Vec<&str> = menu.rows.iter().map(|r| r.label.as_str()).collect();
+	assert_eq!(labels, ["Context", "Compacts on send", "Plan", "Session cost $0.24"]);
+	assert_eq!(menu.rows[0].value, "60% / 200K");
+	assert_eq!(menu.git.as_ref().map(|r| r.label.as_str()), Some("main *1"));
+	let effort = menu.effort.expect("a level");
+	assert_eq!(effort.level, "high");
+	let (level, off) = &effort.levels[0];
+	assert_eq!((level.as_str(), effort.levels.len()), ("off", 2));
+	p.events();
+	p.view.run_composer_row(off);
+	p.view
+		.run_composer_row(menu.rows[1].act.as_ref().expect("cancels"));
+	p.sync();
+	assert_eq!(p.events(), [
+		json!({"ev": "action", "id": "fx", "act": "thinking.set", "value": "off", "sf": "s1"}),
+		json!({"ev": "action", "id": "ctx", "act": "compaction.cancel", "sf": "s1"}),
+	]);
+}
+
+/// An ACP agent's spending has a title without the amount.
+#[test]
+fn plus_shows_the_amount_beside_a_title_that_leaves_it_out() {
+	let mut p = full("");
+	p.frame(json!([["set", "cost", {"title": "Session cost"}]]));
+	settle(&mut p);
+	let surface = p.screen.surfaces().live().expect("live");
+	let menu = p.view.composer_menu(surface).expect("a composer");
+	let cost = menu.rows.last().expect("the spending");
+	assert_eq!((cost.label.as_str(), cost.value.as_str()), ("Session cost", "$0.24"));
+}
+
+#[test]
+fn every_chat_style_has_the_phones_one_composer_and_a_desktop_none_of_it() {
+	for chat in [Chat::Reader, Chat::Spine, Chat::Console] {
+		let mut p = full("one");
+		p.chat = chat;
+		settle(&mut p);
+		assert_eq!(
+			p.app
+				.ui
+				.query_all(".sf-dock.sf-chat-reader")
+				.expect("selector")
+				.len(),
+			1
+		);
+
+		let mut desk = Pane::new();
+		desk.chat = chat;
+		fill(&mut desk, "one");
+		work(&mut desk);
+		assert!(find(&desk, ".sf-ctx, .sf-send, .sf-blank, .sf-steers").is_none());
+		let docks = desk
+			.app
+			.ui
+			.query_all(".sf-dock.sf-chat-reader")
+			.expect("selector");
+		assert_eq!(docks.len(), usize::from(chat == Chat::Reader), "its own style's dock");
+	}
 }

@@ -871,14 +871,19 @@ fn wakes(event: &Value) -> bool {
 	)
 }
 
-/// Whether `event` of surface `key` presses its prompt composer's Send.
+/// Whether `event` of surface `key` presses its prompt composer's Send, or
+/// submits the composer itself (a phone's Send while a turn runs).
 fn sends(surfaces: &stencil_term::Surfaces, key: SurfaceId, event: &Value) -> bool {
 	event.get("ev").and_then(Value::as_str) == Some("action")
 		&& event
 			.get("id")
 			.and_then(Value::as_str)
 			.and_then(|id| surfaces.get(key)?.doc().get(id))
-			.is_some_and(|node| node.role() == Some("omp.composer.send"))
+			.is_some_and(|node| {
+				node.role() == Some("omp.composer.send")
+					|| stencil_term::surface::part::composer(node) == Some("composer")
+						&& event.get("act").and_then(Value::as_str) == Some("submit")
+			})
 }
 
 /// The ask of a media output of surface `key` of pane `pane`
@@ -1095,8 +1100,9 @@ impl Views {
 		let waiting = stand_in.filter(|s| !s.drawn).map(|s| s.screen);
 		let stand_in = stand_in.filter(|s| s.drawn);
 		let switching = stand_in != self.stand_in;
-		grid.set_underlap(cx.look.chat.underlap());
-		grid.set_docking(cx.look.chat.docking());
+		let dock = cx.look.chat.dock(cx.look.phone);
+		grid.set_underlap(dock.underlap());
+		grid.set_docking(dock.docking());
 		let mut changed = false;
 		// Keep handle order across removals, so an unchanged transcript is
 		// one ordered pass, not a search through all older blocks per view.
@@ -1994,6 +2000,14 @@ impl Views {
 		} else {
 			self.live(term)
 		}
+	}
+
+	/// What a phone's + lists of the composer the pane's keys edit
+	/// ([`View::composer_menu`]), asleep too.
+	pub fn composer_menu(&self, term: &Terminal) -> Option<tern_surface::view::ComposerMenu> {
+		let surfaces = term.screen().surfaces();
+		let surface = surfaces.get(editing_id(surfaces)?)?;
+		self.editing(term)?.composer_menu(surface)
 	}
 
 	/// [`Views::editing`], to edit through.
@@ -3478,6 +3492,9 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 				};
 			},
 			Ask::FieldMenu { pane, x, y } => menus::field_menu(app, pane, x, y),
+			Ask::Attach { pane, .. } if super::phone::on(app) => {
+				super::phone_composer::open(app, pane);
+			},
 			Ask::Attach { pane, anchor } => super::attach::menu(app, pane, anchor),
 			Ask::EditDraft { pane } => {
 				super::draft::open(app, pane);
