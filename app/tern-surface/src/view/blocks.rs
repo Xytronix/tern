@@ -119,6 +119,9 @@ pub(super) fn sync_region(cx: &mut Cx<'_>, id: &str, el: NodeId, reflow: bool) -
 	let mount =
 		!reflow || stale || fresh || regrouped || decor || unfolded || cx.ui.items_pending(el);
 	let mut mounted = mount && mount_main(cx, node, &mut m, wanted, &mut changed);
+	if decor || mounted || force {
+		mark_transcript(cx, &m.kids);
+	}
 	m.version = Some(epoch);
 	m.subtree = Some(subtree);
 	cx.st.nodes.insert(key, m);
@@ -137,6 +140,9 @@ pub(super) fn sync_region(cx: &mut Cx<'_>, id: &str, el: NodeId, reflow: bool) -
 		changed.clear();
 		let wanted = cx.ui.mounted_items(el);
 		let again = mount_main(cx, node, &mut m, wanted, &mut changed);
+		if again {
+			mark_transcript(cx, &m.kids);
+		}
 		cx.st.nodes.insert(key, m);
 		if again {
 			fold::sync(cx, el, &changed, false);
@@ -145,6 +151,37 @@ pub(super) fn sync_region(cx: &mut Cx<'_>, id: &str, el: NodeId, reflow: bool) -
 		mounted |= again;
 	}
 	stale || mounted || unfolded
+}
+
+/// A toast has an empty element in the virtual window, but no place in the
+/// transcript. Pair the two usage rows across any number of such notices.
+fn mark_transcript(cx: &mut Cx<'_>, kids: &[String]) {
+	let doc = cx.doc();
+	let mut reply = None;
+	for id in kids {
+		let Some(node) = doc.get(id) else { continue };
+		if node.kind() == Kind::Toast || Props(node.props()).flag("hidden") {
+			continue;
+		}
+		let el = cx.st.nodes[id].el;
+		let metrics = node.kind() == Kind::Col
+			&& doc
+				.children(node)
+				.next()
+				.is_some_and(|row| row.role() == Some("omp.usage.turn"));
+		if let Some(answer) = reply.take() {
+			cx.ui.toggle_class(answer, "sf-with-metrics", metrics);
+			cx.ui.toggle_class(el, "sf-under-reply", metrics);
+		} else if metrics {
+			cx.ui.remove_class(el, "sf-under-reply");
+		}
+		if node.role() == Some("omp.assistant") && doc.children(node).any(fold::footer) {
+			reply = Some(el);
+		}
+	}
+	if let Some(answer) = reply {
+		cx.ui.remove_class(answer, "sf-with-metrics");
+	}
 }
 
 impl Blocks {
@@ -1324,6 +1361,10 @@ fn paced(
 	}
 	let main = cx.st.regions[0];
 	let mounted = cx.ui.mounted_items(main);
+	let now = cx.ui.frame_count();
+	if !mounted.is_empty() {
+		cx.st.transcript.fill.held = Some(now);
+	}
 	let held = mounted.start.max(wanted.start)..mounted.end.min(wanted.end);
 	let blocks = &cx.st.transcript.blocks;
 	let doc = cx.doc();
@@ -1351,7 +1392,12 @@ fn paced(
 	let from_bottom =
 		visible.is_empty() || (wanted.end - visible.end) <= (visible.start - wanted.start);
 	let fill = &mut cx.st.transcript.fill;
-	let frame = Some(cx.ui.frame_count());
+	// A resize can leave the view past the content's end until the pane
+	// scrolls, a round later: the blocks that let go come back as they were,
+	// neither hidden nor waiting for credits.
+	let lost =
+		mounted.is_empty() && !cx.st.transcript.back && fill.held.is_some_and(|at| at + 1 >= now);
+	let frame = Some(now);
 	if fill.frame != frame {
 		fill.frame = frame;
 		fill.left = FILL_BLOCKS;
@@ -1363,10 +1409,16 @@ fn paced(
 	} else {
 		0
 	};
-	let immediate =
-		cx.env.visible && !visible.is_empty() && (fill.replacing || visible_cost <= fill.visible);
+	let immediate = cx.env.visible
+		&& !visible.is_empty()
+		&& (fill.replacing || lost || visible_cost <= fill.visible);
+	if lost {
+		// With nothing in the clip yet, the block at its edge.
+		fill.left = fill.left.max(FILL_BLOCKS);
+	}
 	if !fill.hidden
 		&& !fill.replacing
+		&& !lost
 		&& !immediate
 		&& (mounted.is_empty() || (cx.st.transcript.back && held.is_empty()))
 		&& charged > FILL_BLOCKS

@@ -99,14 +99,17 @@ pub(super) struct Pull {
 	order:      Vec<u64>,
 	/// How many of `order` are on screen.
 	shown:      usize,
-	/// The window said its order once: syncing the panes it holds no
-	/// mirror of waits for that, so the first screens asked for are the
-	/// ones it shows.
-	ordered:    bool,
+	/// An explicit request for all screens in the daemon's order. A window
+	/// with a layout instead names every pane it can actually consume.
+	all:        bool,
 	/// What the last [`Request::Shown`] on this connection said.
 	told:       Option<Vec<u64>>,
-	/// The pane whose scrollback page is in flight.
-	page:       Option<u64>,
+	/// The scrollback page in flight: its pane and the request's name
+	/// ([`Request::HistoryPage`]'s `request`).
+	page:       Option<(u64, u64)>,
+	/// Names the latest [`Request::HistoryPage`], counting up from 1 across
+	/// connections.
+	request:    u64,
 	/// Counts connections (bumped as one is welcomed or lost): what was
 	/// asked on an earlier one must not reach a later one.
 	generation: u64,
@@ -135,12 +138,18 @@ impl Pull {
 		self.generation
 	}
 
-	/// Forgets what was in flight on the last connection.
+	/// Forgets what was in flight on the last connection. A scrollback page
+	/// is due again: a mirror that resumes by replay gets no fresh screen to
+	/// start its paging over, and the page may hold a surface's anchor.
 	fn restart(&mut self) {
 		self.generation += 1;
 		self.listed = false;
 		self.told = None;
-		self.page = None;
+		if let Some((pane, _)) = self.page.take()
+			&& let Some(mirror) = self.mirrors.get_mut(&pane)
+		{
+			mirror.first = true;
+		}
 		for mirror in self.mirrors.values_mut() {
 			mirror.phase = Phase::Due;
 			mirror.wanted = false;
@@ -183,10 +192,13 @@ impl Pull {
 		self.pump(out);
 	}
 
-	/// Pane `pane`'s output up to `seq` reached its mirror.
+	/// Pane `pane`'s output up to `seq` reached its mirror. One that waits
+	/// for a fresh screen ([`Self::refresh`]) has nothing to resume from
+	/// whatever still reaches it.
 	pub(super) fn output(&mut self, pane: u64, seq: u64) {
 		if self.on
 			&& let Some(mirror) = self.mirrors.get_mut(&pane)
+			&& (mirror.phase != Phase::Due || mirror.cursor.is_some())
 		{
 			let epoch = self.epoch.unwrap_or(0);
 			mirror.cursor = Some(
@@ -197,14 +209,24 @@ impl Pull {
 		}
 	}
 
-	/// A daemon that pushes sent pane `pane`'s screen.
+	/// Pane `pane`'s screen came. One from a daemon that pushes puts its
+	/// mirror in sync; a pulled one's [`wire::Reply::Synced`] follows.
 	pub(super) fn snapshot(&mut self, pane: u64) {
 		if !self.on {
 			self.mirrors.entry(pane).or_insert_with(Mirror::due).phase = Phase::Synced;
-		} else if let Some(mirror) = self.mirrors.get_mut(&pane) {
+			return;
+		}
+		self.drop_page(pane);
+		if let Some(mirror) = self.mirrors.get_mut(&pane) {
 			// A live screen: the pane is awake again.
 			mirror.asleep = false;
 		}
+	}
+
+	/// Stops waiting for pane `pane`'s scrollback page: it was asked of a
+	/// screen the mirror no longer shows.
+	fn drop_page(&mut self, pane: u64) {
+		self.page.take_if(|(of, _)| *of == pane);
 	}
 
 	/// Pane `pane` sleeps: what the window shows of it came
@@ -223,8 +245,7 @@ impl Pull {
 		self
 			.mirrors
 			.insert(pane, Mirror { phase: Phase::Synced, asleep: true, ..Mirror::due() });
-		if self.page == Some(pane) {
-			self.page = None;
+		if self.page.take_if(|(of, _)| *of == pane).is_some() {
 			// No history reply is due to release the one shared page slot.
 			self.pump(out);
 		}
@@ -236,6 +257,26 @@ impl Pull {
 		if let Some(mirror) = self.mirrors.get_mut(&pane) {
 			mirror.cursor = None;
 		}
+	}
+
+	/// The mirrors of `panes` lost cells the daemon still has: each is synced
+	/// again from a fresh screen, not from the output it missed. A sleeping
+	/// pane's comes as it wakes, and one whose sync is in flight is left to
+	/// it.
+	pub(super) fn refresh(&mut self, panes: &[u64], out: &mut Vec<Request>) {
+		if !self.on {
+			return;
+		}
+		for pane in panes {
+			if let Some(mirror) = self.mirrors.get_mut(pane)
+				&& !mirror.asleep
+				&& mirror.phase != Phase::Asked
+			{
+				mirror.cursor = None;
+				mirror.phase = Phase::Due;
+			}
+		}
+		self.pump(out);
 	}
 
 	/// The window dropped sleeping pane `pane`'s mirror: it is synced afresh
@@ -285,9 +326,7 @@ impl Pull {
 					mirror.more = lines > 0;
 					mirror.first = mirror.more;
 					mirror.wanted = false;
-					if self.page == Some(pane) {
-						self.page = None;
-					}
+					self.drop_page(pane);
 				}
 				self.pump(out);
 				return;
@@ -300,33 +339,39 @@ impl Pull {
 			} else {
 				// A fresh screen: its scrollback starts over, and a page in
 				// flight is not coming (the daemon renumbered the scrollback
-				// under it and sent this screen instead).
+				// under it and sent this screen instead) or is of the last one.
 				mirror.cursor = Some(SyncCursor::new(epoch, seq, numbering));
 				mirror.before = lines;
 				mirror.more = lines > 0;
 				mirror.first = mirror.more;
 				mirror.wanted = false;
-				if self.page == Some(pane) {
-					self.page = None;
-				}
+				self.drop_page(pane);
 			}
 		}
 		self.pump(out);
 	}
 
-	/// Pane `pane`'s scrollback page came: older lines start at `top`, in
-	/// the daemon's scrollback numbering `numbering`, and `more` remain (a
-	/// page nothing asked for, as a daemon that pushes sends its whole
-	/// scrollback, changes nothing).
+	/// Pane `pane`'s scrollback page came, answering `request`: older lines
+	/// start at `top`, in the daemon's scrollback numbering `numbering`, and
+	/// `more` remain (a page nothing asked for, as a daemon that pushes sends
+	/// its whole scrollback, changes nothing). False when the page is of a
+	/// screen before the one the mirror shows, whose scrollback it must not
+	/// join. One naming no request (0, from an older daemon) cannot be told
+	/// apart and passes.
+	#[must_use]
 	pub(super) fn paged(
 		&mut self,
 		pane: u64,
+		request: u64,
 		(top, numbering): (u64, u64),
 		more: bool,
 		out: &mut Vec<Request>,
-	) {
-		if !self.on || self.page != Some(pane) {
-			return;
+	) -> bool {
+		if request != 0 && self.page != Some((pane, request)) {
+			return false;
+		}
+		if !self.on || self.page.is_none_or(|(of, _)| of != pane) {
+			return true;
 		}
 		self.page = None;
 		if let Some(mirror) = self.mirrors.get_mut(&pane) {
@@ -337,6 +382,7 @@ impl Pull {
 			mirror.more = more;
 		}
 		self.pump(out);
+		true
 	}
 
 	/// The window started pane `pane` itself: its blank screen is in sync.
@@ -357,19 +403,23 @@ impl Pull {
 	pub(super) fn forget(&mut self, pane: u64) {
 		self.mirrors.remove(&pane);
 		self.panes.retain(|&p| p != pane);
-		if self.page == Some(pane) {
-			self.page = None;
-		}
+		self.drop_page(pane);
 	}
 
 	/// The window wants the panes' screens in `order`, the first `shown`
 	/// on screen.
-	pub(super) fn prioritize(&mut self, order: &[u64], shown: usize, out: &mut Vec<Request>) {
+	pub(super) fn prioritize(
+		&mut self,
+		order: &[u64],
+		shown: usize,
+		all: bool,
+		out: &mut Vec<Request>,
+	) {
 		let shown = shown.min(order.len());
-		if self.ordered && self.order == order && self.shown == shown {
+		if self.all == all && self.order == order && self.shown == shown {
 			return;
 		}
-		self.ordered = true;
+		self.all = all;
 		self.order.clear();
 		self.order.extend_from_slice(order);
 		self.shown = shown;
@@ -385,7 +435,7 @@ impl Pull {
 		if let Some(mirror) = self.mirrors.get_mut(&pane)
 			&& mirror.more
 			&& !mirror.wanted
-			&& self.page != Some(pane)
+			&& self.page.is_none_or(|(of, _)| of != pane)
 		{
 			mirror.wanted = true;
 			self.pump(out);
@@ -427,10 +477,16 @@ impl Pull {
 	}
 
 	/// The panes in the order their screens are wanted: the window's order,
-	/// then the rest in the daemon's.
+	/// then in the daemon's order the mirrors it already holds (they sync
+	/// again after a reconnect even without an order), or every other pane
+	/// for an explicit request for all. A daemon may also list programs
+	/// outside the window: pulling their screens would charge this window
+	/// for output no terminal ever parses, its credit never returned.
 	fn queue(&self) -> impl Iterator<Item = u64> + '_ {
 		let ordered = self.order.iter().filter(|p| self.panes.contains(p));
-		let rest = self.panes.iter().filter(|p| !self.order.contains(p));
+		let rest = self.panes.iter().filter(|p| {
+			(self.all || self.mirrors.get(p).is_some_and(|m| m.held)) && !self.order.contains(p)
+		});
 		ordered.chain(rest).copied()
 	}
 
@@ -444,9 +500,6 @@ impl Pull {
 		let Some(epoch) = self.epoch.filter(|_| self.on && self.listed) else {
 			return;
 		};
-		// The first screens a window asks for are those it shows: until it
-		// said its order, only mirrors it holds sync again.
-		let ordered = self.ordered;
 		let on_screen = &self.order[..self.shown];
 		let asked = self
 			.mirrors
@@ -457,11 +510,10 @@ impl Pull {
 			let due: Vec<u64> = self
 				.queue()
 				.filter(|p| {
-					self.mirrors.get(p).is_some_and(|m| {
-						m.phase == Phase::Due
-							&& (ordered || m.held)
-							&& (!m.asleep || on_screen.contains(p))
-					})
+					self
+						.mirrors
+						.get(p)
+						.is_some_and(|m| m.phase == Phase::Due && (!m.asleep || on_screen.contains(p)))
 				})
 				.take(SYNCS - asked)
 				.collect();
@@ -486,7 +538,7 @@ impl Pull {
 		let first = |m: &Mirror| m.first && m.more;
 		let wanted = |m: &Mirror| m.wanted && m.more;
 		// Sleeping panes off screen wait to be shown, not for their pages.
-		let all_synced = self.panes.iter().all(|&p| {
+		let all_synced = self.queue().all(|p| {
 			self.synced_mirror(p).is_some() || self.mirrors.get(&p).is_some_and(|m| m.asleep)
 		});
 		// The first page of a pane on screen, then a page the view scrolled
@@ -517,12 +569,14 @@ impl Pull {
 		};
 		mirror.first = false;
 		mirror.wanted = false;
-		self.page = Some(pane);
+		self.request += 1;
+		self.page = Some((pane, self.request));
 		out.push(Request::HistoryPage {
 			pane,
 			before: mirror.before,
 			max: PAGE,
 			generation: mirror.cursor.map_or(0, |c| c.numbering),
+			request: self.request,
 		});
 	}
 }
@@ -554,7 +608,7 @@ mod tests {
 		let mut out = Vec::new();
 		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
 		pull.listed(7, vec![1, 2], &mut out);
-		pull.prioritize(&[1, 2], 2, &mut out);
+		pull.prioritize(&[1, 2], 2, false, &mut out);
 		pull.synced(1, (23, 40, 2), false, false, &mut out);
 		pull.synced(2, (57, 60, 3), false, false, &mut out);
 		assert!(matches!(out.last(), Some(Request::HistoryPage { pane: 1, .. })));
@@ -574,7 +628,7 @@ mod tests {
 		let mut out = Vec::new();
 		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
 		pull.listed(7, vec![1], &mut out);
-		pull.prioritize(&[1], 1, &mut out);
+		pull.prioritize(&[1], 1, false, &mut out);
 		pull.synced(1, (23, 40, 2), false, false, &mut out);
 		pull.hibernated(1, &mut out);
 		pull.lost();
@@ -597,13 +651,13 @@ mod tests {
 		let mut out = Vec::new();
 		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
 		pull.listed(7, vec![1, 2], &mut out);
-		pull.prioritize(&[1, 2], 2, &mut out);
+		pull.prioritize(&[1, 2], 2, false, &mut out);
 		pull.hibernated(2, &mut out);
 		pull.synced(2, (5, 0, 0), false, false, &mut out);
 		pull.synced(1, (3, 0, 0), false, false, &mut out);
 		pull.evict_hibernated(2);
 		out.clear();
-		pull.prioritize(&[1, 2], 1, &mut out);
+		pull.prioritize(&[1, 2], 1, false, &mut out);
 		assert_eq!(out, [Request::Shown { panes: vec![1] }]);
 		out.clear();
 		pull.lost();
@@ -615,8 +669,36 @@ mod tests {
 			have:  Some(3),
 		}]);
 		out.clear();
-		pull.prioritize(&[2, 1], 1, &mut out);
+		pull.prioritize(&[2, 1], 1, false, &mut out);
 		assert!(out.contains(&Request::Sync { pane: 2, epoch: 7, have: None }));
+	}
+
+	/// A page in flight when the connection dropped is asked for again once
+	/// the mirror resumes by replay: no fresh screen starts its paging over.
+	/// One that came is not.
+	#[test]
+	fn a_page_lost_with_its_connection_is_asked_for_again() {
+		let mut pull = Pull::default();
+		let mut out = Vec::new();
+		pull.welcomed(wire::PULL_LEVEL, &mut out);
+		pull.listed(7, vec![1], &mut out);
+		pull.prioritize(&[1], 1, false, &mut out);
+		pull.synced(1, (3, 500, 2), false, false, &mut out);
+		let page =
+			|request| Request::HistoryPage { pane: 1, before: 500, max: PAGE, generation: 2, request };
+		assert_eq!(out.last(), Some(&page(1)));
+		let resume = |pull: &mut Pull| {
+			let mut out = Vec::new();
+			pull.lost();
+			pull.welcomed(wire::PULL_LEVEL, &mut out);
+			pull.listed(7, vec![1], &mut out);
+			out.clear();
+			pull.synced(1, (3, 0, 0), true, false, &mut out);
+			out
+		};
+		assert_eq!(resume(&mut pull), [page(2)]);
+		assert!(pull.paged(1, 2, (400, 2), true, &mut out));
+		assert_eq!(resume(&mut pull), []);
 	}
 
 	/// The daemon answers a page whose numbering moved (a resize rewrapped
@@ -628,7 +710,7 @@ mod tests {
 		let mut out = Vec::new();
 		pull.welcomed(wire::PULL_LEVEL, &mut out);
 		pull.listed(7, vec![1], &mut out);
-		pull.prioritize(&[1], 1, &mut out);
+		pull.prioritize(&[1], 1, false, &mut out);
 		pull.synced(1, (3, 500, 2), false, false, &mut out);
 		assert_eq!(
 			out.last(),
@@ -637,16 +719,18 @@ mod tests {
 				before:     500,
 				max:        PAGE,
 				generation: 2,
+				request:    1,
 			})
 		);
 		out.clear();
-		pull.paged(1, (400, 2), true, &mut out);
+		assert!(pull.paged(1, 1, (400, 2), true, &mut out));
 		pull.want(1, &mut out);
 		assert_eq!(out, [Request::HistoryPage {
 			pane:       1,
 			before:     400,
 			max:        PAGE,
 			generation: 2,
+			request:    2,
 		}]);
 		out.clear();
 		// The daemon rewrapped the scrollback: the screen comes again, in
@@ -657,10 +741,11 @@ mod tests {
 			before:     900,
 			max:        PAGE,
 			generation: 5,
+			request:    3,
 		}]);
 		// A replay leaves paging where it was.
 		out.clear();
-		pull.paged(1, (800, 5), true, &mut out);
+		assert!(pull.paged(1, 3, (800, 5), true, &mut out));
 		pull.synced(1, (10, 0, 0), true, false, &mut out);
 		pull.want(1, &mut out);
 		assert_eq!(out, [Request::HistoryPage {
@@ -668,6 +753,7 @@ mod tests {
 			before:     800,
 			max:        PAGE,
 			generation: 5,
+			request:    4,
 		}]);
 	}
 }

@@ -1,12 +1,12 @@
-//! Opening sessions (new, loaded, resumed, forked), listing them, and
-//! setting their models, modes and options.
+//! Opening sessions (new, loaded, resumed, forked), moving them to another
+//! folder, listing them, and setting their models, modes and options.
 
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde_json::Value;
 use stencil_acp::{
-	acp,
+	RpcError, acp,
 	ext::{self, legacy},
 };
 
@@ -154,7 +154,8 @@ pub(super) fn saved_model(
 	if let Some((id, value, current)) = config_pick(config, &Model, saved) {
 		return (!current).then_some((overlay::ModelChoice::Config(id, value), None));
 	}
-	let old = legacy.and_then(|models| legacy_find(models, saved));
+	let old =
+		legacy.and_then(|models| legacy_find(models, saved).or_else(|| spelled(models, saved)));
 	let label = old.map_or(saved, |m| m.name.as_str());
 	if let Some((name, level)) = label
 		.strip_suffix(')')
@@ -183,6 +184,26 @@ pub(super) fn legacy_find<'a>(
 			.iter()
 			.find(|m| m.name.eq_ignore_ascii_case(model))
 	})
+}
+
+/// Antigravity's legacy model whose id `name` spells: lowercase ASCII
+/// letters and digits, other runs a single `-`. agy keeps accepting names it
+/// has since shortened (`Gemini 4 Neon (XHigh)` spells `gemini-4-neon-xhigh`,
+/// now `Gemini Neon (XHigh)`), which its settings and `--model` may still
+/// hold. Other agents' ids aren't spelled from their names.
+fn spelled<'a>(models: &'a legacy::Models, name: &str) -> Option<&'a legacy::Model> {
+	let mut id = String::with_capacity(name.len());
+	for c in name.chars() {
+		if c.is_ascii_alphanumeric() {
+			id.push(c.to_ascii_lowercase());
+		} else if !id.is_empty() && !id.ends_with('-') {
+			id.push('-');
+		}
+	}
+	if id.ends_with('-') {
+		id.pop();
+	}
+	models.available.iter().find(|m| m.id == id)
 }
 
 impl App {
@@ -244,13 +265,14 @@ impl App {
 		}
 	}
 
-	/// `session/fork` of session `id` in the chat's folder, cut after the
-	/// message `at` names when given; the copy opens once forked.
-	pub(super) fn fork_session(&mut self, id: acp::SessionId, at: Option<&ForkPoint>) {
+	/// `session/fork` of session `id` in the chat's folder; the copy opens
+	/// once forked. For a rewind it is cut after the message `cut` names, with
+	/// the transcript entries to keep should the agent refuse.
+	pub(super) fn fork_session(&mut self, id: acp::SessionId, cut: Option<(&ForkPoint, usize)>) {
 		let dirs = self.launch.add_dirs.clone();
 		let (servers, dirs) = self.extras(&dirs);
 		let mut meta = self.session_meta();
-		if let Some(at) = at {
+		if let Some((at, _)) = cut {
 			let fork = ext::fork_meta(&at.message_id, at.fingerprint.as_deref(), at.occurrence);
 			meta = Some(merge_meta(meta, fork));
 		}
@@ -258,7 +280,8 @@ impl App {
 			.mcp_servers(servers)
 			.additional_directories(dirs)
 			.meta(meta);
-		self.request(acp::AGENT_METHOD_NAMES.session_fork, &request, Pending::Fork);
+		let keep = cut.map(|(_, keep)| keep);
+		self.request(acp::AGENT_METHOD_NAMES.session_fork, &request, Pending::Fork(keep));
 	}
 
 	/// `session/new`.
@@ -275,7 +298,53 @@ impl App {
 			.mcp_servers(servers)
 			.additional_directories(dirs)
 			.meta(self.session_meta());
-		self.request(acp::AGENT_METHOD_NAMES.session_new, &request, Pending::New(keep));
+		self.request(acp::AGENT_METHOD_NAMES.session_new, &request, Pending::New(keep, None));
+	}
+
+	/// `session/new` in `place`, standing in for a session the agent can't
+	/// reopen: once it opens, the chat moves there and says why the
+	/// conversation didn't come along.
+	fn renew_in(&mut self, place: Place) {
+		let (servers, dirs) = self.extras(&place.add_dirs);
+		let request = acp::NewSessionRequest::new(place.cwd.clone())
+			.mcp_servers(servers)
+			.additional_directories(dirs)
+			.meta(self.session_meta());
+		self.request(acp::AGENT_METHOD_NAMES.session_new, &request, Pending::New(0, Some(place)));
+	}
+
+	/// The session [`Self::renew_in`] asked for opened as `id`: it says why
+	/// the conversation didn't come along, and the chat moves to `place` as
+	/// it is adopted.
+	pub(super) fn renewed(&mut self, id: &acp::SessionId, place: Place) {
+		self.transcript.notice(
+			Tone::Warning,
+			stencil_i18n::tr!(
+				"app_session.can_t_reopen_sessions_this_is_a_new_one",
+				agent = self.name()
+			),
+		);
+		self.session.moving = Some((id.clone(), place));
+	}
+
+	/// Whether a session is opening: until it answers, what the chat sends
+	/// or where it moves would reach the session it replaces.
+	pub(super) fn opening_session(&self) -> bool {
+		self.requests.in_flight(|p| {
+			matches!(p, Pending::New(..) | Pending::Fork(_) | Pending::Load(_) | Pending::Resume(_))
+		})
+	}
+
+	/// Whether a model, thinking level, mode or option the chat set is still
+	/// unanswered: a prompt sent now could run without it (the saved model's
+	/// thinking level only goes out once the model is set).
+	pub(super) fn settling(&self) -> bool {
+		self.requests.in_flight(|p| {
+			matches!(
+				p,
+				Pending::SetConfig { .. } | Pending::SetLegacyModel { .. } | Pending::SetMode(_)
+			)
+		})
 	}
 
 	/// The launch's MCP servers and the directories `add_dirs` as this agent
@@ -333,19 +402,38 @@ impl App {
 	}
 
 	/// Reopens stored session `id` in `place`: `session/load` (the transcript
-	/// replays from empty), else `session/resume`, else a new session. The
+	/// replays from empty, the old one set aside until the load answers),
+	/// else `session/resume`, else a new session in the chat's folder. The
 	/// chat moves to `place` once the session opens.
 	pub(super) fn reopen_in(&mut self, id: acp::SessionId, place: Place) {
 		let caps = self.agent.caps();
 		let load = caps.is_some_and(|c| c.load_session);
 		let resume = caps.is_some_and(|c| c.session_capabilities.resume.is_some());
+		if !load && !resume {
+			let here =
+				Place { cwd: self.launch.cwd.clone(), add_dirs: self.launch.add_dirs.clone() };
+			return self.renew_in(here);
+		}
+		// Picking another session replaces the replay. A late answer to the
+		// previous pick must neither adopt it nor roll back the new replay.
+		if self.session.opening.is_some() {
+			let reopening = |p: &Pending| matches!(p, Pending::Load(_) | Pending::Resume(_));
+			self.forget(reopening);
+			self.sign_in.retry.take_if(|r| reopening(&r.what));
+		}
 		let here = place.cwd == self.launch.cwd && place.add_dirs == self.launch.add_dirs;
-		self.session.moving = (!here && (load || resume)).then(|| (id.clone(), place.clone()));
+		self.session.moving = (!here).then(|| (id.clone(), place.clone()));
 		self.session.opening = Some(id.clone());
+		self.news.forget();
 		if load {
 			self.session.observer = None;
 			self.screen.child = None;
-			self.transcript.clear();
+			// A load replacing another keeps the chat set aside first.
+			if self.session.kept.is_none() {
+				self.session.kept = Some(self.transcript.set_aside());
+			} else {
+				self.transcript.clear();
+			}
 			self.transcript.push(Entry::Welcome);
 			let (servers, dirs) = self.extras(&place.add_dirs);
 			let request = acp::LoadSessionRequest::new(id.clone(), place.cwd)
@@ -360,15 +448,101 @@ impl App {
 				.additional_directories(dirs)
 				.meta(self.session_meta());
 			self.request(acp::AGENT_METHOD_NAMES.session_resume, &request, Pending::Resume(id));
-		} else {
+		}
+	}
+
+	/// Follows the saved directory reported by `OpenCode` on startup, not
+	/// when moving an open chat.
+	pub(super) fn retry_reopen_in_session_folder(
+		&mut self,
+		id: &acp::SessionId,
+		err: &RpcError,
+	) -> bool {
+		// A pending move already has a destination, from the picker or this
+		// retry.
+		if self.session.id.is_some()
+			|| self.session.moving.is_some()
+			|| err.code != RpcError::INVALID_PARAMS
+			|| !self
+				.agent
+				.init
+				.as_ref()
+				.and_then(|init| init.agent_info.as_ref())
+				.is_some_and(|info| info.name.eq_ignore_ascii_case("opencode"))
+		{
+			return false;
+		}
+		let Some(data) = &err.data else {
+			return false;
+		};
+		let Some(directory) = data.get("directory").and_then(Value::as_str).map(Path::new) else {
+			return false;
+		};
+		if !directory.is_absolute()
+			|| directory == self.launch.cwd
+			|| data.get("sessionId").and_then(Value::as_str) != Some(&id.0)
+			|| data.get("cwd").and_then(Value::as_str).map(Path::new) != Some(&self.launch.cwd)
+		{
+			return false;
+		}
+		let place = Place { cwd: directory.to_owned(), add_dirs: self.launch.add_dirs.clone() };
+		self.reopen_in(id.clone(), place);
+		true
+	}
+
+	/// Restore the original conversation before reporting a failed load or
+	/// resume. On startup there is no previous session to return to.
+	pub(super) fn reopen_failed(&mut self, id: &acp::SessionId, report: impl FnOnce(&mut Self)) {
+		self.session.opening.take_if(|opening| opening == id);
+		self.session.moving.take_if(|(session, _)| session == id);
+		if let Some(kept) = self.session.kept.take() {
+			self.transcript.put_back(kept);
+		}
+		report(self);
+		if self.session.id.is_none() {
+			self.new_session();
+		}
+	}
+
+	/// Moves the chat to `cwd`, the folder Tern's folder chip picked
+	/// (`session.move`): the open session reopens there, the chat following
+	/// it once it opens ([`Self::reopen_in`]); a new one opens there when the
+	/// agent can't reopen it, the chat following it the same way. Not while
+	/// a turn runs or a session opens.
+	pub(super) fn move_session(&mut self, ui: &mut Ui, cwd: PathBuf) {
+		if cwd == self.launch.cwd {
+			return;
+		}
+		if self.prompts.turn.is_some() {
 			self.transcript.notice(
 				Tone::Warning,
-				stencil_i18n::tr!(
-					"app_session.can_t_reopen_sessions_this_is_a_new_one",
-					agent = self.name()
-				),
+				stencil_i18n::tr!("app_session.stop_the_turn_esc_before_moving_to_another_folder")
+					.into_owned(),
 			);
-			self.new_session();
+			return;
+		}
+		if self.opening_session() {
+			self.transcript.notice(
+				Tone::Warning,
+				stencil_i18n::tr!("app_session.wait_for_the_session_to_open_before_moving")
+					.into_owned(),
+			);
+			return;
+		}
+		let reopens = self
+			.agent
+			.caps()
+			.is_some_and(|c| c.load_session || c.session_capabilities.resume.is_some());
+		let place = Place { cwd, add_dirs: self.launch.add_dirs.clone() };
+		match self
+			.session
+			.id
+			.clone()
+			.filter(|_| self.agent.client.is_some())
+		{
+			Some(id) if reopens => self.reopen_in(id, place),
+			Some(_) => self.renew_in(place),
+			None => self.move_to(ui, place),
 		}
 	}
 
@@ -413,9 +587,7 @@ impl App {
 	/// other one is dropped and the first of this one fetched.
 	pub(super) fn rescope(&mut self, scope: overlay::Scope) {
 		self.session.scope = scope;
-		self
-			.requests
-			.forget(self.agent.client.as_ref(), |p| matches!(p, Pending::Sessions));
+		self.forget(|p| matches!(p, Pending::Sessions));
 		self.fetch_sessions(None);
 	}
 
@@ -444,8 +616,13 @@ impl App {
 		self.launch.add_dirs = place.add_dirs;
 		if let Some(id) = &self.session.id
 			&& let Some(token) = &self.resume_token
-			&& let Some(seq) = osc::resume(&self.launch.agent.id, &id.0, &self.launch.cwd, token)
-		{
+			&& let Some(seq) = osc::resume(
+				self.launch.exe.as_deref(),
+				&self.launch.agent.id,
+				&id.0,
+				&self.launch.cwd,
+				token,
+			) {
 			ui.raw(&seq);
 		}
 	}
@@ -466,6 +643,9 @@ impl App {
 		let replayed = self.session.opening.as_ref() == Some(&id)
 			&& self.agent.caps().is_some_and(|c| c.load_session);
 		self.session.opening = None;
+		if replayed {
+			self.session.kept = None;
+		}
 		if !replayed && self.session.id.as_ref().is_some_and(|old| *old != id) {
 			self.session.observer = None;
 			self.screen.child = None;
@@ -491,7 +671,13 @@ impl App {
 			self.transcript.session.config = config;
 		}
 		if let Some(token) = &self.resume_token {
-			if let Some(seq) = osc::resume(&self.launch.agent.id, &id.0, &self.launch.cwd, token) {
+			if let Some(seq) = osc::resume(
+				self.launch.exe.as_deref(),
+				&self.launch.agent.id,
+				&id.0,
+				&self.launch.cwd,
+				token,
+			) {
 				ui.raw(&seq);
 			} else if let Some(clear) = osc::resume_clear(token) {
 				ui.raw(&clear);
@@ -500,6 +686,7 @@ impl App {
 		self.session.id = Some(id);
 		self.sign_in.signed_out = false;
 		self.index_session(None);
+		self.ask_quota();
 		if let Some(saved) = default_model
 			&& let Some((model, effort)) =
 				saved_model(&self.transcript.session.config, self.session.legacy.as_ref(), saved)
@@ -531,9 +718,11 @@ impl App {
 	}
 
 	/// `--model`: the model option's value matching `model` by id, else by
-	/// name (case-insensitively), else the legacy model list's.
+	/// name (case-insensitively), else the legacy model list's (for
+	/// Antigravity, also the one whose id the name spells).
 	pub(super) fn apply_model(&mut self, model: &str) {
 		let config = &self.transcript.session.config;
+		let agy = self.agy();
 		match config_pick(config, &acp::SessionConfigOptionCategory::Model, model) {
 			Some((_, _, true)) => {},
 			Some((id, value, false)) => {
@@ -541,12 +730,11 @@ impl App {
 			},
 			// A model only the legacy list has: Antigravity lists each model's
 			// thinking levels there as models of their own.
-			None => match self
-				.session
-				.legacy
-				.as_ref()
-				.and_then(|m| legacy_find(m, model).map(|hit| (hit.id.clone(), hit.id == m.current)))
-			{
+			None => match self.session.legacy.as_ref().and_then(|m| {
+				legacy_find(m, model)
+					.or_else(|| if agy { spelled(m, model) } else { None })
+					.map(|hit| (hit.id.clone(), hit.id == m.current))
+			}) {
 				Some((_, true)) => {},
 				Some((id, false)) => self.set_legacy_model(id, None),
 				None => {

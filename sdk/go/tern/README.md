@@ -1,6 +1,6 @@
 # Tern SDK for Go
 
-`github.com/stencil-hq/tern-sdk/go/tern` lets a Go program running in a
+`github.com/stencil-hq/tern/sdk/go/tern` lets a Go program running in a
 terminal pane talk to Tern over the
 [Tern Surface Protocol](https://docs.stencil.so/tern/protocol/index.html):
 it describes its UI as a tree of nodes, and Tern draws it natively. Outside
@@ -9,7 +9,7 @@ Tern the same program falls back to plain text.
 ## Install
 
 ```sh
-go get github.com/stencil-hq/tern-sdk/go/tern
+go get github.com/stencil-hq/tern/sdk/go/tern
 ```
 
 Go 1.26 or later. The only dependencies are `golang.org/x/term` and
@@ -25,8 +25,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/stencil-hq/tern-sdk/go/tern"
-	"github.com/stencil-hq/tern-sdk/go/tern/ui"
+	"github.com/stencil-hq/tern/sdk/go/tern"
+	"github.com/stencil-hq/tern/sdk/go/tern/ui"
 )
 
 func main() {
@@ -138,7 +138,9 @@ values, without tracking radio changes. Outside Tern it asks on the command line
    chunker, `Chunks`), `EncodeBlob`, `SplitMessage`, `DecodeEvent`. JSON is
    compact and absent fields are omitted.
 2. **Input.** `Parser.Feed`/`Flush` yields `Item`s in order: pass-through
-   key bytes, `*Reply`, `Event` or DA1. `KeyDecoder` turns key bytes into
+   key bytes, `*Reply`, `Event`, `Clipboard` (the bytes of an `OSC 5522`
+   packet after `5522;`; inside a bracketed paste a packet stays key bytes)
+   or DA1. `KeyDecoder` turns key bytes into
    `Key{Name, Text, Ctrl, Alt, Shift, Meta}` (legacy xterm, kitty CSI u,
    bracketed paste); `key.Is("ctrl+c")` matches a chord.
 3. **Nodes.** `tern.Node{Kind, Props, Children, Handlers}` is any kind with
@@ -170,6 +172,22 @@ and props, so give a region a list: a `tern.Nodes{…}` (or `ui.Nodes(…)`)
 is wrapped in a `col`. A single node given as `Main`, `Dock` or `Layer` is
 the region root itself and should be a container. `tern.Main(a, b)` is the
 shorthand for a view whose `main` holds `a` and `b`.
+
+For a long transcript that stays put while the composer changes, build
+the transcript once and keep the result of `tern.Memo` across renders:
+
+```go
+history := tern.Memo(tern.Nodes(messages))
+render := func(draft string) error {
+    editor := ui.Editor{Field: ui.Field{Text: draft}}
+    return surface.Render(tern.View{Main: history, Dock: tern.Nodes{editor}})
+}
+```
+
+Treat the whole memoized subtree as immutable, including its handlers.
+When a message changes, build a new `Memo` for the updated history. Leave
+editable rows outside it. A memo keeps only its last placement, so moving
+it to another parent or region rebuilds it with the right IDs.
 
 ### Flow control
 
@@ -219,9 +237,10 @@ ui.Editor{Common: ui.Common{Key: "ed", OnSend: func(e *tern.Send) { … }}}
 An event is routed by its `sf` and `id` to the node with that id in the
 view last rendered (a list's `select`/`activate` name the list). Handlers
 run on the goroutine that reads input, inside `Session.Next` or
-`Session.Run`; a handled event is consumed, every other key and event is
-returned to the program. Acks are consumed by the session; `resize`,
-`theme` and `motion` update `Session.Caps` and are returned too.
+`Session.Run`; a handled event is consumed, every other key, clipboard
+packet and event is returned to the program. Acks are consumed by the
+session; `resize`, `theme` and `motion` update `Session.Caps` and are
+returned too.
 
 ## Sessions
 
@@ -234,6 +253,7 @@ _ = sf.Render(view)
 err = s.Run(ctx, func(in tern.Input) error {
 	switch in := in.(type) {
 	case tern.Key:      // keys, Ctrl+C included (raw mode)
+	case tern.Clipboard: // OSC 5522 packet bytes after "5522;"
 	case *tern.Resize:  // and the other unhandled events
 	}
 	return nil // tern.ErrStop ends Run
@@ -265,6 +285,8 @@ err = s.Run(ctx, func(in tern.Input) error {
   session may own the process tty. Setup failures and write failures still
   reset modes and restore the tty.
 - Input flushes after 30 ms of inactivity independently of `Next` deadlines.
+  A clipboard packet that never ends is dropped at the next control byte
+  (Ctrl+C, the ESC of a key), which is read as a key, or after 2 s without input.
   Incomplete key sequences are dropped; pastes wait for their closing marker.
 
 ## Helpers

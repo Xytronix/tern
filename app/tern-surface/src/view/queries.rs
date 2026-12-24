@@ -401,10 +401,34 @@ impl View {
 		crate::tray::enterable(&self.st.borrow(), ui)
 	}
 
+	/// The mounted row's elapsed time, including quiet time since its last
+	/// frame. A second view of the row can join that clock mid-turn.
+	pub fn elapsed_ms(&self, id: &str, now: f64) -> Option<f64> {
+		self
+			.st
+			.borrow()
+			.clocks
+			.timers
+			.get(id)
+			.map(|(_, t)| t.value(now))
+	}
+
+	/// While the host displays agents elsewhere, keep the tray at its dots
+	/// until the user calls the cards up explicitly.
+	pub fn compact_tray(&mut self, ui: &mut stencil_ui::Document, compact: bool) {
+		crate::tray::compact(&mut self.st.borrow_mut(), ui, compact);
+	}
+
 	/// ←← from the host, or its glance key: brings the tray's cards in with
 	/// the keyboard on them ([`crate::tray::enter_keys`]); whether it did.
 	pub fn enter_tray(&mut self, ui: &mut stencil_ui::Document) -> bool {
 		crate::tray::enter_keys(&mut self.st.borrow_mut(), ui)
+	}
+
+	/// Clears a group of selected agent cards without sending Escape to the
+	/// program.
+	pub fn clear_tray_selection(&mut self, ui: &mut stencil_ui::Document, now: f64) -> bool {
+		crate::tray::clear_selection(&mut self.st.borrow_mut(), ui, now)
 	}
 
 	/// Whether the tray shows a closer look, which a plain Escape closes
@@ -503,6 +527,12 @@ impl View {
 		crate::work_review::close(&mut st, ui)
 			|| crate::hold::close(&mut st, ui)
 			|| crate::page::close(&mut st, ui)
+	}
+
+	/// Whether a sheet covers the surface, so pane controls must not
+	/// intercept touches intended for it.
+	pub fn covered(&self) -> bool {
+		self.st.borrow().transcript.covered
 	}
 
 	/// Whether `layer` holds a `prefs` page, which draws as a sheet docked

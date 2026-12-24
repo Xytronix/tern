@@ -1,9 +1,9 @@
 //! Folds ACP session updates into the structured transcript (`model.rs`).
 //!
-//! One live turn at a time: [`Transcript::submit`] pushes the user's prompt
-//! and opens it (ACP doesn't echo live prompts), [`Transcript::apply`] lands
-//! each `session/update` in it, and [`Transcript::end_turn`] closes it from
-//! the `session/prompt` answer. Updates arriving with no live turn (a
+//! One live turn at a time: [`Transcript::submit_user`] pushes the user's
+//! prompt and opens it (ACP doesn't echo live prompts), [`Transcript::apply`]
+//! lands each `session/update` in it, and [`Transcript::end_turn`] closes it
+//! from the `session/prompt` answer. Updates arriving with no live turn (a
 //! `session/load` replay, agent-initiated output) go into a turn created as
 //! done.
 //!
@@ -11,9 +11,8 @@
 //! - entries: [`Transcript::push`], [`Transcript::update`] (mutate one in
 //!   place), [`Transcript::clear`], and the shorthands [`Transcript::notice`],
 //!   [`Transcript::error`]; read with [`Transcript::get`];
-//! - turns: `submit(text, images, now)`, `apply(update, now, &mut blob) ->
-//!   Effect`, `end_turn(End, now)`, `working()` (the live plan's `in_progress`
-//!   entry);
+//! - turns: `submit_user(user)`, `apply(update, now, &mut blob) -> Effect`,
+//!   `end_turn(End, now)`, `working()` (the live plan's `in_progress` entry);
 //! - session state the updates carry is in the public [`Transcript::session`]
 //!   ([`Session`]: commands, mode, config options, usage, rate limit, title);
 //!   `apply`'s [`Effect`] names what changed (`Effect::Title` → OSC 2);
@@ -49,10 +48,10 @@
 //!   (`ext::steps`; no card of their own);
 //! - fork points: `fork_point(index)` names the turn's last assistant message
 //!   (`messageId`, text fingerprint, occurrence) for `session/fork`;
-//! - steering: `steer(text, images, now)` splits the live turn at a user card;
-//!   the part before stays a segment whose calls still update, `end_turn`
-//!   settles every segment and the footer sits on the last; `retract` takes
-//!   back the whole submission (its prompt, steers and segments);
+//! - steering: `steer_user(user)` splits the live turn at a user card; the part
+//!   before stays a segment whose calls still update, `end_turn` settles every
+//!   segment and the footer sits on the last; `retract` takes back the whole
+//!   submission (its prompt, steers and segments);
 //! - reveal: `reveal_folds(id)` names the folds to open so call `id` shows;
 //! - `notice` and `compaction_update` / `compaction_summary_chunk` become
 //!   [`Block::Notice`] / [`Block::Compaction`] blocks (a compaction's fold key
@@ -90,7 +89,7 @@ use std::{
 	collections::{HashMap, HashSet},
 	fmt::Write as _,
 	io::Read as _,
-	path::Path,
+	path::{Path, PathBuf},
 	time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -201,23 +200,91 @@ pub struct Session {
 	pub limits:   Limits,
 }
 
+/// The account's usage limits the dock shows: the plan's 5-hour and weekly
+/// windows, and one other limit close to its cap.
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
 	pub five_hour: Option<RateLimit>,
 	pub seven_day: Option<RateLimit>,
-	/// The most recent other warning, e.g. a model-specific cap.
+	/// The other limit near or at its cap, e.g. a model-specific cap.
 	pub other:     Option<RateLimit>,
 }
 
 impl Limits {
-	fn update(&mut self, limit: RateLimit) {
+	/// A legacy `_claude/rateLimit` event. An update without a utilization
+	/// keeps the shown one while the window hasn't reset.
+	fn update(&mut self, mut limit: RateLimit) {
 		let slot = match limit.window.as_deref() {
 			Some("five_hour") => &mut self.five_hour,
 			Some("seven_day") => &mut self.seven_day,
 			_ => &mut self.other,
 		};
+		if limit.utilization.is_none()
+			&& limit.resets_at.is_some()
+			&& let Some(old) = slot
+			&& old.window == limit.window
+			&& old.resets_at == limit.resets_at
+		{
+			limit.utilization = old.utilization;
+		}
 		*slot = Some(limit);
 	}
+
+	/// Limits from the agent's quota snapshot (`quota/status`,
+	/// `quota/status_update`).
+	///
+	/// The plan's 5-hour and weekly windows come from the `plan` pool, else
+	/// the pool with a `PT5H` meter, in display order: the plan lists only
+	/// the windows it has readings for, so after its 5-hour window resets it
+	/// can hold its week alone. A `P7D` meter of another pool is a model's
+	/// weekly limit, never the plan's week. The other limit is the first
+	/// remaining meter [`near_limit`].
+	pub fn from_quota(status: &ext::QuotaStatus) -> Self {
+		let mut limits = Self::default();
+		let plan = status
+			.pools
+			.iter()
+			.position(|pool| pool.id.as_deref() == Some("plan"))
+			.or_else(|| {
+				status.pools.iter().position(|pool| {
+					pool
+						.meters
+						.iter()
+						.any(|m| m.window.as_deref() == Some("PT5H"))
+				})
+			});
+		for (index, pool) in status.pools.iter().enumerate() {
+			let plan = plan == Some(index);
+			for meter in &pool.meters {
+				let limit = quota_limit(pool, meter);
+				if plan && meter.window.as_deref() == Some("PT5H") && limits.five_hour.is_none() {
+					limits.five_hour = Some(limit);
+				} else if plan && meter.window.as_deref() == Some("P7D") && limits.seven_day.is_none() {
+					limits.seven_day = Some(limit);
+				} else if limits.other.is_none() && near_limit(&limit) {
+					limits.other = Some(limit);
+				}
+			}
+		}
+		limits
+	}
+}
+
+/// A quota meter as a rate limit. A meter without a status is under its
+/// limit; it is named after its pool (`Opus weekly`), else its own label.
+fn quota_limit(pool: &ext::QuotaPool, meter: &ext::QuotaMeter) -> RateLimit {
+	RateLimit {
+		status:      meter.status.unwrap_or(ext::LimitStatus::Allowed),
+		window:      pool.label.clone().or_else(|| meter.label.clone()),
+		utilization: meter.used_percent.map(|percent| percent / 100.0),
+		resets_at:   meter.resets_at,
+	}
+}
+
+/// Whether `limit` is worth a warning: near its cap (`allowed_warning`, or
+/// at least 80% used) or over it.
+pub fn near_limit(limit: &RateLimit) -> bool {
+	limit.status != ext::LimitStatus::Allowed || limit.utilization.is_some_and(|u| u >= 0.8)
 }
 
 /// One subagent of the roster ([`Transcript::subagents`]).
@@ -320,7 +387,8 @@ impl RelayText {
 /// fingerprint of the message group's text and its occurrence; Codex resolves
 /// it against the item ids of its turns (its agent message chunks carry the
 /// item id) and forks after the turn holding it, falling back to the
-/// fingerprint of an agent message's text. Both read the same id: the
+/// fingerprint of an agent message's text. Antigravity resolves only the id
+/// (`step-<n>`) and forks after the turn holding it. All read the same id: the
 /// `messageId` of the turn's last text block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForkPoint {
@@ -417,6 +485,10 @@ pub struct Transcript {
 	next:          u64,
 	/// The prefix the first edited prompt must bring to a fresh session.
 	rewind_prefix: usize,
+	/// The open session's first entry. Those before it were kept from one it
+	/// replaced: it doesn't hold their messages, and may use their ids again
+	/// (Antigravity's count its steps).
+	session_start: usize,
 	/// The streaming turn's index.
 	live:          Option<usize>,
 	/// The live turn's earlier segments (entry indices, oldest first): each
@@ -457,6 +529,9 @@ pub struct Transcript {
 	codex_archive: bool,
 	/// Session-level state the updates carry.
 	pub session:   Session,
+	/// The pictures this Antigravity subagent's calls looked at, by call, until
+	/// its transcript opens ([`Transcript::show_pictures`]).
+	pub pictures:  Vec<(String, PathBuf)>,
 }
 
 impl Transcript {
@@ -481,6 +556,43 @@ impl Transcript {
 		self.next += 1;
 		self.items.push(Item { id, rev: 0, entry });
 		self.items.len() - 1
+	}
+
+	/// Whether neither the conversation has begun nor release notes show:
+	/// Tern may still seat the composer in the middle of the pane, and the
+	/// first such entry moves it down.
+	pub fn opening(&self) -> bool {
+		!self
+			.items
+			.iter()
+			.any(|item| matches!(item.entry, Entry::User(_) | Entry::Turn(_) | Entry::News(Some(_))))
+	}
+
+	/// Places `entry` after the welcome card (first without one), unless the
+	/// conversation has begun (nothing in it may move) or release notes show
+	/// already ([`Transcript::opening`]). Whether it did.
+	pub fn introduce(&mut self, entry: Entry) -> bool {
+		if !self.opening() {
+			return false;
+		}
+		let index = self
+			.items
+			.iter()
+			.position(|item| matches!(item.entry, Entry::Welcome))
+			.map_or(0, |welcome| welcome + 1);
+		self.insert(index, entry);
+		true
+	}
+
+	/// Appends the card of `notes`, in place of the one shown before.
+	pub fn show_news(&mut self, notes: stencil_acp::news::Notes) {
+		for item in &mut self.items {
+			if let Entry::News(shown @ Some(_)) = &mut item.entry {
+				*shown = None;
+				item.rev += 1;
+			}
+		}
+		self.push(Entry::News(Some(notes)));
 	}
 
 	/// Changes entry `index` in place (a setup card's progress).
@@ -551,9 +663,26 @@ impl Transcript {
 		self.reset(0);
 	}
 
+	/// Sets the entries aside for a `session/load` that replays the
+	/// conversation from empty, leaving this as [`Transcript::clear`] would;
+	/// [`Transcript::put_back`] restores them should the load fail.
+	pub fn set_aside(&mut self) -> Self {
+		let replay = Self { next: self.next, session: self.session.clone(), ..Self::default() };
+		std::mem::replace(self, replay)
+	}
+
+	/// Puts back the entries [`Transcript::set_aside`] took, dropping what
+	/// replayed since. Entry ids keep counting, so none comes back reused.
+	pub fn put_back(&mut self, kept: Self) {
+		let next = self.next;
+		*self = kept;
+		self.next = next;
+	}
+
 	fn reset(&mut self, keep: usize) {
 		self.items.truncate(keep);
 		self.rewind_prefix = self.items.len();
+		self.session_start = self.items.len();
 		self.live = None;
 		self.segments.clear();
 		self.submission = None;
@@ -631,15 +760,15 @@ impl Transcript {
 			})
 	}
 
-	/// The user sent `text` with `images` images: pushes their entry and a
-	/// live turn.
-	pub fn submit(&mut self, text: impl Into<String>, images: usize, now: u64) {
+	/// Pushes the user's entry and starts a live turn.
+	pub fn submit_user(&mut self, user: User) {
+		let now = user.at;
 		// A live agent-initiated turn is over once the user speaks.
 		self.end_agent_turn(now);
 		if self.live.is_some() {
 			self.end_turn(End::Interrupted, now);
 		}
-		self.submission = Some(self.push(Entry::User(User::new(text.into(), images, now))));
+		self.submission = Some(self.push(Entry::User(user)));
 		self.cost_at_start = self.session_cost();
 		let index = self.push(Entry::Turn(Box::new(Turn::new(TurnStatus::Live, now))));
 		self.live = Some(index);
@@ -683,14 +812,15 @@ impl Transcript {
 		}
 	}
 
-	/// Steered text with `images` images joined the live turn: a user card
+	/// A steer joined the live turn: a user card
 	/// at this point, later output after it. The live turn splits there: the
 	/// part before becomes a segment whose calls keep taking their updates,
 	/// the part after is the live turn (started when the turn did, so its
 	/// footer covers the whole turn). With no live turn it is only the user
 	/// card.
-	pub fn steer(&mut self, text: impl Into<String>, images: usize, now: u64) {
-		let user = Entry::User(User::new(text.into(), images, now));
+	pub fn steer_user(&mut self, user: User) {
+		let now = user.at;
+		let user = Entry::User(user);
 		let Some(index) = self.live else {
 			self.push(user);
 			return;
@@ -747,7 +877,7 @@ impl Transcript {
 	}
 
 	/// Takes back a prompt the agent refused before answering (it wants a
-	/// sign-in): everything from the user entry `submit` pushed to the live
+	/// sign-in): everything from the user entry `submit_user` pushed to the live
 	/// turn goes (steers and segments too), as if the prompt was never sent.
 	pub fn retract(&mut self) {
 		let Some(index) = self.live.take() else {
@@ -837,10 +967,10 @@ impl Transcript {
 		}
 		match update {
 			acp::SessionUpdate::AgentMessageChunk(chunk) => {
-				self.sub_chunk(&parent, chunk.content, false);
+				self.sub_chunk(&parent, chunk.content, false, now);
 			},
 			acp::SessionUpdate::AgentThoughtChunk(chunk) => {
-				self.sub_chunk(&parent, chunk.content, true);
+				self.sub_chunk(&parent, chunk.content, true, now);
 			},
 			acp::SessionUpdate::ConfigOptionUpdate(update) => {
 				let model = crate::config::select_of(
@@ -911,9 +1041,10 @@ impl Transcript {
 
 	fn track_job(&mut self, id: &str) {
 		let running = self.tool(id).is_some_and(|t| {
-			t.name == "bash"
-				&& t.status == ToolStatus::Running
-				&& t.term.as_ref().is_none_or(|b| b.exit.is_none())
+			t.detached()
+				|| (t.name == "bash"
+					&& t.status == ToolStatus::Running
+					&& t.term.as_ref().is_none_or(|b| !b.ended))
 		});
 		match self.jobs.iter().position(|key| key == id) {
 			None if running && self.live.is_some() => self.jobs.push(id.to_owned()),
@@ -953,7 +1084,7 @@ impl Transcript {
 				if !assistant_only(&chunk.content) {
 					let message = chunk.message_id.map(|m| m.0.to_string());
 					match self.known_parent(meta_parent(chunk.meta.as_ref())) {
-						Some(parent) => self.sub_chunk(&parent, chunk.content, false),
+						Some(parent) => self.sub_chunk(&parent, chunk.content, false, now),
 						None => self.agent_chunk(chunk.content, message, now, blob),
 					}
 				}
@@ -961,7 +1092,7 @@ impl Transcript {
 			acp::SessionUpdate::AgentThoughtChunk(chunk) => {
 				if !assistant_only(&chunk.content) {
 					match self.known_parent(meta_parent(chunk.meta.as_ref())) {
-						Some(parent) => self.sub_chunk(&parent, chunk.content, true),
+						Some(parent) => self.sub_chunk(&parent, chunk.content, true, now),
 						None => {
 							if let acp::ContentBlock::Text(t) = chunk.content {
 								let message = chunk.message_id.map(|m| m.0.to_string());
@@ -975,7 +1106,8 @@ impl Transcript {
 				if let Some(entries) = ext::steps(call.name.as_deref(), call.raw_input.as_ref()) {
 					self.plan(entries, now);
 				} else {
-					let parent = meta_parent(call.meta.as_ref());
+					let parent =
+						meta_parent(call.meta.as_ref()).or_else(|| self.agy_caller(&call.tool_call_id.0));
 					self.tool_call(call, parent, now, blob);
 				}
 			},
@@ -984,7 +1116,8 @@ impl Transcript {
 				if let Some(entries) = ext::steps(fields.name.as_deref(), fields.raw_input.as_ref()) {
 					self.plan(entries, now);
 				} else {
-					let parent = meta_parent(update.meta.as_ref());
+					let parent = meta_parent(update.meta.as_ref())
+						.or_else(|| self.agy_caller(&update.tool_call_id.0));
 					self.tool_update(update, parent, now, blob);
 				}
 			},
@@ -1043,7 +1176,7 @@ impl Transcript {
 				let cost = u
 					.cost
 					.map(|c| Cost { amount: c.amount, currency: c.currency });
-				if let Some(limit) = RateLimit::from_meta(u.meta.as_ref()) {
+				for limit in RateLimit::from_meta(u.meta.as_ref()) {
 					self.session.limits.update(limit);
 				}
 				if let (Some(index), Some(cost)) = (self.live, cost.as_ref()) {
@@ -1136,12 +1269,13 @@ impl Transcript {
 		// after the reply. Ordinary calls must still settle with their turn.
 		if !cancelled && finished {
 			for job in self.jobs() {
-				if job
-					.raw_input
-					.as_ref()
-					.and_then(|i| i.get("run_in_background"))
-					.and_then(Value::as_bool)
-					== Some(true)
+				if job.detached()
+					|| job
+						.raw_input
+						.as_ref()
+						.and_then(|i| i.get("run_in_background"))
+						.and_then(Value::as_bool)
+						== Some(true)
 				{
 					spared.insert(job.id.clone());
 				}
@@ -1182,10 +1316,16 @@ impl Transcript {
 				})
 				.chain(turn.nested.iter_mut());
 			let mut changed = false;
-			for tool in tools.filter(|tool| calls.contains(&tool.id) && !tool.status.settled()) {
-				tool.status = ToolStatus::Cancelled;
-				tool.took = Some(now.saturating_sub(tool.started));
-				changed = true;
+			for tool in tools.filter(|tool| calls.contains(&tool.id)) {
+				if let Some(term) = tool.term.as_mut().filter(|term| !term.ended) {
+					term.ended = true;
+					changed = true;
+				}
+				if !tool.status.settled() {
+					tool.status = ToolStatus::Cancelled;
+					tool.took = Some(now.saturating_sub(tool.started));
+					changed = true;
+				}
 			}
 			if changed {
 				item.rev += 1;
@@ -1250,6 +1390,7 @@ impl Transcript {
 			});
 		let index = call.map(|loc| loc.entry).or_else(|| {
 			key.strip_prefix("plan-")
+				.or_else(|| Some(key.strip_prefix("news-")?.split_once('/')?.0))
 				.and_then(|i| i.parse::<u64>().ok())
 				.and_then(|id| self.items.iter().position(|item| item.id == id))
 		});
@@ -1330,14 +1471,18 @@ impl Transcript {
 	/// differ only by a `:segment:<n>` suffix are one message, and a steer
 	/// splitting a turn into segments doesn't split its messages, as Claude
 	/// groups them), and its occurrence counts the distinct messages with the
-	/// same text before it in the transcript, plus one. `None` for an entry
-	/// that isn't a turn or a turn without such a block.
+	/// same text before it in the session, plus one. `None` for an entry that
+	/// isn't a turn of the open session or a turn without such a block.
 	pub fn fork_point(&self, index: usize) -> Option<ForkPoint> {
+		if index < self.session_start {
+			return None;
+		}
 		let Entry::Turn(turn) = self.get(index)? else {
 			return None;
 		};
 		let message_id = turn.last_message()?.to_owned();
-		let messages = assistant_messages(self.items.iter().filter_map(|item| match &item.entry {
+		let session = &self.items[self.session_start..];
+		let messages = assistant_messages(session.iter().filter_map(|item| match &item.entry {
 			Entry::Turn(turn) => Some(&**turn),
 			_ => None,
 		}));
@@ -1355,7 +1500,9 @@ impl Transcript {
 	}
 
 	/// Cut immediately before the chosen prompt. Even a capable adapter
-	/// can omit a message id, in which case a native cut isn't possible.
+	/// can omit a message id, in which case a native cut isn't possible. Nor
+	/// is it right after a prompt that got no answer of its own (a steer
+	/// before any output): the cut would drop that prompt too.
 	pub fn rewind_point(&self, index: usize, can_cut: bool) -> Option<Rewind> {
 		self.user_text(index)?;
 		let earlier = &self.items[..index];
@@ -1368,7 +1515,7 @@ impl Transcript {
 		if can_cut
 			&& let Some(turn) = earlier
 				.iter()
-				.rposition(|item| matches!(item.entry, Entry::Turn(_)))
+				.rposition(|item| matches!(item.entry, Entry::User(_) | Entry::Turn(_)))
 			&& let Some(point) = self.fork_point(turn)
 		{
 			return Some(Rewind::At(point));
@@ -1406,6 +1553,7 @@ impl Transcript {
 					tracing::warn!(mime = image.mime_type, "replayed image isn't base64");
 				}
 			},
+			acp::ContentBlock::Audio(audio) => attachment = Some(Attachment::of_audio(&audio)),
 			acp::ContentBlock::ResourceLink(link) => attachment = Some(Attachment::of_link(&link)),
 			acp::ContentBlock::Resource(res) => attachment = Attachment::of_resource(&res.resource),
 			_ => return,
@@ -1619,7 +1767,7 @@ impl Transcript {
 	}
 
 	/// A subagent's message or thought chunk for call `parent`.
-	fn sub_chunk(&mut self, parent: &str, content: acp::ContentBlock, thought: bool) {
+	fn sub_chunk(&mut self, parent: &str, content: acp::ContentBlock, thought: bool, now: u64) {
 		if assistant_only(&content) {
 			return;
 		}
@@ -1642,7 +1790,7 @@ impl Transcript {
 		if let Some(range) = range
 			&& let Some(stream) = self.stream_mut(parent)
 		{
-			stream.chunk(range, thought);
+			stream.chunk(range, thought, now);
 		}
 	}
 }
@@ -1743,14 +1891,19 @@ fn plan_file(uri: &str) -> Option<String> {
 }
 
 /// The absolute path a local `file://` URI names (`%XX` escapes decoded).
-fn local_path(uri: &str) -> Option<String> {
+pub fn local_path(uri: &str) -> Option<String> {
 	let rest = uri.strip_prefix("file://")?;
 	let rest = rest.strip_prefix("localhost").unwrap_or(rest);
 	let path = rest.split(['?', '#']).next().unwrap_or(rest);
 	if !path.starts_with('/') {
 		return None;
 	}
-	Some(stencil_encoding::percent::decode_str(path)?.into_owned())
+	let path = stencil_encoding::percent::decode_str(path)?;
+	#[cfg(windows)]
+	if path.as_bytes().get(2..4) == Some(b":/") {
+		return Some(path[1..].to_owned());
+	}
+	Some(path.into_owned())
 }
 
 /// The assistant messages of `turns` (turn entries, steer segments
@@ -1853,6 +2006,10 @@ fn shown(content: Vec<acp::ToolCallContent>) -> Vec<acp::ToolCallContent> {
 /// The largest local image a `resource_link` uploads.
 const LINKED_IMAGE_MAX: u64 = 20 << 20;
 
+/// How Antigravity's `read_file` answers for an image: the model sees it, the
+/// client only gets `Showing binary file of type image/png (…)`.
+const LOOKED_AT_IMAGE: &str = "Showing binary file of type image/";
+
 /// The longest side, in px, of a raster image Tern draws
 /// (`docs/src/elements/data.md`).
 const DRAWN_SIDE_MAX: u32 = 4096;
@@ -1865,7 +2022,8 @@ const DRAWN_SVG_MAX: usize = 256 << 10;
 /// (content index, blob id) in order. `read` is the file a read call read
 /// ([`read_image`]): it stands in for the first `image` item when Tern draws
 /// it, as agents send the model a re-encoded copy (rescaled, recompressed,
-/// sometimes flattened).
+/// sometimes flattened), and for the text Antigravity sends instead of one
+/// ([`LOOKED_AT_IMAGE`]).
 fn upload(
 	content: &[acp::ToolCallContent],
 	mut read: Option<&Path>,
@@ -1879,10 +2037,13 @@ fn upload(
 				return None;
 			};
 			let id = match &c.content {
+				acp::ContentBlock::Text(text) if text.text.starts_with(LOOKED_AT_IMAGE) => read
+					.take()
+					.and_then(drawn_image)
+					.and_then(|(bytes, mime)| blob(bytes, mime)),
 				acp::ContentBlock::Image(image) => read
 					.take()
-					.and_then(local_image)
-					.filter(|(bytes, mime)| drawable(bytes, mime))
+					.and_then(drawn_image)
 					.and_then(|(bytes, mime)| blob(bytes, mime))
 					.or_else(|| {
 						let bytes =
@@ -1901,8 +2062,9 @@ fn upload(
 }
 
 /// The image file a live `read` call read, by its first location, else its
-/// `file_path` / `path` input: an absolute path [`image_mime`] knows. `None`
-/// on replay (`live` false), as the file may have changed since.
+/// `file_path` / `path` input (`Path` for Antigravity): an absolute path
+/// [`image_mime`] knows. `None` on replay (`live` false), as the file may
+/// have changed since.
 fn read_image(tool: &Tool, live: bool) -> Option<&Path> {
 	if !live || tool.name != "read" {
 		return None;
@@ -1913,7 +2075,8 @@ fn read_image(tool: &Tool, live: bool) -> Option<&Path> {
 		.first()
 		.map(|l| l.path.as_path())
 		.or_else(|| input?.get("file_path")?.as_str().map(Path::new))
-		.or_else(|| input?.get("path")?.as_str().map(Path::new))?;
+		.or_else(|| input?.get("path")?.as_str().map(Path::new))
+		.or_else(|| input?.get("Path")?.as_str().map(Path::new))?;
 	image_mime(path).is_some().then_some(path)
 }
 
@@ -1933,6 +2096,12 @@ fn local_image(path: &Path) -> Option<(Vec<u8>, &'static str)> {
 			None
 		},
 	}
+}
+
+/// The image file at `path`, if Tern draws it ([`local_image`],
+/// [`drawable`]).
+fn drawn_image(path: &Path) -> Option<(Vec<u8>, &'static str)> {
+	local_image(path).filter(|(bytes, mime)| drawable(bytes, mime))
 }
 
 /// Whether Tern draws `bytes` of type `mime`: any raster format
@@ -2170,6 +2339,7 @@ fn terminal_meta(tool: &mut Tool, meta: &acp::Meta) {
 	}
 	if let Some(exit) = meta.get("terminal_exit") {
 		let buf = tool.term.get_or_insert_default();
+		buf.ended = true;
 		buf.exit = exit
 			.get("exit_code")
 			.and_then(Value::as_i64)

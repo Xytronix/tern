@@ -483,9 +483,7 @@ pub(super) fn poll(window: &Window) {
 pub fn cancel(app: &Tern, lua: &Lua, scope: Option<u64>) {
 	for p in &app.plugins.registry.plugins {
 		p.handlers.borrow_mut().carly_pending.retain(|pending| {
-			if pending.lua.current_thread() != lua.current_thread()
-				|| scope.is_some_and(|scope| scope != pending.scope)
-			{
+			if pending.lua.weak() != lua.weak() || scope.is_some_and(|scope| scope != pending.scope) {
 				return true;
 			}
 			pending.state.borrow_mut().finished = true;
@@ -658,6 +656,7 @@ mod tests {
 				dir: dir.0.clone(),
 				handlers,
 				ui: Vec::new(),
+				_icons: tern_surface::icons::PackageIcons::default(),
 			});
 		app.plugins.registry.live = true;
 		Harness { app, vm, dir }
@@ -779,6 +778,8 @@ mod tests {
 		assert!(result(&h, &later).is_none());
 		h.vm.set_callback_scope(7);
 		let later = invoke(&mut h, "later", MultiValue::new());
+		cancel(&h.app, h.app.plugins.registry.plugins[0].vm.lua(), None);
+		assert!(result(&h, &later).is_none());
 		cancel(&h.app, h.vm.lua(), Some(8));
 		assert!(result(&h, &later).is_none());
 		cancel(&h.app, h.vm.lua(), Some(7));

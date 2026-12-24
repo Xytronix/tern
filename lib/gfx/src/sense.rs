@@ -20,10 +20,11 @@
 //!   later. Where that content is transparent (glyphs of a terminal whose
 //!   panel is painted outside the root), a sense takes the frame's
 //!   background to lie behind it, opaque (`Shared::sense_under`: the scene's
-//!   [`Scene::ground`](crate::Scene::ground) composited over the
-//!   clear color of the frame or side render): the glyphs alone would read as
-//!   their own color. What an ancestor paints behind the root in another
-//!   color than the background is not seen.
+//!   [`Scene::ground`](crate::Scene::ground) composited over the clear color of
+//!   the frame or side render and unpremultiplied when the composite itself is
+//!   translucent, so a light glass window does not read as black): the glyphs
+//!   alone would read as their own color. What an ancestor paints behind the
+//!   root in another color than the background is not seen.
 //! - **Encoding.** Where the job's batch runs, one draw of the filter shader
 //!   per request (`fmode::SENSE`) reduces the source region, point-sampled at
 //!   the centers of a grid of at most 32 × 32 cells, to two texels of the
@@ -51,14 +52,16 @@
 //! thread never stalls the window's frame uploads; on OpenGL the GL thread
 //! still waits for the frame that sensed.
 
+#[cfg(native)]
+use std::sync::LazyLock;
 use std::sync::{
 	Arc,
 	atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-#[cfg(native)]
-use crate::gpu;
 use crate::renderer::Target;
+#[cfg(native)]
+use crate::{device_use::DeviceUse, gpu};
 
 /// Statistics of a backdrop: what lies under a sensing layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -252,31 +255,41 @@ pub fn discard(batches: &mut Vec<SenseBatch>) {
 	}
 }
 
+/// Rows for the reader thread to read. Its fields drop in order: the use
+/// ends once the device is let go, which can destroy it.
+#[cfg(native)]
+struct Job {
+	batches:     Vec<SenseBatch>,
+	device:      gpu::Device,
+	_device_use: DeviceUse,
+}
+
+/// The reader thread's queue, started by the first readback; `None` if the
+/// thread could not start.
+#[cfg(native)]
+static READER: LazyLock<Option<flume::Sender<Job>>> = LazyLock::new(|| {
+	let (tx, rx) = flume::unbounded::<Job>();
+	stencil_thread::Builder::new("gfx-sense", stencil_thread::Qos::User)
+		.spawn(move || {
+			for job in &rx {
+				for batch in job.batches {
+					read(&job.device, batch);
+				}
+			}
+		})
+		.inspect_err(|err| tracing::warn!(%err, "cannot start the backdrop sense reader"))
+		.ok()
+		.map(|_| tx)
+});
+
 /// Reads `batches` back once the work submitted so far has run, on the
 /// reader thread, and delivers their tickets. Called right after the
 /// submission holding their draws.
 #[cfg(native)]
 pub fn read_back(device: &gpu::Device, batches: Vec<SenseBatch>) {
-	use std::sync::LazyLock;
-
-	type Job = (gpu::Device, Vec<SenseBatch>);
-	static READER: LazyLock<Option<flume::Sender<Job>>> = LazyLock::new(|| {
-		let (tx, rx) = flume::unbounded::<Job>();
-		stencil_thread::Builder::new("gfx-sense", stencil_thread::Qos::User)
-			.spawn(move || {
-				for (device, batches) in &rx {
-					for batch in batches {
-						read(&device, batch);
-					}
-				}
-			})
-			.inspect_err(|err| tracing::warn!(%err, "cannot start the backdrop sense reader"))
-			.ok()
-			.map(|_| tx)
-	});
 	// Without the thread the tickets drop here, delivering nothing.
 	if let Some(tx) = &*READER {
-		let _ = tx.send((device.clone(), batches));
+		let _ = tx.send(Job { batches, device: device.clone(), _device_use: DeviceUse::begin() });
 	}
 }
 

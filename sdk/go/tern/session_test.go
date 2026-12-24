@@ -655,6 +655,87 @@ func TestListenFalseSendsAtOnce(t *testing.T) {
 	}
 }
 
+func TestMemoKeepsHandlersAcrossEditsAndReplacesThemWithoutAFrame(t *testing.T) {
+	ft, opts := newTerm(t)
+	s := connect(t, ft, opts)
+	sf, err := s.Open(SurfaceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ft.expect(VerbOpen)
+	var clicks []string
+	history := func(label string) Element {
+		button := text("copy", "Copy")
+		button.OnClick = func(*Action) { clicks = append(clicks, label) }
+		return Memo(Nodes{button})
+	}
+	render := func(main Element, draft string) {
+		if err := sf.Render(View{Main: main, Dock: Nodes{text("draft", draft)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click := func() {
+		ft.event(`{"ev":"action","sf":"s1","id":"main.copy","act":"click"}`)
+		ft.send("q")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if ev, err := s.Next(ctx); err != nil || ev != (Key{Name: "q", Text: "q"}) {
+			t.Fatalf("click not consumed: %#v, %v", ev, err)
+		}
+	}
+	first := history("first")
+	render(first, "a")
+	ft.expect(VerbFrame)
+	render(first, "ab")
+	if f := ft.expect(VerbFrame); !jsonEqual(f["ops"], []any{[]any{"text", "dock.draft", "append", "b"}}) {
+		t.Fatalf("editing the draft: %v", f)
+	}
+	click()
+	render(history("second"), "ab")
+	click()
+	if !slices.Equal(clicks, []string{"first", "second"}) {
+		t.Fatalf("clicks %v", clicks)
+	}
+}
+
+func TestMemoLeavesEditableSiblingsLive(t *testing.T) {
+	a, b := text("a", "before"), text("b", "before")
+	v := Main(a, Memo(text("fixed", "fixed")), b)
+	r := NewReconciler("s")
+	if _, err := r.Diff(v); err != nil {
+		t.Fatal(err)
+	}
+	a.Props["text"], b.Props["text"] = "first", "last"
+	ops, err := r.Diff(v)
+	want := []Op{OpText("main.b", "replace", "last"), OpText("main.a", "replace", "first")}
+	if err != nil || !jsonEqual(ops, want) {
+		t.Fatalf("edits: %v (%v), want %v", ops, err, want)
+	}
+}
+
+func TestMemoRebindsIDsAndSlotKeys(t *testing.T) {
+	row := Node{Kind: KindRow, Children: Nodes{text("a", "one")}}
+	saved := Memo(row)
+	views := func(el Element) []View {
+		return []View{
+			Main(el),
+			{Main: Node{Kind: KindCol, Slots: map[string]Element{"0": el}}},
+			Main(el),
+			{Dock: el},
+			Main(Node{Kind: KindCol, Children: Nodes{el}}),
+		}
+	}
+	got, want := NewReconciler("s"), NewReconciler("s")
+	plain := views(row)
+	for i, v := range views(saved) {
+		a, err := got.Diff(v)
+		b, errPlain := want.Diff(plain[i])
+		if err != nil || errPlain != nil || !jsonEqual(a, b) {
+			t.Fatalf("placement %d: %v (%v), want %v (%v)", i, a, err, b, errPlain)
+		}
+	}
+}
+
 func TestHandlersRouteEvents(t *testing.T) {
 	ft, opts := newTerm(t)
 	s := connect(t, ft, opts)
@@ -881,5 +962,115 @@ func TestPrintFallback(t *testing.T) {
 	}
 	if _, err := Ask(context.Background(), View{}, AskOptions{}); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("ask without TSP: %v", err)
+	}
+}
+
+func TestSessionClipboardNext(t *testing.T) {
+	ft, opts := newTerm(t)
+	s := connect(t, ft, opts)
+
+	ft.send("a")
+	ft.send("\x1b]5522;first 剪贴板\x07")
+	ft.send("\x1b]5522;\x07")
+	ft.send("\x1b]5522;st")
+	ft.send("🚀\x1b")
+	ft.send("\\")
+	ft.send("b")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	want := []Input{
+		Key{Name: "a", Text: "a"},
+		Clipboard("first 剪贴板"),
+		Clipboard{},
+		Clipboard("st🚀"),
+		Key{Name: "b", Text: "b"},
+	}
+	for i, w := range want {
+		in, err := s.Next(ctx)
+		if err != nil {
+			t.Fatalf("Next %d: %v", i, err)
+		}
+		switch w := w.(type) {
+		case Key:
+			if got, ok := in.(Key); !ok || got != w {
+				t.Fatalf("Next %d = %#v, want %+v", i, in, w)
+			}
+		case Clipboard:
+			if got, ok := in.(Clipboard); !ok || got == nil || !bytes.Equal(got, w) {
+				t.Fatalf("Next %d = %#v, want Clipboard %q", i, in, w)
+			}
+		}
+	}
+}
+
+func TestSessionUnterminatedClipboardPacketReleasesInput(t *testing.T) {
+	ft, opts := newTerm(t)
+	s := connect(t, ft, opts)
+	next := func(want Key) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if in, err := s.Next(ctx); err != nil || in != Input(want) {
+			t.Fatalf("Next = %#v, %v, want %+v", in, err, want)
+		}
+	}
+	ft.send("\x1b]5522;type=read;Zm9v")
+	ft.send("\x03")
+	next(Key{Name: "c", Ctrl: true})
+	// The packet's last byte is an Escape press: the only key to come out.
+	ft.send("\x1b]5522;type=read;Zm9v\x1b")
+	next(Key{Name: "escape"})
+	ft.send("q")
+	next(Key{Name: "q", Text: "q"})
+}
+
+func TestSessionMessageFlushesPendingEscape(t *testing.T) {
+	ft, opts := newTerm(t)
+	s := connect(t, ft, opts)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, message := range []string{helloReply, "\x1b[?62;52;c", "\x1b_tsp;e;{\"ev\":\"ack\",\"sf\":\"s1\",\"s\":1}\x1b\\"} {
+		ft.send("\x1b" + message + "x")
+		for _, want := range []Key{{Name: "escape"}, {Name: "x", Text: "x"}} {
+			if in, err := s.Next(ctx); err != nil || in != Input(want) {
+				t.Fatalf("after %q: Next = %#v, %v, want %+v", message, in, err, want)
+			}
+		}
+	}
+}
+
+func TestSessionClipboardFlushesPendingEscape(t *testing.T) {
+	ft, opts := newTerm(t)
+	s := connect(t, ft, opts)
+
+	ft.send("\x1b")
+	ft.send("\x1b]5522;clip\x07")
+	ft.send("x")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	want := []Input{
+		Key{Name: "escape"},
+		Clipboard("clip"),
+		Key{Name: "x", Text: "x"},
+	}
+	for i, w := range want {
+		in, err := s.Next(ctx)
+		if err != nil {
+			t.Fatalf("Next %d: %v", i, err)
+		}
+		switch w := w.(type) {
+		case Key:
+			if got, ok := in.(Key); !ok || got != w {
+				t.Fatalf("Next %d = %#v, want %+v", i, in, w)
+			}
+		case Clipboard:
+			if got, ok := in.(Clipboard); !ok || !bytes.Equal(got, w) {
+				t.Fatalf("Next %d = %#v, want Clipboard %q", i, in, w)
+			}
+		}
 	}
 }

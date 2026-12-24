@@ -1809,7 +1809,17 @@ impl Worker {
 			}
 		}
 		let (surface_size, buffer_age) = if damage.is_some() {
-			(self.current.surface_size(window), self.current.buffer_age(window))
+			(
+				self.current.surface_size(window),
+				self.current.buffer_age(
+					window,
+					// Reading the GL's error waits for Mesa's glthread without
+					// waiting for the GPU; `buffer_age` runs it only on
+					// Wayland displays that advertise buffer age.
+					#[cfg(target_os = "linux")]
+					|| self.check("presenting"),
+				),
+			)
 		} else {
 			(None, None)
 		};
@@ -2112,6 +2122,7 @@ unsafe fn probe(gl: &glow::Context, version: Version) -> (Caps, Features) {
 			fragment_storage,
 			timestamps: timer != Timer::None,
 			parallel_pipelines: false,
+			parallel_recording: true,
 		};
 		let features = Features {
 			dialect,

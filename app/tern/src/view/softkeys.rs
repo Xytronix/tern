@@ -32,7 +32,7 @@
 
 use serde_json::{Value, json};
 use stencil_math::Vec2;
-use stencil_ui::{Document, Event, EventKind, NodeId, PointerButton, PointerType};
+use stencil_ui::{Document, Event, EventKind, NodeId, PointerButton, PointerType, PressFocus};
 
 use super::{
 	Tern,
@@ -41,14 +41,12 @@ use super::{
 
 const EXTRA_KEYS: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/extrakeys.css");
 
-/// What takes typing: text fields (a surface's one-line inputs too), a
-/// chat's composer (its parts, `[data-composer-part]`, omp's editor and its
-/// bar among them), code editors and block key rows, the completion sheet
-/// (`super::complete`),
-/// which the terminal's typing goes on in, and what types into the focused
-/// field (`.sf-types`: a sheet's insert chips, a field's clear button). A
-/// terminal's cells take it too ([`types`]).
-const TYPING: &str = "input,textarea,[contenteditable],.sf-editor,.sf-input,.sf-types,.ed-code,\
+/// Native fields and program-drawn text boxes (including picker searches).
+/// Use the field's role for the whole hit area, even when the pane's hidden
+/// input receives the keys. `.sf-types` marks controls that type into a
+/// field, such as insert chips and clear buttons. A chat's composer, block
+/// key rows, the completion sheet and terminal cells ([`types`]) type too.
+const TYPING: &str = "input,textarea,[contenteditable],[role=textbox],[role=searchbox],.sf-types,\
                       [data-keyrow],[data-composer-part],#cmp,[data-role='omp.overlay.console'] \
                       .sf-term-clip";
 /// A pane's surface content over or under its cells: a covering view, a
@@ -225,7 +223,7 @@ pub fn resume(app: &mut Tern, engaged: bool) {
 
 /// Pane `pane`'s program ended the user's typing: its surface's focus went
 /// to no field (a `focus` op naming `null`, or a node that isn't an
-/// `editor` or `input`). While the user types into that pane on a touch
+/// `editor`, `input` or `otp`). While the user types into that pane on a touch
 /// client, the field lets go and the keyboard goes down, as a tap off a field
 /// puts it away: so a block can tell a tap on its text (the field behind it
 /// focused, then the holder clicked) from a drag that scrolls it, and put
@@ -280,14 +278,16 @@ pub fn let_go(app: &mut Tern) {
 /// off its surface content and the grid's own buttons, such as the Latest
 /// pill; a chat's blocks are its transcript). An option
 /// (`[role=option]`: a choice in a question omp asks in place of its
-/// editor) is picked, as a button is pressed, not typed into. The key row's
+/// editor) is picked unless it opens or contains a text field. The key row's
 /// caps type into the pane. A plugin block's pane types only into its
 /// fields: a press on its region or in the margin around it does not.
 fn types(doc: &Document, target: NodeId) -> bool {
-	if doc.closest(target, "[role=option]").is_some() {
-		return false;
+	let field = doc.closest(target, TYPING);
+	if let Some(option) = doc.closest(target, "[role=option]") {
+		// The field must belong to this option, not the surrounding composer.
+		return field.is_some_and(|f| doc.closest(f, "[role=option]") == Some(option));
 	}
-	if doc.closest(target, TYPING).is_some() || doc.closest(target, "#tn-ph-keys").is_some() {
+	if field.is_some() || doc.closest(target, "#tn-ph-keys").is_some() {
 		return true;
 	}
 	let Some(tv) = doc.closest(target, ".tv") else {
@@ -328,14 +328,22 @@ fn press(doc: &mut Document, ev: &mut Event) {
 		crate::view::defer(doc, follow_focus);
 		return;
 	}
-	let typing = types(doc, ev.target) || (st.engaged && doc.preserves_focus(ev.target));
+	let typing = match doc.input().press_focus() {
+		// Accessory taps also preserve fields opened by a command, without
+		// a prior touch to engage typing.
+		PressFocus::Preserve => return,
+		PressFocus::Field(_) => true,
+		PressFocus::Normal => types(doc, ev.target),
+	};
+	let leaving_field = !typing && field_focused_doc(doc);
 	st.was = Some((st.engaged, Vec2::new(ev.x, ev.y)));
-	st.leaving = st.engaged && !typing;
+	st.leaving = !typing && (st.engaged || leaving_field);
 	st.engaged |= typing;
-	let leaving = st.leaving;
 	set_press(doc, st);
-	if leaving && field_focused_doc(doc) {
-		ev.keep_focus();
+	if leaving_field {
+		// Taking the grid's keys even temporarily raises its accessory row
+		// and moves the control out from under the finger.
+		doc.preserve_press_focus();
 	}
 }
 
@@ -363,11 +371,12 @@ fn pressed(doc: &mut Document, ev: &mut Event) {
 	if st.was.is_none() {
 		return;
 	}
-	if !st.engaged {
+	if !st.engaged && !st.leaving {
 		blur_field_doc(doc);
-	} else if doc
-		.focused()
-		.is_some_and(|f| doc.closest(f, TYPING).is_some())
+	} else if doc.input().press_focus() == PressFocus::Normal
+		&& doc
+			.focused()
+			.is_some_and(|f| doc.closest(f, TYPING).is_some())
 	{
 		ev.keep_focus();
 	}
@@ -590,12 +599,18 @@ mod tests {
 		let ui = &mut app.ui;
 		let mut field = NodeId::default();
 		let mut choice = NodeId::default();
+		let mut other = NodeId::default();
+		let mut answer = NodeId::default();
 		let mut rest = NodeId::default();
 		ui!(retain ui, body =>
 			<div>
 				<input ref={&mut field} style="position:fixed;left:20px;top:200px;width:200px;height:30px;z-index:999"/>
-				<div data-composer-part="composer" style="position:fixed;left:20px;top:300px;width:200px;height:80px;z-index:999">
+				<div data-composer-part="composer" style="position:fixed;left:20px;top:300px;width:200px;height:160px;z-index:999">
 					<div ref={&mut choice} role="option" style="height:40px">"Delete them"</div>
+					<div ref={&mut other} role="option" class="sf-types" style="height:40px">"Other…"</div>
+					<div role="option" style="height:40px">
+						<input ref={&mut answer} role="textbox" style="width:160px;height:30px"/>
+					</div>
 					<div ref={&mut rest} style="height:40px">"Which files?"</div>
 				</div>
 			</div>
@@ -627,6 +642,14 @@ mod tests {
 		tap(&mut app, choice);
 		assert!(!super::engaged(&app), "a choice takes no typing");
 		assert_ne!(app.ui.focused(), Some(field), "the field let go once the choice was picked");
+		tap(&mut app, other);
+		assert!(super::engaged(&app), "Other requests typing before its editor arrives");
+		tap(&mut app, choice);
+		tap(&mut app, answer);
+		assert!(super::engaged(&app), "the inline field takes typing despite its option row");
+		input(&mut app, InputEvent::Text("keep".into()));
+		assert_eq!(app.ui.input_value(answer), "keep");
+		tap(&mut app, choice);
 		tap(&mut app, rest);
 		assert!(super::engaged(&app), "the question's own text is the editor's");
 	}

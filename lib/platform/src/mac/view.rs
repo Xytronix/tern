@@ -58,7 +58,8 @@ use super::{
 use crate::Tray;
 use crate::{
 	App, Chrome, Cursor, DRect, DSize, DVec2, Decorations, DragData, DragOps, DropOp, EditCommand,
-	Event, FrameTime, Image, Key, Menu, Pointer, PointerButton, Vec2, input::utf16_to_byte,
+	Event, FrameTime, Image, Key, Menu, Modifiers, Pointer, PointerButton, PowerEvent, Vec2,
+	input::utf16_to_byte,
 };
 
 /// `NSNotFound` (`NSIntegerMax`) as an `NSUInteger` range location.
@@ -279,6 +280,12 @@ pub struct ViewIvars {
 	/// Key-down already delivered from `performKeyEquivalent:` that AppKit
 	/// will re-send to `keyDown:`.
 	passed_equivalent: RefCell<Option<Retained<NSEvent>>>,
+	/// The key-down being dispatched is `performKeyEquivalent:`'s, which
+	/// the menu bar gets next.
+	menus_next: Cell<bool>,
+	/// The app held that key-down for the menu bar
+	/// ([`Host::hold_key`](crate::Host::hold_key)).
+	key_held: Cell<bool>,
 	/// The visible-rect tracking area is installed for the view's lifetime.
 	tracking_installed: Cell<bool>,
 	/// Requested cursor.
@@ -298,6 +305,10 @@ pub struct ViewIvars {
 	marked: RefCell<String>,
 	/// IME selection inside `marked`, in UTF-16 units.
 	marked_selection: Cell<NSRange>,
+	/// What `insertText:` last committed, the caret after it:
+	/// `selectedRange` reports it so, and the press-and-hold
+	/// accent menu names the letter it replaces in it.
+	typed: RefCell<String>,
 	/// Inside `viewWillStartLiveResize` / `viewDidEndLiveResize`.
 	live_resizing: Cell<bool>,
 	/// Entering or in full screen.
@@ -401,6 +412,8 @@ impl ViewIvars {
 			timer_deadline: Cell::new(0.0),
 			current_event: RefCell::new(None),
 			passed_equivalent: RefCell::new(None),
+			menus_next: Cell::new(false),
+			key_held: Cell::new(false),
 			tracking_installed: Cell::new(false),
 			cursor: Cell::new(Cursor::Default),
 			applied_cursor: Cell::new(None),
@@ -410,6 +423,7 @@ impl ViewIvars {
 			pc_keys: Cell::new(false),
 			marked: RefCell::new(String::new()),
 			marked_selection: Cell::new(NSRange::new(0, 0)),
+			typed: RefCell::new(String::new()),
 			live_resizing: Cell::new(false),
 			fullscreen: Cell::new(false),
 			unzoomed: Cell::new(None),
@@ -748,7 +762,16 @@ define_class!(
 			// AppKit may ask again for the same key-down (unclaimed ⌘ keys come
 			// back up to three times); the app sees it once.
 			if !self.passed_equivalent(event) && event.modifierFlags().intersects(equivalent) {
-				if self.dispatch_ns(event, key_event(event, true)) {
+				iv.menus_next.set(true);
+				let consumed = self.dispatch_ns(event, key_event(event, true));
+				iv.menus_next.set(false);
+				// Asked here rather than by returning NO: AppKit also
+				// performs the items whose keys are the app's own.
+				if iv.key_held.take() {
+					let claimed = menu::perform_system_key(self.mtm(), event);
+					return Bool::new(claimed || self.dispatch_ns(event, Event::KeyUnclaimed));
+				}
+				if consumed {
 					return Bool::YES;
 				}
 				// Unconsumed: menus get it next; if nothing claims it AppKit
@@ -765,6 +788,8 @@ define_class!(
 				return;
 			}
 			if !self.passed_equivalent(event) && self.dispatch_ns(event, key_event(event, true)) {
+				// The app moved on from what the input system typed.
+				self.ivars().typed.borrow_mut().clear();
 				return;
 			}
 			// A key a web view left unhandled comes up the responder chain
@@ -1048,9 +1073,27 @@ define_class!(
 		}
 
 		#[unsafe(method(insertText:replacementRange:))]
-		fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
+		fn insert_text(&self, string: &AnyObject, replacement: NSRange) {
 			let text = ns_text(string);
+			let iv = self.ivars();
+			// A composition's commit replaces the marked text; otherwise the
+			// range is in what was typed before (the press-and-hold accent
+			// menu replacing the `e` typed as the key went down with `é`),
+			// which Backspace takes back as typing would.
+			let replaced = if iv.marked.borrow().is_empty() {
+				input::typed_replaced(&iv.typed.borrow(), replacement)
+			} else {
+				0
+			};
 			self.end_composition();
+			for _ in 0..replaced {
+				self.tap_backspace();
+			}
+			{
+				let mut typed = iv.typed.borrow_mut();
+				typed.clear();
+				typed.push_str(&text);
+			}
 			if !text.is_empty() {
 				self.dispatch(Event::Text(text));
 			}
@@ -1073,6 +1116,7 @@ define_class!(
 				}
 				return;
 			}
+			self.ivars().typed.borrow_mut().clear();
 			let name = selector.name().to_str().ok();
 			let key = self.current_event();
 			let appkit = || {
@@ -1101,6 +1145,8 @@ define_class!(
 		fn set_marked_text(&self, string: &AnyObject, selected: NSRange, _replacement: NSRange) {
 			let text = ns_text(string);
 			let iv = self.ivars();
+			// The marked text is all the input system sees of the field.
+			iv.typed.borrow_mut().clear();
 			if text.is_empty() {
 				iv.marked.borrow_mut().clear();
 				iv.marked_selection.set(NSRange::new(0, 0));
@@ -1137,7 +1183,7 @@ define_class!(
 			if !iv.marked.borrow().is_empty() {
 				iv.marked_selection.get()
 			} else if iv.caret.get().is_some() {
-				NSRange::new(0, 0)
+				NSRange::new(utf16_len(&iv.typed.borrow()), 0)
 			} else {
 				NSRange::new(NOT_FOUND, 0)
 			}
@@ -1528,9 +1574,9 @@ impl StencilView {
 	}
 
 	/// The window moved to another screen: its clock takes the cap the app
-	/// asked for there, or runs at that display's own rate. The display link
-	/// follows the window's screen by itself; the timer standing in for one
-	/// (macOS 13) starts again at the new screen's rate.
+	/// asked for there, or runs at that display's own rate. Its display link
+	/// is rebuilt for the new screen; the timer standing in for one (macOS
+	/// 13) starts again at the new screen's rate.
 	pub(crate) fn screen_changed(&self) {
 		let iv = self.ivars();
 		let hz = self.screen_hz();
@@ -1556,6 +1602,7 @@ impl StencilView {
 				self.pause_clock(false);
 			}
 		}
+		self.rebuild_display_link();
 		self.apply_frame_rate();
 		// Moving between displays need not change the backing *size*. The
 		// old display may still be scanning out buffers from this window.
@@ -1934,6 +1981,7 @@ impl StencilView {
 				context.invalidateCharacterCoordinates();
 			}
 		} else if previous.is_some() {
+			iv.typed.borrow_mut().clear();
 			let had_marked = !iv.marked.take().is_empty();
 			iv.marked_selection.set(NSRange::new(0, 0));
 			if had_marked && let Some(context) = context {
@@ -2195,6 +2243,17 @@ impl StencilView {
 		false
 	}
 
+	/// See [`Host::menus_next`](crate::Host::menus_next).
+	pub(crate) fn menus_next(&self) -> bool {
+		self.ivars().menus_next.get()
+	}
+
+	/// See [`Host::hold_key`](crate::Host::hold_key); nothing outside a
+	/// key-down the menu bar gets next.
+	pub(crate) fn hold_key(&self) {
+		self.ivars().key_held.set(self.menus_next());
+	}
+
 	/// Whether `event` is the key-down `performKeyEquivalent:` already
 	/// delivered unconsumed. AppKit hands the same key-down to
 	/// `performKeyEquivalent:` and `keyDown:` as different `NSEvent` objects,
@@ -2319,6 +2378,35 @@ impl StencilView {
 			Clock::Timer { timer, interval, paused: Cell::new(true), next: Cell::new(0.0) }
 		};
 		self.ivars().clock.replace(Some(clock));
+	}
+
+	/// Replaces the display link with one on the window's current display,
+	/// keeping whether the clock ran. macOS discards the display object a
+	/// `CADisplayLink` was made for when a display sleeps and wakes (or
+	/// reconnects) under the same display ID, leaving the link unpaused but
+	/// silent; only a new link binds to the live display. No-op for the timer
+	/// (macOS 13) or a detached view.
+	pub(crate) fn rebuild_display_link(&self) {
+		let iv = self.ivars();
+		let Some(old) = iv.clock.borrow_mut().take() else {
+			return;
+		};
+		let paused = match &old {
+			Clock::Link(link) => Some(link.isPaused()),
+			Clock::Timer { .. } => None,
+		};
+		let Some(paused) = paused else {
+			iv.clock.replace(Some(old));
+			return;
+		};
+		// AppKit may re-enter the view while making the link; the clock stays
+		// empty until the new one is ready, so re-entrant calls stay out.
+		old.invalidate();
+		self.start_clock();
+		if !paused || iv.frame_requested.get() {
+			self.pause_clock(false);
+		}
+		self.apply_frame_rate();
 	}
 
 	/// Display-link tick: starts the next refresh interval and runs one
@@ -2569,6 +2657,16 @@ impl StencilView {
 			iv.queued.borrow_mut().push(Queued::Event(event));
 			return false;
 		};
+		// Display sleep or reconnection can leave the link on a display macOS
+		// discarded; rebuild it when the system reports the display back,
+		// whether or not an occlusion change follows.
+		if matches!(
+			&event,
+			Event::Power(PowerEvent::Resume | PowerEvent::DisplayWake | PowerEvent::Unlock)
+				| Event::DisplaysChanged
+		) {
+			self.rebuild_display_link();
+		}
 		let callback = crate::window_commands::Callback::enter();
 		// A page its WPE engine failed opens again, or moves to WKWebView:
 		// the app never hears of it.
@@ -2763,6 +2861,25 @@ impl StencilView {
 			)
 		};
 		self.addTrackingArea(&area);
+	}
+
+	/// A Backspace press and release as the app gets typing one: the key,
+	/// then, unless the app took it, the text system's `deleteBackward:`.
+	fn tap_backspace(&self) {
+		let (code, unshifted) = Key::Backspace.us_physical();
+		let key = |down| Event::Key {
+			key: Key::Backspace,
+			code,
+			unshifted,
+			chars: String::from('\u{7f}'),
+			mods: Modifiers::default(),
+			repeat: false,
+			down,
+		};
+		if !self.dispatch(key(true)) {
+			self.dispatch(Event::Command(EditCommand::DeleteBackward));
+		}
+		self.dispatch(key(false));
 	}
 
 	/// Ends an IME composition before committed text arrives.

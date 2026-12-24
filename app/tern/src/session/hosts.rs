@@ -60,7 +60,7 @@ use crate::daemon::{
 	client::{Client, GitLink, LinkState},
 	identity::Identity,
 	remote::{Service, Upgrade},
-	wire::SharedHost,
+	wire::{SharedHost, Viewers},
 };
 
 /// The longest wait between two tries to close a window on a remote host
@@ -367,6 +367,29 @@ pub struct Host {
 	pub(super) shared: Vec<SharedHost>,
 }
 
+/// What closing the window for good does to the programs of each host it
+/// shows blocks of ([`Session::close_fate`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloseFate {
+	/// The hosts whose programs end.
+	pub ends:    Vec<HostId>,
+	/// The hosts whose programs run on: another window holds them there.
+	pub stays:   Vec<HostId>,
+	/// Who holds them, by name ([`Viewers::keeping`]).
+	pub keeping: Vec<String>,
+	/// Who has some that end on screen, by name ([`Viewers::losing`]).
+	pub losing:  Vec<String>,
+}
+
+impl CloseFate {
+	/// Whether it ends programs, or takes them from someone, that `said`
+	/// did not.
+	pub fn exceeds(&self, said: &Self) -> bool {
+		self.ends.iter().any(|host| !said.ends.contains(host))
+			|| self.losing.iter().any(|who| !said.losing.contains(who))
+	}
+}
+
 /// What to show once a host attaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Show {
@@ -436,6 +459,8 @@ pub struct HostPlugins {
 	/// what each shows now, as its daemon (or, for this machine without one,
 	/// the window's own host runtime) last told.
 	pub widgets:       Vec<HostWidget>,
+	/// Its plugins' own icons, drawable while it has them.
+	icons:             tern_surface::icons::PackageIcons,
 }
 
 impl HostLink {
@@ -621,6 +646,7 @@ impl HostPlugins {
 			catalog: Catalog::default(),
 			version: 0,
 			widgets: Vec::new(),
+			icons: tern_surface::icons::PackageIcons::default(),
 		}
 	}
 
@@ -631,6 +657,7 @@ impl HostPlugins {
 			return false;
 		}
 		self.rules.set(catalog.clone());
+		self.icons.set(catalog.icons());
 		self.catalog = catalog;
 		self.version += 1;
 		true
@@ -934,6 +961,36 @@ impl Session {
 	/// Host `id`.
 	pub fn host(&self, id: HostId) -> Option<&Host> {
 		self.hosts.iter().find(|h| h.id == id)
+	}
+
+	/// What closing this window for good ([`Self::close_window`]) does now:
+	/// a host's programs end unless another window holds them, as its
+	/// daemon last said ([`Client::viewers`]), or the user picked that
+	/// window of the host to show here.
+	pub fn close_fate(&self) -> CloseFate {
+		let mut fate = CloseFate::default();
+		for host in &self.hosts {
+			if !self.panes.iter().any(|p| host_of(p.id) == host.id) {
+				continue;
+			}
+			let viewers: Viewers = host.link.client().map(Client::viewers).unwrap_or_default();
+			#[cfg(native)]
+			let picked = host.picked.is_some();
+			#[cfg(not(native))]
+			let picked = false;
+			if picked || !viewers.keeping.is_empty() {
+				fate.stays.push(host.id);
+				fate.keeping.extend(viewers.keeping);
+			} else {
+				fate.ends.push(host.id);
+				fate.losing.extend(viewers.losing);
+			}
+		}
+		for names in [&mut fate.keeping, &mut fate.losing] {
+			names.sort_unstable();
+			names.dedup();
+		}
+		fate
 	}
 
 	/// Where host `id` moves one place up (`up`) or down among the remote

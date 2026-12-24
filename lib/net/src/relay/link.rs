@@ -100,6 +100,11 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 const PONG_WAIT: Duration = Duration::from_secs(5);
 /// How long a [`RelayLink::check`] ping may go unanswered.
 const CHECK_WAIT: Duration = Duration::from_secs(1);
+/// How long one write (at most [`OUT_CAP`]) may take before the link counts
+/// as dead: no ping goes out, and no deadline is looked at, while the socket
+/// takes nothing. As long as a ping may take, and well within a relayed
+/// connection's idle timeout, so the connection outlives the redial.
+const WRITE_WAIT: Duration = Duration::from_secs(5);
 /// A link that lived shorter than this counts as a failed dial (so a relay
 /// that drops every link at once is not redialed in a tight loop).
 const SHORT_LIVED: Duration = Duration::from_secs(5);
@@ -267,6 +272,8 @@ struct Shared {
 	lookups:    Mutex<HashMap<NodeId, usize>>,
 	/// Each peer whose key just arrived in [`Shared::keys`].
 	keyed:      broadcast::Sender<NodeId>,
+	/// Updates to the address this node is observed at by the relay.
+	observed:   watch::Sender<Option<SocketAddr>>,
 }
 
 /// A link's status as its handles report it, under one lock since a link
@@ -648,6 +655,7 @@ impl RelayLink {
 			keys: Mutex::new(Lru::new(KEYS)),
 			lookups: Mutex::default(),
 			keyed: broadcast::channel(64).0,
+			observed: watch::channel(None).0,
 		});
 		let task = tokio::spawn(run(Arc::clone(&shared)));
 		Ok(Self { shared, task: Arc::new(Task(task)) })
@@ -731,6 +739,11 @@ impl RelayLink {
 	/// The node's address as the relay saw it on the last link.
 	pub fn observed(&self) -> Option<SocketAddr> {
 		self.shared.status.lock().observed
+	}
+
+	/// Receives changes to the node's relay-observed address.
+	pub(crate) fn observed_changes(&self) -> watch::Receiver<Option<SocketAddr>> {
+		self.shared.observed.subscribe()
 	}
 
 	/// Why the last dial or link failed, while no dial has succeeded since.
@@ -898,8 +911,10 @@ impl RelayLink {
 	}
 
 	/// Asks the link to prove itself now (a relayed connection stalled): a
-	/// ping that, unanswered within a second, has the link redialed. A link
-	/// that is down dials at its soonest rather than after a long backoff.
+	/// ping that, unanswered within a second, has the link redialed. A write
+	/// in progress goes first, and has the link redialed when it is stuck
+	/// ([`WRITE_WAIT`]). A link that is down dials at its soonest rather than
+	/// after a long backoff.
 	pub fn check(&self) {
 		self.shared.check.notify_one();
 	}
@@ -1114,9 +1129,16 @@ impl Shared {
 				Frame::Gone { route } => self.gone(route),
 				Frame::Pong(n) => pong = Some(n),
 				Frame::Welcome { observed } => {
-					let mut status = self.status.lock();
-					status.observed = Some(observed);
-					status.welcomed = true;
+					{
+						let mut status = self.status.lock();
+						status.observed = Some(observed);
+						status.welcomed = true;
+					}
+					self.observed.send_if_modified(|current| {
+						let changed = *current != Some(observed);
+						*current = Some(observed);
+						changed
+					});
 				},
 				Frame::Closing { reason, retry_after } => {
 					return Err(RelayError::Closed { reason: reason.into(), retry_after });
@@ -1174,7 +1196,7 @@ async fn run(shared: Arc<Shared>) {
 				let began = Instant::now();
 				let ended = carry(&shared, link, version).await;
 				let welcomed = shared.status.lock().welcomed;
-				tracing::debug!(error = %ended, welcomed, relay = %shared.target.url, "the relay link ended");
+				tracing::warn!(error = %ended, welcomed, relay = %shared.target.url, "the relay link ended");
 				failures = if welcomed && began.elapsed() >= SHORT_LIVED {
 					0
 				} else {
@@ -1187,8 +1209,8 @@ async fn run(shared: Arc<Shared>) {
 			},
 			Err(error) => {
 				failures += 1;
-				tracing::debug!(error = %error, relay = %shared.target.url, "cannot reach the relay");
 				let wait = redial_after(&error, failures, false);
+				tracing::info!(error = %error, failures, retry_in = ?wait.0, relay = %shared.target.url, "cannot reach the relay");
 				shared.status.lock().last_error = Some(error);
 				wait
 			},
@@ -1441,10 +1463,13 @@ where
 			},
 			() = shared.wake.notified() => {
 				let batch = shared.out.lock().take(Instant::now());
-				if let Some(batch) = batch
-					&& let Err(error) = ws::send(&mut link, Message::binary(batch)).await
-				{
-					return RelayError::Broken(Arc::new(error));
+				if let Some(batch) = batch {
+					let sent = ws::send(&mut link, Message::binary(batch));
+					match tokio::time::timeout(WRITE_WAIT, sent).await {
+						Ok(Ok(())) => {},
+						Ok(Err(error)) => return RelayError::Broken(Arc::new(error)),
+						Err(_) => return RelayError::Timeout(WRITE_WAIT),
+					}
 				}
 			},
 			() = shared.check.notified() => {
@@ -1796,6 +1821,28 @@ mod tests {
 			let stranger = NodeId::Hybrid([9; 32]);
 			assert!(matches!(b.peer_key(stranger, WITHIN).await, Err(RelayError::NoPeer(_))));
 		}
+	}
+
+	/// A relay that stops reading but keeps the connection open ends the
+	/// link, so it is redialed.
+	#[tokio::test]
+	async fn a_link_whose_write_is_stuck_ends() {
+		let relaying = Relaying {
+			identity:   RelayIdentity::ephemeral().expect("identity"),
+			target:     RelayTarget::new("http://127.0.0.1:1".parse().expect("relay URL")),
+			proxy:      ProxyMode::Off,
+			user_agent: None,
+		};
+		let link = RelayLink::start(relaying, false).expect("relay link");
+		// Smaller than the signal, and never read.
+		let (near, _far) = tokio::io::duplex(64);
+		let ws = ClientBuilder::new().take_over(near);
+		let carried = tokio::time::timeout(WRITE_WAIT * 2, carry(&link.shared, ws, 4));
+		let (ended, queued) = tokio::join!(carried, async {
+			link.send_signal(NodeId::Hybrid([9; 32]), &[0; MAX_SIGNAL])
+		});
+		assert!(queued, "the link is up");
+		assert!(matches!(ended, Ok(RelayError::Timeout(_))), "{ended:?}");
 	}
 
 	/// A link that is down queues nothing, and one that comes up starts

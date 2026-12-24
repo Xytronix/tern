@@ -79,7 +79,7 @@ pub use self::{
 		Key, KeyAction, KeyEvent, Keypad, Media, ModifierKey, encode_key, encode_other_key,
 		encode_paste,
 	},
-	lens::{Invocation, LENS_CAP, LENS_TICK, Lens, Lenses, OutputLine, output_lines},
+	lens::{Invocation, LENS_CAP, LENS_TICK, Lens, LensValue, Lenses, OutputLine, output_lines},
 	mods::Mods,
 	mouse::{MouseAction, MouseButton, MouseEvent},
 	notify::{
@@ -95,9 +95,9 @@ pub use self::{
 		DeferredInput, Inbox, Link, SYNC_TIMEOUT, ScreenSummary, Sight, SurfaceClock, Tee, Terminal,
 	},
 	screen::{
-		Capture, CaptureFormat, CellUrl, CommandOutput, Corrupt, CursorShape, ExtraCursor,
-		ExtraCursorColor, HistoryParts, MAX_MARK_GROUP, Marker, MarkerClick, Run, Screen,
-		SearchSnapshot, SelectionMode, Shown, TmuxControl, join_history, split_history,
+		Capture, CaptureFormat, CellUrl, CommandBlock, CommandOutput, Corrupt, CursorShape,
+		ExtraCursor, ExtraCursorColor, HistoryParts, MAX_MARK_GROUP, Marker, MarkerClick, OutputFold,
+		Run, Screen, SearchSnapshot, SelectionMode, Shown, TmuxControl, join_history, split_history,
 	},
 	surface::{
 		Blob, ChunkMeta, ChunkSearchHit, ComposerDraft, DEFAULT_BLOCKS_PER_CHUNK, DecodedChunk,

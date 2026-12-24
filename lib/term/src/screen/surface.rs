@@ -27,8 +27,12 @@
 //! too, but it goes on its own buffer that a mirroring terminal still
 //! forwards ([`Screen::take_surface_input`]).
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+	borrow::Cow,
+	sync::{Arc, atomic::Ordering},
+};
 
+use memchr::memmem;
 use serde_json::{Map, Value, json};
 use stencil_encoding::base64::{Engine as _, STANDARD};
 
@@ -64,7 +68,7 @@ const CREDITS: u64 = 2;
 /// Features the `hello` reply lists ([`Screen::surface_features`] leaves
 /// `tray` out while [`SurfaceEnv::no_tray`], and what the views cannot draw
 /// or report, [`Screen::set_surface_blind`]).
-const FEATURES: [&str; 18] = [
+const FEATURES: [&str; 20] = [
 	"blobs",
 	"settle",
 	"adopt",
@@ -83,6 +87,8 @@ const FEATURES: [&str; 18] = [
 	"inline",
 	"hold",
 	"hibernate",
+	"links",
+	"picker-tap",
 ];
 /// Chunk size of snapshot replay messages.
 const SNAPSHOT_CHUNK: usize = 60_000;
@@ -272,6 +278,8 @@ impl Screen {
 				"jobs" => !blind.jobs,
 				"inline" => !blind.inline,
 				"hold" => !blind.hold,
+				"links" => !blind.links,
+				"picker-tap" => !blind.picker_tap,
 				_ => true,
 			})
 			.collect();
@@ -519,7 +527,17 @@ impl Screen {
 				return;
 			}
 		}
-		let listens = match event.get("sf").and_then(Value::as_str) {
+		if !self.surface_hears(event) {
+			return;
+		}
+		self.tsp.input.extend_from_slice(&wire::encode("e", event));
+	}
+
+	/// Whether a program reads `event` ([`Screen::surface_event`]): one
+	/// naming a surface (`sf`) needs that surface open and listening
+	/// ([`Surface::listens`]), any other some listening surface.
+	fn surface_hears(&self, event: &Value) -> bool {
+		match event.get("sf").and_then(Value::as_str) {
 			Some(sf) => self
 				.tsp
 				.surfaces
@@ -527,11 +545,49 @@ impl Screen {
 				.and_then(|key| self.tsp.surfaces.get(key))
 				.is_some_and(Surface::listens),
 			None => self.tsp.surfaces.listening(),
-		};
-		if !listens {
-			return;
 		}
-		self.tsp.input.extend_from_slice(&wire::encode("e", event));
+	}
+
+	/// `bytes` written to the program, less the host events
+	/// (`ESC _ tsp;e;<json> ESC \`) it no longer reads
+	/// ([`Screen::surface_hears`]). A window decides what to send on a
+	/// mirror that runs behind this screen: the ack for a frame it drew can
+	/// arrive after the program closed its surface and exited, and the
+	/// shell would read it as typed text. Everything else is kept as it is,
+	/// an unterminated or malformed message included.
+	#[must_use]
+	pub fn heard_surface_input<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+		const START: &[u8] = b"\x1b_tsp;";
+		const END: &[u8] = b"\x1b\\";
+		let mut kept: Option<Vec<u8>> = None;
+		let mut copied = 0;
+		let mut at = 0;
+		while let Some(start) = memmem::find(&bytes[at..], START).map(|i| at + i) {
+			let inner = start + START.len();
+			let Some(len) = memmem::find(&bytes[inner..], END) else {
+				break;
+			};
+			let end = inner + len + END.len();
+			let unheard = wire::split(&bytes[inner..inner + len]).is_some_and(|message| {
+				message.verb == "e"
+					&& message.params.is_empty()
+					&& serde_json::from_slice::<Value>(&message.body)
+						.is_ok_and(|event| !self.surface_hears(&event))
+			});
+			if unheard {
+				let out = kept.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+				out.extend_from_slice(&bytes[copied..start]);
+				copied = end;
+			}
+			at = end;
+		}
+		match kept {
+			None => Cow::Borrowed(bytes),
+			Some(mut out) => {
+				out.extend_from_slice(&bytes[copied..]);
+				Cow::Owned(out)
+			},
+		}
 	}
 
 	/// The host drew frame `seq` of `surface`: an `ack` is queued, coalesced
@@ -1124,6 +1180,15 @@ impl Screen {
 		}
 		let mut surface = Surface::new(key, id, mode, buffer);
 		surface.closed = mode == SurfaceMode::Block;
+		if mode == SurfaceMode::Block
+			&& restored.is_some()
+			&& let Some(span) = message
+				.param("span")
+				.and_then(|s| s.parse::<usize>().ok())
+				.filter(|&n| n >= 1)
+		{
+			surface.covered_rows = span;
+		}
 		surface.title = opening.title;
 		surface.role = opening.role;
 		surface.font = opening.font;
@@ -1561,7 +1626,7 @@ impl Screen {
 
 	/// Whether the cursor starts a row that [`holds_nothing`], with no wrap
 	/// pending onto it.
-	fn cursor_at_blank_row(&self) -> bool {
+	pub(super) fn cursor_at_blank_row(&self) -> bool {
 		self.cursor.col == 0
 			&& !self.cursor.wrap_pending
 			&& holds_nothing(&self.grid[self.cursor.row])
@@ -1980,7 +2045,12 @@ impl Screen {
 			} else {
 				""
 			};
-			let params = format!("key={};buf={buf}{seeded}{hibernated}", surface.key.get());
+			let span = if surface.mode == SurfaceMode::Block && surface.covered_rows > 1 {
+				format!(";span={}", surface.covered_rows)
+			} else {
+				String::new()
+			};
+			let params = format!("key={};buf={buf}{seeded}{hibernated}{span}", surface.key.get());
 			out.extend_from_slice(&wire::encode_with("o", &params, &Value::Object(open)));
 			if detached {
 				continue;
@@ -2082,6 +2152,115 @@ impl Screen {
 			}
 		}
 		self.lens_restored(resume);
+	}
+
+	/// Absolute line number of `key`'s anchor row in the main grid or
+	/// scrollback, if still anchored.
+	pub(super) fn surface_anchor_abs(&self, key: SurfaceId) -> Option<u64> {
+		let grid = self.scroll.main_stash.as_ref().unwrap_or(&self.grid);
+		if let Some(row) = grid.iter().position(|line| line.surface == Some(key)) {
+			return Some(self.scroll.pushed + row as u64);
+		}
+		self
+			.tsp
+			.anchors
+			.iter()
+			.rfind(|(_, k)| *k == key)
+			.map(|&(abs, _)| abs)
+	}
+
+	/// Ascending non-overlapping `[start, end)` absolute line intervals of
+	/// trailing grid/scrollback rows hidden behind multi-row lens blocks.
+	pub(super) fn covered_block_ranges(&self) -> Vec<(u64, u64)> {
+		if !self
+			.tsp
+			.surfaces
+			.list
+			.iter()
+			.any(|s| s.mode == SurfaceMode::Block && s.covered_rows > 1)
+		{
+			return Vec::new();
+		}
+		let mut blocks: Vec<(u64, usize)> = self
+			.tsp
+			.surfaces
+			.list
+			.iter()
+			.filter(|s| s.mode == SurfaceMode::Block)
+			.filter_map(|s| {
+				self
+					.surface_anchor_abs(s.key)
+					.map(|anchor| (anchor, s.covered_rows))
+			})
+			.collect();
+		blocks.sort_unstable_by_key(|&(anchor, _)| anchor);
+		let mut ranges = Vec::new();
+		for (i, &(anchor, covered)) in blocks.iter().enumerate() {
+			if covered <= 1 {
+				continue;
+			}
+			let start = anchor.saturating_add(1);
+			let mut end = anchor.saturating_add(covered as u64);
+			if let Some(&(next_anchor, _)) = blocks.get(i + 1) {
+				end = end.min(next_anchor);
+			}
+			if end > start {
+				ranges.push((start, end));
+			}
+		}
+		ranges
+	}
+
+	/// Ascending non-overlapping `[start, end)` range-row intervals of
+	/// trailing rows hidden behind multi-row lens blocks on the main buffer.
+	pub(super) fn covered_range_rows(&self) -> Vec<(i64, i64)> {
+		if self.alt_screen() {
+			return Vec::new();
+		}
+		let pushed = self.scroll.pushed;
+		self
+			.covered_block_ranges()
+			.into_iter()
+			.filter_map(|(start, end)| {
+				let s = start.wrapping_sub(pushed).cast_signed();
+				let e = end.wrapping_sub(pushed).cast_signed();
+				(e > s).then_some((s, e))
+			})
+			.collect()
+	}
+
+	/// Shrinks any multi-row lens block anchored before grid row `from` so an
+	/// erase starting at `from` does not leave erased rows hidden under it.
+	pub(super) fn clip_covered_blocks_at(&mut self, from: usize) {
+		if self.alt_screen()
+			|| !self
+				.tsp
+				.surfaces
+				.list
+				.iter()
+				.any(|s| s.mode == SurfaceMode::Block && s.covered_rows > 1)
+		{
+			return;
+		}
+		let limit = self.scroll.pushed + from as u64;
+		let updates: Vec<(SurfaceId, usize)> = self
+			.tsp
+			.surfaces
+			.list
+			.iter()
+			.filter(|s| s.mode == SurfaceMode::Block && s.covered_rows > 1)
+			.filter_map(|s| {
+				let anchor = self.surface_anchor_abs(s.key)?;
+				let end = anchor.saturating_add(s.covered_rows as u64);
+				(anchor < limit && end > limit)
+					.then(|| (s.key, usize::try_from(limit - anchor).unwrap_or(1).max(1)))
+			})
+			.collect();
+		for (key, rows) in updates {
+			if let Some(surface) = self.tsp.surfaces.get_mut(key) {
+				surface.covered_rows = rows;
+			}
+		}
 	}
 }
 

@@ -205,6 +205,14 @@ pub(super) fn client() -> Result<Client, String> {
 	Ok(client)
 }
 
+/// How the client finds addresses to punch from. Beside the test hook's
+/// relay it asks no public STUN server: whether two processes of one machine
+/// then seem to share a network depends on the NAT the tests run behind.
+fn punch_config() -> PunchConfig {
+	let stun_servers = OVERRIDE.lock().is_some().then(Vec::new);
+	PunchConfig { stun_servers, ..PunchConfig::for_client() }
+}
+
 /// An endpoint on a fresh port of every address (IPv6 dual-stack, IPv4
 /// when that fails), linked to the relay `relaying` names, its direct paths
 /// advertising this host's addresses.
@@ -216,7 +224,7 @@ fn bind(relaying: Relaying) -> Result<(RelayLink, Direct, Puncher), String> {
 		None,
 		Some(relaying),
 		Candidates::Interfaces,
-		PunchConfig::for_client(),
+		punch_config(),
 	)
 	.map_err(|e| e.to_string())?;
 	let link = link.ok_or_else(|| String::from("no relay link"))?;
@@ -260,13 +268,8 @@ pub(super) async fn connect(
 				let conn = Conn::from(punched.conn);
 				let addr = conn.active().addr;
 				tracing::info!(host = %id, method = %punched.method, addr = ?addr, "remote connection punched directly");
-				if let Some(addr) = addr
-					&& let Err(error) =
-						stencil_thread::blocking::run(stencil_thread::Qos::Background, move || {
-							addresses::remember(&memo, id, addr);
-						})
-				{
-					tracing::debug!(host = %id, %error, "cannot remember the host's direct address");
+				if let Some(addr) = addr {
+					addresses::remember_in_background(&memo, id, addr);
 				}
 				conn
 			};
@@ -286,13 +289,7 @@ fn follow(id: NodeId, conn: &Conn, memo: PathBuf) {
 			let active = *changes.borrow_and_update();
 			match (active.kind, active.addr) {
 				(PathKind::Direct, Some(addr)) => {
-					let memo = memo.clone();
-					if let Err(error) =
-						stencil_thread::blocking::run(stencil_thread::Qos::Background, move || {
-							addresses::remember(&memo, id, addr);
-						}) {
-						tracing::debug!(host = %id, %error, "cannot remember the host's direct address");
-					}
+					addresses::remember_in_background(&memo, id, addr);
 					let rtt = active.rtt.map(|rtt| rtt.as_millis());
 					tracing::info!(host = %id, %addr, rtt_ms = ?rtt, "remote connection now direct");
 				},

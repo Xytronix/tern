@@ -23,6 +23,7 @@ use bytes::Bytes;
 use flume::Sender;
 use noq::{RecvStream, SendStream};
 use parking_lot::Mutex;
+use stencil_hash::HashMap;
 #[cfg(desktop)]
 use stencil_net::PathKind;
 use stencil_net::{
@@ -32,7 +33,7 @@ use stencil_net::{
 	pins::KnownHosts,
 	proof::{
 		self, agent,
-		ssh::{Credential, KeySource},
+		ssh::{Credential, KeySource, Skipped},
 		ssh_config,
 	},
 	race,
@@ -71,7 +72,8 @@ pub enum Auth {
 	/// Tailscale when the host is on the tailnet, and SSH keys from
 	/// `ssh-agent` (`ssh_config`'s `IdentityAgent` for the host, else
 	/// `$SSH_AUTH_SOCK`), its `IdentityFile`s and
-	/// `~/.ssh/id_{ed25519,ecdsa,rsa}`.
+	/// `~/.ssh/id_{ed25519,ecdsa,rsa}`; only the configured ones under its
+	/// `IdentitiesOnly`.
 	Auto,
 	/// Only keys `ssh-agent` holds.
 	Agent,
@@ -153,6 +155,14 @@ pub enum ConnectError {
 	/// Nothing to authenticate with (no agent keys, no key files, not on
 	/// the tailnet; hosts reached by endpoint id take only SSH keys).
 	NoCredentials(String),
+	/// The host answered, but time ran out while a key was asked to sign the
+	/// login: an agent waiting on a hardware key or a confirmation.
+	Unsigned {
+		/// The key asked.
+		key:     OfferedKey,
+		/// How long the whole attempt was given.
+		timeout: Duration,
+	},
 	/// The host did not answer (name, network, timeout).
 	Unreachable(Unreachable),
 	/// The host answered with something unexpected.
@@ -267,6 +277,14 @@ impl fmt::Display for ConnectError {
 			),
 			Self::Denied(denial) => write!(f, "The host refused: {denial}"),
 			Self::NoCredentials(why) => write!(f, "Nothing to log in with: {why}"),
+			Self::Unsigned { key, timeout } => write!(
+				f,
+				"The host answered, but the key {key} did not sign the login within {} s. If it is a \
+				 hardware key, check that it is connected and unlocked, and touch it when it asks; to \
+				 log in with another key, name that one with IdentityFile and IdentitiesOnly for this \
+				 host in ~/.ssh/config",
+				timeout.as_secs_f32()
+			),
 			Self::Unreachable(unreachable) => write!(f, "The host did not answer: {unreachable}"),
 			Self::Protocol(why) => write!(f, "The host answered unexpectedly: {why}"),
 			Self::LegacyHost { authority } => write!(
@@ -665,10 +683,10 @@ pub(super) fn probe_with(
 		.map_err(ConnectError::unreachable)?;
 	runtime.block_on(async {
 		let dialer = link.dialer()?;
-		let tried = Mutex::new(Vec::new());
-		let login = link.login(&dialer, &tried, None, None);
+		let progress = Progress::default();
+		let login = link.login(&dialer, &progress, None, None);
 		let outcome = tokio::time::timeout(options.timeout, login).await;
-		let login = settle(outcome, &tried.lock(), options.timeout)?;
+		let login = settle(outcome, &progress, options.timeout)?;
 		let seen = match watch {
 			Some(within) => Some(direct_within(&login.conn, within).await),
 			None => None,
@@ -716,10 +734,10 @@ fn update_login<T>(
 		.map_err(|e| e.to_string())?;
 	runtime.block_on(async {
 		let dialer = link.dialer().map_err(|e| e.to_string())?;
-		let tried = Mutex::new(Vec::new());
-		let login = link.login(&dialer, &tried, None, None);
+		let progress = Progress::default();
+		let login = link.login(&dialer, &progress, None, None);
 		let outcome = tokio::time::timeout(options.timeout, login).await;
-		let mut login = settle(outcome, &tried.lock(), options.timeout).map_err(|e| e.to_string())?;
+		let mut login = settle(outcome, &progress, options.timeout).map_err(|e| e.to_string())?;
 		let presented = link.seen.lock().clone();
 		rekey_moved(spec, options, &link.trusted(), presented.as_ref());
 		let result = then(&mut login).await;
@@ -1128,10 +1146,11 @@ struct Lane {
 	leg:        Leg,
 	/// What the host presented in this way's last handshake.
 	seen:       Arc<Mutex<Option<Presented>>>,
-	/// The host's endpoint id when this lane is the direct address a
-	/// relayed connection to it moved to before ([`addresses::remembered`]),
-	/// forgotten when it fails or the relay beats it.
-	remembered: Option<NodeId>,
+	/// The host's endpoint id and direct address when this lane is the
+	/// direct address a relayed connection moved to before
+	/// ([`addresses::remembered`]), forgotten when it fails or the relay
+	/// beats it.
+	remembered: Option<(NodeId, SocketAddr)>,
 }
 
 /// How a [`Lane`] is dialed.
@@ -1145,15 +1164,26 @@ enum Leg {
 	Relay(NodeId, noq::ClientConfig),
 }
 
+/// How far a connection attempt got, which outlives it to say what it was
+/// waiting for when it ran out of time ([`settle`]).
+#[derive(Default)]
+struct Progress {
+	/// The ways dialed so far, in order; only the winner's once one won.
+	tried:   Mutex<Vec<Way>>,
+	/// The key signing now.
+	signing: Mutex<Option<OfferedKey>>,
+}
+
 /// What the lanes of one connection attempt share.
 struct Attempt<'a> {
-	/// The ways dialed so far, in order; only the winner's once one won.
+	/// The ways dialed so far ([`Progress::tried`]).
 	tried:       &'a Mutex<Vec<Way>>,
 	/// The round trip direct handshakes start from: a reconnect's last
 	/// measured one ([`tls::client_transport`]).
 	rtt:         Option<Duration>,
-	/// The keys to offer, loaded when a way first needs them.
-	credentials: tokio::sync::OnceCell<Vec<Credential>>,
+	/// The keys to offer and those skipped, loaded when a way first needs
+	/// them.
+	credentials: tokio::sync::OnceCell<(Vec<Credential>, Vec<Skipped>)>,
 	/// This machine's private networks, listed when a way first asks.
 	interfaces:  LazyLock<Interfaces>,
 	/// When it started.
@@ -1243,8 +1273,8 @@ const MAX_GREETING: usize = 16 << 10;
 const TICK: Duration = Duration::from_millis(250);
 /// The silence after the app came back to the front ([`Ask::Check`]) past
 /// which a connection counts as stalled: a keep-alive interval and a half,
-/// as a live one answers the first keep-alive (or a direct one's move to a
-/// fresh socket) by then.
+/// as a live one answers the first keep-alive, a direct path's move to a
+/// fresh socket, or an initialised relay link's immediate check by then.
 const WAKE_STALL: Duration = Duration::from_millis(1500);
 /// How long [`Link::pump`] waits before it looks again at what the connection
 /// heard: a quarter of the silence that would count as a stall (`quiet`), at
@@ -1356,6 +1386,13 @@ impl Dialer {
 		*self.relay.lock() = Some(made.clone());
 		Ok(made)
 	}
+
+	/// Asks the process's relay client, if initialised, to prove its link now.
+	fn check_relay(&self) {
+		if let Some(client) = &*self.relay.lock() {
+			client.link.check();
+		}
+	}
 }
 
 /// A connection authenticated by [`Link::login`], its control stream
@@ -1449,7 +1486,7 @@ impl Link {
 		first: Sender<Result<Welcome, ConnectError>>,
 	) {
 		self.tunnels.runs_on(tokio::runtime::Handle::current());
-		let dialer = match self.dialer() {
+		let mut dialer = match self.dialer() {
 			Ok(dialer) => dialer,
 			Err(error) => {
 				let _ = first.send(Err(error));
@@ -1498,7 +1535,7 @@ impl Link {
 				return;
 			}
 			match self
-				.reconnect(&dialer, &shared, &mut requests, &mut retry, lost)
+				.reconnect(&mut dialer, &shared, &mut requests, &mut retry, lost)
 				.await
 			{
 				Some(next) => session = next,
@@ -1520,6 +1557,21 @@ impl Link {
 			legacy_until: self.options.legacy_until,
 			..profile::tls(self.options.timeout, self.options.bound)
 		}
+	}
+
+	/// Builds a direct lane for the remembered direct `addr` of relay host `id`.
+	fn remembered_lane(
+		&self,
+		spec: &HostSpec,
+		id: NodeId,
+		addr: SocketAddr,
+	) -> Result<Lane, ConnectError> {
+		let seen = Arc::new(Mutex::new(None));
+		let config = tls::client_config(vec![id.fingerprint()], Arc::clone(&seen), &self.tls())
+			.map_err(|e| ConnectError::Protocol(e.to_string()))?;
+		let host = addr.ip().to_canonical().to_string();
+		let direct = HostSpec { host, port: addr.port(), user: spec.user.clone() };
+		Ok(Lane { spec: direct, leg: Leg::Direct(config), seen, remembered: Some((id, addr)) })
 	}
 
 	/// How to reach the host: a lane per way, an endpoint id's through the
@@ -1546,18 +1598,7 @@ impl Link {
 					// The direct address a relayed connection to this host
 					// moved to before: tried first, pinned to the same key.
 					if let Some(addr) = addresses::remembered(&self.memo, id) {
-						let seen = Arc::new(Mutex::new(None));
-						let config =
-							tls::client_config(vec![id.fingerprint()], Arc::clone(&seen), &self.tls())
-								.map_err(|e| ConnectError::Protocol(e.to_string()))?;
-						let host = addr.ip().to_canonical().to_string();
-						let direct = HostSpec { host, port: addr.port(), user: spec.user.clone() };
-						lanes.push(Lane {
-							spec: direct,
-							leg: Leg::Direct(config),
-							seen,
-							remembered: Some(id),
-						});
+						lanes.push(self.remembered_lane(spec, id, addr)?);
 					}
 					Leg::Relay(id, config(vec![id.fingerprint()])?)
 				},
@@ -1569,27 +1610,7 @@ impl Link {
 			};
 			lanes.push(Lane { spec: spec.clone(), leg, seen, remembered: None });
 		}
-		// The spec's remembered direct address goes first, its relay lane
-		// (pushed right behind it) beside the race: never behind the other
-		// ways' lookups.
-		let early = (lanes.first().is_some_and(|lane| lane.remembered.is_some())
-			&& lanes
-				.get(1)
-				.is_some_and(|lane| matches!(lane.leg, Leg::Relay(..))))
-		.then_some(1);
-		let raced: Vec<usize> = (0..lanes.len()).filter(|&at| Some(at) != early).collect();
-		let ways = raced
-			.iter()
-			.map(|&at| {
-				let lane = &lanes[at];
-				match &lane.leg {
-					Leg::Direct(_) => {
-						stencil_net::Way::Direct { host: lane.spec.host.clone(), port: lane.spec.port }
-					},
-					Leg::Relay(..) => stencil_net::Way::Relay,
-				}
-			})
-			.collect();
+		let (ways, raced, early) = layout_lanes(&lanes);
 		tracing::debug!(ways = lanes.len(), "remote dialer ready");
 		Ok(Dialer {
 			lanes,
@@ -1599,6 +1620,60 @@ impl Link {
 			endpoints: race::Dialer::new(),
 			relay: Mutex::new(None),
 		})
+	}
+
+	/// Refreshes remembered direct lanes on `dialer` between reconnect
+	/// attempts: drops lanes whose address was forgotten, picks up newly
+	/// remembered addresses, and preserves unchanged lanes in place so their
+	/// TLS session caches stay warm.
+	fn refresh_remembered(&self, dialer: &mut Dialer) {
+		let mut current_remembered: HashMap<NodeId, Lane> = HashMap::default();
+		let mut base_lanes = Vec::with_capacity(dialer.lanes.len());
+		for lane in std::mem::take(&mut dialer.lanes) {
+			if let Some((id, _)) = lane.remembered {
+				current_remembered.entry(id).or_insert(lane);
+			} else {
+				base_lanes.push(lane);
+			}
+		}
+
+		let mut changed = false;
+		let mut rebuilt = Vec::with_capacity(base_lanes.len() + current_remembered.len());
+		for lane in base_lanes {
+			if let Leg::Relay(id, _) = &lane.leg {
+				let effective = addresses::remembered(&self.memo, *id);
+				let existing = current_remembered.remove(id);
+				match (effective, existing) {
+					(Some(addr), Some(prev)) if prev.remembered == Some((*id, addr)) => {
+						rebuilt.push(prev);
+					},
+					(Some(addr), prev) => match self.remembered_lane(&lane.spec, *id, addr) {
+						Ok(new_lane) => {
+							rebuilt.push(new_lane);
+							changed = true;
+						},
+						Err(error) => {
+							tracing::debug!(host = %id, %error, "cannot refresh remembered direct lane");
+							changed |= prev.is_some();
+						},
+					},
+					(None, Some(_)) => changed = true,
+					(None, None) => {},
+				}
+			}
+			rebuilt.push(lane);
+		}
+		if !current_remembered.is_empty() {
+			changed = true;
+		}
+		dialer.lanes = rebuilt;
+		if changed {
+			let (ways, raced, early) = layout_lanes(&dialer.lanes);
+			dialer.ways = ways;
+			dialer.raced = raced;
+			dialer.early = early;
+			tracing::debug!(ways = dialer.lanes.len(), "remote dialer ways refreshed");
+		}
 	}
 
 	/// Applies replies and sends requests until the connection drops
@@ -1619,7 +1694,8 @@ impl Link {
 	/// connection on notice: its clocks stopped while the device slept, so
 	/// neither the stall watch nor the idle timeout counted the time the
 	/// host may have hung up in. A direct one moves to a fresh socket at
-	/// once; then, silent for [`WAKE_STALL`], it is stalled, and silent
+	/// once and any initialised relay link is asked to prove itself right
+	/// away; then, silent for [`WAKE_STALL`], it is stalled, and silent
 	/// for [`live::stall_after`] its round trip, it reconnects without
 	/// waiting out the idle timeout ([`Options::timeout`]).
 	/// If the send queue overflowed, drains stale queued frames and reopens
@@ -1710,6 +1786,7 @@ impl Link {
 						woke = true;
 						watch.reset(session.conn.received(), Instant::now());
 						dialer.endpoints.rebind();
+						dialer.check_relay();
 						look.as_mut().reset(tokio::time::Instant::now() + look_after(WAKE_STALL));
 					}
 				},
@@ -1753,9 +1830,7 @@ impl Link {
 							// A relayed path recovers with the relay link,
 							// which is asked to prove itself (and redialed
 							// when it cannot).
-							if let Some(client) = &*dialer.relay.lock() {
-								client.link.check();
-							}
+							dialer.check_relay();
 						},
 						None => {},
 					}
@@ -1775,7 +1850,7 @@ impl Link {
 	#[tracing::instrument(level = "debug", skip_all, name = "remote_reconnect")]
 	async fn reconnect(
 		&self,
-		dialer: &Dialer,
+		dialer: &mut Dialer,
 		shared: &Weak<Shared>,
 		requests: &mut mpsc::UnboundedReceiver<Outgoing>,
 		retry: &mut mpsc::UnboundedReceiver<Ask>,
@@ -1809,6 +1884,8 @@ impl Link {
 				return None;
 			}
 			dialer.endpoints.rebind();
+			dialer.check_relay();
+			self.refresh_remembered(dialer);
 			let deadline = self
 				.options
 				.timeout
@@ -1820,9 +1897,10 @@ impl Link {
 						return None;
 					}
 					let state = shared.upgrade()?;
-					if let Some(layout) = welcome.layout {
-						state.push(Update::Layout { json: layout, revision: 0 });
-					}
+					// None kept is told too: the window's next edit goes over
+					// none, not over a revision this daemon no longer has.
+					let layout = welcome.layout.unwrap_or_else(|| String::from("{}"));
+					state.push(Update::Layout { json: layout, revision: 0 });
 					if state.focused() {
 						state.claim_sizes();
 					}
@@ -1865,7 +1943,7 @@ impl Link {
 		rtt: Option<Duration>,
 	) -> Result<(Session, Welcome, Timing), ConnectError> {
 		let start = Instant::now();
-		let tried = Mutex::new(Vec::new());
+		let progress = Progress::default();
 		let login = async {
 			let hello = Request::Hello {
 				version:  wire::VERSION,
@@ -1877,7 +1955,7 @@ impl Link {
 			}
 			.encode();
 			let Login { conn, mut send, recv, greeted, service, codec, timing, .. } = self
-				.login(dialer, &tried, rtt, Some(hello.as_slice()))
+				.login(dialer, &progress, rtt, Some(hello.as_slice()))
 				.await?;
 			// Before the welcome reaches the session: what it shows of the
 			// host's Tern is this connection's.
@@ -1897,7 +1975,7 @@ impl Link {
 			Ok((Session { conn, frames, written, replies, histories, tally }, timing))
 		};
 		let outcome = tokio::time::timeout(deadline, login).await;
-		let (mut session, mut timing) = settle(outcome, &tried.lock(), deadline)?;
+		let (mut session, mut timing) = settle(outcome, &progress, deadline)?;
 		let conn = session.conn.clone();
 		let watch = Watch::new(conn.streamed(), start, deadline, Instant::now());
 		let welcomed = watched(watch, &conn, welcome(&mut session, shared)).await;
@@ -1912,13 +1990,13 @@ impl Link {
 			Err(error) => {
 				// What the host still sends would only slow the next attempt.
 				conn.close(0, b"bye");
-				Err(error.via(&tried.lock()))
+				Err(error.via(&progress.tried.lock()))
 			},
 		}
 	}
 
 	/// Dials the host — its one way, else racing its ways ([`Self::race`]),
-	/// noting in `tried` those dialed, then only the one that answered —
+	/// noting in `progress` those dialed, then only the one that answered —
 	/// checks its key, says hello and authenticates, the keys loading while
 	/// it dials. Where the host picked the bound login
 	/// ([`profile::ALPN_BOUND`]) the hello carries the first key's proof and
@@ -1928,12 +2006,12 @@ impl Link {
 	async fn login(
 		&self,
 		dialer: &Dialer,
-		tried: &Mutex<Vec<Way>>,
+		progress: &Progress,
 		rtt: Option<Duration>,
 		mut hello: Option<&[u8]>,
 	) -> Result<Login, ConnectError> {
 		let attempt = Attempt {
-			tried,
+			tried: &progress.tried,
 			rtt,
 			credentials: tokio::sync::OnceCell::new(),
 			interfaces: LazyLock::new(Interfaces::current),
@@ -1949,12 +2027,12 @@ impl Link {
 		};
 		let answered = attempt.start.elapsed();
 		{
-			let mut tried = tried.lock();
+			let mut tried = progress.tried.lock();
 			tried.clear();
 			tried.push(way.clone());
 		}
 		let lane = &dialer.lanes[lane];
-		let credentials = self.keys(&attempt).await?;
+		let (credentials, _) = self.keys(&attempt).await?;
 		let keys: Vec<String> = credentials.iter().map(Credential::openssh).collect();
 		// The bound login: the host chose it, the handshake is complete
 		// (no 0-RTT data waiting on it), and no Tailscale identity is tried
@@ -1967,7 +2045,7 @@ impl Link {
 					tls::exporter(&conn, &profile::BOUND).map_err(ConnectError::unreachable)?;
 				let user = self.spec.user.as_deref().unwrap_or_default();
 				let message = profile::bound_transcript(&exporter, user, &keys[0]);
-				let signature = sign(credential, profile::BOUND, message).await?;
+				let signature = sign(credential, profile::BOUND, message, &progress.signing).await?;
 				let greeting = hello
 					.take_if(|frame| frame.len() <= MAX_GREETING)
 					.map(Bytes::copy_from_slice);
@@ -1997,7 +2075,12 @@ impl Link {
 			.map_err(|e| self.host_error(&lane.seen, e))?;
 		let presented = lane.seen.lock().clone();
 		*self.seen.lock() = presented;
-		let asked = Asked { user: self.spec.user.as_deref(), tailscale, credentials };
+		let asked = Asked {
+			user: self.spec.user.as_deref(),
+			tailscale,
+			credentials,
+			signing: &progress.signing,
+		};
 		let (identity, service, codec) =
 			authenticate(&conn, &mut send, &mut recv, &asked, &mut hello).await?;
 		// The host took the code: it is spent.
@@ -2012,20 +2095,22 @@ impl Link {
 		Ok(Login { conn, send, recv, identity, service, codec, greeted: hello.is_none(), timing })
 	}
 
-	/// The keys to offer in `attempt`, loaded when a way first needs them
-	/// ([`Self::credentials`]).
-	async fn keys<'a>(&self, attempt: &'a Attempt<'_>) -> Result<&'a [Credential], ConnectError> {
+	/// The keys to offer in `attempt` and those skipped, loaded when a way
+	/// first needs them ([`Self::credentials`]).
+	async fn keys<'a>(
+		&self,
+		attempt: &'a Attempt<'_>,
+	) -> Result<&'a (Vec<Credential>, Vec<Skipped>), ConnectError> {
 		attempt
 			.credentials
 			.get_or_try_init(|| self.credentials())
 			.await
-			.map(Vec::as_slice)
 	}
 
-	/// The keys to offer.
-	async fn credentials(&self) -> Result<Vec<Credential>, ConnectError> {
+	/// The keys to offer, and those skipped ([`proof::ssh::inventory`]).
+	async fn credentials(&self) -> Result<(Vec<Credential>, Vec<Skipped>), ConnectError> {
 		let source = match &self.options.auth {
-			Auth::Tailscale => return Ok(Vec::new()),
+			Auth::Tailscale => return Ok((Vec::new(), Vec::new())),
 			Auth::Auto => KeySource::Auto,
 			Auth::Agent => KeySource::Agent,
 			Auth::KeyFile(path) => KeySource::File(path.clone()),
@@ -2034,10 +2119,10 @@ impl Link {
 		stencil_os::unblock(stencil_thread::Qos::User, move || {
 			let home = crate::session::home_dir();
 			let ssh = ssh_config::lookup(&home, &host, user.as_deref());
-			proof::ssh::credentials(
+			proof::ssh::inventory(
 				&source,
 				agent_socket(&ssh).as_deref(),
-				&ssh.identity_files,
+				&ssh,
 				&home,
 				preferred_keys(&source),
 			)
@@ -2095,13 +2180,9 @@ impl Link {
 		// The keys are wanted once the handshake is done: they load while
 		// it runs.
 		let keys = async {
-			if self.keys(attempt).await?.is_empty() && !tailscale {
-				return Err(ConnectError::NoCredentials(String::from(if addr.is_some() {
-					"no SSH keys in ssh-agent or ~/.ssh, and the host is not on the tailnet"
-				} else {
-					"no SSH keys in ssh-agent or ~/.ssh (a host reached by endpoint id takes SSH keys \
-					 only)"
-				})));
+			let (credentials, skipped) = self.keys(attempt).await?;
+			if credentials.is_empty() && !tailscale {
+				return Err(ConnectError::NoCredentials(no_keys(addr.is_some(), skipped)));
 			}
 			Ok(())
 		};
@@ -2205,7 +2286,7 @@ impl Link {
 				let reached = self.reach(dialer, index, resolved, attempt, false).await;
 				if let Err(error) = &reached {
 					tracing::debug!(error = %error, "remote way failed");
-					if let Some(id) = dialer.lanes[index].remembered {
+					if let Some((id, _)) = dialer.lanes[index].remembered {
 						self.forget(id);
 						attempt.lost.notify_one();
 					}
@@ -2230,7 +2311,7 @@ impl Link {
 		// A remembered address the relay beat, given a head start, is
 		// stale.
 		if dialer.early.is_some()
-			&& let Some(id) = dialer.lanes[0].remembered
+			&& let Some((id, _)) = dialer.lanes[0].remembered
 			&& outcome.as_ref().is_ok_and(|reached| reached.lane != 0)
 		{
 			self.forget(id);
@@ -2241,16 +2322,10 @@ impl Link {
 		outcome
 	}
 
-	/// Forgets the direct address remembered for host `id` (off the loop:
-	/// it writes the file).
+	/// Forgets the direct address remembered for host `id` immediately in
+	/// memory and persists the removal off the loop.
 	fn forget(&self, id: NodeId) {
-		let memo = self.memo.clone();
-		if let Err(error) =
-			stencil_thread::blocking::run(stencil_thread::Qos::Background, move || {
-				addresses::forget(&memo, id);
-			}) {
-			tracing::debug!(host = %id, %error, "cannot forget the host's direct address");
-		}
+		addresses::forget_in_background(&self.memo, id);
 	}
 
 	/// A failed handshake as the user should see it, `seen` holding the key
@@ -2274,22 +2349,71 @@ impl Link {
 	}
 }
 
+/// Derives `ways`, `raced` indices, and the parallel `early` relay lane index
+/// for `lanes`.
+fn layout_lanes(lanes: &[Lane]) -> (Vec<stencil_net::Way>, Vec<usize>, Option<usize>) {
+	// The spec's remembered direct address goes first, its relay lane
+	// (pushed right behind it) beside the race: never behind the other
+	// ways' lookups.
+	let early = (lanes.first().is_some_and(|lane| lane.remembered.is_some())
+		&& lanes
+			.get(1)
+			.is_some_and(|lane| matches!(lane.leg, Leg::Relay(..))))
+	.then_some(1);
+	let raced: Vec<usize> = (0..lanes.len()).filter(|&at| Some(at) != early).collect();
+	let ways = raced
+		.iter()
+		.map(|&at| {
+			let lane = &lanes[at];
+			match &lane.leg {
+				Leg::Direct(_) => {
+					stencil_net::Way::Direct { host: lane.spec.host.clone(), port: lane.spec.port }
+				},
+				Leg::Relay(..) => stencil_net::Way::Relay,
+			}
+		})
+		.collect();
+	(ways, raced, early)
+}
+
+/// Why there is no key to offer a host dialed directly (`direct`) or by its
+/// endpoint id: what was looked at, then each key `skipped` and its reason.
+fn no_keys(direct: bool, skipped: &[Skipped]) -> String {
+	let mut why = String::from(if direct {
+		"no usable SSH key in ssh-agent or ~/.ssh, and the host is not on the tailnet"
+	} else {
+		"no usable SSH key in ssh-agent or ~/.ssh (a host reached by endpoint id takes SSH keys only)"
+	});
+	for Skipped { key, reason } in skipped {
+		why.push_str("; ");
+		why.push_str(key);
+		why.push_str(": ");
+		why.push_str(reason);
+	}
+	why
+}
+
 /// An attempt's outcome as the user should see it: out of time after
-/// `deadline`, and an unanswered one naming the ways it went (`tried`).
+/// `deadline`, waiting for a key to sign or for the host, and an unanswered
+/// one naming the ways it went (`progress`).
 fn settle<T>(
 	outcome: Result<Result<T, ConnectError>, tokio::time::error::Elapsed>,
-	tried: &[Way],
+	progress: &Progress,
 	deadline: Duration,
 ) -> Result<T, ConnectError> {
 	outcome
 		.unwrap_or_else(|_| {
-			Err(ConnectError::Unreachable(Unreachable {
-				ways:    Vec::new(),
-				timeout: Some(deadline),
-				why:     String::from("timed out"),
-			}))
+			let signing = progress.signing.lock().take();
+			Err(match signing {
+				Some(key) => ConnectError::Unsigned { key, timeout: deadline },
+				None => ConnectError::Unreachable(Unreachable {
+					ways:    Vec::new(),
+					timeout: Some(deadline),
+					why:     String::from("timed out"),
+				}),
+			})
 		})
-		.map_err(|error| error.via(tried))
+		.map_err(|error| error.via(&progress.tried.lock()))
 }
 
 /// Opens the control stream on `conn` and says `hello` on it: as early data
@@ -2427,6 +2551,8 @@ struct Asked<'a> {
 	tailscale:   bool,
 	/// The keys offered, in order.
 	credentials: &'a [Credential],
+	/// Where the key signing now is noted ([`Progress::signing`]).
+	signing:     &'a Mutex<Option<OfferedKey>>,
 }
 
 /// Answers the server's challenge until it accepts, returning the identity
@@ -2473,7 +2599,7 @@ async fn authenticate(
 					&user,
 					&credential.openssh(),
 				);
-				let signature = sign(credential, profile::DOMAIN, message).await?;
+				let signature = sign(credential, profile::DOMAIN, message, asked.signing).await?;
 				proto::write_msg(send, &ClientMsg::Proof { signature })
 					.await
 					.map_err(broken)?;
@@ -2513,15 +2639,21 @@ async fn authenticate(
 }
 
 /// `credential`'s SSHSIG over `message` in `domain`, made off the loop:
-/// signing may wait on the agent (a confirmation, a hardware key).
+/// signing may wait on the agent (a confirmation, a hardware key). While it
+/// does, `signing` names the key.
 async fn sign(
 	credential: &Credential,
 	domain: stencil_net::ProofDomain,
 	message: Vec<u8>,
+	signing: &Mutex<Option<OfferedKey>>,
 ) -> Result<String, ConnectError> {
+	*signing.lock() = Some(OfferedKey::of(credential));
 	let credential = credential.clone();
-	stencil_os::unblock(stencil_thread::Qos::User, move || credential.sign(&domain, &message))
-		.await
+	let signed =
+		stencil_os::unblock(stencil_thread::Qos::User, move || credential.sign(&domain, &message))
+			.await;
+	*signing.lock() = None;
+	signed
 		.map_err(|e| ConnectError::NoCredentials(e.to_string()))?
 		.map_err(|e| ConnectError::NoCredentials(e.to_string()))
 }
@@ -2740,6 +2872,7 @@ mod tests {
 			top: 0,
 			more: false,
 			generation: 0,
+			request: 0,
 		};
 		let mut histories = HistoryGate::default();
 		let mut applied = Vec::new();
@@ -2770,8 +2903,15 @@ mod tests {
 	/// `Synced` lets the scrollback pages it asks for through.
 	#[test]
 	fn a_resumed_panes_pages_pass_after_its_synced() {
-		let synced =
-			|pane, gone| Reply::Synced { pane, seq: 9, lines: 0, replayed: true, gone, generation: 0 };
+		let synced = |pane, gone| Reply::Synced {
+			pane,
+			seq: 9,
+			lines: 0,
+			replayed: true,
+			gone,
+			generation: 0,
+			child_pid: None,
+		};
 		let page = |pane| Reply::History {
 			pane,
 			cols: 80,
@@ -2779,6 +2919,7 @@ mod tests {
 			top: 10,
 			more: true,
 			generation: 0,
+			request: 0,
 		};
 		let mut histories = HistoryGate::default();
 		let mut applied = Vec::new();
@@ -2956,6 +3097,77 @@ mod tests {
 		});
 	}
 
+	/// An agent whose hardware key never signs is told apart from a host
+	/// that never answers, before and after the signature is asked for.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "current_thread")]
+	async fn an_attempt_out_of_time_names_the_key_it_waited_for() {
+		use std::io::{Read as _, Write as _};
+
+		let dir = tempfile::tempdir().expect("tmp");
+		let socket = dir.path().join("agent.sock");
+		let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+		let key = PrivateKey::ed25519("card").expect("key");
+		// Lists the key, then takes the request to sign and says nothing
+		// until the client is gone.
+		let mut identities = vec![12, 0, 0, 0, 1];
+		stencil_sshkey::put_string(&mut identities, key.public().blob());
+		stencil_sshkey::put_string(&mut identities, b"card");
+		let (done, over) = flume::bounded::<()>(1);
+		stencil_thread::Builder::new("test-agent", stencil_thread::Qos::User)
+			.spawn(move || {
+				let (mut listing, _) = listener.accept().expect("a client");
+				let mut request = [0; 5];
+				listing.read_exact(&mut request).expect("a request");
+				let mut reply = Vec::new();
+				stencil_sshkey::put_string(&mut reply, &identities);
+				listing.write_all(&reply).expect("the identities");
+				let _signing = listener.accept().expect("a client");
+				let _ = over.recv();
+			})
+			.expect("spawn");
+		let (keys, _) = proof::ssh::inventory(
+			&KeySource::Agent,
+			Some(&socket),
+			&ssh_config::HostConfig::default(),
+			dir.path(),
+			Vec::new(),
+		)
+		.expect("the agent answers");
+
+		let progress = Progress::default();
+		let limit = Duration::from_millis(100);
+		let signed = sign(&keys[0], profile::BOUND, b"login".to_vec(), &progress.signing);
+		let outcome = tokio::time::timeout(limit, signed).await;
+		let error = settle(outcome, &progress, limit).expect_err("no signature");
+		assert_eq!(error, ConnectError::Unsigned {
+			key:     OfferedKey::of(&keys[0]),
+			timeout: limit,
+		});
+		assert!(!error.fatal(), "the key may be touched the next time");
+		drop(done);
+
+		// Once a key signed, silence is the host's again.
+		let file = Credential::from_key(key);
+		sign(&file, profile::BOUND, b"login".to_vec(), &progress.signing)
+			.await
+			.expect("signs");
+		let silent = tokio::time::timeout(limit, std::future::pending::<Result<(), _>>()).await;
+		let error = settle(silent, &progress, limit).expect_err("no answer");
+		assert!(matches!(error, ConnectError::Unreachable(_)), "{error:?}");
+	}
+
+	/// Having no key to offer says what became of each one looked at.
+	#[test]
+	fn no_key_to_offer_names_the_configured_key_and_why() {
+		let skipped = [Skipped {
+			key:    String::from("/home/me/.ssh/personal.pub"),
+			reason: String::from("not in ssh-agent"),
+		}];
+		let why = no_keys(true, &skipped);
+		assert!(why.ends_with("tailnet; /home/me/.ssh/personal.pub: not in ssh-agent"), "{why}");
+	}
+
 	/// When every way fails, a key that is not the host's is what the user
 	/// must hear; else the ways that went unanswered, named together.
 	#[test]
@@ -3013,5 +3225,65 @@ mod tests {
 			.map_err(ConnectError::answer)
 			.expect_err("half a frame");
 		assert!(matches!(error, ConnectError::Unreachable(_)), "{error:?}");
+	}
+
+	#[test]
+	fn refresh_remembered_follows_disk_and_keeps_unchanged_lanes() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let known_hosts = dir.path().join("known_hosts");
+		let id = NodeId::from_seed(&[7; 32]);
+		let spec: HostSpec = format!("alice@{id}").parse().expect("spec");
+		let options = Options { known_hosts: known_hosts.clone(), ..Options::default() };
+		let link_a = Link::new(&spec, &options, &KnownHosts::at(known_hosts.clone()));
+		let link_b = Link::new(&spec, &options, &KnownHosts::at(known_hosts));
+
+		let old_addr: SocketAddr = "192.168.1.10:8376".parse().expect("addr");
+		let new_addr: SocketAddr = "192.168.1.20:8376".parse().expect("addr");
+		addresses::remember(&link_a.memo, id, old_addr);
+
+		let mut dialer_a = link_a.dialer().expect("dialer_a");
+		let mut dialer_b = link_b.dialer().expect("dialer_b");
+		assert_eq!(dialer_a.lanes.len(), 2);
+		assert_eq!(dialer_a.lanes[0].remembered, Some((id, old_addr)));
+		assert_eq!(dialer_a.early, Some(1));
+		assert_eq!(dialer_b.lanes[0].remembered, Some((id, old_addr)));
+
+		// Calling `forget` updates shared process memory immediately so every
+		// link sharing `known_hosts` drops the stale lane on the next refresh.
+		link_a.forget(id);
+		link_a.refresh_remembered(&mut dialer_a);
+		link_b.refresh_remembered(&mut dialer_b);
+		assert_eq!(dialer_a.lanes.len(), 1);
+		assert_eq!(dialer_a.early, None);
+		assert!(matches!(dialer_a.ways.as_slice(), [stencil_net::Way::Relay]));
+		assert_eq!(dialer_b.lanes.len(), 1);
+		assert_eq!(dialer_b.early, None);
+
+		// Learning a new direct address picks it up immediately on reconnect.
+		addresses::remember_in_background(&link_a.memo, id, new_addr);
+		link_a.refresh_remembered(&mut dialer_a);
+		link_b.refresh_remembered(&mut dialer_b);
+		assert_eq!(dialer_a.lanes.len(), 2);
+		assert_eq!(dialer_a.lanes[0].remembered, Some((id, new_addr)));
+		assert_eq!(dialer_a.early, Some(1));
+		assert_eq!(dialer_b.lanes[0].remembered, Some((id, new_addr)));
+
+		// Refreshing when nothing changed preserves the existing lane (and its
+		// TLS session state) in place.
+		let before_seen = Arc::clone(&dialer_a.lanes[0].seen);
+		link_a.refresh_remembered(&mut dialer_a);
+		assert!(Arc::ptr_eq(&before_seen, &dialer_a.lanes[0].seen));
+
+		// Forgetting clears the direct lane cleanly and re-learning picks it up
+		// again.
+		addresses::forget(&link_a.memo, id);
+		link_a.refresh_remembered(&mut dialer_a);
+		assert_eq!(dialer_a.lanes.len(), 1);
+		assert_eq!(dialer_a.early, None);
+
+		addresses::remember(&link_a.memo, id, new_addr);
+		link_a.refresh_remembered(&mut dialer_a);
+		assert_eq!(dialer_a.lanes.len(), 2);
+		assert_eq!(dialer_a.lanes[0].remembered, Some((id, new_addr)));
 	}
 }

@@ -6,7 +6,9 @@
 //! when expanded or refreshed.
 //!
 //! [`RepoWatch`] watches a whole git worktree for what can change its
-//! `git status`, for a view of a repository with no Files tree listing it.
+//! `git status`: for a view of a repository with no Files tree listing it,
+//! and on Linux for the Files engine, whose tree watch sees listed folders
+//! only.
 
 use std::{
 	io,
@@ -26,7 +28,7 @@ use stencil_vcs::git::{Excludes, GitRepo};
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use self::none::{Event, TreeWatch, tree};
-use crate::proto::rel_of;
+use crate::proto::{RelPath, join, rel_of};
 
 /// Directories a [`RepoWatch`] adds at most where the OS watches one
 /// directory at a time (inotify): past it the watch reports itself not live
@@ -66,6 +68,17 @@ impl RepoWatch {
 		latency: Duration,
 		changed: impl Fn() + Send + 'static,
 	) -> io::Result<Self> {
+		Self::start_except(root, latency, &[], changed)
+	}
+
+	/// Like `start`, ignoring writes under the folders `quiet` (relative to
+	/// `root`).
+	pub(super) fn start_except(
+		root: &Path,
+		latency: Duration,
+		quiet: &[RelPath],
+		changed: impl Fn() + Send + 'static,
+	) -> io::Result<Self> {
 		let root = std::fs::canonicalize(root)?;
 		if !root.join(".git").is_dir() {
 			return Err(io::Error::new(
@@ -73,36 +86,64 @@ impl RepoWatch {
 				"the git directory is outside the worktree",
 			));
 		}
-		let excludes = GitRepo::discover(&root)
+		// Events name real paths, whatever link `root` was reached through.
+		let quiet = quiet.iter().map(|rel| join(&root, rel)).collect();
+		Self::listen(&root, latency, quiet, changed)
+	}
+
+	/// Watches a canonical worktree root even if its index lives elsewhere.
+	/// The caller must check for changes outside this directory separately.
+	pub fn worktree(
+		root: &Path,
+		latency: Duration,
+		changed: impl Fn() + Send + 'static,
+	) -> io::Result<Self> {
+		Self::listen(root, latency, Vec::new(), changed)
+	}
+
+	fn listen(
+		root: &Path,
+		latency: Duration,
+		quiet: Vec<PathBuf>,
+		changed: impl Fn() + Send + 'static,
+	) -> io::Result<Self> {
+		let excludes = GitRepo::discover(root)
 			.ok()
 			.flatten()
 			.and_then(|git| git.excludes().ok());
 		let over = Arc::new(AtomicBool::new(false));
 		let dirs = Arc::new(Mutex::new(Dirs {
-			root: root.clone(),
+			root: root.to_owned(),
 			excludes,
 			tree: Weak::new(),
 			watched: HashSet::default(),
 			over: Arc::clone(&over),
 		}));
 		let shared = Arc::clone(&dirs);
-		let tree = Arc::new(tree(&root, latency, move |events: Vec<Event>| {
+		let tree = Arc::new(tree(root, latency, move |events: Vec<Event>| {
 			let mut dirs = shared.lock();
-			let counted = events.iter().filter(|event| dirs.counts(event)).count();
+			let counted = events.iter().any(|event| {
+				if let Event::Dir(path) | Event::File(path) | Event::Removed(path) = event
+					&& quiet.iter().any(|q| path.starts_with(q))
+				{
+					return false;
+				}
+				dirs.counts(event)
+			});
 			if let Some(tree) = dirs.tree.upgrade() {
 				for event in &events {
 					dirs.follow(&tree, event);
 				}
 			}
 			drop(dirs);
-			if counted > 0 {
+			if counted {
 				changed();
 			}
 		})?);
 		if !tree.recursive() {
 			let mut dirs = dirs.lock();
 			dirs.tree = Arc::downgrade(&tree);
-			dirs.walk(&tree, &root);
+			dirs.walk(&tree, root);
 			tracing::debug!(
 				dirs = dirs.watched.len(),
 				over = over.load(Ordering::Relaxed),
@@ -158,7 +199,12 @@ impl Dirs {
 	/// Whether directory `rel` gets a watch of its own: what git does not
 	/// ignore, and of the git directory itself and its refs.
 	fn wanted(&mut self, rel: &[u8]) -> bool {
-		if rel == b".git" || rel == b".git/refs" || rel.starts_with(b".git/refs/") {
+		if rel == b".git"
+			|| rel == b".git/refs"
+			|| rel.starts_with(b".git/refs/")
+			|| rel == b".git/worktrees"
+			|| rel.starts_with(b".git/worktrees/")
+		{
 			return true;
 		}
 		!rel.starts_with(b".git/")
@@ -246,6 +292,8 @@ pub fn git_state_changed(rel: &[u8]) -> bool {
 		|| inner == b"index"
 		|| inner == b"HEAD"
 		|| inner.starts_with(b"refs")
+		|| inner == b"worktrees"
+		|| inner.starts_with(b"worktrees/")
 		|| inner == b"MERGE_HEAD"
 		|| inner == b"info"
 }
@@ -368,6 +416,7 @@ mod tests {
 		assert!(!counts(Event::Dir(root.join("target/debug"))), "an ignored folder");
 		assert!(counts(Event::Dir(root.join(".git"))), "the index or HEAD");
 		assert!(counts(Event::Dir(root.join(".git/refs/heads"))));
+		assert!(counts(Event::Dir(root.join(".git/worktrees/linked"))));
 		assert!(!counts(Event::Dir(root.join(".git/objects/ab"))), "objects alone move nothing");
 		assert!(counts(Event::Rescan(root.join("src"))), "lost changes");
 	}

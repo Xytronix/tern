@@ -280,6 +280,8 @@ mod custom_cursor;
 mod dialog;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod dispatch;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "webview"))]
+mod webkit_encoding;
 // Shared libraries loaded at run time: the web engines, PulseAudio on Linux,
 // AAudio on Android.
 #[cfg(any(
@@ -422,6 +424,7 @@ pub use associations::{
 pub use associations::{
 	is_default_for_scheme, register as register_associations, unregister as unregister_associations,
 };
+pub use conventions::edits_text;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use custom_cursor::{image as cursor_image, set_cursor_rasterizer};
 pub use dialog::{

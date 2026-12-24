@@ -1,6 +1,6 @@
 package ui
 
-import "github.com/stencil-hq/tern-sdk/go/tern"
+import "github.com/stencil-hq/tern/sdk/go/tern"
 
 // Col is a vertical stack (kind col).
 type Col struct {
@@ -252,7 +252,8 @@ type Scroll struct {
 	Common
 	// Variant is ScrollBar (default) or ScrollFade.
 	Variant ScrollVariant `json:"variant,omitzero"`
-	// Stick "end" keeps to the end while content grows (StickEnd).
+	// Stick "end" keeps to the end while content grows, until the user
+	// scrolls up or opens a fold that runs past it (StickEnd).
 	Stick string `json:"stick,omitzero"`
 	// Pinned is whether a stuck view follows its end (default true with
 	// Stick); a change wins over the user's scrolling.

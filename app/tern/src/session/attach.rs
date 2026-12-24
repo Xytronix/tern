@@ -311,9 +311,9 @@ pub(super) struct Attached {
 	/// terminal is replaced as [`Session::restore_screens`] gets to them.
 	resyncs:                 HashSet<u64>,
 	/// Program panes (tagged ids) [`Session::start_waiting`] left to their
-	/// daemon, which runs them, until their screen comes: one the daemon
-	/// says it runs no more starts as `start_waiting` would have started it
-	/// ([`Session::start_gone`]).
+	/// daemon, which runs them or is being redialled, until their screen
+	/// comes: one the daemon says it runs no more starts as `start_waiting`
+	/// would have started it ([`Session::start_gone`]).
 	pub(super) deferred:     HashSet<u64>,
 	/// Screens or scrollback wait for a later poll
 	/// ([`Session::backlogged`]).
@@ -777,6 +777,11 @@ pub struct SavedPane {
 	/// Files block; older structures have none).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) explorer:       Option<super::ExplorerBlock>,
+	/// A GitHub block's page and history (`None`: not a GitHub block;
+	/// older structures have none, and a window from before them shows a
+	/// shell there).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) github:         Option<super::GitHubBlock>,
 	/// It is a Carly block (older structures have none).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) carly:          bool,
@@ -881,6 +886,7 @@ impl SavedPane {
 			profiler: p.profile().cloned(),
 			disasm: p.disasm().cloned(),
 			explorer: p.explorer().cloned(),
+			github: p.github().cloned(),
 			carly: p.is_carly(),
 			chooser: p.is_chooser(),
 			workplane: p.workplane().copied(),
@@ -919,6 +925,8 @@ impl SavedPane {
 			Pane::disasm_block(id, cwd, disasm.clone())
 		} else if let Some(explorer) = &self.explorer {
 			Pane::explorer_block(id, cwd, explorer.clone())
+		} else if let Some(github) = &self.github {
+			Pane::github_block(id, cwd, github.clone())
 		} else if let Some(canvas) = &self.canvas {
 			Pane::canvas_block(id, cwd, canvas.clone())
 		} else if self.carly {
@@ -955,6 +963,7 @@ impl SavedPane {
 			&& self.profiler.is_none()
 			&& self.disasm.is_none()
 			&& self.explorer.is_none()
+			&& self.github.is_none()
 			&& self.workplane.is_none()
 			&& self.plugin.is_none()
 			&& !self.carly
@@ -1154,11 +1163,10 @@ impl Session {
 		}
 	}
 
+	/// Takes a ready welcome without waiting. A Wayland window needs its
+	/// geometry before showing; programs still wait for [`Session::set_wake`].
 	#[cfg(native)]
-	fn poll_attach(&mut self) -> bool {
-		if !self.wakes.ready {
-			return false;
-		}
+	pub(crate) fn poll_attach(&mut self) -> bool {
 		let Some(result) = self.attached.connecting.as_ref().and_then(Dial::take) else {
 			return false;
 		};
@@ -1432,7 +1440,8 @@ impl Session {
 	/// Tells host `host`'s daemon, reached through `client` at protocol
 	/// `level`, what this window does for it: runs its scripts' browser
 	/// ops, hosts its panes' live audio, takes its opens, control lines and
-	/// restarts. Said on joining; the client says it again to each new
+	/// restarts, and hears who else views its sessions, for the question
+	/// closing it asks. Said on joining; the client says it again to each new
 	/// connection a reconnected link reaches (`Shared::reconnected`), whose
 	/// daemon heard none of it, so scripts there would get `no_window`.
 	fn offer(&self, host: HostId, client: &Client, level: u32) {
@@ -1442,6 +1451,10 @@ impl Session {
 		#[cfg(any(desktop, target_os = "ios"))]
 		if host != LOCAL && level >= crate::daemon::wire::LIVE_AUDIO_LEVEL {
 			client.offer_live_audio();
+		}
+		#[cfg(desktop)]
+		if level >= crate::daemon::wire::VIEWERS_LEVEL {
+			client.follow_viewers();
 		}
 		// Only a view that consumes opens takes them away from the daemon's
 		// structure-edit path; a session alone cannot answer relayed calls.
@@ -1523,6 +1536,14 @@ impl Session {
 		#[cfg(native)]
 		if let Some(given) = &given {
 			self.picked_gone(host, given);
+		}
+		// Its user chose this window of the host, on screen or not.
+		#[cfg(native)]
+		if let Some(h) = self.host(host)
+			&& h.picked.is_some()
+			&& let Some(client) = h.link.client()
+		{
+			client.viewed();
 		}
 		// Its repositories run there, through this connection, when its
 		// daemon runs git sessions (sessions kept from a connection before
@@ -1901,15 +1922,15 @@ impl Session {
 	}
 
 	/// Closes this window for good, not as the app quits: each host's
-	/// daemon ends its sessions there (unless another window mirrors them)
-	/// and forgets them, so no launch reopens them. This machine's daemon
-	/// hears it, then the window's connection there ends (its reader would
-	/// hold it open until the process exits, the window still listed as
-	/// attached); a remote host, which may be out of reach now, through a
-	/// worker that outlives the window ([`Session::close_remote`]). While
-	/// this machine's daemon is being redialled, the redial's worker says
-	/// it there once it reaches one ([`Redial::closed`]). The window
-	/// publishes nothing more.
+	/// daemon ends its sessions there (unless another window holds them:
+	/// [`Session::close_fate`]) and forgets them, so no launch reopens them.
+	/// This machine's daemon hears it, then the window's connection there
+	/// ends (its reader would hold it open until the process exits, the
+	/// window still listed as attached); a remote host, which may be out of
+	/// reach now, through a worker that outlives the window
+	/// ([`Session::close_remote`]). While this machine's daemon is being
+	/// redialled, the redial's worker says it there once it reaches one
+	/// ([`Redial::closed`]). The window publishes nothing more.
 	pub fn close_window(&mut self) {
 		#[cfg(native)]
 		{
@@ -2543,7 +2564,8 @@ impl Session {
 	/// anything changed.
 	pub(super) fn apply_daemon(&mut self) -> bool {
 		#[cfg(native)]
-		let mut changed = self.poll_attach() | self.poll_restart() | self.poll_redial();
+		let mut changed =
+			(self.wakes.ready && self.poll_attach()) | self.poll_restart() | self.poll_redial();
 		#[cfg(wasm)]
 		let mut changed = self.poll_redial();
 		let ids: Vec<HostId> = self
@@ -2610,6 +2632,16 @@ impl Session {
 			}
 			order.extend(space.park.newest().filter(&mut unseen));
 		}
+		// Include covered and stashed panes and the tmux mirrors behind
+		// them. A daemon can also list programs outside this session.
+		for pane in &self.panes {
+			if unseen(&pane.id) {
+				order.push(pane.id);
+			}
+			if let Some(tmux) = &pane.tmux {
+				order.extend(tmux.mirrors.iter().map(|m| m.id).filter(&mut unseen));
+			}
+		}
 		(order, shown, ranks)
 	}
 
@@ -2629,7 +2661,10 @@ impl Session {
 					.collect()
 			};
 			let shown = of_host(&order[..shown]).len();
-			client.prioritize(&of_host(order), shown);
+			client.prioritize_layout(&of_host(order), shown);
+			if shown > 0 {
+				client.viewed();
+			}
 		}
 	}
 
@@ -2663,15 +2698,19 @@ impl Session {
 		if self.attached.histories.is_empty() {
 			return false;
 		}
-		// Pages of panes since closed go; those of panes whose terminal is
-		// still to come keep for a later poll.
+		// Pages of panes since closed or from retired instances go; those of
+		// panes whose snapshot for `inst` is still decoding keep for a later
+		// poll and wait until that instance is installed.
 		let mut pages = std::mem::take(&mut self.attached.histories);
 		pages.retain(|(id, inst, _)| {
-			self.pane(*id).is_some_and(|p| p.instance == *inst) || self.mirror_host(*id).is_some()
+			self.pane(*id).is_some_and(|p| *inst >= p.instance) || self.mirror_host(*id).is_some()
 		});
-		let ready = pages.iter().position(|(id, ..)| self.has_terminal(*id));
+		let is_ready = |id: u64, inst: u64| {
+			self.has_terminal(id) && self.pane(id).is_none_or(|p| p.instance == inst)
+		};
+		let ready = pages.iter().position(|&(id, inst, _)| is_ready(id, inst));
 		let page = ready.and_then(|at| pages.remove(at));
-		self.attached.restoring |= pages.iter().any(|(id, ..)| self.has_terminal(*id));
+		self.attached.restoring |= pages.iter().any(|&(id, inst, _)| is_ready(id, inst));
 		self.attached.histories = pages;
 		let Some((id, _, bytes)) = page else {
 			return false;
@@ -2706,6 +2745,12 @@ impl Session {
 			.is_some_and(|client| client.screen_due(native(id)))
 	}
 
+	/// Whether pane `id`'s daemon is this machine's, which went away and is
+	/// being redialled: whether it runs the pane is known once it is back.
+	pub(super) fn redialling(&self, id: u64) -> bool {
+		host_of(id) == LOCAL && self.attached.redial.is_some()
+	}
+
 	/// Starts the panes of host `host` that [`Session::start_waiting`] left
 	/// to `daemon` once it says it runs them no more (it listed the panes
 	/// it runs without them, or found one gone as the window asked for its
@@ -2724,10 +2769,11 @@ impl Session {
 			.collect();
 		let mut started = false;
 		for id in ids {
-			// A sleeping pane runs there still: it never starts here.
-			let waits = self
-				.pane(id)
-				.is_some_and(|p| p.term.is_none() && p.body.is_program() && p.alive() && !p.hibernated);
+			// A sleeping pane runs there still: it never starts here. One
+			// that waited for a redial shows its daemon's loss as its error.
+			let waits = self.pane(id).is_some_and(|p| {
+				p.term.is_none() && p.body.is_program() && p.exited.is_none() && !p.hibernated
+			});
 			if !waits {
 				self.attached.deferred.remove(&id);
 			} else if !daemon.screen_due(native(id)) {
@@ -2872,10 +2918,9 @@ impl Session {
 				"daemon message received"
 			);
 			match update {
-				Update::History { pane, bytes } => {
+				Update::History { pane, bytes, instance } => {
 					let id = tag(pane);
-					let inst = self.pane(id).map_or(0, |p| p.instance);
-					self.attached.histories.push_back((id, inst, bytes));
+					self.attached.histories.push_back((id, instance, bytes));
 				},
 				Update::Layout { json, revision } => {
 					if let Ok(structure) =
@@ -3163,7 +3208,16 @@ impl Session {
 						header,
 						tail_screen,
 						loaded: loaded_chunks,
+						rebuilt: false,
 					};
+					// Coming into sight rebuilt the terminal before this answer
+					// to its sync came. Showing the same, it stays, with its
+					// views and their elements.
+					let current = p.term.is_some()
+						&& p
+							.hibernate_meta
+							.as_ref()
+							.is_some_and(|held| held.rebuilt && held.shows_as(&meta));
 					p.instance = instance;
 					p.cold_search = None;
 					p.hibernated = true;
@@ -3184,7 +3238,9 @@ impl Session {
 					meta.title.clone_into(&mut p.title);
 					p.ended = None;
 					p.hibernate_meta = Some(meta);
-					if on_screen {
+					if on_screen && current {
+						seed(p);
+					} else if on_screen {
 						let queue = p.wake_queue().clone();
 						let meta = p.hibernate_meta.as_ref().expect("set above");
 						p.term = Some(hibernated_terminal(
@@ -3323,11 +3379,14 @@ impl Session {
 			(
 				stencil_i18n::tr!("cli.session_attach.lost_the_session_daemon").into_owned(),
 				// A browser tab has no programs of its own to restart.
-				String::from(if cfg!(wasm) {
-					"Reconnecting…"
+				if cfg!(wasm) {
+					String::from("Reconnecting…")
 				} else {
-					"Reconnecting… · press ↵ in a pane to restart it here"
-				}),
+					format!(
+						"Reconnecting… · press {} in a pane to restart it here",
+						crate::view::keymap::chord_label("enter")
+					)
+				},
 			)
 		} else {
 			(
@@ -3355,6 +3414,8 @@ impl Session {
 		self.attached.resyncs.retain(|id| host_of(*id) != host);
 		for pane in self.panes.iter_mut().filter(|p| host_of(p.id) == host) {
 			pane.cancel_restart();
+			// The next daemon counts screens from 1 again.
+			pane.instance = 0;
 			// Its sleep went with the daemon that kept it; a reattach says
 			// again whether it sleeps.
 			if std::mem::take(&mut pane.hibernated) {
@@ -3841,8 +3902,7 @@ fn rests(pane: &wire::PaneInfo, process: Option<&wire::ProcessInfo>) -> bool {
 	};
 	if front.pid == child.pid {
 		let name = profile::shell_name(&child.name);
-		let shell =
-			matches!(name.as_str(), "powershell" | "cmd") || Program::named(&name) == Program::Shell;
+		let shell = Program::named(&name) == Program::Shell;
 		let command = profile::command_flag(&pane.program);
 		return shell && !pane.args.iter().any(|arg| arg == command);
 	}
@@ -3971,6 +4031,10 @@ fn restore_pane(
 				}
 				pane.dir.path = dir;
 			}
+			// Another window went to another page of its GitHub block.
+			if let (Some(block), Some(github)) = (pane.github_mut(), saved.github) {
+				*block = github;
+			}
 			// Another window looked elsewhere: where this one's view
 			// looks stays its own until it moves.
 			if let (Some(block), Some(canvas)) = (pane.canvas_mut(), saved.canvas) {
@@ -4039,6 +4103,8 @@ fn saved_label(saved: &SavedPane) -> String {
 		"Disassembler block"
 	} else if saved.explorer.is_some() {
 		"Files block"
+	} else if saved.github.is_some() {
+		"GitHub block"
 	} else if saved.carly {
 		"Carly block"
 	} else if saved.chooser {
@@ -4059,6 +4125,32 @@ impl Session {
 	/// Host `id`'s daemon client, for pane `id` (tagged).
 	pub(super) fn client_of(&self, id: u64) -> Option<&Client> {
 		self.host(host_of(id)).and_then(|h| h.link.client())
+	}
+
+	/// The live local PTY child for `pane`, not its foreground command.
+	/// A window's daemon confirms it in the pane stream; inspection never
+	/// asks the daemon or looks up an OS process.
+	#[cfg(native)]
+	pub(crate) fn local_child_pid(&self, pane: &Pane) -> Option<u32> {
+		if !super::hosts::on_this_machine(host_of(pane.id))
+			|| !pane.body.is_program()
+			|| pane.plugin.is_some()
+			|| pane.exited.is_some()
+			|| pane.hibernated
+		{
+			return None;
+		}
+		pane
+			.term
+			.as_ref()
+			.and_then(|term| term.child_pid())
+			.or_else(|| self.client_of(pane.id)?.local_child_pid(native(pane.id)))
+	}
+
+	/// A browser window has no local PTY.
+	#[cfg(wasm)]
+	pub(crate) const fn local_child_pid(&self, _pane: &Pane) -> Option<u32> {
+		None
 	}
 
 	/// Whether this window can offer the pane's daemon-backed sleep commands.
@@ -4101,6 +4193,17 @@ impl Session {
 			pane.waking = true;
 			pane.wake_error = None;
 		}
+	}
+
+	/// Queues `input` for pane `id` and wakes it when sleeping; returns `false`
+	/// when the pane no longer exists.
+	pub(crate) fn wake_with(&mut self, id: u64, input: super::WakeInput) -> bool {
+		let Some(pane) = self.pane_mut(id) else {
+			return false;
+		};
+		pane.wake_queue().push(input);
+		self.wake_pane(id);
+		true
 	}
 
 	/// Pins pane `id` awake (`on`) or lets its daemon put it to sleep again
@@ -4181,7 +4284,8 @@ impl Session {
 			return;
 		}
 		let queue = pane.wake_queue().clone();
-		let meta = pane.hibernate_meta.as_ref().expect("checked above");
+		let meta = pane.hibernate_meta.as_mut().expect("checked above");
+		meta.rebuilt = true;
 		pane.term =
 			Some(hibernated_terminal(native(id), meta, &client, (*config).clone(), surfaces, &queue));
 		seed(pane);

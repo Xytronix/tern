@@ -4,7 +4,8 @@
 //! brackets), resolving links when their `]` arrives and emphasis with the
 //! CommonMark "process emphasis" algorithm over a linked delimiter stack. The
 //! flat entry list is then folded into the node tree. A `[NAME]` of a pill
-//! tag ([`Pill`]) is an atom before it could open a bracket.
+//! tag ([`Pill`]) is an atom before it could open a bracket; the `[NAME:` of
+//! a `[NAME: note]` is a bracket that opens the note.
 //!
 //! A mapped parse ([`parse_mapped`]) also records, per entry, its range of
 //! the leaf text and how it renders ([`Hint`]); folding then emits the
@@ -84,6 +85,10 @@ fn each_plain(nodes: &[Inline<'_>], f: &mut impl FnMut(&str)) {
 			Inline::Math { tex, .. } => f(tex),
 			Inline::Swatch { text, .. } => f(text),
 			Inline::Pill { pill, .. } => f(pill.label()),
+			Inline::Note { pill, content, .. } => {
+				f(pill.label());
+				each_plain(content, f);
+			},
 			Inline::Image { alt, .. } => f(alt),
 			Inline::SoftBreak | Inline::Break => f(" "),
 			Inline::Link { content, .. }
@@ -95,24 +100,101 @@ fn each_plain(nodes: &[Inline<'_>], f: &mut impl FnMut(&str)) {
 	}
 }
 
+/// The schemes whose links are always kept ([`allowed`]).
+const KEPT: [&str; 4] = ["http", "https", "mailto", "file"];
+
 /// Whether a link to `href` is kept: `http:`, `https:`, `mailto:`, `file:`
 /// or no scheme at all.
 pub fn allowed(href: &str) -> bool {
-	let Some(colon) = href.find(':') else {
-		return true;
-	};
-	let scheme = &href[..colon];
-	let is_scheme = scheme
-		.bytes()
-		.next()
-		.is_some_and(|b| b.is_ascii_alphabetic())
-		&& scheme
+	scheme(href).is_none_or(kept)
+}
+
+/// Whether links of `scheme` are always kept ([`KEPT`]).
+fn kept(scheme: &str) -> bool {
+	KEPT.iter().any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+/// The URI scheme `href` starts with (before its `:`), `None` when it has
+/// none.
+fn scheme(href: &str) -> Option<&str> {
+	let scheme = &href[..href.find(':')?];
+	is_scheme(scheme).then_some(scheme)
+}
+
+/// Whether `name` is a URI scheme: a letter, then letters, digits, `+`, `.`
+/// or `-`.
+fn is_scheme(name: &str) -> bool {
+	name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+		&& name
 			.bytes()
-			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'));
-	!is_scheme
-		|| ["http", "https", "mailto", "file"]
-			.iter()
-			.any(|s| scheme.eq_ignore_ascii_case(s))
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+/// Link schemes a reader claims beyond the ones always kept ([`allowed`]).
+///
+/// Links to them are kept too, for the reader to act on itself (a surface
+/// `md` node's `links`). Holds at most [`Self::MAX`] schemes of at most
+/// [`Self::LEN`] bytes, matched case-insensitively.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Schemes([[u8; Self::LEN]; Self::MAX]);
+
+impl Schemes {
+	/// Longest scheme held, in bytes.
+	pub const LEN: usize = 32;
+	/// Most schemes held.
+	pub const MAX: usize = 4;
+	/// No scheme.
+	pub const NONE: Self = Self([[0; Self::LEN]; Self::MAX]);
+
+	/// The schemes among `names`, lowercased: the first [`Self::MAX`] that
+	/// are schemes of 2 to [`Self::LEN`] bytes (one letter is a Windows
+	/// drive) whose links are not kept anyway ([`allowed`]: a node claims
+	/// no web or file links), repeats dropped.
+	pub fn new<'n>(names: impl IntoIterator<Item = &'n str>) -> Self {
+		let mut out = Self::NONE;
+		let mut held = 0;
+		for name in names {
+			if held == Self::MAX {
+				break;
+			}
+			if !(2..=Self::LEN).contains(&name.len())
+				|| !is_scheme(name)
+				|| kept(name)
+				|| out.has(name)
+			{
+				continue;
+			}
+			for (to, b) in out.0[held].iter_mut().zip(name.bytes()) {
+				*to = b.to_ascii_lowercase();
+			}
+			held += 1;
+		}
+		out
+	}
+
+	/// Whether no scheme is held.
+	pub const fn is_empty(&self) -> bool {
+		self.0[0][0] == 0
+	}
+
+	/// Whether `scheme` is one of these.
+	fn has(&self, scheme: &str) -> bool {
+		self.0.iter().any(|held| {
+			let len = held.iter().position(|&b| b == 0).unwrap_or(Self::LEN);
+			len > 0 && held[..len].eq_ignore_ascii_case(scheme.as_bytes())
+		})
+	}
+
+	/// Whether `href` is a link of one of these schemes.
+	pub fn claims(&self, href: &str) -> bool {
+		!self.is_empty() && scheme(href).is_some_and(|s| self.has(s))
+	}
+
+	/// Whether a link to `href` is kept: one [`allowed`] always, or of one
+	/// of these schemes.
+	pub fn keeps(&self, href: &str) -> bool {
+		allowed(href) || self.claims(href)
+	}
 }
 
 /// Unicode whitespace in the CommonMark sense: the `Zs` category plus tab,
@@ -159,6 +241,251 @@ const fn is_punct(c: char) -> bool {
 	)
 }
 
+/// Inline formatting delimiter managed by [`InlineMarks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineMark {
+	/// `<u>…</u>`.
+	Underline,
+	/// `~~…~~`.
+	Strike,
+	/// `**…**`, falling back to `<strong>…</strong>` when CommonMark
+	/// flanking fails.
+	Bold,
+	/// `*…*`, falling back to `<em>…</em>` when CommonMark flanking fails.
+	Italic,
+}
+
+/// Output syntax for an [`InlineMark`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Syntax {
+	Markdown,
+	Html,
+}
+
+impl InlineMark {
+	/// Opening and closing delimiters for `self` in `syntax`.
+	const fn delims(self, syntax: Syntax) -> (&'static str, &'static str) {
+		match (self, syntax) {
+			(Self::Underline, _) => ("<u>", "</u>"),
+			(Self::Strike, _) => ("~~", "~~"),
+			(Self::Bold, Syntax::Markdown) => ("**", "**"),
+			(Self::Bold, Syntax::Html) => ("<strong>", "</strong>"),
+			(Self::Italic, Syntax::Markdown) => ("*", "*"),
+			(Self::Italic, Syntax::Html) => ("<em>", "</em>"),
+		}
+	}
+
+	const fn is_star_emphasis(self) -> bool {
+		matches!(self, Self::Bold | Self::Italic)
+	}
+}
+
+/// An open delimiter pushed into the output buffer.
+#[derive(Clone, Copy, Debug)]
+struct OpenMark {
+	kind:     InlineMark,
+	open_pos: usize,
+	open_len: usize,
+}
+
+/// A completed `*`/`**` span awaiting the character after its closer so
+/// CommonMark flanking can be checked against the text actually written.
+#[derive(Clone, Copy, Debug)]
+struct ClosedSpan {
+	kind:      InlineMark,
+	open_pos:  usize,
+	open_len:  usize,
+	close_pos: usize,
+	close_len: usize,
+}
+
+/// Tracks open inline formatting delimiters while emitting Markdown and
+/// rewrites `*`/`**` spans to `<em>`/`<strong>` when the surrounding text
+/// actually written to `out` violates CommonMark flanking rules.
+#[derive(Debug, Default)]
+pub struct InlineMarks {
+	open:    Vec<OpenMark>,
+	pending: Vec<ClosedSpan>,
+}
+
+impl InlineMarks {
+	/// Returns `true` when no formatting marks are currently open.
+	pub const fn is_empty(&self) -> bool {
+		self.open.is_empty()
+	}
+
+	/// Closes open marks from the top of the stack until every remaining open
+	/// mark is present in `needed`.
+	pub fn close_unneeded(&mut self, out: &mut String, needed: &[InlineMark]) {
+		let keep = self
+			.open
+			.iter()
+			.take_while(|mark| needed.contains(&mark.kind))
+			.count();
+		while self.open.len() > keep {
+			self.pop_one(out);
+		}
+	}
+
+	/// Opens every mark in `needed` that is not already open.
+	pub fn open_needed(&mut self, out: &mut String, needed: &[InlineMark]) {
+		for &kind in needed {
+			if !self.open.iter().any(|mark| mark.kind == kind) {
+				let open_pos = out.len();
+				let (open_delim, _) = kind.delims(Syntax::Markdown);
+				out.push_str(open_delim);
+				self
+					.open
+					.push(OpenMark { kind, open_pos, open_len: open_delim.len() });
+			}
+		}
+	}
+
+	/// Closes every currently open mark. Call [`Self::settle`] once whatever
+	/// follows the closed marks (or end-of-line) has been written to `out`.
+	pub fn close_all(&mut self, out: &mut String) {
+		while !self.open.is_empty() {
+			self.pop_one(out);
+		}
+	}
+
+	/// Checks every closed `*`/`**` span against the text now present in `out`
+	/// and rewrites spans that fail CommonMark flanking to `<em>`/`<strong>`.
+	pub fn settle(&mut self, out: &mut String) {
+		if self.pending.is_empty() {
+			return;
+		}
+		let mut i = 0;
+		while i < self.pending.len() {
+			let span = self.pending[i];
+			i += 1;
+			let open_end = span.open_pos + span.open_len;
+			let close_end = span.close_pos + span.close_len;
+			if open_end >= span.close_pos || close_end > out.len() {
+				continue;
+			}
+			let before = before_star_run(out, span.open_pos);
+			let Some(first_inner) = after_star_run(&out[..span.close_pos], open_end) else {
+				continue;
+			};
+			let Some(last_inner) = before_star_run(&out[open_end..], span.close_pos - open_end) else {
+				continue;
+			};
+			let after = after_star_run(out, close_end);
+			if is_star_flanking_pair(before, first_inner, last_inner, after) {
+				continue;
+			}
+			let (html_open, html_close) = span.kind.delims(Syntax::Html);
+			// Replace the closer first so `span.open_pos` stays unchanged.
+			out.replace_range(span.close_pos..close_end, html_close);
+			let close_delta = html_close.len() - span.close_len;
+			self.shift_after(i, span.close_pos, close_delta);
+			out.replace_range(span.open_pos..open_end, html_open);
+			let open_delta = html_open.len() - span.open_len;
+			self.shift_after(i, span.open_pos, open_delta);
+		}
+		self.pending.clear();
+	}
+
+	fn pop_one(&mut self, out: &mut String) {
+		let Some(mark) = self.open.pop() else {
+			return;
+		};
+		let close_pos = out.len();
+		let (_, close_delim) = mark.kind.delims(Syntax::Markdown);
+		out.push_str(close_delim);
+		if mark.kind.is_star_emphasis() {
+			self.pending.push(ClosedSpan {
+				kind: mark.kind,
+				open_pos: mark.open_pos,
+				open_len: mark.open_len,
+				close_pos,
+				close_len: close_delim.len(),
+			});
+		}
+	}
+
+	fn shift_after(&mut self, next_pending: usize, edit_pos: usize, delta: usize) {
+		if delta == 0 {
+			return;
+		}
+		for mark in &mut self.open {
+			if mark.open_pos > edit_pos {
+				mark.open_pos += delta;
+			}
+		}
+		for span in &mut self.pending[next_pending..] {
+			if span.open_pos > edit_pos {
+				span.open_pos += delta;
+			}
+			if span.close_pos > edit_pos {
+				span.close_pos += delta;
+			}
+		}
+	}
+}
+
+/// Returns the character immediately before any contiguous unescaped `*`
+/// delimiters ending at `pos` (stopping before an escaped `\*`).
+fn before_star_run(s: &str, mut pos: usize) -> Option<char> {
+	let bytes = s.as_bytes();
+	while pos > 0 && bytes[pos - 1] == b'*' {
+		let mut slashes = 0usize;
+		let mut k = pos - 1;
+		while k > 0 && bytes[k - 1] == b'\\' {
+			slashes += 1;
+			k -= 1;
+		}
+		if slashes % 2 == 1 {
+			break;
+		}
+		pos -= 1;
+	}
+	s[..pos].chars().next_back()
+}
+
+/// Returns the character immediately after any contiguous `*` delimiters
+/// starting at `pos`.
+fn after_star_run(s: &str, mut pos: usize) -> Option<char> {
+	let bytes = s.as_bytes();
+	while pos < bytes.len() && bytes[pos] == b'*' {
+		pos += 1;
+	}
+	s[pos..].chars().next()
+}
+
+/// CommonMark left- and right-flanking check for a `*`/`**` delimiter pair
+/// (mirroring `Parser::delim_run`).
+const fn is_star_flanking_pair(
+	before: Option<char>,
+	first_inner: char,
+	last_inner: char,
+	after: Option<char>,
+) -> bool {
+	let before_space = match before {
+		Some(c) => is_space(c),
+		None => true,
+	};
+	let before_punct = match before {
+		Some(c) => is_punct(c),
+		None => false,
+	};
+	let first_space = is_space(first_inner);
+	let first_punct = is_punct(first_inner);
+	let last_space = is_space(last_inner);
+	let last_punct = is_punct(last_inner);
+	let after_space = match after {
+		Some(c) => is_space(c),
+		None => true,
+	};
+	let after_punct = match after {
+		Some(c) => is_punct(c),
+		None => false,
+	};
+	let left_ok = !first_space && (!first_punct || before_space || before_punct);
+	let right_ok = !last_space && (!last_punct || after_space || after_punct);
+	left_ok && right_ok
+}
 /// A hex color written as 3, 6 or 8 hex digits (no `#`; the 4-digit CSS form
 /// is not a swatch).
 fn hex_color(hex: &str) -> Option<Rgba8> {
@@ -234,15 +561,31 @@ struct Run {
 	opens:      Vec<Emph>,
 }
 
-/// A `[` or `![` in the entry list.
+/// A `[`, `![` or `[NAME:` in the entry list.
 #[derive(Debug)]
 struct Open<'a> {
-	/// Image opener.
-	image:  bool,
-	/// Source offset of the opener.
-	start:  usize,
-	/// The target once its `]` resolved it.
-	target: Option<Target<'a>>,
+	/// The opener's range.
+	src:  Range<usize>,
+	/// What it opens, once its end is found.
+	role: Role<'a>,
+}
+
+/// What a bracket opens.
+#[derive(Debug)]
+enum Role<'a> {
+	/// Nothing: it is text.
+	Text,
+	/// A link.
+	Link(Target<'a>),
+	/// An image.
+	Image(Target<'a>),
+	/// A pill tag's note.
+	Note {
+		/// The tag.
+		pill:   Pill,
+		/// Its `]` came.
+		closed: bool,
+	},
 }
 
 /// One scanned piece of inline content.
@@ -261,7 +604,7 @@ enum Entry<'a> {
 	},
 	/// An emphasis delimiter run.
 	Run(Run),
-	/// A link or image opener.
+	/// A link, image or note opener.
 	Open(Open<'a>),
 	/// The `]…` that closed the innermost resolved opener.
 	Close,
@@ -337,6 +680,8 @@ struct Bracket {
 	bottom: usize,
 	/// Offset of the link text.
 	text:   usize,
+	/// The pill tag whose note it opens, unless a link takes it.
+	note:   Option<Pill>,
 }
 
 /// Backtick runs seen, so unmatched code-span openers do not rescan.
@@ -366,6 +711,8 @@ struct Scanner<'s, 'a> {
 	top:      Option<usize>,
 	/// Open brackets.
 	brackets: Vec<Bracket>,
+	/// One of them opens a note.
+	noted:    bool,
 	/// Start of the text not yet emitted.
 	pending:  usize,
 	/// Backtick cache.
@@ -414,6 +761,7 @@ impl<'s, 'a> Scanner<'s, 'a> {
 			delims: Vec::new(),
 			top: None,
 			brackets: Vec::new(),
+			noted: false,
 			pending: 0,
 			ticks: Ticks::default(),
 			last: Last::default(),
@@ -440,8 +788,10 @@ impl<'s, 'a> Scanner<'s, 'a> {
 				b'`' => self.code_span(pos),
 				b'_' | b'~' if let Some(end) = self.bare_location(pos) => end,
 				b'*' | b'_' | b'~' => self.delim_run(pos),
-				b'[' => self.pill(pos).unwrap_or_else(|| self.open_bracket(pos, 1)),
-				b'!' if b.get(pos + 1) == Some(&b'[') => self.open_bracket(pos, 2),
+				b'[' => self
+					.pill(pos)
+					.unwrap_or_else(|| self.open_bracket(pos..pos + 1, None)),
+				b'!' if b.get(pos + 1) == Some(&b'[') => self.open_bracket(pos..pos + 2, None),
 				b']' => self.close_bracket(pos),
 				b'<' => self.angle(pos),
 				b'&' => self.entity(pos),
@@ -450,7 +800,16 @@ impl<'s, 'a> Scanner<'s, 'a> {
 				c => self.word(pos, c),
 			};
 		}
-		self.flush(b.len(), false);
+		// A note still open runs to the end, so a streamed one is a pill from
+		// its first word on.
+		let open = self
+			.brackets
+			.iter()
+			.find_map(|bracket| Some((bracket.note?, bracket.entry, bracket.bottom)));
+		match open {
+			Some((pill, entry, bottom)) => self.end_note(pill, entry, bottom, b.len()..b.len()),
+			None => self.flush(b.len(), false),
+		}
 	}
 
 	/// Emits the pending text up to `end`, trimming trailing spaces and tabs
@@ -550,17 +909,17 @@ impl<'s, 'a> Scanner<'s, 'a> {
 		Some(self.emit(pos, span.end, node, Hint::Atom(AtomKind::Math)))
 	}
 
-	/// `[NAME]` of a pill tag at `pos` (ASCII case-insensitively), emitted as
-	/// a pill; `None` when there is none or a link takes it: `(` or `[`
-	/// follows it, or a reference definition names it.
+	/// The pill tag at `pos` ([`Pill::tag`]): a `[NAME]` emitted as a pill, a
+	/// `[NAME:` as the bracket that opens its note. `None` when there is
+	/// none, a link takes the `[NAME]` (`(` or `[` follows it, or a reference
+	/// definition names it), or the `[NAME:` is inside a note.
 	fn pill(&mut self, pos: usize) -> Option<usize> {
 		let b = self.s.as_bytes();
-		let (pill, end) = Pill::TABLE.into_iter().find_map(|(name, pill)| {
-			let close = pos + 1 + name.len();
-			let tag = b.get(pos + 1..close)?;
-			(tag.eq_ignore_ascii_case(name.as_bytes()) && b.get(close) == Some(&b']'))
-				.then_some((pill, close + 1))
-		})?;
+		let (pill, len) = Pill::tag(&self.s[pos..])?;
+		let end = pos + len;
+		if b[end - 1] == b':' {
+			return (!self.noted).then(|| self.open_bracket(pos..end, Some(pill)));
+		}
 		if matches!(b.get(end), Some(b'(' | b'['))
 			|| self.refs.get(&self.s[pos + 1..end - 1]).is_some()
 		{
@@ -685,40 +1044,55 @@ impl<'s, 'a> Scanner<'s, 'a> {
 		end
 	}
 
-	/// `[` (`width` 1) or `![` (`width` 2).
-	fn open_bracket(&mut self, pos: usize, width: usize) -> usize {
-		let image = width == 2;
-		let open = Entry::Open(Open { image, start: pos, target: None });
-		self.emit(pos, pos + width, open, Hint::Syntax);
+	/// The opener `src`: `[`, `![`, or the `[NAME:` of the pill tag `note`.
+	fn open_bracket(&mut self, src: Range<usize>, note: Option<Pill>) -> usize {
+		let Range { start, end } = src;
+		let image = self.s.as_bytes()[start] == b'!';
+		let open = Entry::Open(Open { src, role: Role::Text });
+		self.emit(start, end, open, Hint::Syntax);
+		self.noted |= note.is_some();
 		self.brackets.push(Bracket {
 			entry: self.entries.len() - 1,
 			image,
 			active: true,
 			bottom: self.delims.len(),
-			text: pos + width,
+			text: start + if image { 2 } else { 1 },
+			note,
 		});
-		pos + width
+		end
 	}
 
 	/// `]`: closes the innermost bracket as a link or image when an inline
-	/// target or a matching reference follows; otherwise literal.
+	/// target or a matching reference follows, else as the note it opens;
+	/// otherwise literal.
 	fn close_bracket(&mut self, pos: usize) -> usize {
 		let Some(bracket) = self.brackets.pop() else {
 			return pos + 1;
 		};
-		if !bracket.active {
-			return pos + 1;
+		if bracket.note.is_some() {
+			self.noted = false;
 		}
-		let resolved = self
-			.inline_target(pos + 1)
-			.or_else(|| self.reference_target(bracket.text, pos));
+		let resolved = if bracket.active {
+			self
+				.inline_target(pos + 1)
+				.or_else(|| self.reference_target(bracket.text, pos))
+		} else {
+			None
+		};
 		let Some((target, end)) = resolved else {
+			if let Some(pill) = bracket.note {
+				self.end_note(pill, bracket.entry, bracket.bottom, pos..pos + 1);
+			}
 			return pos + 1;
 		};
 		self.flush(pos, false);
 		self.process_emphasis(bracket.bottom);
 		if let Entry::Open(open) = &mut self.entries[bracket.entry] {
-			open.target = Some(target);
+			open.role = if bracket.image {
+				Role::Image(target)
+			} else {
+				Role::Link(target)
+			};
 		}
 		self.push(Entry::Close, pos..end, Hint::Syntax);
 		self.pending = end;
@@ -730,6 +1104,19 @@ impl<'s, 'a> Scanner<'s, 'a> {
 			}
 		}
 		end
+	}
+
+	/// Ends the note of `pill` that the opener at `entry` opens, with the
+	/// delimiters from `bottom` on inside it, at its `]` (`close`, empty at
+	/// the end of the text when none came).
+	fn end_note(&mut self, pill: Pill, entry: usize, bottom: usize, close: Range<usize>) {
+		self.flush(close.start, false);
+		self.process_emphasis(bottom);
+		if let Entry::Open(open) = &mut self.entries[entry] {
+			open.role = Role::Note { pill, closed: !close.is_empty() };
+		}
+		self.pending = close.end;
+		self.push(Entry::Close, close, Hint::Text);
 	}
 
 	/// An inline target `(dest "title")` at `at`.
@@ -869,7 +1256,7 @@ impl<'s, 'a> Scanner<'s, 'a> {
 			let close = start + scheme + 1 + len;
 			if b.get(close) == Some(&b'>') {
 				let text = self.content.cow(start..close);
-				let link = allowed(&text);
+				let link = self.opts.schemes.keeps(&text);
 				let entry = if link {
 					Inline::Link {
 						content:  vec![Inline::Text(text.clone())],
@@ -996,6 +1383,9 @@ impl<'s, 'a> Scanner<'s, 'a> {
 	/// A bare file location (`src/foo.ts:42`, [`location`]) at `pos`, between
 	/// its boundaries: an in-app link to it (text inside another link).
 	fn bare_location(&mut self, pos: usize) -> Option<usize> {
+		if self.opts.skip_bare_locations {
+			return None;
+		}
 		let (loc, end) = location::bare(self.s, pos)?;
 		let text = self.content.cow(pos..end);
 		let href = Cow::Owned(loc.href(self.s));
@@ -1007,6 +1397,9 @@ impl<'s, 'a> Scanner<'s, 'a> {
 	/// boundary (start, whitespace, `*`, `_`, `~`, `(`), trimmed of trailing
 	/// punctuation and quotes, unbalanced `)` and an entity-like `&name;`.
 	/// Inside link text it ends before `]`, so the enclosing link still closes.
+	///
+	/// Unlike GFM, it also ends before an unbalanced `)` that non-ASCII text
+	/// follows: Korean attaches particles to it (`PR(https://x/1)은`).
 	fn bare_url(&mut self, pos: usize) -> Option<usize> {
 		let b = &self.s.as_bytes()[pos..];
 		let www = starts_with_ci(b, "www.");
@@ -1027,8 +1420,27 @@ impl<'s, 'a> Scanner<'s, 'a> {
 		}
 		let rest = &self.s[pos..];
 		let in_brackets = !self.brackets.is_empty();
+		// One pass, so unspaced text with many URLs stays linear. The trim
+		// below drops the unbalanced `)` it stops after.
+		let mut depth = 0usize;
+		let mut unbalanced = false;
 		let mut end = rest
-			.find(|c: char| c.is_whitespace() || c == '<' || (in_brackets && c == ']'))
+			.find(|c: char| {
+				if c.is_whitespace()
+					|| c == '<'
+					|| (in_brackets && c == ']')
+					|| (unbalanced && !c.is_ascii())
+				{
+					return true;
+				}
+				unbalanced = c == ')' && depth == 0;
+				match c {
+					'(' => depth += 1,
+					')' => depth = depth.saturating_sub(1),
+					_ => {},
+				}
+				false
+			})
 			.unwrap_or(rest.len());
 		let opens = xutf::UnitSet::new(b"(").count::<xutf::Utf8>(&rest.as_bytes()[..end]);
 		let mut closes = xutf::UnitSet::new(b")").count::<xutf::Utf8>(&rest.as_bytes()[..end]);
@@ -1204,8 +1616,9 @@ impl<'s, 'a> Scanner<'s, 'a> {
 	fn build(self, runs: Option<&mut TextRuns>) -> Vec<Inline<'a>> {
 		let content = self.content;
 		let s = self.s;
-		let mut tree = Tree::default();
-		let mut emit = runs.map(|out| Emit { out, frames: Vec::new(), image: None });
+		let schemes = self.opts.schemes;
+		let mut tree = Tree { schemes, ..Tree::default() };
+		let mut emit = runs.map(|out| Emit { out, frames: Vec::new(), image: None, schemes });
 		let mut hints = self.hints.unwrap_or_default().into_iter();
 		for entry in self.entries {
 			let hint = hints.next();
@@ -1235,14 +1648,20 @@ impl<'s, 'a> Scanner<'s, 'a> {
 						tree.open(Frame::Emph(emph));
 					}
 				},
-				Entry::Open(Open { image, target: Some(target), .. }) => tree.open(if image {
-					Frame::Image(target)
-				} else {
-					Frame::Link(target)
-				}),
-				Entry::Open(Open { image, start, target: None }) => {
-					let width = if image { 2 } else { 1 };
-					tree.push(Inline::Text(content.cow(start..start + width)));
+				Entry::Open(Open { src, role }) => match role {
+					Role::Text => tree.push(Inline::Text(content.cow(src))),
+					Role::Link(target) => {
+						tree.open(Frame::Link(target));
+						// A tag the link took is text in it.
+						let tag = src.start + 1..src.end;
+						if !tag.is_empty() {
+							tree.push(Inline::Text(content.cow(tag)));
+						}
+					},
+					Role::Image(target) => tree.open(Frame::Image(target)),
+					Role::Note { pill, closed } => {
+						tree.open(Frame::Note { pill, tag: content.cow(src), closed });
+					},
 				},
 				Entry::Close => tree.close(),
 			}
@@ -1277,13 +1696,15 @@ impl Emph {
 /// elements open around each piece (mirroring [`Tree`]'s stack).
 struct Emit<'r> {
 	/// The leaf's runs.
-	out:    &'r mut TextRuns,
+	out:     &'r mut TextRuns,
 	/// Per open element: the marks inside it, and its opening delimiter's
 	/// run with its mark when it forms a pair.
-	frames: Vec<(Marks, Option<(usize, Marks)>)>,
+	frames:  Vec<(Marks, Option<(usize, Marks)>)>,
 	/// The outermost open image: its frame depth and text start (an image
 	/// is one atom, so nothing inside it is emitted).
-	image:  Option<(usize, usize)>,
+	image:   Option<(usize, usize)>,
+	/// The link schemes kept beyond the usual ones.
+	schemes: Schemes,
 }
 
 impl Emit<'_> {
@@ -1412,19 +1833,22 @@ impl Emit<'_> {
 					at += emph.width();
 				}
 			},
-			(Entry::Open(Open { image: true, target: Some(_), start }), Hint::Syntax) => {
+			(Entry::Open(Open { role: Role::Image(_), src }), Hint::Syntax) => {
 				if self.image.is_none() {
-					self.image = Some((self.frames.len(), *start));
+					self.image = Some((self.frames.len(), src.start));
 				}
 				self.open(Marks::NONE, None, false);
 			},
-			(Entry::Open(Open { image: false, target: Some(target), .. }), Hint::Syntax) => {
-				let open = self.put(range, RunKind::Marker);
-				let link = allowed(&target.href);
+			(Entry::Open(Open { role: Role::Link(target), .. }), Hint::Syntax) => {
+				let text = range.start + 1;
+				let open = self.put(range.start..text, RunKind::Marker);
+				let link = self.schemes.keeps(&target.href);
 				let mark = if link { Marks::LINK } else { Marks::NONE };
 				self.open(mark, open, link);
+				self.put(text..range.end, RunKind::Text(self.marks()));
 			},
-			(Entry::Open(Open { target: None, .. }), Hint::Syntax) => {
+			// A mapped view shows a note's source, its closing `]` a text hint.
+			(Entry::Open(Open { role: Role::Text | Role::Note { .. }, .. }), Hint::Syntax) => {
 				self.put(range, RunKind::Text(marks));
 			},
 			(Entry::Close, Hint::Syntax) => match self.image {
@@ -1466,17 +1890,28 @@ enum Frame<'a> {
 	Link(Target<'a>),
 	/// Image.
 	Image(Target<'a>),
+	/// Pill tag with a note.
+	Note {
+		/// The tag.
+		pill:   Pill,
+		/// The tag as written.
+		tag:    Cow<'a, str>,
+		/// The note's `]` came.
+		closed: bool,
+	},
 }
 
 /// The tree under construction.
 #[derive(Default)]
 struct Tree<'a> {
 	/// Top-level nodes.
-	root:  Vec<Inline<'a>>,
+	root:    Vec<Inline<'a>>,
 	/// Open elements with their children.
-	stack: Vec<(Frame<'a>, Vec<Inline<'a>>)>,
+	stack:   Vec<(Frame<'a>, Vec<Inline<'a>>)>,
 	/// Open links.
-	links: usize,
+	links:   usize,
+	/// The link schemes kept beyond the usual ones.
+	schemes: Schemes,
 }
 
 impl<'a> Tree<'a> {
@@ -1525,13 +1960,14 @@ impl<'a> Tree<'a> {
 			},
 			Frame::Link(Target { href, title }) => {
 				self.links -= 1;
-				if !allowed(&href) {
+				if !self.schemes.keeps(&href) {
 					self.top().extend(children);
 					return;
 				}
 				let internal = is_artifact_path(&href);
 				Inline::Link { content: children, href, title, internal }
 			},
+			Frame::Note { pill, tag, closed } => Inline::Note { pill, tag, content: children, closed },
 		};
 		self.push(node);
 	}

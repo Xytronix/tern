@@ -1061,6 +1061,52 @@ fn a_drop_reaches_only_an_accepting_target() {
 }
 
 #[test]
+fn a_drop_whose_target_was_redrawn_goes_to_what_is_there_now() {
+	let mut app = app();
+	let body = app.ui.body();
+	let zone = el(&mut app, body, Tag::Div);
+	let plain = el(&mut app, body, Tag::Div);
+	app.ui
+		.on(zone, EventKind::DragOver, |_: &mut Document, event: &mut Event| {
+			event.set_drop_operation(Some(DropOp::Copy));
+		});
+	let drop = || InputEvent::Drop {
+		x:    1.0,
+		y:    1.0,
+		data: DragData { files: vec!["/tmp/a.png".into()], ..DragData::default() },
+		op:   DropOp::Copy,
+	};
+	let old = el(&mut app, zone, Tag::Span);
+	let new = el(&mut app, zone, Tag::Span);
+	log_drags(&mut app, body, &[(zone, "zone"), (plain, "plain"), (old, "old"), (new, "new")]);
+
+	send(&mut app, drag_enter(DragOps::ALL), Some(old));
+	app.ui.remove(old);
+	send(&mut app, drop(), Some(new));
+	assert_eq!(app.log, ["enter old", "enter new", "drop new", "leave new"]);
+	assert_eq!(app.ui.input.drop_operation(), None, "the drag is over");
+
+	app.log.clear();
+	send(&mut app, drag_enter(DragOps::ALL), Some(new));
+	app.ui.remove(new);
+	send(&mut app, drop(), Some(plain));
+	assert_eq!(
+		app.log,
+		["enter new", "enter plain", "leave plain"],
+		"what is there now never accepted the drag"
+	);
+
+	app.log.clear();
+	let last = el(&mut app, zone, Tag::Span);
+	send(&mut app, drag_enter(DragOps::ALL), Some(last));
+	app.ui.remove(last);
+	app.log.clear();
+	send(&mut app, drop(), None);
+	assert!(app.log.is_empty(), "nothing is there now");
+	assert_eq!(app.ui.input.drop_operation(), None, "the drag is over");
+}
+
+#[test]
 fn the_deepest_answering_handler_chooses_the_operation() {
 	let mut app = app();
 	let body = app.ui.body();
@@ -4072,6 +4118,43 @@ fn a_copied_formula_is_its_source() {
 	assert_eq!(selection_text(&app.ui), "area $\\pi r^2$ here\n[formula]\ndone");
 }
 
+/// An element's marks copy around all of its text, wherever the selection
+/// ends, and on a side the selection runs out of; a part selected within it
+/// copies without them.
+#[test]
+fn a_marked_element_copies_the_marks_the_selection_reaches() {
+	let mut app = app();
+	let body = app.ui.body();
+	let p = el(&mut app, body, Tag::P);
+	app.ui.append_text(p, "run ");
+	let code = el(&mut app, p, Tag::Code);
+	app.ui.append_text(code, "fmt");
+	app.ui
+		.set_copy_marks(code, Some(CopyMarks { open: "`` ".into(), close: " ``".into() }));
+	app.ui.append_text(p, " now");
+	app.ui.update(0.0);
+	let before = app.ui.children(p)[0];
+	let text = app.ui.children(code)[0];
+	let after = app.ui.children(p)[2];
+	for (from, to, copied) in [
+		((text, 0), (text, 3), "`` fmt ``"),
+		((text, 0), (text, 2), "fm"),
+		((text, 1), (text, 3), "mt"),
+		((before, 0), (after, 4), "run `` fmt `` now"),
+		((before, 0), (text, 3), "run `` fmt ``"),
+		((before, 0), (text, 2), "run `` fm"),
+		((text, 0), (after, 4), "`` fmt `` now"),
+		((text, 1), (after, 4), "mt `` now"),
+	] {
+		let selection = Selection {
+			anchor: TextPos::new(&app.ui, from.0, from.1),
+			focus:  TextPos::new(&app.ui, to.0, to.1),
+		};
+		super::select::set_selection(&mut app.ui, Some(selection));
+		assert_eq!(selection_text(&app.ui), copied);
+	}
+}
+
 /// Text an element paints itself takes part in the document selection: a
 /// selection from the prose before it into it copies the prose and its text
 /// up to the end there, one across it copies it whole between the prose,
@@ -6071,6 +6154,7 @@ fn a_host_text_handle_drag_delivers_select() {
 		area,
 		Some(HostText {
 			text: text.into(),
+			live: false,
 			selection: (0, 5),
 			frame: gfx::Rect::new(0.0, 0.0, 110.0, 20.0),
 			caret: gfx::Rect::new(50.0, 0.0, 2.0, 20.0),
@@ -6123,6 +6207,7 @@ fn a_long_press_in_host_text_offers_paste() {
 		area,
 		Some(HostText {
 			text:      "hello".into(),
+			live:      false,
 			selection: (5, 5),
 			frame:     gfx::Rect::new(0.0, 0.0, 110.0, 20.0),
 			caret:     gfx::Rect::new(50.0, 0.0, 2.0, 20.0),
@@ -6289,6 +6374,31 @@ fn passive_edge_preserves_a_tap_and_takes_only_an_outward_horizontal_drag() {
 }
 
 #[test]
+fn a_drag_handles_outset_passes_taps_to_the_field_under_it() {
+	let mut app = app();
+	let body = app.ui.body();
+	let field = el(&mut app, body, Tag::Input);
+	let handle = el(&mut app, body, Tag::Button);
+	app.ui
+		.set_style(field, "position:absolute;top:10px;left:0;width:180px;height:44px");
+	app.ui
+		.set_style(handle, "position:absolute;top:0;left:0;width:44px;height:10px;z-index:2");
+	app.ui.set_attr(handle, "data-gesture-edge", "outset");
+	log(&mut app, handle, EventKind::PointerDown, "grab");
+	log(&mut app, handle, EventKind::Click, "open");
+	send(&mut app, touch_down(1, 20.0, 25.0), Some(handle));
+	send(&mut app, touch_up(1, 20.0, 25.0), Some(handle));
+	assert_eq!(app.ui.focused(), Some(field));
+	send(&mut app, touch_down(2, 20.0, 25.0), Some(handle));
+	send(&mut app, touch_move(2, 20.0, 60.0), Some(field));
+	send(&mut app, touch_up(2, 20.0, 60.0), Some(field));
+	assert_eq!(app.log, ["grab"]);
+	send(&mut app, touch_down(3, 20.0, 5.0), Some(handle));
+	send(&mut app, touch_up(3, 20.0, 5.0), Some(handle));
+	assert_eq!(app.log, ["grab", "grab", "open"]);
+}
+
+#[test]
 fn accessory_pointer_activation_preserves_the_field() {
 	let mut app = app();
 	let body = app.ui.body();
@@ -6317,10 +6427,38 @@ fn a_preserving_bar_keeps_the_editor_yet_its_own_field_takes_focus() {
 	send(&mut app, down(1), Some(label));
 	send(&mut app, up(), Some(label));
 	assert_eq!(app.ui.focused(), Some(editor), "a control under the bar leaves the editor");
-	assert!(app.ui.preserves_focus(label) && !app.ui.preserves_focus(search));
 	send(&mut app, down(1), Some(search));
 	send(&mut app, up(), Some(search));
 	assert_eq!(app.ui.focused(), Some(search), "a true field in the bar is typed into");
+}
+
+#[test]
+fn field_chrome_focuses_its_input_but_not_over_a_button() {
+	let mut app = app();
+	let body = app.ui.body();
+	let label = el(&mut app, body, Tag::Label);
+	let icon = el(&mut app, label, Tag::Span);
+	let field = el(&mut app, label, Tag::Input);
+	let button = el(&mut app, label, Tag::Button);
+	let glyph = el(&mut app, button, Tag::Span);
+	app.ui.set_viewport(390.0, 470.0, 1.0);
+	app.ui.update(0.0);
+
+	let tap = |app: &mut App, node| {
+		send(app, touch_down(1, 25.0, 12.0), Some(node));
+		send(app, touch_up(1, 25.0, 12.0), Some(node));
+	};
+	tap(&mut app, icon);
+	assert_eq!(app.ui.focused(), Some(field));
+	tap(&mut app, glyph);
+	assert_eq!(app.ui.focused(), Some(button));
+	tap(&mut app, label);
+	assert_eq!(app.ui.focused(), Some(field));
+
+	app.ui.blur();
+	app.ui.set_attr(field, "disabled", true);
+	tap(&mut app, icon);
+	assert_ne!(app.ui.focused(), Some(field));
 }
 
 #[test]

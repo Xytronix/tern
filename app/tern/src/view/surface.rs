@@ -76,9 +76,7 @@
 //! document clock ([`Plays`], [`pump`]), whichever pane has focus by then,
 //! so a recorded turn streams in while the script moves elsewhere.
 
-#[cfg(native)]
-use std::rc::Rc;
-use std::{collections::VecDeque, fmt, path::PathBuf, str::FromStr, sync::Arc};
+use std::{cell::Cell, collections::VecDeque, fmt, path::PathBuf, rc::Rc, str::FromStr, sync::Arc};
 
 use serde_json::{Value, json};
 #[cfg(native)]
@@ -141,6 +139,10 @@ struct Mounted {
 	/// media outputs of the capture ([`refresh_hidden`]). Capture-only
 	/// layout events are discarded, but earlier user actions are not.
 	held:      Vec<Output>,
+	/// A press on the prompt composer's Send ([`sends`]) made while the link
+	/// to the program was lost: like a Return, it goes once the link is back
+	/// and the program shows the draft ([`View::unsent`]).
+	send:      Option<Value>,
 	/// The part of its block shown at its last fit ([`View::fit`]): a
 	/// change (a reflow, a scroll) fits it again and reads its marks
 	/// ([`View::marks`]) again.
@@ -188,6 +190,26 @@ pub struct Views {
 	/// The revision of the pane's notes ([`crate::session::PaneNotes`]) the
 	/// views draw; `None` once a view mounts without them.
 	notes_rev:     Option<u64>,
+	/// Whether the pane has the keys ([`Views::follow_keys`]).
+	keys:          Rc<Cell<Keys>>,
+}
+
+/// Whether a pane has the keys ([`PaneCx::focused`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Keys {
+	/// At the last sync.
+	synced: bool,
+	/// In the frame last laid out.
+	drawn:  bool,
+}
+
+impl Keys {
+	/// Whether the composer still stays open: the pane lost the keys in the
+	/// frame at hand. The pane that got them opens its own composer in it, so
+	/// a frame restyles one of them, and the two still glide as one.
+	const fn hold_fold(self) -> bool {
+		self.drawn && !self.synced
+	}
 }
 
 /// How many of the events sent to a pane's program [`Views`] keeps for
@@ -230,6 +252,8 @@ struct Look {
 	pub dark:              bool,
 	/// Reduce Motion.
 	pub reduce_motion:     bool,
+	/// The viewer hides tray cards even when another window requests them.
+	pub no_tray:           bool,
 	/// Markdown headings scale by level (else annotated).
 	pub sized_headings:    bool,
 	/// Chats' Markdown headings, inline code and bullets take the theme's
@@ -241,6 +265,8 @@ struct Look {
 	pub tab_width:         u8,
 	/// Runs of tool calls and thoughts fold under one head.
 	pub fold_work:         bool,
+	/// A finished run of work reads as its head and its tools' icons.
+	pub fold_finished:     bool,
 	/// omp's thoughts stay open without their heads.
 	pub expand_thoughts:   bool,
 	/// Lines a folded thinking step shows before it is cut off.
@@ -316,11 +342,13 @@ impl Look {
 		Self {
 			dark: env.dark,
 			reduce_motion: env.reduce_motion,
+			no_tray: env.no_tray,
 			sized_headings: app.session.settings.headings() == crate::settings::Headings::Sized,
 			theme_markdown: app.session.settings.md_colors() == crate::settings::MarkdownColors::Theme,
 			split_diffs: app.session.settings.surface_diffs == DiffLayout::Split,
 			tab_width: app.session.settings.surface_tab_width,
 			fold_work: app.session.settings.surface_fold_work,
+			fold_finished: app.session.settings.surface_fold_finished,
 			expand_thoughts: !app.session.settings.surface_fold_thinking,
 			thought_lines: app.session.settings.surface_thought_lines,
 			wrap_code: app.session.settings.surface_wrap,
@@ -843,6 +871,16 @@ fn wakes(event: &Value) -> bool {
 	)
 }
 
+/// Whether `event` of surface `key` presses its prompt composer's Send.
+fn sends(surfaces: &stencil_term::Surfaces, key: SurfaceId, event: &Value) -> bool {
+	event.get("ev").and_then(Value::as_str) == Some("action")
+		&& event
+			.get("id")
+			.and_then(Value::as_str)
+			.and_then(|id| surfaces.get(key)?.doc().get(id))
+			.is_some_and(|node| node.role() == Some("omp.composer.send"))
+}
+
 /// The ask of a media output of surface `key` of pane `pane`
 /// ([`Output::Media`], [`Output::Unmedia`]); `None` for any other output.
 fn media_ask(pane: u64, key: SurfaceId, out: Output) -> Option<Ask> {
@@ -938,12 +976,14 @@ pub(super) fn caption<'a>(pane: &crate::session::Pane, label: &'a str) -> Captio
 	Caption { title, glyph, state }
 }
 
-/// What a view of `surfaces` in pane `pane` syncs and fits with.
+/// What a view of `surfaces` in pane `pane` syncs and fits with, its composer
+/// still open while its fold is `held` ([`Keys::hold_fold`]).
 fn env<'a>(
 	surfaces: &'a stencil_term::Surfaces,
 	window: &'a Cx,
 	pane: &'a PaneCx<'a>,
 	(cell, advance): (Size, f32),
+	held: bool,
 	now: f64,
 ) -> Env<'a> {
 	let cx = &window.look;
@@ -962,6 +1002,7 @@ fn env<'a>(
 		split_diffs: cx.split_diffs,
 		tab_width: cx.tab_width,
 		fold_work: cx.fold_work,
+		fold_finished: cx.fold_finished,
 		expand_thoughts: cx.expand_thoughts,
 		thought_lines: cx.thought_lines,
 		wrap_code: cx.wrap_code,
@@ -971,7 +1012,7 @@ fn env<'a>(
 		settings_window: cx.settings_window,
 		focused: pane.focused,
 		// Summon's card is its chat: it never folds it into a pill.
-		fold_unfocused: cx.fold_unfocused && !cx.compact,
+		fold_unfocused: cx.fold_unfocused && !cx.compact && !held,
 		window_focused: cx.window_focused,
 		phone: cx.phone,
 		compact: cx.compact,
@@ -1011,6 +1052,28 @@ fn env<'a>(
 }
 
 impl Views {
+	/// Notes whether the pane has the keys, for the frame at hand and, once
+	/// that is laid out under `owner`, for the next one, which a fold held
+	/// till then ([`Keys::hold_fold`]) needs. Out of sight nothing is held.
+	fn follow_keys(&self, ui: &mut Document, owner: NodeId, cx: &Cx, pane: &PaneCx<'_>) {
+		let synced = pane.focused;
+		if self.keys.get().synced == synced {
+			return;
+		}
+		let shown = cx.look.hidden.is_none() && ui.contains(owner);
+		self
+			.keys
+			.update(|keys| Keys { synced, drawn: if shown { keys.drawn } else { synced } });
+		if shown {
+			let keys = Rc::clone(&self.keys);
+			ui.after_layout(owner, move |ui| {
+				keys.update(|keys| Keys { drawn: keys.synced, ..keys });
+				let now = ui.now;
+				ui.wake_at(now);
+			});
+		}
+	}
+
 	/// Mounts views for new surfaces, drops those of gone ones and diffs
 	/// every view with its document ([`View::sync`]); true when any DOM
 	/// changed.
@@ -1071,12 +1134,15 @@ impl Views {
 		}
 		grid.set_cover(ui, self.cover());
 		let cell = cell(grid, screen);
+		self.follow_keys(ui, grid.root(), cx, pane);
+		let held = self.keys.get().hold_fold();
 		let mut environment = None;
 		let tail = surfaces
 			.iter()
 			.rfind(|surface| !surfaces.covers(surface) && Some(surface.key()) != waiting)
 			.map(|surface| surface.key());
 		let mut at = 0;
+		let mut carry = false;
 		for surface in surfaces.iter() {
 			let key = surface.key();
 			let cover = surfaces.covers(surface);
@@ -1117,6 +1183,7 @@ impl Views {
 					unfocused: (surface.doc().epoch().instance(), surface.unfocused()),
 					copies: Vec::new(),
 					held: Vec::new(),
+					send: None,
 					fitted: None,
 					remark: false,
 					marked: None,
@@ -1144,7 +1211,8 @@ impl Views {
 			let host = m.view.main_region();
 			let pending = cx.stage_tick.is_none() || m.view.sync_pending();
 			let mut apply = |ui: &mut Document, _: NodeId| {
-				let env = environment.get_or_insert_with(|| env(surfaces, cx, pane, cell, ui.now));
+				let env =
+					environment.get_or_insert_with(|| env(surfaces, cx, pane, cell, held, ui.now));
 				let drawn = m.view.sync(ui, surface, env);
 				m.remark |= drawn;
 				changed |= drawn;
@@ -1155,7 +1223,7 @@ impl Views {
 					cx.stage_tick,
 					ui.now,
 					cx.inputs(pane.id),
-					(pane.focused, pane.place.is_some(), pane.run_code, pane.attach),
+					(pane.focused, held, pane.place.is_some(), pane.run_code, pane.attach),
 					cell,
 					screen.version(),
 					surfaces.blob_version(),
@@ -1169,6 +1237,8 @@ impl Views {
 			let under = stand_in.is_some_and(|s| s.inline == key);
 			if under != m.under {
 				m.under = under;
+				// The keys in its cards would stay on a strip no longer shown.
+				carry |= under && m.view.tray_focused(ui);
 				m.view.set_hidden(ui, under);
 				for (_, copy) in &m.copies {
 					copy.set_hidden(ui, under);
@@ -1220,13 +1290,45 @@ impl Views {
 			m.view
 				.compose(ui, preedit.as_ref().filter(|_| Some(m.key) == edited));
 		}
+		self.hold_folds(ui, grid);
 		// Another chat shows in the pane (a subagent's in place of the
 		// session's, or the session's back): it opens at its end.
 		if switching {
 			self.stand_in = stand_in;
 			grid.scroll_to_end(ui, term);
 		}
+		// The chat standing in takes them in its own cards, else its composer,
+		// unless it already focused a field of its own as it synced.
+		let stranded = |ui: &Document| {
+			ui.focused().is_none_or(|f| {
+				ui.inclusive_ancestors(f)
+					.any(|a| ui.has_class(a, "sf-hidden"))
+			})
+		};
+		if carry && stranded(ui) {
+			// The composer first: the cards give the keys back to where they
+			// were.
+			ui.blur();
+			grid.focus(ui);
+			if let Some(m) = stand_in.and_then(|s| self.mounted.iter_mut().find(|m| m.key == s.screen))
+			{
+				m.view.enter_tray(ui);
+			}
+		}
 		changed
+	}
+
+	/// Lets the grid go of the content's end where the user opened a fold
+	/// ([`View::hold_fold`]). A cover scrolls itself.
+	fn hold_folds(&self, ui: &mut Document, grid: &mut Grid) {
+		for m in self.mounted.iter().filter(|m| !m.cover) {
+			m.view.hold_fold(ui, grid);
+		}
+	}
+
+	/// Whether a fold the user flipped still settles in a view shown.
+	pub(super) fn folding(&self) -> bool {
+		self.mounted.iter().any(|m| !m.under && m.view.folding())
 	}
 
 	/// Fits the views to the laid-out frame ([`View::fit`]): every view,
@@ -1248,6 +1350,7 @@ impl Views {
 		let screen = term.screen();
 		let surfaces = screen.surfaces();
 		let cell = cell(grid, screen);
+		let held = self.keys.get().hold_fold();
 		let mut marked = false;
 		let mut environment = None;
 		// Back in sight since the program heard the pane went: a window the
@@ -1263,7 +1366,8 @@ impl Views {
 				grid.block_view(m.key)
 			};
 			if !moved || measured != m.fitted {
-				let env = environment.get_or_insert_with(|| env(surfaces, cx, pane, cell, ui.now));
+				let env =
+					environment.get_or_insert_with(|| env(surfaces, cx, pane, cell, held, ui.now));
 				if back {
 					m.view.returned();
 				}
@@ -1347,14 +1451,16 @@ impl Views {
 				m.reveal = r.serial;
 				reveals.push((m.key, r.id.clone(), None, r.at));
 			}
-			// The program put its focus on no field: the user's typing ends.
+			// A modal picker clears editor focus but receives the program's
+			// keys itself. Continue typing into its search without raising a
+			// keyboard that was down when the picker opened.
 			// A document read anew (a restore, a reconnect) counts from its
 			// own start: what it counted was before this view saw it.
 			let unfocused = (surface.doc().epoch().instance(), surface.unfocused());
 			if unfocused != m.unfocused {
 				let ended = unfocused.0 == m.unfocused.0 && unfocused.1 > m.unfocused.1;
 				m.unfocused = unfocused;
-				if ended && open {
+				if ended && open && !m.view.picker_search(ui) {
 					asks.push(Ask::EndTyping { pane });
 				}
 			}
@@ -1367,10 +1473,25 @@ impl Views {
 			}
 			// The link to the program is lost: a click now acts on a frame it
 			// may no longer show (a confirmation it already withdrew), and it
-			// would land unasked once the link is back (tern-sdk#375).
+			// would land unasked once the link is back (tern-sdk#375). Send
+			// acts on the user's own draft instead: it waits, once however
+			// often it is pressed, and goes after the draft's edits if the
+			// composer still offers it.
 			let stale = term.input_held();
-			for out in m.held.drain(..).chain(m.view.take()) {
+			let waits = stale || m.view.unsent();
+			let send = if waits {
+				None
+			} else {
+				m.send
+					.take()
+					.filter(|event| sends(term.screen().surfaces(), m.key, event))
+			};
+			let outs = m.held.drain(..).chain(m.view.take());
+			for out in outs.chain(send.map(Output::Event)) {
 				match out {
+					Output::Event(event) if waits && sends(term.screen().surfaces(), m.key, &event) => {
+						m.send = Some(event);
+					},
 					Output::Event(_) if stale => {},
 					// Clicks, and splits let go of (`change`), go to the
 					// canvas's owner.
@@ -2117,15 +2238,23 @@ impl Views {
 		Some(edited)
 	}
 
-	/// Moves the live view's program's session to directory `dir` (omp's
-	/// `/move`, [`View::move_session`]); nothing while it shows no
-	/// composer.
-	pub fn move_session(&mut self, term: &mut Terminal, dir: &str) {
+	/// Moves the session surface's program to directory `dir` (`session.move`,
+	/// [`View::move_session`]). Returns `true` when the pane is asleep or
+	/// handing over input and shows a composer so the caller can queue a wake
+	/// move; `false` once sent live or when no composer is shown.
+	pub fn move_session(&mut self, term: &mut Terminal, dir: &str) -> bool {
+		if asleep(term.screen().surfaces()) || term.deferring_input() {
+			return self
+				.active_inline(term)
+				.and_then(|view| view.move_session(dir))
+				.is_some();
+		}
 		let Some(event) = self.live(term).and_then(|view| view.move_session(dir)) else {
-			return;
+			return false;
 		};
 		term.respond(|s| s.surface_event(&event));
 		self.hear(event);
+		false
 	}
 
 	/// Whether a chat tray's cards ([`View::tray_focused`]) or an unfolded
@@ -2148,6 +2277,14 @@ impl Views {
 	/// Whether a view shows a tray's closer look ([`View::look_open`]).
 	pub fn look_open(&self) -> bool {
 		self.mounted.iter().any(|m| m.view.look_open())
+	}
+
+	/// Clears a view's tray group while the keyboard is elsewhere in the pane.
+	fn clear_tray_selection(&mut self, ui: &mut Document, now: f64) -> bool {
+		self
+			.mounted
+			.iter_mut()
+			.any(|m| m.view.clear_tray_selection(ui, now))
 	}
 
 	/// Closes the views' trays' closer looks ([`View::close_look`]), `now`
@@ -2514,6 +2651,7 @@ impl Views {
 			|| !self.parted.is_empty()
 			|| self.mounted.iter().any(|m| {
 				!m.held.is_empty()
+					|| (m.send.is_some() && !term.input_held())
 					|| surfaces.get(m.key).is_none_or(|s| {
 						m.seq < s.seq()
 							|| s.reveal().is_some_and(|r| r.serial > m.reveal)
@@ -2557,6 +2695,8 @@ pub(super) fn finish(
 ) -> bool {
 	let _span = tracing::trace_span!("pane_fit", id = pane.id).entered();
 	let resized = planned.size != (term.screen().cols(), term.screen().rows());
+	// A fold flipped since the last sync may be in this layout already.
+	views.hold_folds(ui, grid);
 	// Draw against the frame's committed block heights. A fit that writes
 	// new layout yields to the document driver before it measures again.
 	if !grid.laid_out(ui) || planned.fit.draw {
@@ -2589,6 +2729,13 @@ pub(super) fn finish(
 		grid.draw(ui, term);
 		draw = views.fit(ui, grid, term, cx, pane, true);
 	};
+	if settled {
+		for m in views.mounted.iter().filter(|m| !m.under) {
+			if m.view.take_fold_settled() && !m.cover {
+				grid.follow_at_end(ui, term);
+			}
+		}
+	}
 	let generation = ui.generation();
 	views.after_draw(ui, grid, term, pane, cx, asks);
 	// A dirty fit yields to finish_layout_with and tries again after commit.
@@ -2715,7 +2862,7 @@ pub fn sync_copies(
 		let Some(surface) = surfaces.get(m.key).filter(|_| !m.under) else {
 			continue;
 		};
-		let env = env(surfaces, cx, pane, cell, ui.now);
+		let env = env(surfaces, cx, pane, cell, views.keys.get().hold_fold(), ui.now);
 		for (_, copy) in &mut m.copies {
 			if copy.sync(ui, surface, &env) {
 				let now = ui.now;
@@ -3115,10 +3262,14 @@ pub fn escape(app: &mut Tern) -> bool {
 	let Tern { ui, stage, .. } = app;
 	let now = ui.now;
 	let closed = stage.surfaces_only_mut(id).is_some_and(|views| {
-		// A tray's closer look closes from anywhere, never interrupting the
-		// program as its own Escape would.
-		let look = views.close_look(now);
-		views.dismiss(ui) || look
+		// Dismiss overlays before clearing the group that opened them. A closer
+		// look still closes from anywhere without interrupting the program.
+		if views.dismiss(ui) {
+			views.close_look(now);
+			true
+		} else {
+			views.clear_tray_selection(ui, now) || views.close_look(now)
+		}
 	});
 	if closed {
 		app.render();
@@ -3241,7 +3392,7 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 				if app.session.focus_id() != Some(pane) {
 					app.session.focus(pane);
 				}
-				super::git::review::toggle(app);
+				super::commands::Command::ReviewChanges.run(app);
 			},
 			Ask::MoveSession { pane } => {
 				if app.session.focus_id() != Some(pane) {
@@ -3303,13 +3454,12 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 			},
 			Ask::NeedSurfaceChunk { pane, chunk } => app.session.request_surface_chunk(pane, chunk),
 			Ask::WakeWithAction { pane, event } => {
-				let Some(p) = app.session.pane_mut(pane) else {
-					continue;
-				};
-				p.wake_queue()
-					.push(crate::session::WakeInput::Action(event));
-				app.session.wake_pane(pane);
-				app.render();
+				if app
+					.session
+					.wake_with(pane, crate::session::WakeInput::Action(event))
+				{
+					app.render();
+				}
 			},
 			Ask::KeepDraft { pane } => {
 				let wake = app.session.settings.hibernate.wake_on_type;
@@ -3382,59 +3532,94 @@ fn kit_menu(
 	use tern_surface::view::MenuRow;
 	items
 		.into_iter()
-		.map(|entry| match entry.row {
-			MenuRow::Separator => stencil_kit::MenuItem::separator(),
-			MenuRow::Header => stencil_kit::MenuItem::section(entry.label),
-			MenuRow::Item if !entry.items.is_empty() => {
-				let sub = kit_menu(pane, key, node, item, entry.items, detail);
-				let mut row =
-					stencil_kit::MenuItem::submenu(entry.label, sub).disabled(entry.disabled.is_some());
-				if let Some(icon) = entry.icon.as_deref().and_then(tern_surface::icons::named) {
-					row = row.lead(icon);
-				}
-				row
-			},
-			MenuRow::Item => {
-				let (node, item, act) = (node.to_owned(), item.map(str::to_owned), entry.act);
-				let mut row = stencil_kit::MenuItem::new(entry.label)
-					.disabled(entry.disabled.is_some())
-					.on_click(move |doc: &mut Document| {
-						let (node, item, act) = (node.clone(), item.clone(), act.clone());
-						super::defer(doc, move |app| {
-							if let Some(views) = app.stage.surfaces_only_mut(pane) {
-								views.menu_chosen(key, &node, item.as_deref(), &act);
-							}
-							app.render();
+		.map(|entry| {
+			if !entry.actions.is_empty() {
+				let label = entry
+					.actions
+					.iter()
+					.map(|action| action.label.as_str())
+					.collect::<Vec<_>>()
+					.join(", ");
+				let choose = |act: String| {
+					let (node, item) = (node.to_owned(), item.map(str::to_owned));
+					move |app: &mut Tern| {
+						if let Some(views) = app.stage.surfaces_only_mut(pane) {
+							views.menu_chosen(key, &node, item.as_deref(), &act);
+						}
+						app.render();
+					}
+				};
+				let buttons = entry
+					.actions
+					.into_iter()
+					.filter_map(|action| {
+						let icon = action
+							.icon
+							.as_deref()
+							.and_then(tern_surface::icons::named)?;
+						let mut button = menus::IconAction::new(icon, action.label, choose(action.act));
+						if action.danger {
+							button = button.danger();
+						}
+						if let Some(held) = action.hold
+							&& let Some(icon) = held.icon.as_deref().and_then(tern_surface::icons::named)
+						{
+							button = button.hold(icon, choose(held.act));
+						}
+						Some(button)
+					})
+					.collect();
+				return menus::icon_actions_row(label, buttons);
+			}
+			match entry.row {
+				MenuRow::Separator => stencil_kit::MenuItem::separator(),
+				MenuRow::Header => stencil_kit::MenuItem::section(entry.label),
+				MenuRow::Item if !entry.items.is_empty() => {
+					let sub = kit_menu(pane, key, node, item, entry.items, detail);
+					let mut row = stencil_kit::MenuItem::submenu(entry.label, sub)
+						.disabled(entry.disabled.is_some());
+					if let Some(icon) = entry.icon.as_deref().and_then(tern_surface::icons::named) {
+						row = row.lead(icon);
+					}
+					row
+				},
+				MenuRow::Item => {
+					let (node, item, act) = (node.to_owned(), item.map(str::to_owned), entry.act);
+					let mut row = stencil_kit::MenuItem::new(entry.label)
+						.disabled(entry.disabled.is_some())
+						.on_click(move |doc: &mut Document| {
+							let (node, item, act) = (node.clone(), item.clone(), act.clone());
+							super::defer(doc, move |app| {
+								if let Some(views) = app.stage.surfaces_only_mut(pane) {
+									views.menu_chosen(key, &node, item.as_deref(), &act);
+								}
+								app.render();
+							});
 						});
-					});
-				if let Some(icon) = entry.icon.as_deref().and_then(tern_surface::icons::named) {
-					row = row.lead(icon);
-				}
-				if !entry.keys.is_empty() {
-					let caps: Vec<String> = entry
-						.keys
-						.iter()
-						.map(|key| stencil_kit::keycap(key))
-						.collect();
-					row = row.sub(crate::view::menus::chord(&caps));
-				}
-				if let Some(on) = entry.checked {
-					row = if entry.radio.is_some() {
-						row.radio(on)
-					} else {
-						row.checked(on)
-					};
-				}
-				if entry.danger {
-					row = row.danger();
-				}
-				match (entry.disabled.filter(|r| !r.is_empty()), entry.detail, detail) {
-					(Some(reason), ..) => row.title(reason),
-					(None, Some(line), Detail::Line) => row.detail(line),
-					(None, Some(tip), Detail::Tooltip) => row.title(tip),
-					(None, None, _) => row,
-				}
-			},
+					if let Some(icon) = entry.icon.as_deref().and_then(tern_surface::icons::named) {
+						row = row.lead(icon);
+					}
+					if !entry.keys.is_empty() {
+						row = row.keys(&stencil_kit::named_chord(&entry.keys));
+					}
+					if let Some(on) = entry.checked {
+						row = if entry.radio.is_some() {
+							row.radio(on)
+						} else {
+							row.checked(on)
+						};
+					}
+					if entry.danger {
+						row = row.danger();
+					}
+					match (entry.disabled.filter(|r| !r.is_empty()), entry.detail, detail) {
+						(Some(reason), ..) => row.title(reason),
+						(None, Some(line), Detail::Line) => row.detail(line),
+						(None, Some(tip), Detail::Tooltip) => row.title(tip),
+						(None, None, _) => row,
+					}
+				},
+			}
 		})
 		.collect()
 }
@@ -3614,13 +3799,12 @@ pub fn find_hits(term: &Terminal, views: &Views, query: &Query) -> Vec<NodeHit> 
 	hits
 }
 
-/// Whether a node of one of `term`'s surfaces (their documents and lens
-/// blocks' native views) holds `text` in its own text.
+/// Whether a surface's main content, dock or native lens view holds `text`.
 #[cfg(native)]
 pub fn shows(term: &Terminal, text: &str) -> bool {
 	term.screen().surfaces().iter().any(|surface| {
 		let doc = surface.doc();
-		let mut stack: Vec<_> = ["main", "native"]
+		let mut stack: Vec<_> = ["main", "native", "dock"]
 			.into_iter()
 			.filter_map(|id| doc.get(id))
 			.collect();
@@ -3786,7 +3970,7 @@ impl Play {
 		let Some(pane) = listener(app)? else {
 			return Ok(Settle::Retry(listening));
 		};
-		if app.plays.playing.iter().any(|p| p.pane == pane) {
+		if app.plays.in_pane(pane) {
 			return Err(CommandError::Failed(String::from(
 				"a paced recording is still playing in the focused pane",
 			)));
@@ -3813,6 +3997,19 @@ pub struct Plays {
 	playing: Vec<Paced>,
 	/// When the pending [`pump`] timer fires (document ms).
 	wake:    Option<f64>,
+}
+
+#[cfg(native)]
+impl Plays {
+	/// Whether any pane still has frames due on the document clock.
+	pub(super) fn any(&self) -> bool {
+		!self.playing.is_empty()
+	}
+
+	/// Whether the pane still has frames due on the document clock.
+	pub(super) fn in_pane(&self, pane: u64) -> bool {
+		self.playing.iter().any(|p| p.pane == pane)
+	}
 }
 
 /// A recording playing at its pace ([`Plays`]).

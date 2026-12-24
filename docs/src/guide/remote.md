@@ -29,7 +29,7 @@ per-user service after a reboot. For unattended startup, opt in below.
 
 | Command | Does |
 | --- | --- |
-| **Switch host…** ⌃⌘H (Ctrl+Shift+J) | Show another host's sessions |
+| **Switch host…** ⌃⌘H (Ctrl+Shift+J) | Show another host's sessions, or connect to a saved host |
 | **Switch host window…** | Show another of the current host's windows here: the sessions its window there runs, or those a window left running |
 | **New session on host…** | Start a session there |
 | **Disconnect from host…** | Close the connection; the host's programs keep running |
@@ -48,6 +48,13 @@ tern remote attach HOST [WINDOW]  # show one of them in Tern
 
 `tern remote attach` picks the window running sessions when there's only
 one and asks which otherwise; `1` names the host's first window.
+
+Two windows showing the same sessions share them. Closing one for good,
+while its Tern keeps other windows open, leaves the programs running if
+someone picked or looked at the sessions in the other window, and the close
+question names who. A window that only reconnected by itself doesn't keep
+them running. A phone doesn't either: the question says when one has the
+sessions on screen.
 
 The Files pane works on the host's files; **Files: Upload files to remote
 folder…** and **Files: Download to this machine** copy between machines.
@@ -115,7 +122,12 @@ From a shell:
   `/usr/local/lib/tern-remote` (Linux) or `/Library/Application Support/Tern`
   (macOS) and runs that copy, which updates itself. Run it again to move an
   older system service onto the copy.
-- `tern remote serve --user` runs the service in the foreground.
+- `tern remote serve --user` runs the service in the foreground. To find
+  its outside address, the service asks public STUN servers (Cloudflare,
+  Google, Twilio) about every five minutes, keeps the mapping open with up
+  to two that answered in between, and asks the router to forward its port
+  (NAT-PMP, PCP, UPnP). `--no-stun` and `--no-portmap` turn those off, for
+  a host that clients reach on its LAN or VPN address or through the relay.
 - `tern remote host-key --user` prints the host key again.
 - `tern remote pair` prints a code that pairs a phone with this computer,
   as **Connect from mobile…** shows it, for a computer without a window.

@@ -24,10 +24,13 @@ use crate::{
 /// paragraph's or heading's lines as text (a typed space stays where it was
 /// typed), as the old editor did.
 pub const OPTIONS: Options = Options {
-	skip_title:      false,
-	trailing_spaces: true,
-	breaks:          false,
-	math:            Math::On,
+	skip_title:          false,
+	skip_bare_locations: false,
+	trailing_spaces:     true,
+	breaks:              false,
+	recover_svg:         false,
+	math:                Math::On,
+	schemes:             crate::Schemes::NONE,
 };
 
 /// A parsed document.
@@ -1006,6 +1009,7 @@ fn shows_image(node: &Inline<'_>) -> bool {
 	match node {
 		Inline::Image { .. } => true,
 		Inline::Link { content, .. }
+		| Inline::Note { content, .. }
 		| Inline::Strong(content)
 		| Inline::Em(content)
 		| Inline::Del(content) => content.iter().any(shows_image),
@@ -1041,6 +1045,13 @@ fn inlines(content: &[Inline<'_>], marks: &MarkSet, out: &mut Vec<Node>) {
 			Inline::Swatch { text, .. } => out.push(Node::text_node(*text, marks.clone())),
 			// The tag as written: the editor shows its source.
 			Inline::Pill { text, .. } => out.push(Node::text_node(&**text, marks.clone())),
+			Inline::Note { tag, content, closed, .. } => {
+				out.push(Node::text_node(&**tag, marks.clone()));
+				inlines(content, marks, out);
+				if *closed {
+					out.push(Node::text_node("]", marks.clone()));
+				}
+			},
 			Inline::Link { content, href, title, .. } => {
 				let marks = Mark::link(href, title.as_deref()).add_to_set(marks);
 				inlines(content, &marks, out);

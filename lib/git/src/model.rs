@@ -42,8 +42,9 @@ pub struct Snapshot {
 	pub has_more:    bool,
 	/// The commit count the walk was asked for.
 	pub limit:       usize,
-	/// Digest of every ref and `HEAD`: equal digests mean history is
-	/// unchanged and only status needs re-reading.
+	/// Digest of every ref and its upstream, `HEAD`, the stash and the
+	/// worktree list: equal digests mean history is unchanged and only
+	/// status needs re-reading.
 	pub refs_sig:    u64,
 	/// An operation git is in the middle of (merge, rebase, …).
 	pub operation:   Option<Operation>,
@@ -183,8 +184,8 @@ pub struct Worktree {
 	/// Its `HEAD` commit; a checkout's only once the repository has that
 	/// commit (a snapshot fetches it).
 	pub head:    Option<Oid>,
-	/// Changed paths there (its WIP row shows when non-zero); 0 when not
-	/// counted, as in a repository with many worktrees. A checkout's are
+	/// Changed paths there (its WIP row shows when non-zero); 0 until
+	/// the first count arrives. A checkout's are
 	/// among the paths it changed since it was opened, not the edits it
 	/// started with.
 	pub changes: usize,

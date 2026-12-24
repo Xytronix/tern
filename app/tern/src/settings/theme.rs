@@ -8,6 +8,44 @@ use stencil_settings::settings;
 use stencil_window::grammar::Grammar;
 use tern_surface::Chat;
 
+/// A desktop background, read on the machine showing the window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundSource {
+	/// One local image, animated GIF or video.
+	File(String),
+	/// A slideshow of the images, GIFs and videos directly inside this folder.
+	Folder(String),
+}
+
+impl BackgroundSource {
+	pub(crate) fn path(&self) -> &str {
+		match self {
+			Self::File(path) | Self::Folder(path) => path,
+		}
+	}
+}
+
+/// The desktop terminal background (Settings › Appearance › Background).
+#[settings]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundSettings {
+	/// A local image, GIF or video as `{"file": "..."}`, or a slideshow of
+	/// them as `{"folder": "..."}`. GIFs and videos loop silently. Null turns it off.
+	pub source:    Option<BackgroundSource>,
+	/// Background opacity in percent, independent of the text and window opacity.
+	pub opacity:   u8 = 20,
+	/// Seconds between slides in a folder.
+	pub interval:  u32 = 15,
+	/// Show each file once in random order instead of by file name.
+	pub shuffle:   bool = true,
+	/// Fade between slides instead of switching instantly.
+	pub crossfade: bool = true,
+	/// Crossfade duration in milliseconds, limited during playback to half the slide interval.
+	pub fade_ms:   u32 = 1400,
+}
+
 /// Window-wide color corrections, independent of the selected light and dark
 /// themes.
 #[settings]
@@ -149,10 +187,10 @@ pub enum Ripples {
 /// The window's color scheme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemePref {
-	/// Follow the operating system.
-	System,
-	/// Always light: the default.
+	/// Follow the operating system: the default.
 	#[default]
+	System,
+	/// Always light.
 	Light,
 	/// Always dark.
 	Dark,

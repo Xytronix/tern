@@ -39,6 +39,20 @@ pub const IMAGE_COUNT: usize = 32;
 pub const IMAGE_MAX: usize = 256 << 10;
 /// Largest total of one entry's images, in bytes.
 pub const IMAGES_MAX: usize = 1 << 20;
+/// Most icons one package ships (`[icons]`).
+pub const ICON_COUNT: usize = 8;
+/// Largest icon file, in bytes.
+pub const ICON_MAX: usize = 32 << 10;
+
+/// Whether `id` matches `^[a-z][a-z0-9-]{0,31}$`: a plugin's id, a widget's
+/// within its plugin, or an icon's name.
+pub fn valid_id(id: &str) -> bool {
+	let mut bytes = id.bytes();
+	bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+		&& id.len() <= 32
+		&& bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Largest total of a package's style sheets: its top-level `styles` and
 /// every entry's confined `[ui.<name>] styles` share it.
 pub const STYLES_MAX: usize = 256 << 10;
@@ -241,8 +255,13 @@ pub struct Entry {
 	pub version:             String,
 	/// One-line description (may be empty).
 	pub description:         String,
-	/// Icon name (`tern_surface::icons::named`).
+	/// Icon name (`tern_surface::icons::resolve`): one of [`Self::icons`]'
+	/// keys, or Tern's.
 	pub icon:                String,
+	/// The package's own icons (`[icons]`), SVG source by name; missing from
+	/// older hosts.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub icons:               BTreeMap<String, String>,
 	/// The manifest's `styles`, concatenated.
 	pub css:                 String,
 	/// Its named UI entries, by name. No file or machine access is provided
@@ -317,7 +336,8 @@ impl Entry {
 		self.ui.iter().find(|b| b.name == name)
 	}
 
-	/// The UI entry block type `block` renders with.
+	/// The UI entry block type `block` renders with; `None` for one its host
+	/// half draws with `view`.
 	#[must_use]
 	pub fn block_ui(&self, block: &BlockType) -> Option<&UiBundle> {
 		self.ui(block.ui.as_deref().unwrap_or(MAIN_UI))
@@ -380,7 +400,8 @@ pub struct BlockType {
 	/// have none).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub fullscreen: bool,
-	/// The UI entry its panes mount ([`MAIN_UI`] when `None`).
+	/// The UI entry its panes mount (when `None`, [`MAIN_UI`] if the plugin
+	/// has one; see [`Entry::block_ui`]).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub ui:         Option<String>,
 	/// Localized titles by canonical language tag.
@@ -476,7 +497,30 @@ impl Catalog {
 				entry.status = Status::Failed(fault);
 			}
 		}
+		// A host's icons past the limits are dropped, not its plugin: they
+		// draw as puzzles.
+		for entry in &mut catalog.plugins {
+			if entry.icons.len() > ICON_COUNT
+				|| entry
+					.icons
+					.iter()
+					.any(|(name, svg)| !valid_id(name) || svg.len() > ICON_MAX)
+			{
+				entry.icons.clear();
+			}
+		}
 		Ok(catalog)
+	}
+
+	/// Every plugin's own icons, as `(plugin, name, svg)`
+	/// (`tern_surface::icons::PackageIcons::set`).
+	pub fn icons(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+		self.plugins.iter().flat_map(|entry| {
+			entry
+				.icons
+				.iter()
+				.map(|(name, svg)| (entry.id.as_str(), name.as_str(), svg.as_str()))
+		})
 	}
 
 	/// The Ready plugin and block type of `kind` (`plugin.block`).
@@ -705,6 +749,13 @@ mod tests {
 		assert_eq!(e.block_ui(x).map(|b| &*b.name), Some("main"));
 		let (e, y) = back.block("a.y").unwrap();
 		assert_eq!(e.block_ui(y).map(|b| &*b.name), Some("side"));
+		let mut mixed = catalog.clone();
+		mixed.plugins[0].ui.remove(0);
+		let back = Catalog::from_json(&mixed.to_json()).unwrap();
+		let (e, x) = back.block("a.x").expect("a view block beside a UI entry");
+		assert_eq!(e.block_ui(x), None);
+		let (e, y) = back.block("a.y").unwrap();
+		assert_eq!(e.block_ui(y).map(|b| &*b.name), Some("side"));
 
 		let mut forged = catalog.clone();
 		forged.plugins[0].ui[1]
@@ -784,6 +835,18 @@ mod tests {
 		);
 		assert!(old.plugins[0].ui.is_empty());
 		assert_eq!(old.plugins[1], catalog.plugins[1]);
+	}
+
+	#[test]
+	fn a_host_s_oversize_icons_are_dropped_not_its_plugin() {
+		let mut many = entry("many", Status::Ready, &[]);
+		many.icons = (0..=ICON_COUNT)
+			.map(|i| (format!("i{i}"), String::from("<svg viewBox='0 0 1 1'/>")))
+			.collect();
+		let catalog = Catalog { plugins: vec![many], ..Catalog::default() };
+		let back = Catalog::from_json(&catalog.to_json()).unwrap();
+		assert!(back.plugins[0].icons.is_empty());
+		assert_eq!(back.plugins[0].status, Status::Ready);
 	}
 
 	#[test]

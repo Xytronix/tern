@@ -23,6 +23,7 @@ use stencil_code::{
 };
 use stencil_hash::HashMap;
 use stencil_highlight::Token;
+use stencil_i18n::tr;
 use stencil_kit::{
 	Completion as CompletionView, ListboxAction, ListboxReveal, ListboxRow, MenuItem, ToastLevel,
 	toast_level,
@@ -288,7 +289,7 @@ pub(super) fn sync_queries(app: &mut Tern) {
 					nav.block,
 					nav.doc,
 					nav.fallback,
-					"Navigation unavailable for this file",
+					tr!("files_carly.editor.navigation_unavailable"),
 				);
 				return;
 			}
@@ -385,14 +386,14 @@ pub(in crate::view) enum Status {
 }
 
 impl Status {
-	pub(in crate::view) const fn label(self) -> &'static str {
+	pub(in crate::view) fn label(self) -> std::borrow::Cow<'static, str> {
 		match self {
-			Self::Off => "Off",
-			Self::Waiting => "Waiting",
-			Self::Stopped => "Stopped",
-			Self::Starting => "Starting",
-			Self::Ready => "Ready",
-			Self::Error => "Error",
+			Self::Off => tr!("widgets.cards_lsp.status_off"),
+			Self::Waiting => tr!("widgets.cards_lsp.status_waiting"),
+			Self::Stopped => tr!("widgets.cards_lsp.status_stopped"),
+			Self::Starting => tr!("widgets.cards_lsp.status_starting"),
+			Self::Ready => tr!("widgets.cards_lsp.status_ready"),
+			Self::Error => tr!("widgets.cards_lsp.status_error"),
 		}
 	}
 }
@@ -578,7 +579,12 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 					cmp.resolving = None;
 					if cmp.accepting {
 						close_completion(app);
-						toast_level(&mut app.ui, ToastLevel::Warning, "Completion", &msg);
+						toast_level(
+							&mut app.ui,
+							ToastLevel::Warning,
+							&stencil_i18n::tr!("files_carly.editor.completion"),
+							&msg,
+						);
 					}
 				}
 			},
@@ -589,7 +595,12 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 			| Pending::Rename { .. }
 			| Pending::Format { .. }
 			| Pending::ApplyWorkspaceEdit { .. } => {
-				toast_level(&mut app.ui, ToastLevel::Warning, "Language Server", &msg);
+				toast_level(
+					&mut app.ui,
+					ToastLevel::Warning,
+					&stencil_i18n::tr!("widgets.cards_lsp.title"),
+					&msg,
+				);
 			},
 			_ => tracing::debug!(ticket, error = %msg, "LSP background request failed"),
 		}
@@ -650,11 +661,18 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 				.host;
 			if let Ok(locs) = serde_json::from_str::<Vec<Location>>(&payload_json) {
 				if locs.is_empty() {
-					missing_target(app, block, doc, fallback, "No definition found");
+					missing_target(app, block, doc, fallback, tr!("files_carly.editor.no_definition"));
 				} else if locs.len() == 1 {
 					jump_to_location(app, block, host, &locs[0], beside);
 				} else {
-					show_references(app, block, host, locs, "Definitions", beside);
+					show_references(
+						app,
+						block,
+						host,
+						locs,
+						&stencil_i18n::tr!("files_carly.editor.definitions"),
+						beside,
+					);
 				}
 				return true;
 			}
@@ -665,9 +683,21 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 			}
 			if let Ok(locs) = serde_json::from_str::<Vec<Location>>(&payload_json) {
 				if locs.is_empty() {
-					toast_level(&mut app.ui, ToastLevel::Info, "Language Server", "No references found");
+					toast_level(
+						&mut app.ui,
+						ToastLevel::Info,
+						&stencil_i18n::tr!("widgets.cards_lsp.title"),
+						&stencil_i18n::tr!("files_carly.editor.no_references"),
+					);
 				} else {
-					show_references(app, block, host, locs, "References", false);
+					show_references(
+						app,
+						block,
+						host,
+						locs,
+						&stencil_i18n::tr!("files_carly.editor.references"),
+						false,
+					);
 				}
 				return true;
 			}
@@ -678,8 +708,8 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 					toast_level(
 						&mut app.ui,
 						ToastLevel::Info,
-						"Code Actions",
-						"No quick fixes available",
+						&stencil_i18n::tr!("core.commands.lsp_code_actions"),
+						&stencil_i18n::tr!("files_carly.editor.no_quick_fixes"),
 					);
 				} else {
 					show_code_actions(app, block, host, actions);
@@ -699,14 +729,29 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 				show_rename(app, block, doc, byte, &word);
 				return true;
 			}
-			toast_level(&mut app.ui, ToastLevel::Info, "Rename Symbol", "Cannot rename symbol here");
+			toast_level(
+				&mut app.ui,
+				ToastLevel::Info,
+				&stencil_i18n::tr!("core.commands.lsp_rename_symbol"),
+				&stencil_i18n::tr!("files_carly.editor.cannot_rename"),
+			);
 		},
 		Pending::Rename { host } => {
 			if let Ok(Some(edit)) = serde_json::from_str::<Option<WorkspaceEdit>>(&payload_json) {
-				apply_workspace_edit(app, host, &edit, "Renamed symbol");
+				apply_workspace_edit(
+					app,
+					host,
+					&edit,
+					&stencil_i18n::tr!("files_carly.editor.renamed"),
+				);
 				return true;
 			}
-			toast_level(&mut app.ui, ToastLevel::Info, "Rename Symbol", "Server returned no edits");
+			toast_level(
+				&mut app.ui,
+				ToastLevel::Info,
+				&stencil_i18n::tr!("core.commands.lsp_rename_symbol"),
+				&stencil_i18n::tr!("files_carly.editor.no_edits"),
+			);
 		},
 		Pending::Format { block, doc, version } => {
 			if let Some(text) = app
@@ -729,11 +774,7 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 				.ok()
 				.and_then(|v| v.get("files").and_then(Value::as_u64))
 				.unwrap_or(1);
-			let detail = if files == 1 {
-				String::from("Updated 1 file")
-			} else {
-				format!("Updated {files} files")
-			};
+			let detail = stencil_i18n::tr!("files_carly.editor.updated_files", files = files);
 			toast_level(&mut app.ui, ToastLevel::Success, &label, &detail);
 			return true;
 		},
@@ -801,8 +842,8 @@ pub(super) fn on_response(app: &mut Tern, ticket: u64, ok: bool, payload_json: S
 			toast_level(
 				&mut app.ui,
 				ToastLevel::Info,
-				"Language Server",
-				"Restarting language server…",
+				&stencil_i18n::tr!("widgets.cards_lsp.title"),
+				&stencil_i18n::tr!("files_carly.editor.restarting"),
 			);
 			return true;
 		},
@@ -894,7 +935,8 @@ pub(super) fn symbol_actions(app: &mut Tern, block: u64, x: f32, y: f32) -> Vec<
 			continue;
 		}
 		let row = if beside {
-			MenuItem::new("Open Definition Beside").lead(cmd.icon())
+			MenuItem::new(stencil_i18n::tr!("files_carly.editor.open_definition_beside"))
+				.lead(cmd.icon())
 		} else {
 			crate::view::menus::item(cmd)
 		};
@@ -974,8 +1016,12 @@ pub(super) fn toggle_lsp(app: &mut Tern) {
 	toast_level(
 		&mut app.ui,
 		ToastLevel::Info,
-		"Language Servers (LSP)",
-		if next { "Enabled" } else { "Disabled" },
+		&stencil_i18n::tr!("files_carly.editor.language_servers"),
+		&tr!(if next {
+			"files_carly.editor.enabled"
+		} else {
+			"files_carly.editor.disabled"
+		}),
 	);
 	app.render();
 }
@@ -986,8 +1032,8 @@ pub(in crate::view) fn restart(app: &mut Tern, block: Option<u64>) {
 		toast_level(
 			&mut app.ui,
 			ToastLevel::Info,
-			"Language Server",
-			"LSP is disabled — enable it first",
+			&stencil_i18n::tr!("widgets.cards_lsp.title"),
+			&stencil_i18n::tr!("files_carly.editor.lsp_disabled"),
 		);
 		return;
 	}
@@ -1000,8 +1046,8 @@ pub(in crate::view) fn restart(app: &mut Tern, block: Option<u64>) {
 			toast_level(
 				&mut app.ui,
 				ToastLevel::Info,
-				"Language Server",
-				"Waiting for the file to open on its host",
+				&stencil_i18n::tr!("widgets.cards_lsp.title"),
+				&stencil_i18n::tr!("files_carly.editor.waiting_for_file"),
 			);
 		}
 		return;
@@ -1026,7 +1072,12 @@ fn step_diagnostic(app: &mut Tern, backward: bool) {
 			.with_view(&mut app.ui, |ui, view| view.step_diagnostic(ui, &text.borrow(), backward))
 			.unwrap_or(true)
 		{
-			toast_level(&mut app.ui, ToastLevel::Info, "Diagnostics", "No diagnostics in this file");
+			toast_level(
+				&mut app.ui,
+				ToastLevel::Info,
+				&stencil_i18n::tr!("files_carly.editor.diagnostics"),
+				&stencil_i18n::tr!("files_carly.editor.no_diagnostics"),
+			);
 		}
 	}
 }
@@ -1052,7 +1103,7 @@ fn missing_target(
 	block: u64,
 	doc: u64,
 	fallback: Option<(OpenTarget, Modifiers)>,
-	reason: &'static str,
+	reason: std::borrow::Cow<'static, str>,
 ) {
 	if let Some((target, mods)) = fallback
 		&& let OpenTarget::Path { path, .. } = &target
@@ -1063,12 +1114,22 @@ fn missing_target(
 				if result.is_ok_and(|entry| entry.kind == wire::EntryKind::File) {
 					super::code_host::open(app, block, &target, mods);
 				} else {
-					toast_level(&mut app.ui, ToastLevel::Info, "Language Server", reason);
+					toast_level(
+						&mut app.ui,
+						ToastLevel::Info,
+						&stencil_i18n::tr!("widgets.cards_lsp.title"),
+						&reason,
+					);
 				}
 			}
 		});
 	} else {
-		toast_level(&mut app.ui, ToastLevel::Info, "Language Server", reason);
+		toast_level(
+			&mut app.ui,
+			ToastLevel::Info,
+			&stencil_i18n::tr!("widgets.cards_lsp.title"),
+			&reason,
+		);
 	}
 }
 
@@ -1788,7 +1849,7 @@ fn show_completion(app: &mut Tern, site: CompletionSite, items: Vec<CompletionIt
 	let view = CompletionView::mount_capped(
 		&mut app.ui,
 		"lsp-cmp",
-		"Autocomplete",
+		&stencil_i18n::tr!("files_carly.editor.autocomplete"),
 		&rows,
 		anchor,
 		MAX_COMPLETIONS,
@@ -2020,8 +2081,8 @@ fn accept_completion(app: &mut Tern) {
 		toast_level(
 			&mut app.ui,
 			ToastLevel::Warning,
-			"Completion",
-			"Unsupported snippet or conflicting edits. The file was not changed.",
+			&stencil_i18n::tr!("files_carly.editor.completion"),
+			&stencil_i18n::tr!("files_carly.editor.unsupported_snippet"),
 		);
 	}
 }
@@ -2175,6 +2236,9 @@ enum ListTarget {
 
 struct ListRowData {
 	title:  String,
+	/// Dim parent path shown after a reference's file name: just enough
+	/// directories to tell same-named files apart (empty otherwise).
+	dir:    String,
 	meta:   String,
 	target: ListTarget,
 }
@@ -2184,7 +2248,7 @@ struct ListProps {
 	block:    u64,
 	host:     HostId,
 	heading:  String,
-	hint:     &'static str,
+	hint:     std::borrow::Cow<'static, str>,
 	rows:     Vec<ListRowData>,
 	selected: usize,
 }
@@ -2221,14 +2285,17 @@ impl RetainedComponent for LspListPopup {
 			<div id="tn-lsp-list" class="lsp-pop lsp-list-pop">
 				<div class="lsp-list-head">
 					<span>{state.heading.as_str()}</span>
-					<span class="lsp-list-meta">{state.hint}</span>
+					<span class="lsp-list-meta">{state.hint.as_ref()}</span>
 				</div>
 				<div class="lsp-list-body">
 					for (idx, row) in state.rows.iter().enumerate(), key = idx {
 						<button class="lsp-list-row" class:sel={idx == selected}
 							on:pointerdown={|_, ev| ev.stop()}
 							on:click={ListAction::Pick(idx)}>
-							<span class="lsp-list-title">{row.title.as_str()}</span>
+							<span class="lsp-list-title" class:file={!row.dir.is_empty()}>{row.title.as_str()}</span>
+							if !row.dir.is_empty() {
+								<span class="lsp-list-dir">{row.dir.as_str()}</span>
+							}
 							<span class="lsp-list-meta">{row.meta.as_str()}</span>
 						</button>
 					}
@@ -2264,20 +2331,173 @@ fn show_references(
 	let anchor =
 		caret_rect_of(app, block, doc_id).unwrap_or_else(|| gfx::Rect::new(100.0, 100.0, 8.0, 16.0));
 	let heading = format!("{title} ({})", items.len());
-	let rows = items
-		.into_iter()
-		.map(|location| {
-			let title = uri_to_path(&location.uri)
+	let rows = reference_rows(items, beside);
+	let hint = format!("↑↓ · {} · Esc", stencil_kit::named_chord(&["enter"])).into();
+	let props = ListProps { block, host, heading, rows, hint, selected: 0 };
+	open_list(app, props, anchor, 420.0, 280.0);
+}
+
+/// Keep the server's order, but show enough parent directories to tell
+/// same-named files apart. Several hits in one file share a label.
+fn reference_rows(items: Vec<Location>, beside: bool) -> Vec<ListRowData> {
+	// Keyed by server-supplied URIs: randomized maps, order comes from the
+	// sort below and from `items`.
+	let mut files = std::collections::HashMap::new();
+	for item in &items {
+		files.entry(item.uri.as_str()).or_insert_with(|| {
+			uri_to_path(&item.uri)
 				.ok()
-				.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-				.unwrap_or_else(|| location.uri.clone());
-			let start = location.range.start;
-			let meta = format!("Ln {}, Col {}", start.line + 1, start.character + 1);
-			ListRowData { title, meta, target: ListTarget::Reference { location, beside } }
+				.filter(|p| p.file_name().is_some())
+		});
+	}
+	let mut paths: Vec<_> = files.values().filter_map(Option::as_deref).collect();
+	// Paths with a common suffix are adjacent in this order. Only the two
+	// neighbours can require a longer title.
+	paths.sort_unstable_by(|a, b| a.components().rev().cmp(b.components().rev()));
+	paths.dedup();
+	let mut dirs = std::collections::HashMap::new();
+	let mut previous = 0;
+	for (i, &path) in paths.iter().enumerate() {
+		let next = paths.get(i + 1).map_or(0, |other| {
+			path
+				.components()
+				.rev()
+				.zip(other.components().rev())
+				.take_while(|(a, b)| a == b)
+				.count()
+		});
+		let depth = previous.max(next) + 1;
+		let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+		let dir = path
+			.ancestors()
+			.nth(depth)
+			.and_then(|ancestor| parent.strip_prefix(ancestor).ok())
+			.unwrap_or(parent);
+		dirs.insert(path, dir.to_string_lossy());
+		previous = next;
+	}
+	let labels: Vec<_> = items
+		.iter()
+		.map(|item| match files[item.uri.as_str()].as_deref() {
+			Some(path) => (
+				path
+					.file_name()
+					.unwrap_or_default()
+					.to_string_lossy()
+					.into_owned(),
+				dirs[path].to_string(),
+			),
+			None => (item.uri.clone(), String::new()),
 		})
 		.collect();
-	let props = ListProps { block, host, heading, rows, hint: "↑↓ · ⏎ · Esc", selected: 0 };
-	open_list(app, props, anchor, 420.0, 280.0);
+	items
+		.into_iter()
+		.zip(labels)
+		.map(|(location, (title, dir))| {
+			let start = location.range.start;
+			let meta = stencil_i18n::tr!(
+				"files_carly.editor.location",
+				line = start.line + 1,
+				column = start.character + 1
+			);
+			ListRowData { title, dir, meta, target: ListTarget::Reference { location, beside } }
+		})
+		.collect()
+}
+
+#[test]
+fn references_distinguish_files_not_hits_in_the_same_file() {
+	let items = [
+		"file:///work/red/src/lib.rs",
+		"file:///work/docs/lib.rs",
+		"file:///work/red/src/lib.rs",
+		"file:///work/blue%20app/src/lib.rs",
+		"file:///work/red/src/main.rs",
+		"untitled:buffer",
+	]
+	.map(|uri| Location { uri: uri.into(), range: Default::default() });
+	let rows = reference_rows(items.to_vec(), true);
+	for (row, expected) in rows.iter().zip(&items) {
+		assert!(
+			matches!(&row.target, ListTarget::Reference { location, beside: true } if location == expected)
+		);
+	}
+	let mut ui = Document::new();
+	let root = ui.root();
+	ui.mount_component::<LspListPopup>(root, ListProps {
+		block: 1,
+		host: crate::session::hosts::LOCAL,
+		heading: "References".into(),
+		hint: "".into(),
+		rows,
+		selected: 0,
+	});
+	ui.update(0.0);
+	// Each row's file name and its dim parent path, as rendered.
+	let labels: Vec<_> = ui
+		.query_all(".lsp-list-row")
+		.expect("selector")
+		.into_iter()
+		.map(|row| match ui.node(row).children.as_slice() {
+			&[title, dir, _meta] => (ui.text_content(title), ui.text_content(dir)),
+			&[title, _meta] => (ui.text_content(title), String::new()),
+			other => panic!("{other:?}"),
+		})
+		.collect();
+	assert_eq!(labels, [
+		("lib.rs".into(), "red/src".into()),
+		("lib.rs".into(), "docs".into()),
+		("lib.rs".into(), "red/src".into()),
+		("lib.rs".into(), "blue app/src".into()),
+		("main.rs".into(), String::new()),
+		("untitled:buffer".into(), String::new()),
+	]);
+}
+
+#[test]
+fn same_named_references_stay_apart_in_a_narrow_list() {
+	let long = "w".repeat(160);
+	let items = ["red", "blue"].map(|end| Location {
+		uri:   format!("file:///work/{long}-{end}/src/lib.rs"),
+		range: Default::default(),
+	});
+	let mut ui = Document::new();
+	ui.set_viewport(400.0, 300.0, 1.0);
+	let root = ui.root();
+	ui.mount_component::<LspListPopup>(root, ListProps {
+		block:    1,
+		host:     crate::session::hosts::LOCAL,
+		heading:  "References".into(),
+		hint:     "".into(),
+		rows:     reference_rows(items.to_vec(), false),
+		selected: 0,
+	});
+	ui.update(0.0);
+	// What each row draws, its ellipsis as `…`.
+	let shown: Vec<String> = ui
+		.query_all(".lsp-list-row")
+		.expect("selector")
+		.into_iter()
+		.map(|row| {
+			assert!(ui.rect(row).raw().w <= 400.0);
+			let glyphs = ui.capture_glyphs(row);
+			glyphs
+				.clusters
+				.iter()
+				.map(|c| {
+					if c.text.is_empty() {
+						"…"
+					} else {
+						c.text.as_str()
+					}
+				})
+				.collect()
+		})
+		.collect();
+	assert_eq!(shown.len(), 2);
+	for (row, end) in shown.iter().zip(["-red/src", "-blue/src"]) {
+		assert!(row.starts_with("lib.rs") && row.contains(end), "{row}");
+	}
 }
 
 fn show_code_actions(app: &mut Tern, block: u64, host: HostId, items: Vec<CodeActionOrCommand>) {
@@ -2287,14 +2507,15 @@ fn show_code_actions(app: &mut Tern, block: u64, host: HostId, items: Vec<CodeAc
 	};
 	let anchor =
 		caret_rect_of(app, block, doc_id).unwrap_or_else(|| gfx::Rect::new(100.0, 100.0, 8.0, 16.0));
-	let heading = format!("Code Actions ({})", items.len());
+	let heading = stencil_i18n::tr!("files_carly.editor.code_action_count", count = items.len());
 	let rows = items
 		.into_iter()
 		.map(|item| match item {
 			CodeActionOrCommand::CodeAction(a) => ListRowData {
 				title:  a.title,
+				dir:    String::new(),
 				meta:   if a.is_preferred == Some(true) {
-					String::from("★ quickfix")
+					stencil_i18n::tr!("files_carly.editor.quick_fix").into_owned()
 				} else {
 					a.kind.unwrap_or_default()
 				},
@@ -2302,12 +2523,24 @@ fn show_code_actions(app: &mut Tern, block: u64, host: HostId, items: Vec<CodeAc
 			},
 			CodeActionOrCommand::Command(c) => ListRowData {
 				title:  c.title,
+				dir:    String::new(),
 				meta:   String::from("cmd"),
 				target: ListTarget::Fix(None),
 			},
 		})
 		.collect();
-	let props = ListProps { block, host, heading, rows, hint: "⏎ Apply · Esc", selected: 0 };
+	let props = ListProps {
+		block,
+		host,
+		heading,
+		rows,
+		hint: stencil_i18n::tr!(
+			"files_carly.editor.apply_hint",
+			shortcut = stencil_kit::named_chord(&["enter"])
+		)
+		.into(),
+		selected: 0,
+	};
 	open_list(app, props, anchor, 380.0, 240.0);
 }
 
@@ -2328,7 +2561,7 @@ fn accept_list_item(app: &mut Tern, root: NodeId, index: usize) {
 				&mut app.ui,
 				ToastLevel::Info,
 				&row.title,
-				"Action has no direct workspace edit",
+				&stencil_i18n::tr!("files_carly.editor.no_workspace_edit"),
 			);
 		},
 	}
@@ -2394,7 +2627,7 @@ impl RenameBox {
 		let mut input = NodeId::default();
 		ui!(patch doc, root =>
 			<div id="tn-lsp-rename" class="lsp-pop lsp-rename">
-				<div class="lsp-rename-head">"Rename Symbol (⏎ to apply, Esc to cancel)"</div>
+				<div class="lsp-rename-head">{stencil_i18n::tr!("files_carly.editor.rename_hint", shortcut = stencil_kit::named_chord(&["enter"]))}</div>
 				<input ref={&mut input} class="lsp-rename-in" type="text"
 					on:keydown={|doc, ev| {
 						let Some(press) = ev.key_press() else { return };
@@ -2483,8 +2716,8 @@ pub(super) fn jump_to_location(
 		toast_level(
 			&mut app.ui,
 			ToastLevel::Warning,
-			"Go to definition",
-			"The server returned a location outside the file system",
+			&stencil_i18n::tr!("core.commands.lsp_go_to_definition"),
+			&stencil_i18n::tr!("files_carly.editor.outside_fs"),
 		);
 		return;
 	};

@@ -25,15 +25,16 @@ The plugin is host-only: the manifest names no window entry.
 ## Install
 
 ```sh
-tern plugin install github.com/stencil-hq/tern-sdk/plugins/examples/dirvars
+tern plugin install github.com/stencil-hq/tern/sdk/plugins/examples/dirvars
 ```
 
 While you change it, clone the SDK and link the folder instead, so Tern
 reloads it on every save:
 
 ```sh
-git clone https://github.com/stencil-hq/tern-sdk
-tern plugin link tern-sdk/plugins/examples/dirvars
+git clone --depth 1 --filter=blob:none --sparse https://github.com/stencil-hq/tern
+git -C tern sparse-checkout set sdk
+tern plugin link tern/sdk/plugins/examples/dirvars
 ```
 
 Copy `sample.tern-env` to a project as `.tern-env`. Open **Directory
@@ -89,7 +90,7 @@ daemon itself sets on top of the pane's base environment:
 
 | In `spec.env` | Not in `spec.env` |
 | --- | --- |
-| `TERN_PANE`, `TERN_IDENTITY`, `TERN_PANE_SOCKET`, `TERN_WINDOW_KEY`, `TERN_WINDOW_SOCKET`, `TERN_EXE`, `TERN_LENSES`, `TERN_COMPLETE`, `TERN_BLOB_DIR` | `HOME`, `PATH`, `USER`, `SHELL`, anything from your profile |
+| `TERN_PANE`, `TERN_IDENTITY`, `TERN_PANE_SOCKET`, `TERN_WINDOW_KEY`, `TERN_WINDOW_SOCKET`, `TERN_EXE`, `TERN_LENSES`, `TERN_LENSES_OFF`, `TERN_COMPLETE`, `TERN_BLOB_DIR` | `HOME`, `PATH`, `USER`, `SHELL`, anything from your profile |
 
 A local pane starts from a fresh login's environment (your account's
 `HOME`, `USER`, `SHELL` and a `PATH` the login shell builds; on Windows the
