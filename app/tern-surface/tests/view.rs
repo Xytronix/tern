@@ -14,6 +14,10 @@ use stencil_math::{Size, Vec2};
 use stencil_ui::{
 	Document, EditCommand, HostText, InputEvent, Modifiers, NodeId, Pointer, PointerButton,
 	ScrollBehavior, ScrollPhase, SvgElement, Tag, TextPos,
+	a11y::{
+		self,
+		accesskit::{Action, Role},
+	},
 	css::{self, FontFamily, GenericFamily, Keyword, Property},
 	gfx,
 };
@@ -18765,6 +18769,14 @@ fn a_click_on_a_spotlight_figure_runs_its_notes_action_and_keeps_the_step_open()
 	assert!(!ui.has_class(pane.el("t0").expect("drawn"), "sf-folded"), "the step stays open");
 }
 
+/// The role assistive technology can click `el` as, if any.
+fn clickable_as(pane: &Pane, el: NodeId) -> Option<Role> {
+	let id = a11y::node_id(el);
+	let tree = pane.app.ui.accessibility_tree(None);
+	let (_, node) = tree.nodes.iter().find(|(at, _)| *at == id)?;
+	node.supports_action(Action::Click).then(|| node.role())
+}
+
 /// Step `t{i}` with its Spotlight note, keyed `spotlight:c{i}`, saying `words`
 /// and offering `actions`.
 fn spotlit(i: usize, words: &str, actions: &Value) -> [Value; 2] {
@@ -18797,6 +18809,8 @@ fn a_click_on_the_work_heads_spotlight_total_names_all_the_runs_notes() {
 	assert_eq!(attr(&pane, spot, "role").as_deref(), Some("button"));
 	assert_eq!(attr(&pane, spot, "aria-label").as_deref(), Some("Spotlight 600"));
 	let label = pane.child(head, "sf-work-label");
+	let name = attr(&pane, label, "aria-label").expect("named");
+	assert!(!name.contains("Spotlight"), "the button alone says the count: {name}");
 	let unfolded = |pane: &Pane| attr(pane, label, "aria-expanded");
 	assert_eq!(unfolded(&pane).as_deref(), Some("false"));
 	pane.events();
@@ -18805,7 +18819,7 @@ fn a_click_on_the_work_heads_spotlight_total_names_all_the_runs_notes() {
 		r#"["spotlight:c0","spotlight:c1","spotlight:c2","spotlight:c3","spotlight:c4"]"#});
 	pane.click(spot);
 	pane.sync();
-	assert_eq!(pane.events(), [opened.clone()]);
+	assert_eq!(pane.events(), std::slice::from_ref(&opened));
 	pane.app.ui.focus(spot);
 	pane.key(stencil_ui::Key::Enter);
 	pane.sync();
@@ -18818,6 +18832,40 @@ fn a_click_on_the_work_heads_spotlight_total_names_all_the_runs_notes() {
 	pane.pass(FOLDED_MS);
 	assert_eq!(unfolded(&pane).as_deref(), Some("true"), "a click beside the star unfolds it");
 	assert_eq!(pane.events(), [] as [Value; 0]);
+}
+
+/// A grouped read held out whole says no count, yet its comparisons open.
+#[test]
+fn a_run_whose_spotlight_notes_have_no_count_still_opens_its_results() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let mut blocks = vec![json!({"id": "q", "k": "md", "p": {"text": "Why?"}})];
+	blocks.extend(spotlit(0, "held out", &json!({"run": "spotlight.run"})));
+	blocks.push(answer("a"));
+	pane.main(&blocks);
+	pane.pass(FOLDED_MS);
+	let head = with_class(&pane, "sf-work-head")[0];
+	let spot = pane.child(head, "sf-work-spot");
+	assert!(!pane.app.ui.has_class(spot, "sf-hidden"));
+	assert_eq!(pane.child_text(head, "sf-work-spot"), "\u{f005}", "a star without a number");
+	assert_eq!(attr(&pane, spot, "aria-label").as_deref(), Some("Spotlight"));
+	assert_eq!(clickable_as(&pane, spot), Some(Role::Button));
+	pane.events();
+	pane.click(spot);
+	pane.sync();
+	assert_eq!(pane.events(), [json!({"ev": "action", "id": "n0", "act": "spotlight.run",
+		"sf": "s1", "value": r#"["spotlight:c0"]"#})]);
+
+	pane.frame(json!([["set", "n0", {"actions": {}}]]));
+	pane.sync();
+	assert!(pane.app.ui.has_class(spot, "sf-hidden"), "nothing to say or open");
+	pane.frame(json!([["set", "n0", {"actions": {"run": "spotlight.run"}}]]));
+	pane.sync();
+	assert!(!pane.app.ui.has_class(spot, "sf-hidden"));
+	pane.events();
+	pane.click(spot);
+	pane.sync();
+	assert_eq!(pane.events().len(), 1, "offered again, it opens them once");
 }
 
 #[test]
@@ -18876,12 +18924,22 @@ fn a_spotlight_total_without_results_to_open_folds_with_the_head() {
 	let head = with_class(&pane, "sf-work-head")[0];
 	let spot = pane.child(head, "sf-work-spot");
 	assert!(pane.app.ui.has_class(spot, "sf-act"));
+	assert_eq!(clickable_as(&pane, spot), Some(Role::Button));
+	let label = pane.child(head, "sf-work-label");
+	let named = |pane: &Pane| {
+		attr(pane, label, "aria-label")
+			.expect("named")
+			.ends_with("Spotlight 200")
+	};
+	assert!(!named(&pane), "the button says the count");
 
 	pane.frame(json!([["set", "n0", {"actions": {"click": "spotlight"}}]]));
 	pane.sync();
 	assert!(!pane.app.ui.has_class(spot, "sf-act"));
 	assert_eq!(attr(&pane, spot, "role"), None);
-	let label = pane.child(head, "sf-work-label");
+	assert_eq!(clickable_as(&pane, spot), None, "no click target beside the head's");
+	assert_eq!(clickable_as(&pane, label), Some(Role::Button));
+	assert!(named(&pane), "the head says the same count now");
 	let unfolded = |pane: &Pane| attr(pane, label, "aria-expanded");
 	assert_eq!(unfolded(&pane).as_deref(), Some("false"));
 	pane.events();

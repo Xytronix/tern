@@ -214,8 +214,9 @@ The head also shows a star and the tokens the run's Spotlight notes saved
 together, without what held-out results only would have saved, unless every
 result in the run was held out. When a note offers a `run` action, a click,
 Enter or Space on this total runs it for the whole run and leaves the fold as
-it is ([Pointer actions](../protocol/input.md#pointer-actions)); without one the
-total is part of the head.
+it is ([Pointer actions](../protocol/input.md#pointer-actions)), and the star
+shows alone when no note has a count; without a `run` action the total is part
+of the head.
 
 Each step reads as one `div.sf-work-line`: the tool's icon and `intent` (else its
 `title`, with the `command` or `target` beside it), the command and the time on

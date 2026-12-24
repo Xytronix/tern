@@ -196,10 +196,12 @@
 	}
 	:scope .sf-work-label:focus-visible,
 	:scope .sf-work-counter:focus-visible,
-	:scope .sf-work-spot:focus-visible,
 	:scope .sf-work-more:focus-visible,
 	:scope .sf-work-line:focus-visible {
 		box-shadow: 0 0 0 1px var(--accent);
+	}
+	:scope .sf-work-spot:focus-visible {
+		box-shadow: 0 0 0 1px var(--t3);
 	}
 	/* the head's words, diff stats and Spotlight figure trimmed to their capitals: centered as
 	   flex items, they share one line with the star and the chevron */
