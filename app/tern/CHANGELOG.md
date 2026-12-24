@@ -13,6 +13,8 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+## 1.0.4
+
 ### Added
 
 - **Sound while Tern is in front**: hear an agent in another pane waiting for you or ending its turn (Settings › Agents › Notifications, off by default)
@@ -33,6 +35,7 @@ versions (`src/changelog.rs`).
 ### Fixed
 
 - Long output could flash, go blank or fade back in while you resized its pane
+- On a busy computer, Tern could give up on its session daemon before it had started
 - Links in scrollback could open the wrong address after resizing the window
 - Files or text dropped onto Tern were sometimes ignored
 - File paths with spaces could not be opened from terminal output, or from agent chats when quoted or in inline code
@@ -84,6 +87,7 @@ versions (`src/changelog.rs`).
 
 - SDKs: several keys and modifiers were missed or misread, including keypad Enter, Backspace, F3, F13-F20 and Alt+Escape
 - The TypeScript SDK's list of known terminal features omitted image annotation
+- Language server queries could occasionally fail although the server had answered
 
 #### macOS
 
