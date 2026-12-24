@@ -70,7 +70,8 @@
 //! unseen, then fade in ([`tern_surface::View::pace`]), as do those whose
 //! output moved their window off everything it held while out of sight
 //! ([`tern_surface::View::returned`]). The phone client warms nothing up
-//! ([`cold`]).
+//! ([`cold`]): a chat first shown there opens on what is in view, at once
+//! ([`tern_surface::View::switch_chat`]).
 
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;

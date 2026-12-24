@@ -515,6 +515,184 @@ fn a_phone_mounts_a_tab_only_as_it_shows() {
 	}
 }
 
+/// The touch client, `width` px wide, its second tab's pane holding the chat
+/// `bytes` draw, rested 2 s and then showing that tab for the first time: the
+/// app on the frame that shows it, the pane, and that frame's time.
+fn first_open(width: f32, bytes: &[u8]) -> (Tern, u64, f64) {
+	let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+	let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	app.ui.set_viewport(width, 896.0, 2.0);
+	crate::view::phone::Script::Phone(None)
+		.run(&mut app)
+		.unwrap();
+	app.session.new_tab();
+	let pane = app.session.focus_id().expect("the second tab's pane");
+	app.session
+		.pane_mut(pane)
+		.and_then(|p| p.term.as_mut())
+		.expect("a terminal")
+		.screen_mut()
+		.feed(bytes);
+	app.session.select_tab(0);
+	app.render();
+	let mut t = 0.0;
+	for _ in 0..240 {
+		t += 8.33;
+		frame_at(&mut app, t);
+	}
+	assert!(app.stage.surfaces(pane).is_none_or(|v| v.is_empty()), "nothing mounts unopened");
+	app.session.select_tab(1);
+	app.render();
+	t += 8.33;
+	frame_at(&mut app, t);
+	(app, pane, t)
+}
+
+/// The opacity `el` shows at: its own and its ancestors'.
+fn opacity(ui: &stencil_ui::Document, el: NodeId) -> f32 {
+	std::iter::once(el)
+		.chain(ui.ancestors(el))
+		.filter_map(|n| ui.node(n).style().computed.number(Property::Opacity))
+		.product()
+}
+
+/// The golden omp chat, its surface left open (the recording ends closing
+/// it), and its last frame's number.
+fn open_chat() -> (Vec<u8>, u64) {
+	let recording = std::fs::read_to_string("goldens/fixtures/omp-scrollback.jsonl").unwrap();
+	let open = recording
+		.lines()
+		.filter(|line| !line.contains(r#""verb":"x""#))
+		.collect::<Vec<_>>();
+	let last = open
+		.iter()
+		.filter_map(|line| {
+			serde_json::from_str::<serde_json::Value>(line).ok()?["body"]["s"].as_u64()
+		})
+		.max()
+		.expect("a frame");
+	(super::super::surface::recorded(&open.join("\n")), last)
+}
+
+/// The transcript's blocks in view, 896 px high: each one's text and opacity.
+fn messages_in_view(app: &Tern) -> Vec<(String, f32)> {
+	let ui = &app.ui;
+	ui.query_all(".sf-main > [data-id]")
+		.unwrap()
+		.into_iter()
+		.filter(|&el| {
+			let r = ui.rect_now(el).raw();
+			r.h > 0.0 && r.bottom() > 0.0 && r.y < 896.0
+		})
+		.map(|el| (ui.text_content(el), opacity(ui, el)))
+		.collect()
+}
+
+/// A chat opened for the first time on a phone or a tablet shows the messages
+/// in view on that very frame, none of them arriving.
+#[test]
+fn a_phone_shows_a_chat_at_once_as_it_first_opens() {
+	let (bytes, _) = open_chat();
+	for width in [414.0, 1024.0] {
+		let (app, ..) = first_open(width, &bytes);
+		let shown = messages_in_view(&app);
+		for text in ["step 12", "Turn 12 done."] {
+			assert!(shown.iter().any(|(t, _)| t.contains(text)), "{width}, {text}: {shown:?}");
+		}
+		assert!(shown.iter().all(|&(_, o)| o == 1.0), "{width}: messages arrive: {shown:?}");
+	}
+}
+
+/// A message that comes a frame after a phone first opened its chat arrives
+/// as any other, the ones before it staying as they were.
+#[test]
+fn a_message_right_after_a_chat_first_opens_still_arrives() {
+	let (bytes, last) = open_chat();
+	let (mut app, pane, t) = first_open(414.0, &bytes);
+	let frame = serde_json::json!({"sf": "s:1", "s": last + 1, "ops": [
+		["add", "late", "main", null, {"id": "late", "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": "late/t", "k": "md", "p": {"text": "A late reply."}},
+		]}],
+	]});
+	app.stage.reclaim_terms(&mut app.session);
+	app.session
+		.pane_mut(pane)
+		.and_then(|p| p.term.as_mut())
+		.expect("a terminal")
+		.screen_mut()
+		.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	app.render();
+	frame_at(&mut app, t + 8.33);
+	let shown = messages_in_view(&app);
+	let (late, before): (Vec<_>, Vec<_>) = shown
+		.iter()
+		.partition(|(text, _)| text.contains("A late reply."));
+	assert!(matches!(late[..], [&(_, o)] if o < 1.0), "it arrives: {shown:?}");
+	assert!(!before.is_empty() && before.iter().all(|&&(_, o)| o == 1.0), "{shown:?}");
+}
+
+/// A notice a chat raised before a phone first opened it is old news, also
+/// when the transcript's lookahead only draws it some frames later.
+#[test]
+fn a_phone_first_opens_a_chat_without_its_old_notices() {
+	let (bytes, _) = open_chat();
+	let (mut app, _, mut t) = first_open(414.0, &bytes);
+	for frame in 0..20 {
+		deliver(&mut app);
+		let ui = &app.ui;
+		assert!(!ui.text_content(ui.root()).contains("Tool output expansion"), "frame {frame}");
+		t += 8.33;
+		frame_at(&mut app, t);
+	}
+}
+
+/// More messages in view than a frame's mount budget show at once too: the
+/// first frame holds all of them, and only what is out of view fills in.
+#[test]
+fn a_phone_first_opens_a_dense_chat_with_every_message_in_view() {
+	let (app, pane, _) = first_open(414.0, &chat_surface(60));
+	let ui = &app.ui;
+	let root = app.stage.pane_root(pane).expect("its view");
+	assert!(!filling(ui, root), "the transcript waits unseen");
+	let main = ui.query_all(".sf-main:not(.sf-hidden)").unwrap()[0];
+	let (mounted, visible) = (ui.mounted_items(main), ui.visible_items(main));
+	assert!(visible.len() > 12, "over the budget: {visible:?}");
+	assert!(
+		mounted.start <= visible.start && visible.end <= mounted.end,
+		"{visible:?} of {mounted:?}"
+	);
+	assert!(mounted.len() < 240, "the rest fills in later: {mounted:?}");
+	assert_eq!(opacity(ui, main), 1.0);
+}
+
+/// Opening a chat of long replies builds the few in view, not the screenful
+/// of short ones their count would make before its own grid is measured.
+#[test]
+fn a_phone_first_opens_long_replies_building_only_those_in_view() {
+	let text = "A line of a long reply that wraps on a phone.\n\n".repeat(30);
+	let replies: Vec<_> = (0..40)
+		.map(|i| {
+			serde_json::json!({"id": format!("r{i}"), "k": "col", "p": {"role": "omp.assistant"}, "c": [
+				{"id": format!("r{i}/t"), "k": "md", "p": {"text": text}},
+			]})
+		})
+		.collect();
+	let open = serde_json::json!({"id": "s1", "mode": "inline", "role": "omp.session"});
+	let frame = serde_json::json!({"sf": "s1", "s": 1, "ops": [
+		["add", "main", "s1", null, {"id": "main", "k": "col", "c": replies}],
+	]});
+	let bytes = format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\");
+	let (app, ..) = first_open(414.0, bytes.as_bytes());
+	let ui = &app.ui;
+	let main = ui.query_all(".sf-main:not(.sf-hidden)").unwrap()[0];
+	assert_eq!(ui.items_len(main), 40);
+	let built = (0..40)
+		.filter(|&i| ui.item_extent(main, i).epoch != 0)
+		.count();
+	assert!((1..=5).contains(&built), "built {built} for {:?} in view", ui.visible_items(main));
+}
+
 /// The daemon starts waking sleeping pane `id` of `app`.
 fn wakes(app: &mut Tern, client: &Client, id: u64) {
 	let native = crate::session::hosts::native(id);

@@ -131,7 +131,8 @@ impl View {
 		self.st.borrow_mut().transcript.pacing.visible = on;
 	}
 
-	/// The pane is switching to this chat. Present its existing messages
+	/// The pane is switching to this chat, or first opens it on a client
+	/// that warmed nothing up. Present its existing messages
 	/// and dock together on the first frame, even on a fresh mount.
 	pub fn switch_chat(&mut self, ui: &mut stencil_ui::Document, surface: &Surface) {
 		let mut st = self.st.borrow_mut();
