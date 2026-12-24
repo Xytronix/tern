@@ -136,6 +136,22 @@
 			@container ed-pill-room (width < 208px) {
 				> .ed-bar .ed-chip.git {
 					flex: none;
+					max-width: 100%;
+					/* a count too long for the slot drops its dot: the number, as
+				   tall as the chip, comes first, so the dot wraps out of sight */
+					flex-flow: row-reverse wrap;
+					overflow: hidden;
+					> .ed-chip-dot {
+						order: 1;
+					}
+					> .ed-chip-n {
+						flex: 0 1 auto;
+						display: block;
+						align-content: center;
+						margin: calc((var(--ed-pill-ctl) - 14px) / 2) 0;
+						overflow: hidden;
+						text-overflow: ellipsis;
+					}
 					> span:last-child {
 						display: none;
 					}

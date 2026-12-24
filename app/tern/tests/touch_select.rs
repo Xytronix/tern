@@ -977,6 +977,67 @@ fn the_change_count_and_steppers_stay_beside_the_view_switch_where_they_fit() {
 	assert_eq!(shown.len(), 5, "{shown:?}");
 }
 
+/// A committed Markdown file in `dir` with `count` paragraphs edited since,
+/// each a change of its own.
+fn changed_notes(dir: &tempfile::TempDir, count: usize) -> std::path::PathBuf {
+	let folder = dir.path().join(format!("changes-{count}"));
+	std::fs::create_dir(&folder).unwrap();
+	let path = folder.join("notes.md");
+	let notes = |edited: usize| {
+		let paragraph = |n| format!("Paragraph {n}{}", if n < edited { " edited" } else { "" });
+		(0..count + 3)
+			.map(paragraph)
+			.collect::<Vec<_>>()
+			.join("\n\n")
+			+ "\n"
+	};
+	std::fs::write(&path, notes(0)).unwrap();
+	for args in [&["init", "-q"][..], &["add", "."], &["commit", "-q", "-m", "notes"]] {
+		let status = std::process::Command::new("git")
+			.args(["-c", "user.name=Tern", "-c", "user.email=tern@example.com"])
+			.args(["-c", "commit.gpgsign=false"])
+			.args(args)
+			.current_dir(&folder)
+			.status()
+			.unwrap();
+		assert!(status.success(), "git {args:?}");
+	}
+	std::fs::write(&path, notes(count)).unwrap();
+	path
+}
+
+#[test]
+fn a_long_change_count_stays_whole_and_clear_of_the_view_switch() {
+	let dir = tempfile::tempdir().unwrap();
+	for count in [120, 1200] {
+		let path = changed_notes(&dir, count);
+		// Labels that leave the chip no more than its reserved room.
+		for language in ["de", "uk"] {
+			let mut session = phone(&dir);
+			run(&mut session, "home-indicator 34");
+			run(&mut session, &format!("locale {language}"));
+			open_page(&mut session, &path);
+			for size in ["360 780", "390 844", "430 932"] {
+				run(&mut session, &format!("size {size} 3"));
+				run(&mut session, "wait 300");
+				let when = format!("{count} changes in {language} at {size}");
+				pill_controls(&mut session, &when);
+				assert_tappable(&mut session, ".ed-chip.git");
+				let ui = &session.app().ui;
+				let number = ui.query_all(".ed-chip-n").unwrap()[0];
+				assert_eq!(ui.text_content(number), count.to_string(), "{when}");
+				let chip = ui.rect_now(ui.query_all(".ed-chip.git").unwrap()[0]).raw();
+				let shown = ui.rect_now(number).raw();
+				let (room, label) = (ui.client_size(number), ui.scroll_size(number));
+				assert!(
+					label.w <= room.w + 0.5 && shown.x >= chip.x && shown.right() <= chip.right(),
+					"{when}: {label:?} is cut to {shown:?} in {chip:?}"
+				);
+			}
+		}
+	}
+}
+
 #[test]
 fn the_file_bar_keeps_the_shared_inset_and_a_fingers_height() {
 	let dir = tempfile::tempdir().unwrap();
