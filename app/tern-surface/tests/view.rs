@@ -18868,6 +18868,28 @@ fn a_run_whose_spotlight_notes_have_no_count_still_opens_its_results() {
 	assert_eq!(pane.events().len(), 1, "offered again, it opens them once");
 }
 
+/// omp's held-out notes say a count but bring no star of their own.
+#[test]
+fn a_run_whose_spotlight_results_were_all_held_out_shows_a_star_by_its_count() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+		ran("t0", "Step 0", "done"),
+		json!({"id": "n0", "k": "text", "p": {"role": "omp.tool.spotlight", "tone": "muted",
+			"key": "spotlight:c0", "actions": {"click": "spotlight", "run": "spotlight.run"},
+			"spans": [{"t": "spotlight: held out · would save 300 toks"}]}}),
+		answer("a"),
+	]);
+	pane.pass(FOLDED_MS);
+	let head = with_class(&pane, "sf-work-head")[0];
+	let spot = pane.child(head, "sf-work-spot");
+	assert_eq!(clickable_as(&pane, spot), Some(Role::Button));
+	assert_eq!(pane.child_text(head, "sf-work-spot"), "\u{f005}300");
+	let icon = pane.child(spot, "sf-work-spot-icon");
+	assert!(!pane.app.ui.has_class(icon, "sf-hidden"), "the star shows");
+}
+
 /// A step can carry held-out and applied notes together: its line and the head
 /// of a run without others count them alike.
 #[test]

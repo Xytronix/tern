@@ -1290,22 +1290,23 @@ impl SpotFigure {
 	}
 
 	/// Shows "★ 2.2k" saved, "★ +340" spent, or without a figure the star alone
-	/// when it `opens` something, else nothing. Reports a change to the
-	/// accessible count.
+	/// when it `opens` something, else nothing. What opens something always has
+	/// a star, a plain one when the notes bring none (omp's held-back ones).
+	/// Reports a change to the accessible count.
 	fn draw(&mut self, ui: &mut UiDocument, figure: Option<(&Spot, f64)>, opens: bool) -> bool {
 		let tone = figure.and_then(|(spot, _)| spot.tone.as_ref());
 		match tone {
 			Some(tone) => ui.set_attr(self.el, "data-tone", tone.clone()),
 			None => ui.remove_attr(self.el, "data-tone"),
 		}
-		let bare = (figure.is_none() && opens).then(|| Span {
+		let star = figure.and_then(|(spot, _)| spot.star.as_ref());
+		let plain = (opens && star.is_none()).then(|| Span {
 			t: SPOTLIGHT_STAR.into(),
 			s: "icon".into(),
 			..Span::default()
 		});
-		let (star, saved) =
-			figure.map_or((bare.as_ref(), 0.0), |(spot, saved)| (spot.star.as_ref(), saved));
-		self.draw_star(ui, star, saved);
+		let saved = figure.map_or(0.0, |(_, saved)| saved);
+		self.draw_star(ui, star.or(plain.as_ref()), saved);
 		ui.toggle_class(self.el, "sf-hidden", figure.is_none() && !opens);
 		let value = match figure {
 			None => String::new(),

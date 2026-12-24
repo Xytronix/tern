@@ -215,8 +215,8 @@ together, without what held-out results only would have saved, unless every
 result in the run was held out. When a note offers a `run` action, a click,
 Enter or Space on this total runs it for the whole run and leaves the fold as
 it is ([Pointer actions](../protocol/input.md#pointer-actions)), and the star
-shows alone when no note has a count; without a `run` action the total is part
-of the head.
+always shows, alone when no note has a count; without a `run` action the total
+is part of the head.
 
 Each step reads as one `div.sf-work-line`: the tool's icon and `intent` (else its
 `title`, with the `command` or `target` beside it), the command and the time on
@@ -226,7 +226,9 @@ files and the accent when it ran an outside program, its tooltip in words
 (`"read"` leaves none). The Spotlight notes on a step (role
 `omp.tool.spotlight`) always fold: the line reads their star and the tokens they
 saved together ("★ 2.2k"), held-out results counted as in the head, a click on
-it running the first note's `click` action (omp opens the comparison).
+it running the first note's `click` action (omp opens the comparison). A count in
+a note's `aria` (`"spotlight: saved 1,550 toks"`) replaces the rounded one in its
+words ("saved 1.6K toks"), on the line and in the head's total.
 A run shows the lines of its last five steps, the
 head naming the tools and count of the steps before those (their icons and
 "+12"); a thought read in full (Tern's *Fold thinking* off) counts a step per
