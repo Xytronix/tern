@@ -210,6 +210,9 @@ pub struct Surface {
 	/// ([`crate::Screen::hibernate_live_surfaces`]): neither open nor
 	/// closed, it keeps `main` and `dock` until a program adopts it.
 	pub(crate) hibernated:     bool,
+	/// A page its program left over the pane as its far end was lost
+	/// ([`crate::Terminal::detach`]): closed, it shows on, inert.
+	pub(crate) kept:           bool,
 	/// The paging of a `main` holding only some chunks of a frozen
 	/// transcript ([`Surface::from_frozen_tail`]).
 	pub(crate) paged:          Option<PagedMain>,
@@ -299,6 +302,7 @@ impl Surface {
 			closable: false,
 			seeded: false,
 			hibernated: false,
+			kept: false,
 			paged: None,
 			wire: WireCache::default(),
 			covered_rows: 1,
@@ -1100,10 +1104,14 @@ impl Surfaces {
 	}
 
 	/// The live surface while it covers the pane as a page
-	/// ([`Surfaces::covers`]).
+	/// ([`Surfaces::covers`]), or the page that did when the program's far
+	/// end was lost ([`crate::Terminal::detach`]).
 	#[must_use]
 	pub fn page(&self) -> Option<&Surface> {
-		self.live().filter(|s| self.covers(s))
+		self
+			.live()
+			.filter(|s| self.covers(s))
+			.or_else(|| self.list.iter().find(|s| s.kept))
 	}
 
 	/// The program speaking the protocol, by the name its `hello` gave

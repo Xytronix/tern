@@ -530,19 +530,44 @@ impl Lease {
 	}
 }
 
+impl Lease {
+	/// Parses all of `inbox`, whose far end is gone, and keeps the screen
+	/// from here on: no worker touches it again.
+	pub(super) fn finish(&mut self, inbox: &Inbox) {
+		self.get();
+		#[cfg(native)]
+		self.end_job();
+		let state = self.get_mut();
+		loop {
+			state.take(inbox);
+			if !state.backlogged() {
+				break;
+			}
+			state.parse(PARSE_CHUNK, || false, None);
+		}
+	}
+
+	/// Takes the background job off the inbox. The in-flight slice can
+	/// finish, but neither it nor an inbox that outlives this terminal may
+	/// start another.
+	#[cfg(native)]
+	fn end_job(&mut self) -> Option<Arc<Job>> {
+		let job = self.job.take()?;
+		let mut registered = job.inbox.job.lock();
+		if std::ptr::eq(registered.as_ptr(), Arc::as_ptr(&job)) {
+			*registered = std::sync::Weak::new();
+		}
+		drop(registered);
+		*job.worker.lock() = Worker::Closed;
+		job.ready.notify_one();
+		Some(job)
+	}
+}
+
 #[cfg(native)]
 impl Drop for Lease {
 	fn drop(&mut self) {
-		if let Some(job) = self.job.take() {
-			// The in-flight slice can finish, but neither it nor an inbox
-			// that outlives this terminal may start another.
-			let mut registered = job.inbox.job.lock();
-			if std::ptr::eq(registered.as_ptr(), Arc::as_ptr(&job)) {
-				*registered = std::sync::Weak::new();
-			}
-			drop(registered);
-			*job.worker.lock() = Worker::Closed;
-			job.ready.notify_one();
+		if let Some(job) = self.end_job() {
 			// Unlock on the leasing thread. A cold pane has no remaining
 			// worker to free its scrollback and surface documents; a whole
 			// host can detach (or replace all its screens) in one turn.

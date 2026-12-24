@@ -314,6 +314,11 @@ pub trait Link: Send {
 	fn tell_checkout(&mut self, _shown: bool) -> bool {
 		false
 	}
+
+	/// Whether nothing is behind the link any more ([`Terminal::detach`]).
+	fn gone(&self) -> bool {
+		false
+	}
 }
 
 /// Whether resizing `screen` to `cols`×`rows` fits a full-screen program's
@@ -339,6 +344,27 @@ pub enum Sight {
 	/// nothing (an older session daemon): the window tells its tab
 	/// switches only.
 	Shared,
+}
+
+/// The link of a terminal whose far end is gone ([`Terminal::detach`]).
+struct Gone;
+
+impl Link for Gone {
+	fn write(&mut self, _bytes: &[u8]) {}
+
+	fn resize(&mut self, _cols: u16, _rows: u16, _width: u16, _height: u16) {}
+
+	fn paste(&mut self, _text: &str, _flavors: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		None
+	}
+
+	fn clear(&mut self) {}
+
+	fn gone(&self) -> bool {
+		true
+	}
 }
 
 /// A program served nowhere: a test hands its [`Terminal::remote`] the
@@ -1081,6 +1107,45 @@ impl Terminal {
 		matches!(self.backend, Backend::Remote { .. })
 	}
 
+	/// Cuts a remote terminal off its lost far end. What the program wrote
+	/// stays to be read, scrolled, searched and copied, whatever size the
+	/// terminal takes from then on; input of every kind goes nowhere, now and
+	/// later, and leaves the view where it is.
+	pub fn detach(&mut self) {
+		#[cfg_attr(
+			wasm,
+			expect(irrefutable_let_patterns, reason = "every terminal is remote on the web")
+		)]
+		let Backend::Remote { inbox, .. } = &self.backend else {
+			return;
+		};
+		self.state.finish(inbox);
+		self.backend = Backend::Remote { link: Box::new(Gone), inbox: Inbox::new() };
+		self.held = None;
+		self.deferred = None;
+		#[cfg(unix)]
+		{
+			self.asking = None;
+		}
+		self.state.screen_mut().far_end_gone();
+		self.flush_replies();
+	}
+
+	/// A terminal showing `screen`, the last its far end sent before it was
+	/// lost, as one [`Self::detach`] cut off.
+	#[must_use]
+	pub fn kept(screen: Screen) -> Self {
+		let mut term = Self::remote(screen, Gone, &Inbox::new());
+		term.detach();
+		term
+	}
+
+	/// Whether [`Self::detach`] cut this terminal off its far end.
+	#[must_use]
+	pub fn detached(&self) -> bool {
+		matches!(&self.backend, Backend::Remote { link, .. } if link.gone())
+	}
+
 	/// Whether a remote program's link is lost and holds what is written to
 	/// it until it is back ([`Link::holds_input`]): a surface's clicks made
 	/// now act on a frame the program may no longer show.
@@ -1327,6 +1392,9 @@ impl Terminal {
 	/// for `kitten ssh` (a password, say), input answers it instead of
 	/// reaching the program.
 	pub fn write(&mut self, bytes: &[u8]) {
+		if self.detached() {
+			return;
+		}
 		self.state.screen_mut().scroll_display(i32::MIN);
 		if let Some(input) = &mut self.deferred {
 			input.write(bytes);
@@ -1359,6 +1427,9 @@ impl Terminal {
 	/// the flavors are dropped. A remote terminal hands the paste to the far
 	/// end ([`Link::paste`]).
 	pub fn paste(&mut self, text: &str, flavors: Vec<(String, Vec<u8>)>) {
+		if self.detached() {
+			return;
+		}
 		if let Some(input) = &mut self.deferred {
 			self.state.screen_mut().scroll_display(i32::MIN);
 			input.paste(text, flavors);
@@ -1421,6 +1492,9 @@ impl Terminal {
 	/// kitty does.
 	#[must_use]
 	pub fn key(&mut self, event: &KeyEvent<'_>) -> bool {
+		if self.detached() {
+			return false;
+		}
 		// Pushed kitty flags win over modifyOtherKeys, as in kitty and foot.
 		let flags = self.screen().key_flags();
 		let other = if flags == 0 {
@@ -1525,6 +1599,9 @@ impl Terminal {
 	/// nothing in any other encoding. Returns whether a report was written.
 	#[must_use]
 	pub fn mouse_leave(&mut self, mods: crate::Mods, x: u32, y: u32) -> bool {
+		if self.detached() {
+			return false;
+		}
 		match crate::mouse::encode_mouse_leave(mods, x, y, self.screen().mouse_encoding()) {
 			Some(bytes) => {
 				self.write(&bytes);
@@ -1577,6 +1654,9 @@ impl Terminal {
 	/// it and [`Terminal::pump_tee`] passes it on to every mirror. A remote
 	/// terminal asks the far end instead ([`Link::clear`]).
 	pub fn clear(&mut self) {
+		if self.detached() {
+			return;
+		}
 		match &mut self.backend {
 			Backend::Remote { link, .. } => {
 				link.clear();

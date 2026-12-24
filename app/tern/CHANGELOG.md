@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Losing the connection to a remote host took away its terminals' text: it now stays to read, scroll, search and copy, and an unsent prompt opens as a draft
+
 ## 1.0.4
 
 ### Added

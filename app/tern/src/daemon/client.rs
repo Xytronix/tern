@@ -1806,6 +1806,12 @@ impl Client {
 		self.shared.apply(reply);
 	}
 
+	/// The daemon is gone for good (window tests).
+	#[cfg(all(test, desktop))]
+	pub(crate) fn lose(&self) {
+		self.shared.push(Update::Lost);
+	}
+
 	/// Closes this window for good, not as the app quits: unless another
 	/// window holds its key ([`Client::viewers`]), the daemon ends that
 	/// key's programs and forgets its structure, so no launch reopens it.

@@ -2714,11 +2714,17 @@ impl Session {
 		tab
 	}
 
-	/// Restarts pane `id`'s program in its directory.
+	/// Restarts pane `id`'s program in its directory. The text kept of a lost
+	/// host's ([`Pane::kept`]) stays while nothing can start there.
 	pub fn restart(&mut self, id: u64) {
 		tracing::debug!(id, "pane restart requested");
-		let atomic = self.client_of(id).is_some_and(|client| client.hibernates());
-		let Some(pane) = self.pane_mut(id).filter(|p| p.body.is_program()) else {
+		let client = self.client_of(id);
+		let atomic = client.is_some_and(|client| client.hibernates());
+		let lost = client.is_none();
+		let Some(pane) = self
+			.pane_mut(id)
+			.filter(|p| p.body.is_program() && !(lost && p.kept().is_some()))
+		else {
 			return;
 		};
 		// An atomic replacement can fail without disturbing the old job.
@@ -2737,7 +2743,9 @@ impl Session {
 	/// ([`Self::retry_host`], as the host's own Retry does), whose daemon
 	/// then hands the pane its program back; any other pane restarts its
 	/// program ([`Self::restart`]), which there would only say again that
-	/// the host is not connected.
+	/// the host is not connected. Never one whose text is kept
+	/// ([`Pane::kept`]): its host is back, and either sends its screen or
+	/// runs it no more ([`Self::gone`]).
 	pub fn retry(&mut self, id: u64) {
 		// The web client has no other hosts to reconnect to.
 		#[cfg(native)]
@@ -2748,6 +2756,9 @@ impl Session {
 				self.retry_host(host);
 				return;
 			}
+		}
+		if self.pane(id).is_some_and(|p| p.kept().is_some()) {
+			return;
 		}
 		self.restart(id);
 	}

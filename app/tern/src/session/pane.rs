@@ -178,12 +178,16 @@ pub struct Pane {
 	pub exited:               Option<i32>,
 	/// Why the program could not start.
 	pub error:                Option<String>,
+	/// `error` said that its host, back again, runs its program no more
+	/// ([`super::Session::gone`]).
+	pub(super) said_gone:     bool,
 	/// What its program signalled ([`PaneSignals`]).
 	pub signals:              PaneSignals,
 	/// Its agent and the prompt handed to it ([`AgentTurn`]).
 	pub agent:                AgentTurn,
 	/// The exited program's screen, its surfaces closed (kept to draw the
-	/// transcript it left without its live parts).
+	/// transcript it left without its live parts), or the last screen of one
+	/// whose host was lost, cut off from it ([`Pane::kept`]).
 	pub ended:                Option<Terminal>,
 	/// What it shows.
 	pub body:                 Body,
@@ -620,6 +624,23 @@ impl Pane {
 		}
 	}
 
+	/// Keeps `text`, typed for a program lost with its host, and shows it when
+	/// the pane next has focus. Typing its wake queue held too was kept just
+	/// before ([`Self::recover_wake_input`]), not shown yet.
+	pub(crate) fn recover_typed(&mut self, text: &str) {
+		let text = text.trim_matches('\n');
+		let queued = self.show_unsent
+			&& self
+				.unsent
+				.as_ref()
+				.is_some_and(|kept| kept.ends_with(text));
+		if text.is_empty() || queued {
+			return;
+		}
+		self.keep_unsent(text.to_owned());
+		self.show_unsent = true;
+	}
+
 	/// Retain an unsent draft without overwriting an earlier recovery.
 	pub(crate) fn keep_unsent(&mut self, text: String) {
 		if let Some(prior) = &mut self.unsent {
@@ -949,6 +970,11 @@ pub struct HibernatedMeta {
 }
 
 impl HibernatedMeta {
+	/// Whether it holds anything to show the pane by.
+	pub(super) const fn shows(&self) -> bool {
+		!(self.tail_screen.is_empty() && self.header.is_empty())
+	}
+
 	/// Whether a terminal built from `other` shows what one built from this
 	/// does.
 	pub(super) fn shows_as(&self, other: &Self) -> bool {
@@ -1159,6 +1185,7 @@ impl Pane {
 			surfaced: false,
 			exited: None,
 			error: None,
+			said_gone: false,
 			signals: PaneSignals {
 				alert:        None,
 				bells:        0,
@@ -1785,6 +1812,43 @@ impl Pane {
 	/// Whether a program runs (or is about to start) in the pane.
 	pub const fn alive(&self) -> bool {
 		self.exited.is_none() && self.error.is_none()
+	}
+
+	/// The last screen of a program whose host was lost: to read, never to
+	/// type into ([`Terminal::detach`]).
+	pub fn kept(&self) -> Option<&Terminal> {
+		self.ended.as_ref().filter(|t| t.detached())
+	}
+
+	/// The screen it shows to be scrolled, searched and copied: its program's
+	/// or the [`Self::kept`] one.
+	pub fn shown(&self) -> Option<&Terminal> {
+		self.term.as_ref().or_else(|| self.kept())
+	}
+
+	/// [`Self::shown`], to change.
+	pub fn shown_mut(&mut self) -> Option<&mut Terminal> {
+		self
+			.term
+			.as_mut()
+			.or_else(|| self.ended.as_mut().filter(|t| t.detached()))
+	}
+
+	/// Lends [`Self::shown`] out, until [`Self::return_shown`].
+	pub(crate) fn lend_shown(&mut self) -> Option<Terminal> {
+		self
+			.term
+			.take()
+			.or_else(|| self.ended.take_if(|t| t.detached()))
+	}
+
+	/// Takes back what [`Self::lend_shown`] lent.
+	pub(crate) fn return_shown(&mut self, term: Terminal) {
+		if term.detached() {
+			self.ended = Some(term);
+		} else {
+			self.term = Some(term);
+		}
 	}
 
 	/// Whether the program is settled for tests and scenarios: a shell shows
