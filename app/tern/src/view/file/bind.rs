@@ -466,12 +466,10 @@ pub(super) fn bind_blocks(app: &mut Tern) {
 	files.close_unused();
 }
 
-/// Marks a block dirty when its document has unsaved text of this window's
-/// and no block showing it is marked. A block opened on a file edited in
-/// another block starts out clean; once the other one closes, it holds the
-/// only copy, and closing it or opening another file in its place must not
-/// drop the text. Text another window left unsaved stays that window's: a
-/// block here only looks at it.
+/// Marks a block dirty when its document has unsaved text and no block
+/// showing it is marked. A block opened on a file edited in another block
+/// starts out clean; once the other one closes, it holds the only copy, and
+/// closing it or opening another file in its place must not drop the text.
 fn mark_last_holders(session: &mut Session, files: &Files) {
 	let marked = |session: &Session, id| {
 		session
@@ -480,7 +478,7 @@ fn mark_last_holders(session: &mut Session, files: &Files) {
 			.is_some_and(|b| b.dirty)
 	};
 	for doc in &files.docs {
-		if doc.load != Load::Ready || doc.text.is_none() || !files.client.owns_unsaved(doc.id) {
+		if doc.load != Load::Ready || doc.text.is_none() || !files.client.dirty(doc.id) {
 			continue;
 		}
 		let mut showing = files

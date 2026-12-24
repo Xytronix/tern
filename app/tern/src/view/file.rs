@@ -341,8 +341,6 @@ pub struct Files {
 	/// The blocks a dialog asks about, one entry per dialog waiting for an
 	/// answer (no auto-save meanwhile).
 	asking:               Vec<u64>,
-	/// Blocks asked whether to overwrite their file ([`Ask::Overwrite`]).
-	overwriting:          Vec<u64>,
 	/// Blocks told once that they are read-only.
 	told:                 Vec<u64>,
 	/// The window's waker, for the documents' highlighters.
@@ -432,7 +430,7 @@ struct Settling {
 	/// Blocks whose unsaved text the user chose not to save: the close
 	/// loses it without asking again.
 	discarded:   Vec<u64>,
-	/// The close waiting on saves, and the blocks whose saves it waits on.
+	/// The close waiting on saves, and the saves it waits on.
 	after_saves: Option<(guard::Target, Vec<u64>)>,
 	/// The close goes on after an answer ([`go_on`]): what was settled
 	/// stays settled.
@@ -864,6 +862,28 @@ enum Leave {
 	Stage,
 }
 
+/// A block waiting to leave.
+struct Leaving {
+	/// The block.
+	block: u64,
+	/// How it leaves.
+	leave: Leave,
+	/// The number of the save it waits for ([`Saver::save`]).
+	save:  u64,
+}
+
+/// A save asked and not answered yet.
+struct Saver {
+	/// Its number ([`client::Files::save`]).
+	save:   u64,
+	/// The handle that asked, and whether the file was missing then
+	/// (`None`: a block asked).
+	handle: Option<(DocHandle, bool)>,
+	/// An auto-save: a disk change it runs into raises the conflict bar
+	/// instead of asking.
+	auto:   bool,
+}
+
 /// One open file.
 struct Doc {
 	/// The client's id for it.
@@ -912,8 +932,8 @@ struct Doc {
 	saved_undo:  usize,
 	/// The last save failed (the block shows why, with the fix).
 	save_failed: Option<SaveFailed>,
-	/// Blocks leaving once the saves in flight finish.
-	leaving:     Vec<(u64, Leave)>,
+	/// Blocks leaving once the save each asked for is written.
+	leaving:     Vec<Leaving>,
 	/// The user kept their text over this disk version (its hash): the next
 	/// save overwrites it without asking.
 	over:        Option<u64>,
@@ -934,16 +954,14 @@ struct Doc {
 	edited:      bool,
 	/// When the auto-save delay runs out ([`AutoSave::AfterDelay`]).
 	auto_at:     Option<f64>,
-	/// The save in flight is an auto-save: a disk change it runs into
-	/// raises the conflict bar instead of asking.
+	/// The save about to be asked is an auto-save ([`Saver::auto`]).
 	auto:        bool,
 	/// Bumped as [`DocState::disk_seq`] says.
 	disk_seq:    u64,
 	/// Why the hub could not open it ([`DocState::failed`]).
 	error:       Option<wire::Error>,
-	/// Who asked each save not answered yet, oldest first: a block (`None`),
-	/// or a handle and whether the file was missing then.
-	savers:      std::collections::VecDeque<Option<(DocHandle, bool)>>,
+	/// The saves asked and not answered yet, oldest first.
+	savers:      Vec<Saver>,
 	/// A binary's file on disk as its watch last told ([`watched`]).
 	seen:        Option<Result<wire::Stat, wire::Error>>,
 	/// This window's text when its hub reopened the file, until the fresh
@@ -1010,7 +1028,7 @@ impl Doc {
 			auto: false,
 			disk_seq: 0,
 			error: None,
-			savers: std::collections::VecDeque::new(),
+			savers: Vec::new(),
 			seen: None,
 			mine: None,
 		}

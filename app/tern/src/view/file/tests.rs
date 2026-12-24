@@ -1631,11 +1631,16 @@ fn acknowledged(app: &mut Tern) {
 
 /// Answers the one question open with its first button, Save.
 fn choose_save(app: &mut Tern) {
+	choose(app, 0);
+}
+
+/// Answers the one question open with its button `button`.
+fn choose(app: &mut Tern, button: usize) {
 	let [id] = app.system.dialogs().collect::<Vec<_>>()[..] else {
 		panic!("one close question");
 	};
-	let save = DialogResult::Message { button: 0, checked: false };
-	stencil_window::system::answer_dialog(app, id, save);
+	let answer = DialogResult::Message { button, checked: false };
+	stencil_window::system::answer_dialog(app, id, answer);
 }
 
 /// `a.md` in a tab of its own with "one " typed, and another window on it,
@@ -1754,11 +1759,14 @@ fn text_typed_during_the_last_of_several_saves_asks_again() {
 		type_before(&mut app, block, "three ");
 		hear(&mut other, "the first save", |e| matches!(e, FileEvent::Saved { .. }));
 		until(&mut app, "the saves' end", |app| closed_or_asked(app, block));
-		assert!(app.session.pane(block).is_some(), "the new text would be lost unasked");
-		choose_save(&mut app);
-		until(&mut app, "the block closing", |app| app.session.pane(block).is_none());
+		// The last write may have taken the new text in: then nothing is left
+		// to ask about.
+		if app.session.pane(block).is_some() {
+			choose_save(&mut app);
+			until(&mut app, "the block closing", |app| app.session.pane(block).is_none());
+		}
 		let written = std::fs::read_to_string(&file.path).expect("the file");
-		assert_eq!(written, "three two one alpha\n", "whole tab {whole_tab}");
+		assert_eq!(written, "three two one alpha\n", "lost unasked, whole tab {whole_tab}");
 	}
 }
 
@@ -1780,51 +1788,169 @@ fn a_handles_failed_save_settles_a_waiting_close() {
 	std::fs::write(&file.path, "theirs\n").expect("outside write");
 	until(&mut app, "the saves' end", |app| closed_or_asked(app, block));
 	assert!(app.session.pane(block).is_some(), "the board's text would be lost unasked");
+	until(&mut app, "the board's answer", |app| document_save_state(app, h) != SaveState::Saving);
 	assert!(matches!(document_save_state(&app, h), SaveState::Changed(_)));
 	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "theirs\n");
 }
 
-/// Looking at a file another window holds unsaved text of leaves that text
-/// to the other window: the block here is not marked and closes unasked.
+/// Don't Save in one window leaves the text to another that shows the file,
+/// whether this one opened it before or after the edit; the last window's
+/// Don't Save drops it.
 #[test]
-fn another_windows_unsaved_text_stays_its_own() {
+fn dont_save_keeps_the_text_another_window_shows() {
+	for (before, way) in
+		[(true, Way::Block), (false, Way::Block), (true, Way::Tab), (true, Way::Table)]
+	{
+		let when = format!("opened before the edit {before}, {way:?}");
+		let dir = tempfile::tempdir().expect("tmp");
+		let hub = hub();
+		let (mut editing, _) = window_on(&hub, dir.path());
+		let (mut looking, _) = window_on(&hub, dir.path());
+		looking.session.settings.confirm_close = crate::settings::ConfirmClose::Never;
+		looking.session.new_tab();
+		let file = file_in(dir.path(), "a.md", "alpha\n");
+		let show = |app: &mut Tern| {
+			let block = open(app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+			until(app, "the load", |app| {
+				app.files
+					.doc_of_block(block)
+					.is_some_and(|d| d.load == Load::Ready)
+			});
+			block
+		};
+		let edited = show(&mut editing);
+		let early = before.then(|| show(&mut looking));
+		type_before(&mut editing, edited, "unsaved ");
+		acknowledged(&mut editing);
+		let shown = early.unwrap_or_else(|| show(&mut looking));
+		let text = |app: &Tern, block| {
+			let text = app.files.doc_of_block(block)?.text.clone()?;
+			let text = text.borrow().text.to_string();
+			Some(text)
+		};
+		until(&mut looking, "the edit", |app| text(app, shown).as_deref() == Some("unsaved alpha\n"));
+		match way {
+			Way::Block => assert!(!close_pane(&mut looking, shown), "{when}: in doubt, it asks"),
+			Way::Tab => {
+				let tab = looking.session.tab().map(|t| t.id).expect("the new tab");
+				let closing = guard::close(&mut looking, guard::Target::Tab(tab));
+				assert_eq!(closing, guard::Closing::Asking, "{when}");
+			},
+			Way::Table => show_table(&mut looking, shown),
+		}
+		choose(&mut looking, 1);
+		assert!(app_left(&looking, shown), "{when}");
+		// Long enough for the hub to have dropped the text.
+		thread::sleep(Duration::from_millis(100));
+		poll(&mut editing);
+		assert_eq!(text(&editing, edited).as_deref(), Some("unsaved alpha\n"), "{when}");
+		assert!(!close_pane(&mut editing, edited), "{when}: the last window asks");
+		choose(&mut editing, 1);
+		assert!(app_left(&editing, edited), "{when}");
+		let again = show(&mut looking);
+		until(&mut looking, "the dropped text", |app| text(app, again).as_deref() == Some("alpha\n"));
+	}
+}
+
+/// How a file block goes in [`dont_save_keeps_the_text_another_window_shows`].
+#[derive(Clone, Copy, Debug)]
+enum Way {
+	/// It closes.
+	Block,
+	/// Its tab closes.
+	Tab,
+	/// Its file's table takes its place.
+	Table,
+}
+
+/// Whether file block `block` left.
+fn app_left(app: &Tern, block: u64) -> bool {
+	app.session.pane(block).and_then(Pane::file).is_none()
+}
+
+/// An older save that fails leaves a newer closing save alone: once that one
+/// wrote the text, the block or tab closes. Its own failure keeps it open.
+#[test]
+fn an_older_saves_failure_leaves_the_closing_save_alone() {
+	for (whole_tab, fails) in [(false, false), (true, false), (false, true), (true, true)] {
+		let when = format!("whole tab {whole_tab}, the closing save fails {fails}");
+		let dir = tempfile::tempdir().expect("tmp");
+		let hub = hub();
+		let (mut app, _) = window_on(&hub, dir.path());
+		let (_, block, _other) = edited_tab(&mut app, &hub, dir.path());
+		let doc = app.files.doc_of_block(block).map(|d| d.id).expect("bound");
+		let old = ask_save(&mut app, doc, None, None, false, None);
+		if whole_tab {
+			let tab = app.session.tab().map(|t| t.id).expect("the new tab");
+			assert_eq!(guard::close(&mut app, guard::Target::Tab(tab)), guard::Closing::Asking);
+		} else {
+			assert!(!close_pane(&mut app, block), "unsaved text asks first");
+		}
+		choose_save(&mut app);
+		let closing = app
+			.files
+			.doc(doc)
+			.and_then(|d| d.savers.last())
+			.map(|s| s.save)
+			.expect("the closing save");
+		let fail = |app: &mut Tern, save| {
+			let failure = wire::SaveFailure::Error(wire::Error::Io(String::from("busy")));
+			events::apply(app, FileEvent::SaveFailed { doc, failure, saves: vec![save] }, 0.0);
+			poll_close(app);
+		};
+		fail(&mut app, old);
+		assert!(app.session.pane(block).is_some(), "{when}");
+		if fails {
+			fail(&mut app, closing);
+			until(&mut app, "the hub's answers", |app| !app.files.client.dirty(doc));
+			assert!(app.session.pane(block).is_some(), "{when}");
+		} else {
+			until(&mut app, "the close", |app| app.session.pane(block).is_none());
+		}
+	}
+}
+
+/// An older daemon may never answer a save: the window gives up on it, so
+/// what waits for it ends, with the text kept.
+#[cfg(desktop)]
+#[test]
+fn a_save_an_older_daemon_dropped_ends() {
 	let dir = tempfile::tempdir().expect("tmp");
-	let hub = hub();
-	let ready = |app: &Tern, block| {
+	let (mut app, _) = window_on(&hub(), dir.path());
+	let file = file_in(dir.path(), "a.md", "alpha\n");
+	let block = open(&mut app, Open::new(file, Where::Beside)).expect("a file block");
+	until(&mut app, "the load", |app| {
 		app.files
 			.doc_of_block(block)
 			.is_some_and(|d| d.load == Load::Ready)
-	};
-	let dirty = |app: &Tern, block| {
-		app.session
-			.pane(block)
-			.and_then(Pane::file)
-			.is_some_and(|b| b.dirty)
-	};
-	let (mut editing, _) = window_on(&hub, dir.path());
-	let (mut looking, _) = window_on(&hub, dir.path());
-	let file = file_in(dir.path(), "a.md", "alpha\n");
-	let edited = open(&mut editing, Open::new(file.clone(), Where::Beside)).expect("a file block");
-	until(&mut editing, "the load", |app| ready(app, edited));
-	type_before(&mut editing, edited, "unsaved ");
-	acknowledged(&mut editing);
-
-	let shown = open(&mut looking, Open::new(file, Where::Beside)).expect("a file block");
-	until(&mut looking, "the other window's load", |app| ready(app, shown));
-	looking.render();
-	let text = |app: &Tern, block| {
-		let text = app.files.doc_of_block(block)?.text.clone()?;
-		let text = text.borrow().text.to_string();
-		Some(text)
-	};
-	assert_eq!(text(&looking, shown).as_deref(), Some("unsaved alpha\n"));
-	assert!(!dirty(&looking, shown), "the text is the other window's");
-	assert!(close_pane(&mut looking, shown), "closing it loses nothing");
-	assert!(looking.system.dialogs().next().is_none());
-
-	poll(&mut editing);
-	assert!(dirty(&editing, edited));
-	assert_eq!(text(&editing, edited).as_deref(), Some("unsaved alpha\n"));
+	});
+	let doc = app.files.doc_of_block(block).map(|d| d.id).expect("bound");
+	// The daemon it goes on with is an older one, which says nothing.
+	let old = crate::daemon::wire::SAVE_ANSWERS_LEVEL - 1;
+	let (client, sent) = crate::daemon::client::recording(old, None);
+	app.files.client.connect(LOCAL, &client);
+	let resumed = sent.lock().iter().find_map(|r| match r {
+		crate::daemon::wire::Request::File(wire::Request::Resume { id, path, .. })
+			if path.ends_with("a.md") =>
+		{
+			Some(*id)
+		},
+		_ => None,
+	});
+	client.hear(crate::daemon::wire::Reply::File(wire::Reply::Resumed {
+		id:      resumed.expect("the document resumes"),
+		handle:  0,
+		version: 0,
+	}));
+	poll(&mut app);
+	ask_save(&mut app, doc, None, None, false, None);
+	assert!(saving(&app));
+	let asked_at = app.ui.now;
+	app.ui.update(asked_at + saves::SAVE_PATIENCE + 1.0);
+	app.ui.run_callbacks();
+	app.drain_deferred();
+	assert!(!saving(&app), "it waits for good");
+	assert!(app.files.doc(doc).is_some_and(|d| d.save_failed.is_some()));
 }
 
 /// Save in a block's close question writes a file that does not exist

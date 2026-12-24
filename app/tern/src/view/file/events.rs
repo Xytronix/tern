@@ -76,45 +76,16 @@ pub(super) const fn held_doc(event: &FileEvent) -> Option<u64> {
 	}
 }
 
-/// Lets the blocks waiting for document `doc`'s saves leave once all of them
-/// ended: an older save (an auto-save) may end first, without the text the
-/// leaving blocks' own save writes. Text of this window's still unsaved then
-/// (typed since, or a handle's whose save failed) is asked about, or saved,
-/// again; what another window typed since stays that window's.
-fn settle_leaving(app: &mut Tern, doc: u64) {
-	let Some(d) = app.files.doc_mut(doc).filter(|d| d.savers.is_empty()) else {
-		return;
-	};
-	for (id, leave) in std::mem::take(&mut d.leaving) {
-		let unsaved = app.files.client.owns_unsaved(doc);
-		match leave {
-			Leave::Close if unsaved => {
-				close_pane(app, id);
-			},
-			Leave::Close => close_now(app, id),
-			Leave::Table if unsaved => show_table(app, id),
-			Leave::Table => swap_to_table(app, id),
-			Leave::Stage if unsaved => disk::stage_resolved(app, id),
-			Leave::Stage => disk::staged(app, id),
-		}
+/// Takes the saves numbered `saves` off those `d` waits for.
+fn answered(d: &mut Doc, saves: &[u64]) -> Vec<Saver> {
+	let savers = d
+		.savers
+		.extract_if(.., |s| saves.contains(&s.save))
+		.collect();
+	if d.savers.iter().all(|s| s.handle.is_some()) {
+		d.saving = None;
 	}
-}
-
-/// The saves asked for document `doc` get no answer any more, for `reason`:
-/// the handles' fail, and the blocks waiting for them stay open.
-fn drop_saves(app: &mut Tern, doc: u64, reason: &str) {
-	let Some(d) = app.files.doc_mut(doc) else {
-		return;
-	};
-	d.saving = None;
-	d.auto = false;
-	d.leaving.clear();
-	for (handle, _) in std::mem::take(&mut d.savers).into_iter().flatten() {
-		if let Some(b) = app.files.handle_mut(handle) {
-			b.save = SaveState::Failed(reason.to_owned());
-		}
-	}
-	cancel_close(app, doc);
+	savers
 }
 
 /// Applies one file service event; whether the blocks need a render.
@@ -235,15 +206,13 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			if let Some(mine) = mine {
 				reopened(app, doc, mine, now);
 			}
-			wiki::loaded(app, doc, now);
+			wiki::loaded(app, doc);
 			true
 		},
 		FileEvent::Reopened { doc, meta, version, size, dirty } => {
 			// The hub lost the buffer (a restart without its journal, a clean
 			// one let go while the link was down): the fresh text follows as
-			// chunks over this window's, kept until it has loaded. The saves
-			// asked of the lost one get no answer.
-			drop_saves(app, doc, &stencil_i18n::tr!("cli.files_client.the_host_s_link_is_down"));
+			// chunks over this window's, kept until it has loaded.
 			if let Some(d) = app.files.doc_mut(doc) {
 				if d.mine.is_none()
 					&& let Some(text) = &d.text
@@ -418,14 +387,13 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			let Some(d) = app.files.doc_mut(doc) else {
 				return false;
 			};
-			// Whose saves it settles (fewer when a reopen in between dropped
-			// some).
-			let settled = saves.min(d.savers.len());
-			let handles: Vec<(DocHandle, bool)> = d.savers.drain(..settled).flatten().collect();
+			let handles: Vec<(DocHandle, bool)> = answered(d, &saves)
+				.into_iter()
+				.filter_map(|s| s.handle)
+				.collect();
 			if handles.is_empty() {
 				d.disk_seq += 1;
 			}
-			d.saving = None;
 			d.save_failed = None;
 			if clean {
 				d.saved = Some(app.ui.now);
@@ -437,12 +405,24 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			d.new_file = false;
 			d.bar = Bar::None;
 			d.restored = false;
-			d.auto = false;
 			// Typed while it saved: that text is still this window's to write.
 			d.edited &= !clean;
 			let later = d.edited && d.auto_at.is_none();
+			let leaving: Vec<Leaving> = d
+				.leaving
+				.extract_if(.., |l| saves.contains(&l.save))
+				.collect();
 			mark_dirty(app, doc, !clean);
-			settle_leaving(app, doc);
+			// Each asks or saves again over text typed since its save.
+			for Leaving { block, leave, .. } in leaving {
+				match leave {
+					Leave::Close => {
+						close_pane(app, block);
+					},
+					Leave::Table => show_table(app, block),
+					Leave::Stage => disk::stage_resolved(app, block),
+				}
+			}
 			if later && let AutoSave::AfterDelay(ms) = app.session.settings.files.auto_save {
 				auto_save_later(app, doc, ms);
 			}
@@ -457,18 +437,25 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			app.files.blame.invalidate(doc);
 			true
 		},
-		FileEvent::SaveFailed { doc, failure, asked } => {
+		FileEvent::SaveFailed { doc, failure, saves } => {
 			let Some(d) = app.files.doc_mut(doc) else {
 				return false;
 			};
+			let failed = answered(d, &saves);
+			// Only what waited for these saves stops: a newer one may still
+			// write the text.
+			d.leaving.retain(|l| !saves.contains(&l.save));
+			let newer = d.savers.iter().any(|s| s.handle.is_none());
+			let name = d.file.name().to_owned();
+			let path = d.file.path.clone();
+			cancel_close(app, &saves);
 			// A handle's save tells its handle only: no box, no bar.
-			let saver = if asked { d.savers.pop_front() } else { None };
-			if let Some((handle, _)) = saver.flatten() {
-				let state = match failure {
-					wire::SaveFailure::Changed(disk) => SaveState::Changed(disk),
+			for (handle, _) in failed.iter().filter_map(|s| s.handle) {
+				let state = match &failure {
+					wire::SaveFailure::Changed(disk) => SaveState::Changed(*disk),
 					wire::SaveFailure::Error(error) => {
 						tracing::warn!(
-							id = doc, path = %d.file.path.display(), error = %error,
+							id = doc, path = %path.display(), error = %error,
 							"cannot save block document"
 						);
 						SaveState::Failed(error.to_string())
@@ -477,14 +464,18 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				if let Some(b) = app.files.handle_mut(handle) {
 					b.save = state;
 				}
-				settle_leaving(app, doc);
+			}
+			let block = failed.iter().rfind(|s| s.handle.is_none());
+			if block.is_none() && !saves.is_empty() {
 				return true;
 			}
-			d.saving = None;
-			d.leaving.clear();
-			let auto = std::mem::take(&mut d.auto);
-			let name = d.file.name().to_owned();
+			let auto = block.is_some_and(|s| s.auto);
+			let Some(d) = app.files.doc_mut(doc) else {
+				return false;
+			};
 			match failure {
+				// An older hub's answer to a save given up with another.
+				wire::SaveFailure::Changed(_) if saves.is_empty() => {},
 				// An auto-save never writes over a change it did not see, and
 				// never asks: the conflict bar offers Compare / Keep mine.
 				wire::SaveFailure::Changed(disk) if auto => {
@@ -492,12 +483,12 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 					d.mtime = Some(disk.mtime);
 					d.bar = Bar::Conflict;
 				},
+				// Saves asked in a row meet the same change: the last one asks.
+				wire::SaveFailure::Changed(_) if newer => {},
 				wire::SaveFailure::Changed(disk) => {
 					let hash = disk.hash;
 					let block = app.files.blocks.iter().find(|s| s.doc == doc).map(|s| s.id);
-					// Saves asked in a row fail in a row: one question for all.
-					if let Some(block) = block.filter(|id| !app.files.overwriting.contains(id)) {
-						app.files.overwriting.push(block);
+					if let Some(block) = block {
 						let message = MessageBox {
 							kind:     MessageKind::Warning,
 							title:    Some(stencil_i18n::tr!("files_carly.file_events.save").into_owned()),
@@ -536,7 +527,6 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 					});
 				},
 			}
-			cancel_close(app, doc);
 			true
 		},
 		FileEvent::Changed { doc, kind: wire::DiskChange::Binary, .. } => {
@@ -576,7 +566,6 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			if let Some(text) = &d.text {
 				text.borrow_mut().meta.read_only = Some(reason.clone());
 			}
-			drop_saves(app, doc, &reason);
 			true
 		},
 		FileEvent::Git { doc, bases, staged } => {

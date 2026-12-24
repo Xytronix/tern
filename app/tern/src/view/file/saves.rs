@@ -25,6 +25,58 @@ pub(super) fn save_now(app: &mut Tern, id: u64) {
 	super::editor_host::save(app, id, SaveRequest { version, as_path: None, ask: false });
 }
 
+/// How long a save waits for a hub that may never answer it
+/// ([`client::Files::give_up`]), in ms.
+pub(super) const SAVE_PATIENCE: f64 = 30_000.0;
+
+/// Saves document `doc` for a block, or for `handle` (and whether the file
+/// was missing then), as [`client::Files::save`] says; returns the save's
+/// number.
+pub(super) fn ask_save(
+	app: &mut Tern,
+	doc: u64,
+	to: Option<PathBuf>,
+	over: Option<u64>,
+	create_dirs: bool,
+	handle: Option<(DocHandle, bool)>,
+) -> u64 {
+	let client = &mut app.files.client;
+	let save = if create_dirs {
+		client.save_creating(doc, to, over)
+	} else {
+		client.save(doc, to, over)
+	};
+	let answered = client.answers_saves(doc);
+	let now = app.ui.now;
+	if let Some(d) = app.files.doc_mut(doc) {
+		// Only a block's save is one ([`auto_save`]), and shows as saving.
+		let auto = handle.is_none() && std::mem::take(&mut d.auto);
+		if handle.is_none() {
+			d.saving = Some(now);
+			d.save_failed = None;
+		}
+		d.savers.push(Saver { save, handle, auto });
+	}
+	if !answered {
+		give_up_later(app, doc, save);
+	}
+	save
+}
+
+/// Fails save `save` of document `doc` unless its hub, an older one, answers
+/// it in time.
+fn give_up_later(app: &mut Tern, doc: u64, save: u64) {
+	let owner = app.ui.body();
+	app.ui.after_for(owner, SAVE_PATIENCE, move |ui| {
+		crate::view::defer(ui, move |app| {
+			if app.files.client.give_up(doc, save) {
+				give_up_later(app, doc, save);
+			}
+			poll(app);
+		});
+	});
+}
+
 /// A local edit changed document `doc` (`dirty`: it now differs from the
 /// disk): with [`AutoSave::AfterDelay`] the delay starts over.
 pub(super) fn edited_for_auto_save(app: &mut Tern, doc: u64, dirty: bool) {

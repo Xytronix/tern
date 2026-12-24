@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Unsaved text could be lost without asking when you closed a file's last pane or opened another file in it, if that pane was opened after the edit
+- Closing a file with Save could lose your newest text when an earlier save, such as an auto-save, was still running
+- Choosing Don't Save on a file also open in another window dropped that window's unsaved text
+
 ## 1.0.4
 
 ### Added
@@ -39,8 +45,6 @@ versions (`src/changelog.rs`).
 - Links in scrollback could open the wrong address after resizing the window
 - Files or text dropped onto Tern were sometimes ignored
 - File paths with spaces could not be opened from terminal output, or from agent chats when quoted or in inline code
-- Unsaved text could be lost without asking when you closed a file's last pane or opened another file in it, if that pane was opened after the edit
-- Closing a file with Save could lose your newest text when an earlier save, such as an auto-save, was still running
 - The editor could freeze when pasting over a selection, crash on deeply nested YAML, or highlight the wrong part of a line
 - Long file paths ran past the edge of tooltips
 - M4A audio could not replay or loop after reaching the end
