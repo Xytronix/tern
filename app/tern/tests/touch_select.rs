@@ -1061,6 +1061,44 @@ fn the_file_bar_keeps_the_shared_inset_and_a_fingers_height() {
 	}
 }
 
+#[test]
+fn a_byte_picked_low_on_a_hex_page_ends_above_the_inspector() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("counted.bin");
+	// NULs open it in hex; no row is all zero, so none folds.
+	let bytes: Vec<u8> = (0..4096_u32).map(|i| (i % 256) as u8).collect();
+	std::fs::write(&path, bytes).unwrap();
+	for (width, height) in [(390, 844), (430, 932)] {
+		for home in [34, 0] {
+			let when = format!("at {width} with a home indicator of {home}");
+			let mut session = phone(&dir);
+			run(&mut session, &format!("home-indicator {home}"));
+			run(&mut session, &format!("size {width} {height} 3"));
+			open_page(&mut session, &path);
+			tap_at(&mut session, 200.0, (height - 154) as f32);
+			// The inspector rises into place.
+			run(&mut session, "wait 800");
+			let ui = &session.app().ui;
+			let cell = ui.query_all(".ed-hx-b.on").unwrap();
+			assert_eq!(cell.len(), 1, "{when}: one byte is picked");
+			let cell = ui.rect_now(cell[0]).raw();
+			let card = ui.rect_now(ui.query_all(".ed-hx-insp").unwrap()[0]).raw();
+			assert!(card.h > 0.0, "{when}: the inspector shows");
+			assert!(cell.bottom() <= card.y, "{when}: {card:?} covers the picked {cell:?}");
+
+			// The page's end scrolls clear of the bar.
+			run(&mut session, "wheel 0 100000");
+			run(&mut session, "wait 300");
+			let ui = &session.app().ui;
+			let rows = ui.query_all(".ed-hx-row").unwrap();
+			let last = ui.rect_now(*rows.last().unwrap()).raw();
+			let bar = ui.rect_now(ui.query_all(".ed-bar").unwrap()[0]).raw();
+			let gap = bar.y - last.bottom();
+			assert!((8.0..=24.0).contains(&gap), "{when}: {gap}px from the last row to the bar");
+		}
+	}
+}
+
 /// Asserts that every shown node of `selectors` is 44px wide and high, and
 /// that a tap by its top and bottom edge still hits it.
 fn assert_finger_sized(session: &mut Session<Tern>, selectors: &[&str], when: &str) {
