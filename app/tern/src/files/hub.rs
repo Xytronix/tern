@@ -1035,10 +1035,13 @@ struct Waiter {
 	opener:  bool,
 }
 
-/// A save to run after the one running.
+/// A save to run, or to run after the one running.
 struct SaveRequest {
 	/// The connection saving ([`AUTO`]: the hub itself, saving a note).
 	conn:        u64,
+	/// The version it was asked at (it writes the buffer's own, which
+	/// includes it).
+	version:     u64,
 	/// Save As.
 	to:          Option<String>,
 	/// Overwrite this disk content.
@@ -1054,7 +1057,13 @@ const AUTO: u64 = 0;
 impl SaveRequest {
 	/// A note's own save.
 	const fn auto() -> Self {
-		Self { conn: AUTO, to: None, over: None, create_dirs: true }
+		Self {
+			conn:        AUTO,
+			version:     0,
+			to:          None,
+			over:        None,
+			create_dirs: true,
+		}
 	}
 }
 
@@ -1089,6 +1098,9 @@ struct Entry {
 	clean:      Option<u64>,
 	/// Its text came from a journal.
 	restored:   bool,
+	/// The connection told so ([`Meta::restored`]): the text is its window's
+	/// to save or drop.
+	keeper:     Option<u64>,
 	/// This user may not write the file.
 	read_only:  bool,
 	/// The disk change last reported and not resolved.
@@ -1097,8 +1109,8 @@ struct Entry {
 	replicas:   Vec<Replica>,
 	/// A save runs.
 	saving:     bool,
-	/// A save to run after it.
-	save_next:  Option<SaveRequest>,
+	/// The saves to run after it, in order.
+	save_next:  VecDeque<SaveRequest>,
 	/// A comparison with the disk runs.
 	checking:   bool,
 	/// The disk changed again meanwhile.
@@ -1147,11 +1159,12 @@ impl Entry {
 			disk: None,
 			clean: Some(0),
 			restored: false,
+			keeper: None,
 			read_only: false,
 			seen: None,
 			replicas: Vec::new(),
 			saving: false,
-			save_next: None,
+			save_next: VecDeque::new(),
 			checking: false,
 			recheck: false,
 			settling: None,
@@ -1765,16 +1778,16 @@ impl State {
 			Request::Edit { handle, base, seq, changes } => {
 				self.edit(conn, handle, base, seq, changes);
 			},
-			Request::Save { handle, version: _, to, over, create_dirs } => {
+			Request::Save { handle, version, to, over, create_dirs } => {
 				if !self.may_edit(conn, handle) {
 					return;
 				}
 				let Some(entry) = self.files.get_mut(&handle) else {
 					return;
 				};
-				let save = SaveRequest { conn, to, over, create_dirs };
+				let save = SaveRequest { conn, version, to, over, create_dirs };
 				if entry.saving || entry.loading.is_some() {
-					entry.save_next = Some(save);
+					entry.save_next.push_back(save);
 				} else {
 					self.start_save(handle, save);
 				}
@@ -2283,6 +2296,9 @@ impl State {
 			// Reopened (Undo) before its deletion ran: it stays.
 			entry.delete = false;
 			entry.closing = false;
+			if entry.keeper.is_none_or(|c| !self.conns.contains_key(&c)) {
+				entry.keeper = entry.restored.then_some(conn);
+			}
 			if let Some(waiters) = &mut entry.loading {
 				waiters.push(Waiter { conn, id, replica, opener: false });
 			} else {
@@ -2383,7 +2399,11 @@ impl State {
 		if self.files.get(&handle).is_some_and(|e| e.delete) {
 			return self.delete_now(handle);
 		}
-		if let Some(save) = self.files.get_mut(&handle).and_then(|e| e.save_next.take()) {
+		if let Some(save) = self
+			.files
+			.get_mut(&handle)
+			.and_then(|e| e.save_next.pop_front())
+		{
 			self.start_save(handle, save);
 		}
 		if recheck {
@@ -2500,7 +2520,8 @@ impl State {
 		let (Some(entry), Some(c)) = (self.files.get(&handle), self.conns.get(&conn)) else {
 			return;
 		};
-		let meta = entry.meta(c.access);
+		let mut meta = entry.meta(c.access);
+		meta.restored &= entry.keeper == Some(conn);
 		let (rope, version, sink, tx) =
 			(entry.rope.snapshot(), entry.version(), c.sink.clone(), self.tx.clone());
 		self.pool.run(move || {
@@ -2571,6 +2592,9 @@ impl State {
 		}
 		let entry = self.files.get_mut(&handle).expect("checked above");
 		entry.idle_since = None;
+		if entry.keeper.is_none_or(|c| !self.conns.contains_key(&c)) {
+			entry.keeper = entry.restored.then_some(conn);
+		}
 		if let Some(r) = entry.replicas.iter_mut().find(|r| r.id == replica) {
 			r.conn = Some(conn);
 		}
@@ -2748,7 +2772,8 @@ impl State {
 	}
 
 	/// A save finished: the buffer is clean at `version` (moved to `to`
-	/// for Save As), or the saving window learns why not.
+	/// for Save As), or the saving window learns why not. What was written
+	/// answers the saves waiting that asked for no newer text.
 	fn saved(
 		&mut self,
 		handle: u64,
@@ -2769,6 +2794,15 @@ impl State {
 				entry.clean = Some(version);
 				entry.restored = false;
 				entry.seen = None;
+				// As the windows count them (`Doc::settle` in the client): each
+				// one's saves up to its next Save As.
+				let mut moving = Vec::new();
+				entry.save_next.retain(|next| {
+					if next.to.is_some() {
+						moving.push(next.conn);
+					}
+					next.version > version || moving.contains(&next.conn)
+				});
 				if entry.is_clean() {
 					entry.journal_at = None;
 					if let Some(dir) = &self.journals {
@@ -2830,14 +2864,18 @@ impl State {
 		if entry.delete {
 			return self.delete_now(handle);
 		}
-		if entry.closing && entry.replicas.is_empty() && entry.save_next.is_none() {
+		if entry.closing && entry.replicas.is_empty() && entry.save_next.is_empty() {
 			return self.drop_entry(handle);
 		}
 		if entry.recheck && !entry.checking {
 			entry.recheck = false;
 			self.check(handle, CheckKind::Watch);
 		}
-		if let Some(save) = self.files.get_mut(&handle).and_then(|e| e.save_next.take()) {
+		if let Some(save) = self
+			.files
+			.get_mut(&handle)
+			.and_then(|e| e.save_next.pop_front())
+		{
 			self.start_save(handle, save);
 		}
 	}
@@ -3014,6 +3052,7 @@ impl State {
 			return;
 		};
 		entry.replicas.retain(|r| r.conn != Some(conn));
+		entry.keeper.take_if(|c| *c == conn);
 		if let Some(waiters) = &mut entry.loading {
 			waiters.retain(|w| w.conn != conn);
 		}

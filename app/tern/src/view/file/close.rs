@@ -285,8 +285,9 @@ pub(super) fn go_on(app: &mut Tern, target: guard::Target) {
 	app.files.settling.continuing = false;
 }
 
-/// Goes on with the close waiting on saves once they all ended; whether it
-/// did.
+/// Goes on with the close waiting on saves once they all ended (an older
+/// one, such as an auto-save, may end first without the newest text);
+/// whether it did.
 pub(super) fn poll_close(app: &mut Tern) -> bool {
 	let files = &app.files;
 	let written = files
@@ -294,9 +295,11 @@ pub(super) fn poll_close(app: &mut Tern) -> bool {
 		.after_saves
 		.as_ref()
 		.is_some_and(|(_, blocks)| {
-			blocks
-				.iter()
-				.all(|&id| files.doc_of_block(id).is_none_or(|d| d.saving.is_none()))
+			blocks.iter().all(|&id| {
+				files
+					.doc_of_block(id)
+					.is_none_or(|d| d.saving.is_none() && d.savers.is_empty())
+			})
 		});
 	let Some((target, _)) = app.files.settling.after_saves.take_if(|_| written) else {
 		return false;
@@ -325,6 +328,9 @@ pub(super) fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 		if let Some(at) = app.files.asking.iter().position(|b| b == id) {
 			app.files.asking.remove(at);
 		}
+	}
+	if let Ask::Overwrite(block, _) = ask {
+		app.files.overwriting.retain(|&b| b != block);
 	}
 	match (ask, result) {
 		(Ask::SaveAs(block), DialogResult::Save(Some(path))) => {

@@ -39,7 +39,7 @@
 //! ([`FileEvent::Found`] pieces); a window runs one search at a time.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, VecDeque},
 	ops::Range,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -197,6 +197,10 @@ pub enum FileEvent {
 		disk:  Disk,
 		/// The replica matches the disk (nothing changed since).
 		clean: bool,
+		/// How many of the window's saves asked and not answered yet, oldest
+		/// first, this settles: the file holds the text they were asked for.
+		/// None when an older text was written, or another window's save.
+		saves: usize,
 	},
 	/// Saving `doc` failed.
 	SaveFailed {
@@ -204,6 +208,9 @@ pub enum FileEvent {
 		doc:     u64,
 		/// Why.
 		failure: SaveFailure,
+		/// It answers the window's oldest save not answered yet (else a
+		/// save or a comparison of the hub's own failed).
+		asked:   bool,
 	},
 	/// `doc`'s file changed outside: `Reloaded` after the `Edited` that
 	/// brought the replica to the disk's text, `Modified` for the conflict
@@ -507,6 +514,13 @@ struct Doc {
 	sync:     ot::Client,
 	/// The hub version that matched the disk.
 	clean:    Option<u64>,
+	/// The hub version that took in the last change this window answers
+	/// for: its own, a project-wide replace while it held the file, or
+	/// unsaved text of a past run it was handed.
+	own:      Option<u64>,
+	/// The saves sent and not answered yet, oldest first: the version each
+	/// was asked at, and whether it is a Save As.
+	saves:    VecDeque<(u64, bool)>,
 	/// Asked to create the file when missing.
 	create:   bool,
 	/// The size loading, for progress.
@@ -681,6 +695,8 @@ impl Files {
 			replica: 0,
 			sync: ot::Client::new(0),
 			clean: None,
+			own: None,
+			saves: VecDeque::new(),
 			create,
 			total: 0,
 			held: Vec::new(),
@@ -1185,6 +1201,13 @@ impl Files {
 		self.docs.get(&doc).is_some_and(Doc::dirty)
 	}
 
+	/// Whether `doc` holds unsaved text this window answers for: typed here,
+	/// or left by a past run and handed to this window. Another window's
+	/// unsaved text is that window's to save or drop.
+	pub fn owns_unsaved(&self, doc: u64) -> bool {
+		self.docs.get(&doc).is_some_and(Doc::owns_unsaved)
+	}
+
 	/// Stages `hunk` (a unified-diff hunk of `doc`'s text against its
 	/// index) into its repository's index; the answer comes as a
 	/// [`FileEvent::Git`] with `staged`.
@@ -1256,7 +1279,9 @@ impl Files {
 			closed |= matches!(held, Held::Close);
 			link.send(match held {
 				Held::Save { to, over, create_dirs } => {
-					Request::Save { handle, version: d.sync.version(), to, over, create_dirs }
+					let version = d.sync.version();
+					d.saves.push_back((version, to.is_some()));
+					Request::Save { handle, version, to, over, create_dirs }
 				},
 				Held::Revert => Request::Revert { handle },
 				Held::Reopen(encoding) => Request::Reopen { handle, encoding },
@@ -1424,6 +1449,14 @@ impl Files {
 					self.by_handle.remove(&(host, old));
 				}
 				let dirty = d.dirty() || !d.sync.is_synced();
+				// Reopened, the text stays whose it was.
+				let own = if resumed.is_some() {
+					d.owns_unsaved()
+				} else {
+					meta.restored
+				};
+				d.own = own.then_some(version);
+				d.saves.clear();
 				d.replica = replica;
 				d.path.clone_from(&meta.path);
 				d.sync = ot::Client::new(version);
@@ -1520,6 +1553,7 @@ impl Files {
 				if origin == d.replica && origin != DISK && origin != REPLACE {
 					if d.sync.inflight_seq() == Some(seq) {
 						d.sync.ack(version);
+						d.own = Some(version);
 						self.events.push(FileEvent::Edited {
 							doc,
 							changes: ChangeSet::default(),
@@ -1537,6 +1571,7 @@ impl Files {
 				let origin = if origin == DISK {
 					Origin::Disk
 				} else if origin == REPLACE {
+					d.own = Some(version);
 					Origin::Replace
 				} else {
 					Origin::Remote
@@ -1552,12 +1587,20 @@ impl Files {
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
 				d.clean = Some(version);
 				let clean = !d.dirty();
-				self.events.push(FileEvent::Saved { doc, disk, clean });
+				let saves = d.settle(version);
+				self
+					.events
+					.push(FileEvent::Saved { doc, disk, clean, saves });
 			},
 			Reply::SaveFailed { handle, failure } => {
-				if let Some(doc) = self.doc_of(host, handle) {
-					self.events.push(FileEvent::SaveFailed { doc, failure });
-				}
+				let Some(doc) = self.doc_of(host, handle) else {
+					return;
+				};
+				let d = self.docs.get_mut(&doc).expect("handles name documents");
+				let asked = d.saves.pop_front().is_some();
+				self
+					.events
+					.push(FileEvent::SaveFailed { doc, failure, asked });
 			},
 			Reply::Changed { handle, version, disk, kind } => {
 				let Some(doc) = self.doc_of(host, handle) else {
@@ -1583,6 +1626,7 @@ impl Files {
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
 				d.refused = true;
 				d.held.clear();
+				d.saves.clear();
 				self.events.push(FileEvent::Refused { doc, reason });
 			},
 			Reply::Failed { id, error } => {
@@ -1719,5 +1763,24 @@ impl Doc {
 	fn dirty(&self) -> bool {
 		!self.path.starts_with(super::wire::NOTE_PREFIX)
 			&& (self.clean != Some(self.sync.version()) || !self.sync.is_synced())
+	}
+
+	/// [`Files::owns_unsaved`].
+	fn owns_unsaved(&self) -> bool {
+		self.dirty() && (!self.sync.is_synced() || self.own > self.clean)
+	}
+
+	/// The file was written at `version`, by any window's save: takes the
+	/// saves that asked for no newer text off the ones waiting and says how
+	/// many. A Save As behind another save still has its own file to write.
+	fn settle(&mut self, version: u64) -> usize {
+		let settled = self
+			.saves
+			.iter()
+			.enumerate()
+			.take_while(|&(i, &(at, elsewhere))| at <= version && (i == 0 || !elsewhere))
+			.count();
+		self.saves.drain(..settled);
+		settled
 	}
 }

@@ -50,7 +50,8 @@ message Meta {
   bool read_only = 8;
   // The buffer matches the disk.
   bool clean = 9;
-  // The buffer's unsaved text came from a hot-exit journal.
+  // The buffer's unsaved text came from a hot-exit journal, and is this
+  // window's to save or drop: only the first window to open it is told.
   bool restored = 10;
   // The file on disk; unset for a new file not saved yet (or removed).
   Disk disk = 11;

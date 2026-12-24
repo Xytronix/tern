@@ -341,6 +341,8 @@ pub struct Files {
 	/// The blocks a dialog asks about, one entry per dialog waiting for an
 	/// answer (no auto-save meanwhile).
 	asking:               Vec<u64>,
+	/// Blocks asked whether to overwrite their file ([`Ask::Overwrite`]).
+	overwriting:          Vec<u64>,
 	/// Blocks told once that they are read-only.
 	told:                 Vec<u64>,
 	/// The window's waker, for the documents' highlighters.
@@ -910,7 +912,7 @@ struct Doc {
 	saved_undo:  usize,
 	/// The last save failed (the block shows why, with the fix).
 	save_failed: Option<SaveFailed>,
-	/// Blocks leaving once this save finishes.
+	/// Blocks leaving once the saves in flight finish.
 	leaving:     Vec<(u64, Leave)>,
 	/// The user kept their text over this disk version (its hash): the next
 	/// save overwrites it without asking.
@@ -939,8 +941,8 @@ struct Doc {
 	disk_seq:    u64,
 	/// Why the hub could not open it ([`DocState::failed`]).
 	error:       Option<wire::Error>,
-	/// Who asked each save in flight, oldest first: a block (`None`), or
-	/// a handle and whether the file was missing then.
+	/// Who asked each save not answered yet, oldest first: a block (`None`),
+	/// or a handle and whether the file was missing then.
 	savers:      std::collections::VecDeque<Option<(DocHandle, bool)>>,
 	/// A binary's file on disk as its watch last told ([`watched`]).
 	seen:        Option<Result<wire::Stat, wire::Error>>,

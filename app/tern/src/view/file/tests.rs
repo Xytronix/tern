@@ -1534,12 +1534,17 @@ fn closing_a_tab_writes_each_unsaved_file_before_it_closes() {
 	app.session.settings.confirm_close = crate::settings::ConfirmClose::Never;
 	app.session.new_tab();
 	let files = [file_in(dir.path(), "a.md", "alpha\n"), file_in(dir.path(), "b.md", "beta\n")];
-	let mut handles = Vec::new();
+	let (mut blocks, mut handles) = (Vec::new(), Vec::new());
 	for file in &files {
 		let shown = open(&mut app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+		blocks.push(shown);
 		handles.push(open_document(&mut app, shown, file, false));
 	}
-	until(&mut app, "the loads", |app| handles.iter().all(|&h| loaded(app, h)));
+	// The handles load on their own: a block shows its file a little later.
+	until(&mut app, "the loads", |app| {
+		handles.iter().all(|&h| loaded(app, h))
+			&& blocks.iter().all(|&b| app.files.doc_of_block(b).is_some())
+	});
 	for &h in &handles {
 		replace_document(&mut app, h, "edited\n");
 	}
@@ -1557,6 +1562,269 @@ fn closing_a_tab_writes_each_unsaved_file_before_it_closes() {
 	for file in &files {
 		assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "edited\n");
 	}
+}
+
+/// Two blocks on one edited file, the second opened after the edit, then
+/// the first closed: the second holds the only copy of the unsaved text.
+fn last_holder(app: &mut Tern, file: &FileRef) -> u64 {
+	let first = open(app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+	until(app, "the load", |app| {
+		app.files
+			.doc_of_block(first)
+			.is_some_and(|d| d.load == Load::Ready)
+	});
+	let doc = app.files.doc_of_block(first).map(|d| d.id).expect("bound");
+	type_before(app, first, "unsaved ");
+	let second = open(app, Open::new(file.clone(), Where::Beside)).expect("a second block");
+	until(app, "the second block's text", |app| {
+		app.files.doc_of_block(second).map(|d| d.id) == Some(doc)
+	});
+	assert!(close_pane(app, first), "the second block keeps the text");
+	second
+}
+
+/// Closing the last block on a file with unsaved text asks, also when the
+/// block opened after the edit.
+#[test]
+fn closing_the_last_block_on_an_edited_file_asks() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (mut app, _) = window_on(&hub(), dir.path());
+	let file = file_in(dir.path(), "a.md", "alpha\n");
+	let last = last_holder(&mut app, &file);
+	assert!(!close_pane(&mut app, last), "the unsaved text would be lost unasked");
+	assert!(app.session.pane(last).is_some());
+}
+
+/// Opening a file never takes the place of the last block on another file
+/// with unsaved text.
+#[test]
+fn opening_a_file_leaves_the_last_block_on_an_edited_file() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (mut app, _) = window_on(&hub(), dir.path());
+	let file = file_in(dir.path(), "a.md", "alpha\n");
+	let last = last_holder(&mut app, &file);
+	app.session.focus(last);
+	app.render();
+	open(&mut app, Open::new(file_in(dir.path(), "b.md", "beta\n"), Where::Default));
+	app.render();
+	let shown = app.files.doc_of_block(last).expect("still bound");
+	assert_eq!(shown.file, file);
+	let text = shown.text.as_ref().expect("text").borrow().text.to_string();
+	assert_eq!(text, "unsaved alpha\n");
+}
+
+/// Puts `text` before block `block`'s text as typing there does.
+fn type_before(app: &mut Tern, block: u64, text: &str) {
+	let doc = app.files.doc_of_block(block).expect("bound");
+	let (id, buffer) = (doc.id, doc.text.clone().expect("text"));
+	let changes = ChangeSet::insert(buffer.borrow().text.len(), 0, text);
+	buffer.borrow_mut().apply_remote(&changes);
+	remote_edit(app, id, &changes);
+}
+
+/// Waits until the hub acknowledged the window's last change.
+fn acknowledged(app: &mut Tern) {
+	hear(&mut app.files.client, "the change's answer", |e| {
+		matches!(e, FileEvent::Edited { ack: true, .. })
+	});
+}
+
+/// Answers the one question open with its first button, Save.
+fn choose_save(app: &mut Tern) {
+	let [id] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+		panic!("one close question");
+	};
+	let save = DialogResult::Message { button: 0, checked: false };
+	stencil_window::system::answer_dialog(app, id, save);
+}
+
+/// `a.md` in a tab of its own with "one " typed, and another window on it,
+/// which hears each save end on its own.
+fn edited_tab(
+	app: &mut Tern,
+	hub: &Arc<crate::files::hub::Hub>,
+	dir: &Path,
+) -> (FileRef, u64, client::Files) {
+	app.session.settings.confirm_close = crate::settings::ConfirmClose::Never;
+	app.session.new_tab();
+	let file = file_in(dir, "a.md", "alpha\n");
+	let block = open(app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+	until(app, "the load", |app| {
+		app.files
+			.doc_of_block(block)
+			.is_some_and(|d| d.load == Load::Ready)
+	});
+	let mut other = client::Files::new();
+	other.in_process(LOCAL, hub);
+	other.open(&file, false);
+	hear(&mut other, "the other window's load", |e| matches!(e, FileEvent::Loaded { .. }));
+	type_before(app, block, "one ");
+	acknowledged(app);
+	(file, block, other)
+}
+
+/// Save on a close question while an older save (an auto-save) is under way
+/// closes the block or tab only once the newest text is written. When that
+/// write fails, it stays open with the text.
+#[test]
+fn a_close_waits_for_the_text_an_earlier_save_left_out() {
+	for (whole_tab, fails) in [(false, false), (false, true), (true, false), (true, true)] {
+		let when = format!("whole tab {whole_tab}, the write fails {fails}");
+		let dir = tempfile::tempdir().expect("tmp");
+		let hub = hub();
+		let (mut app, _) = window_on(&hub, dir.path());
+		let (file, block, mut other) = edited_tab(&mut app, &hub, dir.path());
+		let on_disk = || std::fs::read_to_string(&file.path).expect("the file");
+		// The first save ends, which this window has yet to hear.
+		save_now(&mut app, block);
+		hear(&mut other, "the first save", |e| matches!(e, FileEvent::Saved { .. }));
+		assert_eq!(on_disk(), "one alpha\n");
+		type_before(&mut app, block, "two ");
+		if fails {
+			std::fs::write(&file.path, "theirs\n").expect("outside write");
+		}
+		if whole_tab {
+			let tab = app.session.tab().map(|t| t.id).expect("the new tab");
+			assert_eq!(guard::close(&mut app, guard::Target::Tab(tab)), guard::Closing::Asking);
+		} else {
+			assert!(!close_pane(&mut app, block), "unsaved text asks first");
+		}
+		choose_save(&mut app);
+		until(&mut app, "the saves' end", |app| {
+			app.session.pane(block).is_none() || app.system.dialogs().next().is_some()
+		});
+		if fails {
+			let shown = app.files.doc_of_block(block);
+			let text = shown.and_then(|d| Some(d.text.as_ref()?.borrow().text.to_string()));
+			assert_eq!(text.as_deref(), Some("two one alpha\n"), "{when}: the block keeps its text");
+			assert_eq!(on_disk(), "theirs\n", "{when}");
+		} else {
+			assert!(app.session.pane(block).is_none(), "{when}: asked twice");
+			assert_eq!(on_disk(), "two one alpha\n", "{when}");
+		}
+	}
+}
+
+/// Text typed while a block's closing save is under way is not in that
+/// save: the block asks about it instead of closing.
+#[test]
+fn text_typed_during_a_closing_save_asks_again() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (file, block, mut other) = edited_tab(&mut app, &hub, dir.path());
+	assert!(!close_pane(&mut app, block), "unsaved text asks first");
+	choose_save(&mut app);
+	hear(&mut other, "the closing save", |e| matches!(e, FileEvent::Saved { .. }));
+	type_before(&mut app, block, "two ");
+	until(&mut app, "the save's end", |app| {
+		app.session.pane(block).is_none() || app.system.dialogs().next().is_some()
+	});
+	assert!(app.session.pane(block).is_some(), "the new text would be lost unasked");
+	choose_save(&mut app);
+	until(&mut app, "the block closing", |app| app.session.pane(block).is_none());
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "two one alpha\n");
+}
+
+/// Whether block `block` closed or a question is open.
+fn closed_or_asked(app: &Tern, block: u64) -> bool {
+	app.session.pane(block).is_none() || app.system.dialogs().next().is_some()
+}
+
+/// Saves asked while another runs may be written together: text typed
+/// during the last write is still asked about, for a block and a tab.
+#[test]
+fn text_typed_during_the_last_of_several_saves_asks_again() {
+	for whole_tab in [false, true] {
+		let dir = tempfile::tempdir().expect("tmp");
+		let hub = hub();
+		let (mut app, _) = window_on(&hub, dir.path());
+		let (file, block, mut other) = edited_tab(&mut app, &hub, dir.path());
+		if whole_tab {
+			let tab = app.session.tab().map(|t| t.id).expect("the new tab");
+			assert_eq!(guard::close(&mut app, guard::Target::Tab(tab)), guard::Closing::Asking);
+		} else {
+			assert!(!close_pane(&mut app, block), "unsaved text asks first");
+		}
+		// Three saves in a row, the closing one last, before the first ends.
+		save_now(&mut app, block);
+		save_now(&mut app, block);
+		choose_save(&mut app);
+		type_before(&mut app, block, "two ");
+		type_before(&mut app, block, "three ");
+		hear(&mut other, "the first save", |e| matches!(e, FileEvent::Saved { .. }));
+		until(&mut app, "the saves' end", |app| closed_or_asked(app, block));
+		assert!(app.session.pane(block).is_some(), "the new text would be lost unasked");
+		choose_save(&mut app);
+		until(&mut app, "the block closing", |app| app.session.pane(block).is_none());
+		let written = std::fs::read_to_string(&file.path).expect("the file");
+		assert_eq!(written, "three two one alpha\n", "whole tab {whole_tab}");
+	}
+}
+
+/// A board's or notebook's save of the same file that fails last settles a
+/// block's close as well: it asks about the text that save left unwritten.
+#[test]
+fn a_handles_failed_save_settles_a_waiting_close() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, holder) = window_on(&hub, dir.path());
+	let (file, block, mut other) = edited_tab(&mut app, &hub, dir.path());
+	let h = open_document(&mut app, holder, &file, false);
+	until(&mut app, "the handle's load", |app| loaded(app, h));
+	assert!(!close_pane(&mut app, block), "unsaved text asks first");
+	choose_save(&mut app);
+	hear(&mut other, "the closing save", |e| matches!(e, FileEvent::Saved { .. }));
+	replace_document(&mut app, h, "board\none alpha\n");
+	save_document(&mut app, h, None, None, false);
+	std::fs::write(&file.path, "theirs\n").expect("outside write");
+	until(&mut app, "the saves' end", |app| closed_or_asked(app, block));
+	assert!(app.session.pane(block).is_some(), "the board's text would be lost unasked");
+	assert!(matches!(document_save_state(&app, h), SaveState::Changed(_)));
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "theirs\n");
+}
+
+/// Looking at a file another window holds unsaved text of leaves that text
+/// to the other window: the block here is not marked and closes unasked.
+#[test]
+fn another_windows_unsaved_text_stays_its_own() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let ready = |app: &Tern, block| {
+		app.files
+			.doc_of_block(block)
+			.is_some_and(|d| d.load == Load::Ready)
+	};
+	let dirty = |app: &Tern, block| {
+		app.session
+			.pane(block)
+			.and_then(Pane::file)
+			.is_some_and(|b| b.dirty)
+	};
+	let (mut editing, _) = window_on(&hub, dir.path());
+	let (mut looking, _) = window_on(&hub, dir.path());
+	let file = file_in(dir.path(), "a.md", "alpha\n");
+	let edited = open(&mut editing, Open::new(file.clone(), Where::Beside)).expect("a file block");
+	until(&mut editing, "the load", |app| ready(app, edited));
+	type_before(&mut editing, edited, "unsaved ");
+	acknowledged(&mut editing);
+
+	let shown = open(&mut looking, Open::new(file, Where::Beside)).expect("a file block");
+	until(&mut looking, "the other window's load", |app| ready(app, shown));
+	looking.render();
+	let text = |app: &Tern, block| {
+		let text = app.files.doc_of_block(block)?.text.clone()?;
+		let text = text.borrow().text.to_string();
+		Some(text)
+	};
+	assert_eq!(text(&looking, shown).as_deref(), Some("unsaved alpha\n"));
+	assert!(!dirty(&looking, shown), "the text is the other window's");
+	assert!(close_pane(&mut looking, shown), "closing it loses nothing");
+	assert!(looking.system.dialogs().next().is_none());
+
+	poll(&mut editing);
+	assert!(dirty(&editing, edited));
+	assert_eq!(text(&editing, edited).as_deref(), Some("unsaved alpha\n"));
 }
 
 /// Save in a block's close question writes a file that does not exist

@@ -34,8 +34,8 @@
 //!   the file as [`Reply::Edited`] with the new version; its origin takes it as
 //!   the acknowledgement of `seq`.
 //! - [`Request::Save`] → [`Reply::Saved`] to every window, or
-//!   [`Reply::SaveFailed`] to the one saving (with the disk as it is now when
-//!   it changed since the buffer last matched it).
+//!   [`Reply::SaveFailed`] to the one saving, for each save it asked (with the
+//!   disk as it is now when it changed since the buffer last matched it).
 //! - The watcher reports outside changes as [`Reply::Changed`]: a clean buffer
 //!   follows the disk as an [`Reply::Edited`] with origin [`DISK`] and then
 //!   `Changed { kind: Reloaded }`; a dirty one gets `Modified` (the conflict
@@ -147,7 +147,8 @@ pub struct Meta {
 	pub read_only: bool,
 	/// The buffer matches the disk.
 	pub clean:     bool,
-	/// The buffer's unsaved text came from a hot-exit journal.
+	/// The buffer's unsaved text came from a hot-exit journal, and is this
+	/// window's to save or drop: only the first window to open it is told.
 	pub restored:  bool,
 	/// The file on disk; `None` for a new file not saved yet (or removed).
 	pub disk:      Option<Disk>,

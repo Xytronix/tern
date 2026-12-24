@@ -356,6 +356,16 @@ fn unsaved_text_survives_a_crash_through_its_journal() {
 	let meta = meta.expect("meta");
 	assert!(meta.restored && !meta.clean, "{meta:?}");
 	assert!(b.files.dirty(b.doc));
+	// The first window to open it answers for the text, a second only looks.
+	let c = Window::open(&restarted, &path);
+	assert_eq!(c.text(), "unsaved saved\n");
+	assert!(
+		c.heard(
+			|e| matches!(e, FileEvent::Meta { meta, first: true, .. } if !meta.restored && !meta.clean)
+		),
+		"{:?}",
+		c.heard
+	);
 	// Saving it removes the journal.
 	let mut b = b;
 	b.files.save(b.doc, None, None);
