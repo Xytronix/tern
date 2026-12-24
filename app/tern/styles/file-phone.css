@@ -4,8 +4,8 @@
    Jump sheet and the ⋯ sheet stand for them), and what stays (Find, the
    view's tools, the mode switch, the changes chip, Edit or Save) floats at
    the foot as one pill: the chat composer's shape and inset, concentric
-   with the screen's corners (--ph-bar-inset, phone-layout.css); on a narrow
-   screen it nears the sides, its controls a finger's size. */
+   with the screen's corners (--ph-bar-inset, phone-layout.css); it nears
+   the sides only where its controls, a finger's size, need the room. */
 
 @layer defaults;
 
@@ -21,29 +21,39 @@
 			/* the text runs under the pill, its last lines scrolling clear */
 			--ed-pill: 48px;
 			--ed-pill-clear: calc(var(--ed-pill) + var(--ph-island) + 8px);
-			--ed-pill-in: var(--ph-bar-inset);
 			--ed-pill-pad: 4px;
+			/* the shared bar's width; controls that need more room than it
+		   leaves (a narrow screen, a long translation) take it from the
+		   sides, 12px off them at the most */
+			--ed-pill-min: calc(100% - 2 * var(--ph-bar-inset));
+			--ed-pill-max: calc(100% - 2 * min(12px, var(--ph-bar-inset)));
 			/* its plates (chip, switch, Edit) and its bare glyphs */
 			--ed-pill-ctl: 32px;
 			--ed-pill-ic: 40px;
 			@media (max-width: 429px) {
 				--ed-pill: 56px;
-				--ed-pill-in: min(12px, var(--ph-bar-inset));
 				--ed-pill-pad: 6px;
 				--ed-pill-ctl: var(--tp-ctl);
 				--ed-pill-ic: var(--tp-ctl);
 			}
 
+			/* Edit stands as far from the pill's end as from its top */
+			--ed-pill-end: calc((var(--ed-pill) - var(--ed-pill-ctl)) / 2 - var(--ed-pill-pad));
+
 			> .ed-bar {
 				position: absolute;
 				z-index: 6;
-				left: var(--ed-pill-in);
-				right: var(--ed-pill-in);
+				left: 0;
+				right: 0;
+				margin: 0 auto;
+				width: max-content;
+				min-width: var(--ed-pill-min);
+				max-width: var(--ed-pill-max);
 				bottom: var(--ph-island);
 				height: var(--ed-pill);
 				padding: 0 var(--ed-pill-pad);
 				gap: 4px;
-				@media (max-width: 339px) {
+				@media (max-width: 359px) {
 					gap: 2px;
 				}
 				border-radius: calc(var(--ed-pill) / 2);
@@ -66,14 +76,14 @@
 				&:-stencil-backdrop-light:where([data-theme='dark'] *) {
 					color-scheme: light;
 				}
-				/* the desktop's location, history, facts and ⋯ */
+				/* the desktop's location, history, facts and ⋯ with its slot */
 				.ed-nav,
 				.ed-loc,
 				.ed-loc-in,
 				.ed-chips,
 				.ed-facts,
 				.ed-mode-t,
-				.ed-more {
+				.kit-toolbar-menu {
 					display: none;
 				}
 				.ed-ph {
@@ -161,6 +171,12 @@
 			}
 			/* the count outlasts the switch's and Edit's labels in one line, but
 		   on the narrowest screens the chip has no room at all */
+			> .ed-bar.has-changes {
+				/* the count can't widen the bar, so a narrow phone gives it the room */
+				@media (max-width: 429px) {
+					min-width: var(--ed-pill-max);
+				}
+			}
 			> .ed-bar.has-changes .kit-toolbar-title {
 				flex-basis: 56px;
 				@media (max-width: 359px) {
@@ -181,21 +197,20 @@
 			/* Edit (or Save): the view's one primary, solid */
 			.ed-ph-end {
 				flex: 0 10000 auto;
-				min-width: var(--ed-pill-ctl);
+				min-width: calc(var(--tp-ctl) + var(--ed-pill-end));
 				align-items: center;
 				gap: 6px;
 				margin-left: auto;
 				> button {
 					flex: 0 1 auto;
-					min-width: var(--ed-pill-ctl);
+					min-width: var(--tp-ctl);
 					display: inline-flex;
 					flex-wrap: wrap;
 					align-items: center;
 					justify-content: center;
 					gap: 0 6px;
 					height: var(--ed-pill-ctl);
-					/* as far from the pill's end as from its top */
-					margin-right: calc((var(--ed-pill) - var(--ed-pill-ctl)) / 2 - var(--ed-pill-pad));
+					margin-right: var(--ed-pill-end);
 					overflow: hidden;
 					padding: 0 14px;
 					@media (max-width: 429px) {
@@ -225,7 +240,7 @@
 			/* the git changes chip: `3 changes` in the warn tone, a flat chip */
 			.ed-chip.git {
 				height: var(--ed-pill-ctl);
-				min-width: var(--ed-pill-ctl);
+				min-width: var(--tp-ctl);
 				justify-content: center;
 				padding: 0 12px;
 				border-radius: var(--ctl-r-touch);

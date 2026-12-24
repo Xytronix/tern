@@ -188,6 +188,8 @@ struct TouchParts {
 	/// `.ed-ph-share`: the picture to the system's share sheet
 	/// ([`FileAction::Share`]).
 	share: NodeId,
+	/// `.ed-ph-end`: holds the four above and the table's `+`.
+	end:   NodeId,
 }
 
 /// A save that failed, shown inline with its fix ([`Status::save_failed`]).
@@ -1958,11 +1960,17 @@ impl FileView {
 			ui.set_attr(keys, "hidden", !typing);
 		}
 		let save = editable && status.is_some_and(|s| s.dirty && !s.auto_save);
+		let info = self.touch.on && self.mode == Mode::Model;
+		let share = self.touch.on && self.mode == Mode::Image;
+		// The table shows and hides its own `+`.
+		let add = self.touch.on && self.mode == Mode::Table && self.views.csv.is_some();
 		ui.set_attr(p.find, "hidden", !(self.touch.on && ready && finds));
 		ui.set_attr(p.save, "hidden", !save);
 		ui.set_attr(p.edit, "hidden", !editable || save);
-		ui.set_attr(p.info, "hidden", !(self.touch.on && self.mode == Mode::Model));
-		ui.set_attr(p.share, "hidden", !(self.touch.on && self.mode == Mode::Image));
+		ui.set_attr(p.info, "hidden", !info);
+		ui.set_attr(p.share, "hidden", !share);
+		// With no button to hold, the switch ends the pill.
+		ui.set_attr(p.end, "hidden", !(editable || info || share || add));
 	}
 }
 
@@ -2228,7 +2236,7 @@ fn mount_touch_parts(ui: &mut UiDocument, root: NodeId, lead: NodeId, bar: NodeI
 				on:click={move |ui, _| touch_edit(ui, root)}><i:pen/>{tr!("file_toolbar.edit")}</button>
 		</span>
 	);
-	TouchParts { find, save, edit, info, share }
+	TouchParts { find, save, edit, info, share, end: ph_end }
 }
 
 /// The pill's Find: the shown view's find bar, with its replace row in an

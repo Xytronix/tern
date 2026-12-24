@@ -84,12 +84,9 @@
 			&.comparing > .ed-bar {
 				display: none;
 			}
-			/* a long translation's card scrolls, leaving the differences room */
-			&.comparing > .ed-bars {
-				flex: none;
-				max-height: 38%;
-				overflow-y: auto;
-				scrollbar-width: none;
+			/* the page is Compare and its foot holds the other two choices */
+			&.comparing > .ed-bars > .ed-disk-card:not(.deleted) > .ed-dc-acts {
+				display: none;
 			}
 			.ed-compare.touch {
 				.ed-cmp-head {
@@ -217,7 +214,10 @@
 			/* under the list, not over it: a card's choices are never beneath it */
 			.ed-cmp-foot {
 				flex: none;
-				margin: 8px var(--ed-pill-in) max(8px, var(--ph-bar-foot));
+				width: max-content;
+				min-width: var(--ed-pill-min);
+				max-width: var(--ed-pill-max);
+				margin: 8px auto max(8px, var(--ph-bar-foot));
 				display: flex;
 				flex-wrap: wrap;
 				align-items: center;
@@ -411,7 +411,7 @@
 				left: 0;
 				right: 0;
 				bottom: 0;
-				margin: 8px var(--ed-pill-in) max(8px, var(--ph-bar-foot));
+				margin: 8px auto max(8px, var(--ph-bar-foot));
 				height: auto;
 				min-height: var(--ed-pill);
 				padding: var(--ed-pill-pad);
@@ -470,7 +470,7 @@
 				max-width: 100%;
 				min-height: var(--ed-pill-ctl);
 				overflow-wrap: break-word;
-				padding: 0 12px;
+				padding: 4px 12px;
 				border: 0;
 				border-radius: var(--ctl-r-touch);
 				font: 550 15px/17px var(--sans);

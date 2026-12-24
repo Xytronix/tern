@@ -498,6 +498,39 @@ fn comparing_with_the_disk_keeps_each_choice_clear_of_the_footer() {
 	assert!(keep.bottom() <= foot.y, "Keep mine {keep:?} under the footer {foot:?}");
 }
 
+#[test]
+fn comparing_shows_no_cut_off_choice_in_a_long_translation() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = narrow(&dir);
+	for line in [
+		"home-indicator 34",
+		"locale de",
+		"file scratch sample.rs",
+		"file select 2833 2835",
+		r#"type "14""#,
+		r#"file disk-line 26 "pub const RETRY_MS: u64 = 2_000;""#,
+		"wait 600",
+	] {
+		run(&mut session, line);
+	}
+	assert_in_reach(&mut session, ".ed-dc-btn");
+	run(&mut session, "file choose compare");
+	run(&mut session, "wait 600");
+	let ui = &session.app().ui;
+	let card = ui.rect_now(ui.query_all(".ed-bars").unwrap()[0]).raw();
+	for choice in ui.query_all(".ed-dc-btn").unwrap() {
+		let rect = ui.rect_now(choice).raw();
+		assert!(
+			rect.h <= 0.0 || rect.bottom() <= card.bottom() + 0.5,
+			"{:?} {rect:?} is cut off by the card {card:?}",
+			ui.text_content(choice)
+		);
+	}
+	// Compare's own foot still decides for the whole file.
+	assert_in_reach(&mut session, ".ed-cmp-all");
+	assert_in_reach(&mut session, ".ed-cmp-use");
+}
+
 /// A phone `width` wide editing sample.rs, the keyboard up.
 fn code_keys(dir: &tempfile::TempDir, width: u32) -> Session<Tern> {
 	let mut session = phone(dir);
@@ -619,7 +652,10 @@ fn every_page_of_the_terminal_menu_is_whole_on_every_phone_width() {
 	let mut words = [40, 145].into_iter().cycle();
 	for language in ["en", "ru", "el", "de", "it", "uk", "hu", "fr", "nl", "ro"] {
 		run(&mut session, &format!("locale {language}"));
-		for size in ["320 568", "375 667", "390 844", "393 852", "402 874", "430 932"] {
+		for size in [
+			"320 568", "375 667", "390 844", "393 852", "402 874", "430 932", "480 844", "500 844",
+			"520 844",
+		] {
 			let when = format!("{language} at {size}");
 			let x = words.next().unwrap();
 			for line in [
@@ -641,6 +677,44 @@ fn every_page_of_the_terminal_menu_is_whole_on_every_phone_width() {
 			tap(&mut session, ".ts-arrow.prev");
 			run(&mut session, "wait 400");
 			assert_menu_whole(&mut session, &first, &when);
+		}
+	}
+}
+
+#[test]
+fn the_terminal_menu_keeps_its_full_size_where_its_labels_fit() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut session = phone(&dir);
+	let feed = output(&dir, "error[E0425]: cannot find value `total` in this scope\n");
+	run(&mut session, &feed);
+	run(&mut session, r#"expect "error[E0425]""#);
+	let labels = [".ts-copy", ".ts-paste", ".ts-line", ".ts-block"];
+	let mut roomy = Vec::new();
+	let mut words = [40, 145].into_iter().cycle();
+	for size in ["590 844", "375 667", "390 844", "402 874"] {
+		let x = words.next().unwrap();
+		for line in [
+			&format!("size {size} 3"),
+			"wait 300",
+			&format!("touch down 1 {x} 70"),
+			"wait 600",
+			&format!("touch up 1 {x} 70"),
+			"wait 400",
+		] {
+			run(&mut session, line);
+		}
+		let ui = &session.app().ui;
+		let widths: Vec<f32> = labels
+			.iter()
+			.map(|label| ui.rect_now(ui.query_all(label).unwrap()[0]).raw().w)
+			.collect();
+		if roomy.is_empty() {
+			roomy = widths;
+		} else {
+			assert!(
+				widths.iter().zip(&roomy).all(|(a, b)| (a - b).abs() < 0.5),
+				"at {size}: {widths:?}, with room {roomy:?}"
+			);
 		}
 	}
 }
@@ -850,6 +924,8 @@ fn pill_controls(session: &mut Session<Tern>, when: &str) -> Vec<(&'static str, 
 		".ed-chip.git",
 		".ed-ph-step",
 		".mode-seg",
+		".ed-tb-add",
+		".ed-ph-info",
 		".ed-ph-share",
 		".ed-ph-save",
 		".ed-ph-edit",
@@ -902,10 +978,16 @@ fn the_change_count_and_steppers_stay_beside_the_view_switch_where_they_fit() {
 }
 
 #[test]
-fn a_wide_phone_keeps_the_file_bar_the_island_off_its_sides() {
+fn the_file_bar_keeps_the_shared_inset_and_a_fingers_height() {
 	let dir = tempfile::tempdir().unwrap();
-	let mut session = file_page(&dir, "gitmd");
-	for width in [430.0_f32, 590.0] {
+	let path = dir.path().join("notes.md");
+	std::fs::write(&path, "# Notes\n\nText\n").unwrap();
+	let mut session = phone(&dir);
+	run(&mut session, "home-indicator 34");
+	open_page(&mut session, &path);
+	for (width, height) in
+		[(375.0_f32, 56.0_f32), (390.0, 56.0), (429.0, 56.0), (430.0, 48.0), (590.0, 48.0)]
+	{
 		run(&mut session, &format!("size {width} 844 3"));
 		run(&mut session, "wait 300");
 		let ui = &session.app().ui;
@@ -914,7 +996,69 @@ fn a_wide_phone_keeps_the_file_bar_the_island_off_its_sides() {
 		// round.
 		assert!((bar.x - 38.0).abs() < 0.5, "at {width}: {bar:?}");
 		assert!((width - bar.right() - 38.0).abs() < 0.5, "at {width}: {bar:?}");
-		assert!((bar.h - 48.0).abs() < 0.5, "at {width}: {bar:?}");
+		assert!((bar.h - height).abs() < 0.5, "at {width}: {bar:?}");
+	}
+}
+
+/// Asserts that every shown node of `selectors` is 44px wide and high, and
+/// that a tap by its top and bottom edge still hits it.
+fn assert_finger_sized(session: &mut Session<Tern>, selectors: &[&str], when: &str) {
+	let ui = &session.app().ui;
+	for selector in selectors {
+		let mut shown = 0;
+		for node in ui.query_all(selector).unwrap() {
+			let rect = ui.rect_now(node).raw();
+			if rect.w <= 0.0 {
+				continue;
+			}
+			shown += 1;
+			assert!(rect.w >= 43.9 && rect.h >= 43.9, "{when}: {selector} is {rect:?}");
+			for y in [rect.y + 1.0, rect.bottom() - 1.0] {
+				assert!(
+					ui.hit_test(rect.center().x, y)
+						.is_some_and(|hit| ui.inclusive_ancestors(hit).any(|el| el == node)),
+					"{when}: a tap at {y} misses {selector} {rect:?}"
+				);
+			}
+		}
+		assert!(shown > 0, "{when}: no {selector}");
+	}
+}
+
+#[test]
+fn the_file_bars_controls_are_finger_sized_on_a_narrow_phone() {
+	let dir = tempfile::tempdir().unwrap();
+	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures/files");
+	let (find, modes) = (".ed-ph-find", ".mode-seg");
+	for (file, controls) in [
+		("notes.md", &[find, modes, ".ed-ph-edit"][..]),
+		("icon.svg", &[modes, ".ed-img-info", ".ed-zchip", ".ed-ph-share"][..]),
+		("models/scene.wrl", &[".ed-mdl-home", ".ed-mdl-navchip", ".ed-ph-info"][..]),
+	] {
+		let mut session = phone(&dir);
+		run(&mut session, "home-indicator 34");
+		open_page(&mut session, &fixtures.join(file));
+		for size in ["320 568", "360 780", "390 844", "429 932"] {
+			run(&mut session, &format!("size {size} 3"));
+			run(&mut session, "wait 300");
+			assert_finger_sized(&mut session, controls, &format!("{file} at {size}"));
+		}
+	}
+	let mut session = file_page(&dir, "gitmd");
+	for size in ["360 780", "390 844", "429 932"] {
+		run(&mut session, &format!("size {size} 3"));
+		run(&mut session, "wait 300");
+		assert_finger_sized(&mut session, &[".ed-chip.git"], &format!("changes at {size}"));
+	}
+	let mut session = phone(&dir);
+	run(&mut session, "home-indicator 34");
+	run(&mut session, "file scratch rows.rs");
+	run(&mut session, "wait 500");
+	for size in ["320 568", "390 844", "429 932"] {
+		run(&mut session, &format!("size {size} 3"));
+		run(&mut session, "wait 300");
+		let when = format!("a conflict at {size}");
+		assert_finger_sized(&mut session, &[".ed-mg-step", ".ed-mg-stage"], &when);
 	}
 }
 
@@ -939,5 +1083,107 @@ fn a_models_navigation_chip_is_a_finger_wide_on_a_narrow_phone() {
 		let bar = ui.rect_now(ui.query_all(".ed-bar").unwrap()[0]).raw();
 		assert!(chip.w >= 44.0, "at {size}: {chip:?}");
 		assert!(chip.x >= bar.x && chip.right() <= bar.right(), "at {size}: {chip:?} in {bar:?}");
+	}
+}
+
+/// Opens `path` as a file page.
+fn open_page(session: &mut Session<Tern>, path: &std::path::Path) {
+	run(session, &format!("file open {:?}", path.to_str().unwrap()));
+	run(session, "file wait");
+	run(session, "wait 400");
+}
+
+/// The pill's last shown control and the room between it and the pill's end.
+fn pill_end(session: &mut Session<Tern>, when: &str) -> (&'static str, f32) {
+	let shown = pill_controls(session, when);
+	let &(last, _, end) = shown.last().unwrap();
+	let ui = &session.app().ui;
+	let bar = ui.rect_now(ui.query_all(".ed-bar").unwrap()[0]).raw();
+	(last, bar.right() - end)
+}
+
+const PHONES: [&str; 3] = ["320 568", "390 844", "430 932"];
+
+#[test]
+fn the_view_switch_ends_the_file_bar_where_a_page_has_no_end_button() {
+	let dir = tempfile::tempdir().unwrap();
+	let files = [
+		("data.json", "{\"name\": \"example\", \"port\": 8080}\n"),
+		("package.json", "{\"name\": \"example\", \"version\": \"1.0.0\"}\n"),
+		("flow.mmd", "flowchart LR\n  A --> B\n"),
+	];
+	let mut faults = Vec::new();
+	for (name, text) in files {
+		let path = dir.path().join(name);
+		std::fs::write(&path, text).unwrap();
+		let mut session = phone(&dir);
+		run(&mut session, "home-indicator 34");
+		open_page(&mut session, &path);
+		for size in PHONES {
+			run(&mut session, &format!("size {size} 3"));
+			run(&mut session, "wait 300");
+			let when = format!("{name} at {size}");
+			let (last, gap) = pill_end(&mut session, &when);
+			assert_eq!(last, ".mode-seg", "{when}");
+			// The bar's own padding, 12px at most.
+			if gap > 12.5 {
+				faults.push(format!("{when}: {gap}px after the switch"));
+			}
+		}
+	}
+	assert!(faults.is_empty(), "{faults:#?}");
+}
+
+#[test]
+fn a_tables_add_button_comes_and_goes_with_the_table() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("people.csv");
+	std::fs::write(&path, "name,city\nAda,London\n").unwrap();
+	// Text that can't be edited has no Edit to take the button's place.
+	let mut locked = std::fs::metadata(&path).unwrap().permissions();
+	locked.set_readonly(true);
+	std::fs::set_permissions(&path, locked).unwrap();
+	let mut session = phone(&dir);
+	run(&mut session, "home-indicator 34");
+	open_page(&mut session, &path);
+	for size in PHONES {
+		run(&mut session, &format!("size {size} 3"));
+		run(&mut session, "wait 300");
+		for (view, end) in [(1, ".mode-seg"), (0, ".ed-tb-add")] {
+			let ui = &session.app().ui;
+			let segment = ui.query_all(".ed-modes .seg button").unwrap()[view];
+			let at = ui.rect_now(segment).raw().center();
+			tap_at(&mut session, at.x, at.y);
+			run(&mut session, "wait 400");
+			let when = format!("view {view} at {size}");
+			let (last, gap) = pill_end(&mut session, &when);
+			assert_eq!(last, end, "{when}");
+			assert!(gap <= 12.5, "{when}: {gap}px after {last}");
+		}
+		assert_tappable(&mut session, ".ed-tb-add");
+	}
+}
+
+#[test]
+fn pages_with_an_end_button_keep_it_at_the_file_bars_end() {
+	let dir = tempfile::tempdir().unwrap();
+	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures/files");
+	for (file, button) in [
+		("notes.md", ".ed-ph-edit"),
+		("icon.svg", ".ed-ph-share"),
+		("models/scene.wrl", ".ed-ph-info"),
+	] {
+		let mut session = phone(&dir);
+		run(&mut session, "home-indicator 34");
+		open_page(&mut session, &fixtures.join(file));
+		for size in PHONES {
+			run(&mut session, &format!("size {size} 3"));
+			run(&mut session, "wait 300");
+			let when = format!("{file} at {size}");
+			let (last, gap) = pill_end(&mut session, &when);
+			assert_eq!(last, button, "{when}");
+			assert!(gap <= 12.5, "{when}: {gap}px after {last}");
+			assert_tappable(&mut session, button);
+		}
 	}
 }

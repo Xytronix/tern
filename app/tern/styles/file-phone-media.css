@@ -31,7 +31,7 @@
 			.ed-mdl-pill {
 				align-items: center;
 				gap: 4px;
-				@media (max-width: 339px) {
+				@media (max-width: 359px) {
 					gap: 2px;
 				}
 			}
@@ -40,9 +40,9 @@
 			&[data-mode='image'] > .ed-bar {
 				.ed-tools {
 					flex: 0 10000 auto;
-					min-width: calc(var(--ed-pill-ic) + 4px + var(--ed-pill-ctl));
-					@media (max-width: 339px) {
-						min-width: calc(var(--ed-pill-ic) + 2px + var(--ed-pill-ctl));
+					min-width: calc(var(--ed-pill-ic) + 4px + var(--tp-ctl));
+					@media (max-width: 359px) {
+						min-width: calc(var(--ed-pill-ic) + 2px + var(--tp-ctl));
 					}
 				}
 				.ed-img-tools,
@@ -59,7 +59,7 @@
 				@media (max-width: 389px) {
 					padding: 0 4px;
 				}
-				@media (max-width: 339px) {
+				@media (max-width: 359px) {
 					font-size: 12px;
 				}
 			}
@@ -73,6 +73,7 @@
 				justify-content: center;
 				width: var(--ed-pill-ic);
 				height: var(--ed-pill-ic);
+				min-width: var(--ed-pill-ic);
 				margin-right: 0;
 				padding: 0;
 				border-radius: var(--ctl-r-touch);
@@ -98,7 +99,7 @@
 			/* the zoom chip: where the zoom is, a tap to the other level; a flat chip */
 			.ed-zchip {
 				flex: 0 1 auto;
-				min-width: var(--ed-pill-ctl);
+				min-width: var(--tp-ctl);
 				display: inline-flex;
 				flex-wrap: wrap;
 				align-items: center;
@@ -140,10 +141,11 @@
 				padding: 0 12px;
 				border-radius: var(--ctl-r-touch);
 				font: 500 14px/1 var(--sans);
+				white-space: nowrap;
 				@media (max-width: 429px) {
 					padding: 0 8px;
 				}
-				@media (max-width: 339px) {
+				@media (max-width: 359px) {
 					padding: 0 4px;
 					font-size: 12px;
 				}

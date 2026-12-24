@@ -22,8 +22,8 @@ touch down 4 200 98
 touch up 4 200 98
 wait 300
 shot phone-files-open-markdown-folded
-touch down 2 260 744
-touch up 2 260 744
+touch down 2 222 747
+touch up 2 222 747
 file wait
 wait 400
 shot phone-files-open-markdown-source
