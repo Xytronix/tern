@@ -286,7 +286,7 @@ fn live_voice(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel)
 /// Desktop devices by id, system default first. A saved device not
 /// plugged in stays listed by its id.
 #[cfg(desktop)]
-fn live_devices(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, sec: NodeId) {
+fn live_devices(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, sec: NodeId) {
 	let options = |devices: omp_voice::VoiceResult<Vec<omp_voice::device::AudioDevice>>,
 	               saved: &str| {
 		let default = stencil_i18n::tr!("prefs.agents.live_system_default").into_owned();
