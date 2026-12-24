@@ -2344,6 +2344,12 @@ fn a_session_its_user_stopped_is_not_tried_again() {
 	let server = serve_run(&dir, port);
 	let updates = wait_update(&client, "the end of it", settled);
 	assert!(updates.contains(&Update::Lost), "it came back: {updates:?}");
+	// The host's log comes through a pipe, maybe after its answer.
+	let deadline = Instant::now() + WAIT;
+	while refusals(&server) == 0 {
+		assert!(Instant::now() < deadline, "the host never said it refused");
+		thread::sleep(Duration::from_millis(20));
+	}
 	assert_eq!(refusals(&server), 1);
 	assert!(!scratch.socket.exists(), "nothing started");
 }
