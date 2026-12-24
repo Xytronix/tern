@@ -1089,12 +1089,13 @@ fn assert_finger_sized(session: &mut Session<Tern>, selectors: &[&str], when: &s
 #[test]
 fn the_file_bars_controls_are_finger_sized_on_a_narrow_phone() {
 	let dir = tempfile::tempdir().unwrap();
-	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures/files");
+	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures");
 	let (find, modes) = (".ed-ph-find", ".mode-seg");
 	for (file, controls) in [
-		("notes.md", &[find, modes, ".ed-ph-edit"][..]),
-		("icon.svg", &[modes, ".ed-img-info", ".ed-zchip", ".ed-ph-share"][..]),
-		("models/scene.wrl", &[".ed-mdl-home", ".ed-mdl-navchip", ".ed-ph-info"][..]),
+		("files/notes.md", &[find, modes, ".ed-ph-edit"][..]),
+		("files/icon.svg", &[modes, ".ed-img-info", ".ed-zchip", ".ed-ph-share"][..]),
+		("files/models/scene.wrl", &[".ed-mdl-home", ".ed-mdl-navchip", ".ed-ph-info"][..]),
+		("sqlite/people.csv", &[find, modes, ".ed-tb-add"][..]),
 	] {
 		let mut session = phone(&dir);
 		run(&mut session, "home-indicator 34");
