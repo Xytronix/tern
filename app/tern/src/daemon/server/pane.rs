@@ -53,6 +53,9 @@ pub(super) struct Pane {
 	/// When the pane last accepted user, script, or plugin input (separate from
 	/// [`Self::wrote_at`] so script idle waits are unaffected).
 	pub(super) last_input_at: Instant,
+	/// When a window last showed or held it, as far as idle scans and what
+	/// windows say they show tell ([`super::idle_scrollback`]).
+	pub(super) viewed_at:     Instant,
 	/// The window key whose windows show it.
 	pub(super) window:        String,
 	/// Chat session handle tracked from OSC 1337 user variables across OSC 133

@@ -104,6 +104,8 @@ pub(super) struct Pull {
 	all:        bool,
 	/// What the last [`Request::Shown`] on this connection said.
 	told:       Option<Vec<u64>>,
+	/// The panes the window holds out of sight ([`Self::hold`]).
+	held:       Vec<u64>,
 	/// The scrollback page in flight: its pane and the request's name
 	/// ([`Request::HistoryPage`]'s `request`).
 	page:       Option<(u64, u64)>,
@@ -123,6 +125,9 @@ impl Pull {
 		self.on = version >= wire::PULL_LEVEL;
 		self.restart();
 		self.live = true;
+		if self.on && !self.held.is_empty() {
+			out.push(Request::Held { panes: self.held.clone() });
+		}
 		self.tell_shown(out);
 	}
 
@@ -425,6 +430,19 @@ impl Pull {
 		self.shown = shown;
 		self.tell_shown(out);
 		self.pump(out);
+	}
+
+	/// The panes out of sight whose scrollback the window's user is at are
+	/// `held` now.
+	pub(super) fn hold(&mut self, held: &[u64], out: &mut Vec<Request>) {
+		if self.held == held {
+			return;
+		}
+		self.held.clear();
+		self.held.extend_from_slice(held);
+		if self.on && self.live {
+			out.push(Request::Held { panes: held.to_vec() });
+		}
 	}
 
 	/// The view scrolled to the top of pane `pane`'s scrollback.

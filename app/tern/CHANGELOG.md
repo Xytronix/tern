@@ -15,6 +15,8 @@ versions (`src/changelog.rs`).
 
 ### Added
 
+- **Idle scrollback limit** (off by default): Settings › Terminal › Scrolling can permanently trim the oldest lines of long-idle terminals to save memory
+
 #### Plugins
 
 - Text in native UI can be struck through in its own color with the `strike` style

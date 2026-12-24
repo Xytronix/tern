@@ -1874,6 +1874,23 @@ fn shown_goes_on_change_and_only_to_daemons_that_pull() {
 	assert_eq!(drain(&sent), [Request::Shown { panes: vec![1] }]);
 }
 
+/// `Held` goes when the panes it names change, and again to the next
+/// connection while there are any.
+#[test]
+fn held_goes_on_change_and_after_a_welcome() {
+	let (client, sent) = recording(wire::VERSION, None);
+	client.hold(&[]);
+	assert_eq!(drain(&sent), none());
+	client.hold(&[2]);
+	client.hold(&[2]);
+	assert_eq!(drain(&sent), [Request::Held { panes: vec![2] }]);
+	client.shared.end_pending("the connection dropped");
+	client.shared.welcomed(2, wire::VERSION, None);
+	assert_eq!(drain(&sent), [Request::Held { panes: vec![2] }]);
+	client.hold(&[]);
+	assert_eq!(drain(&sent), [Request::Held { panes: vec![] }]);
+}
+
 #[cfg(native)]
 #[test]
 fn restoring_a_window_snapshot_keeps_its_own_output_prompt_and_exit() {

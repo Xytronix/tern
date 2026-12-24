@@ -142,6 +142,7 @@ mod fork;
 mod handoff;
 mod hibernate;
 mod host_settings;
+mod idle_scrollback;
 mod live;
 mod notebooks;
 mod pane;
@@ -530,17 +531,20 @@ struct Daemon {
 /// otherwise.
 struct ScreenDefaults {
 	/// How every pane's screen looks and behaves ([`Looks`]).
-	looks:     Looks,
+	looks:           Looks,
 	/// A window said [`Self::surfaces`] (or the state file kept what one
 	/// said): saved with the state, overriding the settings next start.
-	told:      bool,
+	told:            bool,
 	/// The built-in lenses every pane's screen runs, with the ones turned off:
 	/// the user's `lenses_disabled` setting, then what a window says
 	/// ([`Request::Lenses`]).
-	lenses:    Registry,
+	lenses:          Registry,
 	/// When idle panes go to sleep ([`hibernate`]): the user's settings,
 	/// read again at each idle scan.
-	hibernate: HibernateSettings,
+	hibernate:       HibernateSettings,
+	/// What idle panes keep of their scrollback ([`idle_scrollback`]), read
+	/// again with it.
+	idle_scrollback: idle_scrollback::IdleScrollback,
 }
 
 /// When the daemon idles out, stops, restarts or becomes another build.
@@ -1105,10 +1109,14 @@ impl Daemon {
 				showing:    stencil_hash::HashMap::default(),
 			},
 			defaults: ScreenDefaults {
-				looks:     Looks { surfaces: surfaces_of(&Settings::default()), ..Looks::default() },
-				told:      false,
-				lenses:    Registry::default(),
-				hibernate: HibernateSettings::default(),
+				looks:           Looks {
+					surfaces: surfaces_of(&Settings::default()),
+					..Looks::default()
+				},
+				told:            false,
+				lenses:          Registry::default(),
+				hibernate:       HibernateSettings::default(),
+				idle_scrollback: idle_scrollback::IdleScrollback::default(),
 			},
 			socket: socket.to_path_buf(),
 			local: Identity::local(),
@@ -1566,6 +1574,8 @@ impl Daemon {
 				capabilities = Instant::now();
 			}
 			if scanned.elapsed() >= SCAN_EVERY {
+				self.reload_idle();
+				self.trim_idle();
 				self.scan_idle();
 				scanned = Instant::now();
 			}
@@ -2681,7 +2691,7 @@ impl Daemon {
 			Request::HostSettings { patch } => {
 				self.host_settings(from, patch.as_deref());
 				if patch.is_some() {
-					self.reload_hibernate();
+					self.reload_idle();
 				}
 			},
 			Request::SharedHosts => self.shared_hosts(from),
@@ -2804,9 +2814,15 @@ impl Daemon {
 					client.view.shown = panes;
 					client.view.said = true;
 					for &pane in &client.view.shown {
-						if let Some(p) = self.panes.get_mut(&pane)
-							&& client.key.sees(&p.window)
-							&& let Sleep::Hibernated(h) = &mut p.sleep
+						let Some(p) = self.panes.get_mut(&pane) else {
+							continue;
+						};
+						if !client.key.sees(&p.window) {
+							continue;
+						}
+						// A look between two idle scans counts too.
+						p.viewed_at = Instant::now();
+						if let Sleep::Hibernated(h) = &mut p.sleep
 							&& h.wake_on_show
 						{
 							h.wake_on_show = false;
@@ -2822,6 +2838,11 @@ impl Daemon {
 				self.live_shown();
 				for pane in wake {
 					let _ = self.wake(pane);
+				}
+			},
+			Request::Held { panes } => {
+				if let Some(client) = self.clients.get_mut(&from) {
+					client.view.held = panes;
 				}
 			},
 			Request::LiveAudio => self.live_offered(from),
@@ -4170,6 +4191,7 @@ impl Daemon {
 			prompt: spawn.prompt,
 			wrote_at: now,
 			last_input_at: now,
+			viewed_at: now,
 			window,
 			handles: HandleTracker::new(),
 			resume: Vec::new(),
@@ -4422,6 +4444,7 @@ const fn request_kind(request: &Request) -> &'static str {
 		Request::Sync { .. } => "sync",
 		Request::HistoryPage { .. } => "history_page",
 		Request::Shown { .. } => "shown",
+		Request::Held { .. } => "held",
 		Request::Checkout { .. } => "checkout",
 		Request::Attention { .. } => "attention",
 		Request::Shutdown { .. } => "shutdown",
