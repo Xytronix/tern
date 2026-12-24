@@ -7605,6 +7605,61 @@ fn a_message_on_its_way_always_ends() {
 	ended(&pane, "one t|");
 }
 
+/// A message sent that ends in a line break keeps its empty last line: over
+/// the program's text, and in place of an older one.
+#[test]
+fn a_message_ending_in_a_line_break_keeps_its_last_line() {
+	let height = |pane: &mut Pane| {
+		pane.sync();
+		let ed = pane.el("ed").expect("editor drawn");
+		pane.app.ui.box_size(ed).h
+	};
+	let mut pane = busy_composer("abc\n");
+	let two = height(&mut pane);
+	pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+	assert!(marked(&pane));
+	assert_eq!(height(&mut pane), two);
+
+	let mut pane = busy_composer("abc");
+	assert!(height(&mut pane) < two);
+	for op in [EditOp::Command(EditCommand::SelectAll), EditOp::Insert("x\n")] {
+		pane.view.edit(&mut pane.app.ui, op).expect("edited");
+	}
+	pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+	assert!(marked(&pane));
+	assert_eq!(height(&mut pane), two);
+}
+
+/// Several messages the program took at once all go when its frames prove
+/// that it read them, though it draws nothing more; one it may not have read
+/// goes a minute after the first frame since.
+#[test]
+fn messages_read_at_once_end_without_a_further_frame() {
+	let send = |pane: &mut Pane, text: &str| {
+		pane.view.sent(&mut pane.app.ui, EditSent::Text(text));
+		pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+	};
+	let mut pane = busy_composer("");
+	draw_on(&mut pane, 1);
+	send(&mut pane, "a");
+	send(&mut pane, "b");
+	draw_on(&mut pane, 5);
+	assert!(marked(&pane));
+	pass(&mut pane, 1100.0);
+	assert_eq!((typing_drawn(&pane).as_str(), marked(&pane)), ("|", false));
+
+	let mut pane = busy_composer("");
+	draw_on(&mut pane, 1);
+	send(&mut pane, "a");
+	draw_on(&mut pane, 2);
+	send(&mut pane, "b");
+	draw_on(&mut pane, 3);
+	pass(&mut pane, 1100.0);
+	assert_eq!((typing_drawn(&pane).as_str(), marked(&pane)), ("{b}|", true));
+	pass(&mut pane, 60_000.0);
+	assert_eq!((typing_drawn(&pane).as_str(), marked(&pane)), ("|", false));
+}
+
 /// A message that ends before the program read its Return leaves that on its
 /// way: no edit builds on what is typed next until the program read it.
 #[test]

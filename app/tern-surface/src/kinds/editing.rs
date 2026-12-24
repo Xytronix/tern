@@ -819,8 +819,6 @@ pub(super) struct Outgoing {
 	/// When the program first drew after that, or after it last read part of
 	/// the input.
 	drew:     Option<f64>,
-	/// When its frames proved that it read the oldest one's Return.
-	read:     Option<f64>,
 }
 
 /// One message of an [`Outgoing`].
@@ -832,6 +830,8 @@ struct Message {
 	steps: VecDeque<String>,
 	/// The newest frame drawn when it went out.
 	after: Option<u64>,
+	/// When the program's frames proved that it read the Return.
+	read:  Option<f64>,
 }
 
 impl Outgoing {
@@ -844,9 +844,9 @@ impl Outgoing {
 			typed.texts()
 		};
 		let mut messages = before.map_or_default(|o| o.messages);
-		messages.push_back(Message { text: sent.text, steps, after: typed.frame });
+		messages.push_back(Message { text: sent.text, steps, after: typed.frame, read: None });
 		typed.clear();
-		Self { messages, since: now, drew: None, read: None }
+		Self { messages, since: now, drew: None }
 	}
 
 	/// The texts sent, oldest first.
@@ -869,7 +869,9 @@ impl Outgoing {
 			self.messages.drain(..message);
 			self.messages[0].steps.drain(..step);
 			self.drew = None;
-			self.read = None;
+			for message in &mut self.messages {
+				message.read = None;
+			}
 		}
 		true
 	}
@@ -879,9 +881,9 @@ impl Outgoing {
 		self.drew.get_or_insert(now);
 		for message in &mut self.messages {
 			message.after = Some(message.after.map_or(seq, |after| after.min(seq)));
-		}
-		if proves(Some(seq), self.messages[0].after) {
-			self.read.get_or_insert(now);
+			if proves(Some(seq), message.after) {
+				message.read.get_or_insert(now);
+			}
 		}
 	}
 
@@ -893,31 +895,32 @@ impl Outgoing {
 		let wait = if whole { EXPECT_MS } else { SENT_MS };
 		(self.since + SENT_CAP_MS)
 			.min(self.drew.map_or(f64::INFINITY, |at| at + wait))
-			.min(self.read.map_or(f64::INFINITY, |at| at + TAKEN_MS))
+			.min(
+				self.messages[0]
+					.read
+					.map_or(f64::INFINITY, |at| at + TAKEN_MS),
+			)
 	}
 
 	/// It is over for the oldest message ([`Outgoing::ends`]): whether the
 	/// program took that one and newer ones are still on their way.
 	pub fn advance(&mut self) -> bool {
-		let next =
-			self.read.is_some() && self.messages.len() > 1 && self.messages[0].steps[0].is_empty();
+		let next = self.read() && self.messages.len() > 1 && self.messages[0].steps[0].is_empty();
 		if next {
 			self.messages.pop_front();
-			self.drew = None;
-			self.read = None;
 		}
 		next
 	}
 
 	/// Whether the frames proved that the program read the oldest message.
-	pub const fn read(&self) -> bool {
-		self.read.is_some()
+	pub fn read(&self) -> bool {
+		self.messages[0].read.is_some()
 	}
 
 	/// Whether the program took what was sent, now that it is over
 	/// ([`Outgoing::ends`]): it read the only message and shows no text.
 	pub fn taken(&self) -> bool {
-		self.read.is_some() && self.messages.len() == 1 && self.messages[0].steps[0].is_empty()
+		self.read() && self.messages.len() == 1 && self.messages[0].steps[0].is_empty()
 	}
 }
 

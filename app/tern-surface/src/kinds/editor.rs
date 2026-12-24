@@ -3752,24 +3752,34 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 		}
 		draw_virt(ui, flow, d, line)
 	};
+	let caret_last = d.pieces.last() == Some(&Piece::Caret);
+	// The text drawn last.
+	let mut end = if after.is_some_and(|a| a.whole) || (caret_last && !d.ahead.at.is_empty()) {
+		&d.ahead.at
+	} else {
+		&d.text
+	};
 	if let Some(After { sent, typing: (left, right), .. }) = below {
 		for sent in sent {
 			draw_ahead(ui, flow, &format!("\n{sent}"), false);
+			end = sent;
 		}
 		if d.preedit.is_some() || !(left.is_empty() && right.is_empty()) {
 			draw_ahead(ui, flow, &format!("\n{left}"), true);
+			end = if right.is_empty() { left } else { right };
 		}
 		draw_caret(ui, flow, caret, d, true);
 		draw_ahead(ui, flow, right, true);
-		return;
 	}
 	// A text ending in a line break ends on an empty line, which no line box
-	// holds unless something draws there: the line's virtual text, or the
-	// typing, a composition or ghost at a caret there.
-	let held = virt
-		|| (d.pieces.last() == Some(&Piece::Caret)
-			&& (!d.ahead.is_empty() || d.preedit.is_some() || !d.ghost.is_empty()));
-	if d.text.ends_with('\n') && !held {
+	// holds unless something draws there: the line's virtual text, or a
+	// composition or ghost at a caret there.
+	let held = if below.is_some() {
+		d.preedit.is_some()
+	} else {
+		virt || (caret_last && (d.preedit.is_some() || !d.ghost.is_empty()))
+	};
+	if end.ends_with('\n') && !held {
 		let eol = ui.create(Tag::Span);
 		ui.add_class(eol, "sf-ed-eol");
 		ui.set_attr(eol, "aria-hidden", "true");
