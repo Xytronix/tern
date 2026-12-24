@@ -25,14 +25,14 @@ versions (`src/changelog.rs`).
 
 - Text in native UI can be struck through in its own color with the `strike` style
 
+#### iOS & Android
+
+- On iPhone and iPad, talk to omp on another computer with `/live` using your device's microphone and speaker or a headset
+
 ### Changed
 
 - **Lighter on your machine**: scrolling uses less GPU, fast terminal output less CPU, and text and blurred panels less video memory
 - **Easier-to-read chat tables**: cells are padded, and wide tables scroll sideways instead of squeezing long text
-
-#### iOS & Android
-
-- On iPhone and iPad, talk to omp on another computer with `/live` using your device's microphone and speaker or a headset
 
 ### Fixed
 

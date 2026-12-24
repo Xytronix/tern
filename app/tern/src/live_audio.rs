@@ -242,6 +242,20 @@ impl LiveAudio {
 		});
 	}
 
+	/// Hosts a call for host `host` that opens no device; its peer.
+	#[cfg(all(test, desktop))]
+	pub(crate) fn host_silent(&self, host: HostId, client: &Client) -> Arc<LivePeerCore> {
+		let key = (host, client.conn_id(), 7, String::from("call"));
+		let levels = Arc::new(Levels::default());
+		let peer = Arc::new(LivePeerCore::new(
+			callbacks(Arc::downgrade(&self.calls), key.clone(), client, &levels),
+			LiveOptions::default(),
+		));
+		let hosted = Hosted { peer: Arc::clone(&peer), levels };
+		self.calls.lock().insert(key, Arc::new(hosted));
+		peer
+	}
+
 	/// Host `host`'s connection is now `conn` (`None`: it is gone): the
 	/// calls of any other end with it, as its daemon ended them.
 	pub fn reconnected(&self, host: HostId, conn: Option<u64>) {
