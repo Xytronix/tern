@@ -222,3 +222,97 @@ pub fn saving(app: &Tern) -> bool {
 pub fn auto_save_pending(app: &Tern) -> bool {
 	app.files.docs.iter().any(|d| d.auto_at.is_some())
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+	use super::{
+		super::tests::{choose_save, edited_tab, file_in, hub, until, window_on},
+		*,
+	};
+	use crate::session::hosts::LOCAL;
+
+	/// An older save that fails leaves a newer closing save alone: once that one
+	/// wrote the text, the block or tab closes. Its own failure keeps it open.
+	#[test]
+	fn an_older_saves_failure_leaves_the_closing_save_alone() {
+		for (whole_tab, fails) in [(false, false), (true, false), (false, true), (true, true)] {
+			let when = format!("whole tab {whole_tab}, the closing save fails {fails}");
+			let dir = tempfile::tempdir().expect("tmp");
+			let hub = hub();
+			let (mut app, _) = window_on(&hub, dir.path());
+			let (_, block, _other) = edited_tab(&mut app, &hub, dir.path());
+			let doc = app.files.doc_of_block(block).map(|d| d.id).expect("bound");
+			let old = ask_save(&mut app, doc, None, None, false, None);
+			if whole_tab {
+				let tab = app.session.tab().map(|t| t.id).expect("the new tab");
+				assert_eq!(guard::close(&mut app, guard::Target::Tab(tab)), guard::Closing::Asking);
+			} else {
+				assert!(!close_pane(&mut app, block), "unsaved text asks first");
+			}
+			choose_save(&mut app);
+			let closing = app
+				.files
+				.doc(doc)
+				.and_then(|d| d.savers.last())
+				.map(|s| s.save)
+				.expect("the closing save");
+			let fail = |app: &mut Tern, save| {
+				let failure = wire::SaveFailure::Error(wire::Error::Io(String::from("busy")));
+				events::apply(app, FileEvent::SaveFailed { doc, failure, saves: vec![save] }, 0.0);
+				poll_close(app);
+			};
+			fail(&mut app, old);
+			assert!(app.session.pane(block).is_some(), "{when}");
+			if fails {
+				fail(&mut app, closing);
+				until(&mut app, "the hub's answers", |app| !app.files.client.dirty(doc));
+				assert!(app.session.pane(block).is_some(), "{when}");
+			} else {
+				until(&mut app, "the close", |app| app.session.pane(block).is_none());
+			}
+		}
+	}
+
+	/// An older daemon may never answer a save: the window gives up on it, so
+	/// what waits for it ends, with the text kept.
+	#[cfg(desktop)]
+	#[test]
+	fn a_save_an_older_daemon_dropped_ends() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let (mut app, _) = window_on(&hub(), dir.path());
+		let file = file_in(dir.path(), "a.md", "alpha\n");
+		let block = open(&mut app, Open::new(file, Where::Beside)).expect("a file block");
+		until(&mut app, "the load", |app| {
+			app.files
+				.doc_of_block(block)
+				.is_some_and(|d| d.load == Load::Ready)
+		});
+		let doc = app.files.doc_of_block(block).map(|d| d.id).expect("bound");
+		// The daemon it goes on with is an older one, which says nothing.
+		let old = crate::daemon::wire::SAVE_ANSWERS_LEVEL - 1;
+		let (client, sent) = crate::daemon::client::recording(old, None);
+		app.files.client.connect(LOCAL, &client);
+		let resumed = sent.lock().iter().find_map(|r| match r {
+			crate::daemon::wire::Request::File(wire::Request::Resume { id, path, .. })
+				if path.ends_with("a.md") =>
+			{
+				Some(*id)
+			},
+			_ => None,
+		});
+		client.hear(crate::daemon::wire::Reply::File(wire::Reply::Resumed {
+			id:      resumed.expect("the document resumes"),
+			handle:  0,
+			version: 0,
+		}));
+		poll(&mut app);
+		ask_save(&mut app, doc, None, None, false, None);
+		assert!(saving(&app));
+		let asked_at = app.ui.now;
+		app.ui.update(asked_at + SAVE_PATIENCE + 1.0);
+		app.ui.run_callbacks();
+		app.drain_deferred();
+		assert!(!saving(&app), "it waits for good");
+		assert!(app.files.doc(doc).is_some_and(|d| d.save_failed.is_some()));
+	}
+}

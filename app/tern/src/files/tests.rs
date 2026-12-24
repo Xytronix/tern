@@ -22,22 +22,22 @@ use crate::session::{file::FileRef, hosts::LOCAL};
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// A window: its files link and the replica of one document.
-struct Window {
+pub(super) struct Window {
 	/// The link.
-	files:  Files,
+	pub(super) files: Files,
 	/// The document.
-	doc:    u64,
+	pub(super) doc:   u64,
 	/// The replica.
-	rope:   Rope,
+	rope:             Rope,
 	/// Its text is complete.
-	loaded: bool,
+	loaded:           bool,
 	/// Everything heard, in order.
-	heard:  Vec<FileEvent>,
+	pub(super) heard: Vec<FileEvent>,
 }
 
 impl Window {
 	/// A window on `hub` opening `path`.
-	fn open(hub: &Arc<Hub>, path: &Path) -> Self {
+	pub(super) fn open(hub: &Arc<Hub>, path: &Path) -> Self {
 		let mut files = Files::new();
 		files.in_process(LOCAL, hub);
 		let doc = files.open(&FileRef::local(path), true);
@@ -64,7 +64,7 @@ impl Window {
 	}
 
 	/// Drives until `done` holds.
-	fn until(&mut self, done: impl Fn(&Self) -> bool) {
+	pub(super) fn until(&mut self, done: impl Fn(&Self) -> bool) {
 		let start = Instant::now();
 		loop {
 			self.drive();
@@ -77,7 +77,7 @@ impl Window {
 	}
 
 	/// Types `text` at `at`, as the view would: the replica first.
-	fn type_at(&mut self, at: usize, text: &str) {
+	pub(super) fn type_at(&mut self, at: usize, text: &str) {
 		let changes = ChangeSet::insert(self.rope.len(), at, text);
 		changes.apply(&mut self.rope);
 		self.files.edit(self.doc, &changes);
@@ -95,7 +95,7 @@ impl Window {
 }
 
 /// A file named `name` holding `text` in a new temporary directory.
-fn fixture(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
+pub(super) fn fixture(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let path = dir.path().join(name);
 	std::fs::write(&path, text).expect("write fixture");
@@ -104,7 +104,7 @@ fn fixture(name: &str, text: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 /// A hub without journals.
-fn hub() -> Arc<Hub> {
+pub(super) fn hub() -> Arc<Hub> {
 	Arc::new(Hub::start(None).expect("hub"))
 }
 
@@ -1192,195 +1192,4 @@ fn project_replace_updates_open_buffer_via_ot_and_writes_unopened_atomically() {
 	assert!(files.dirty(doc));
 	// Unopened file was updated atomically on disk.
 	assert_eq!(std::fs::read_to_string(&closed_path).unwrap(), "fn fetch_gamma() {}\n");
-}
-
-/// Tern's older hubs keep one save to run next, answer with no number and
-/// compare on their own: this is what such a hub says, and hears.
-#[cfg(desktop)]
-struct OldHub {
-	files:  Files,
-	client: crate::daemon::client::Client,
-	sent:   Arc<parking_lot::Mutex<Vec<crate::daemon::wire::Request>>>,
-	doc:    u64,
-}
-
-#[cfg(desktop)]
-impl OldHub {
-	const DISK: super::wire::Disk = super::wire::Disk { mtime: 1, size: 0, inode: 0, hash: 1 };
-	const HANDLE: u64 = 7;
-
-	/// A window of a daemon at `level` with a clean file open.
-	fn at(level: u32) -> Self {
-		let (client, sent) = crate::daemon::client::recording(level, None);
-		let mut files = Files::new();
-		files.connect(LOCAL, &client);
-		let doc = files.open(&FileRef::local(Path::new("/w/a.txt")), true);
-		let mut hub = Self { files, client, sent, doc };
-		let meta = super::wire::Meta {
-			path:      String::from("/w/a.txt"),
-			text:      stencil_textbuf::encoding::Meta::default(),
-			lossy:     false,
-			read_only: false,
-			clean:     true,
-			restored:  false,
-			disk:      Some(Self::DISK),
-		};
-		hub.say(super::wire::Reply::Meta {
-			id: doc,
-			handle: Self::HANDLE,
-			replica: 1,
-			meta,
-			version: 0,
-			size: 0,
-		});
-		hub
-	}
-
-	/// What the window makes of `reply`.
-	fn say(&mut self, reply: super::wire::Reply) -> Vec<FileEvent> {
-		self.client.hear(crate::daemon::wire::Reply::File(reply));
-		self.files.poll().collect()
-	}
-
-	fn saved(&mut self, save: u64) -> Vec<FileEvent> {
-		let (handle, disk) = (Self::HANDLE, Self::DISK);
-		self.say(super::wire::Reply::Saved { handle, version: 0, disk, save })
-	}
-
-	fn failed(&mut self, save: u64) -> Vec<FileEvent> {
-		let failure = super::wire::SaveFailure::Error(Error::Io(String::from("disk full")));
-		self.say(super::wire::Reply::SaveFailed { handle: Self::HANDLE, failure, save })
-	}
-}
-
-/// The saves `events` answered, and whether as written.
-#[cfg(desktop)]
-fn answers(events: &[FileEvent]) -> Vec<(bool, Vec<u64>)> {
-	events
-		.iter()
-		.filter_map(|e| match e {
-			FileEvent::Saved { saves, .. } => Some((true, saves.clone())),
-			FileEvent::SaveFailed { saves, .. } => Some((false, saves.clone())),
-			_ => None,
-		})
-		.collect()
-}
-
-/// A failed comparison with the disk answers no save: the one under way
-/// still gets its own result.
-#[cfg(desktop)]
-#[test]
-fn a_failed_comparison_answers_no_save() {
-	let mut hub = OldHub::at(crate::daemon::wire::VERSION);
-	let save = hub.files.save(hub.doc, None, None);
-	assert_eq!(answers(&hub.failed(0)), [(false, vec![])]);
-	assert_eq!(answers(&hub.saved(save)), [(true, vec![save])]);
-}
-
-/// A Save As ends with its own write, not with another window's write of the
-/// old path, whatever the daemon's level.
-#[cfg(desktop)]
-#[test]
-fn a_save_as_waits_for_its_own_write() {
-	for level in [crate::daemon::wire::VERSION, crate::daemon::wire::SAVE_ANSWERS_LEVEL - 1] {
-		let mut hub = OldHub::at(level);
-		let save = hub
-			.files
-			.save(hub.doc, Some(PathBuf::from("/w/b.txt")), None);
-		assert_eq!(answers(&hub.saved(0)), [(true, vec![])], "level {level}");
-		// An older hub says no number: the path tells.
-		let moved = super::wire::Meta {
-			path:      String::from("/w/b.txt"),
-			text:      stencil_textbuf::encoding::Meta::default(),
-			lossy:     false,
-			read_only: false,
-			clean:     true,
-			restored:  false,
-			disk:      Some(OldHub::DISK),
-		};
-		hub.say(super::wire::Reply::Meta {
-			id:      0,
-			handle:  OldHub::HANDLE,
-			replica: 1,
-			meta:    moved,
-			version: 0,
-			size:    0,
-		});
-		let number = if level == crate::daemon::wire::VERSION {
-			save
-		} else {
-			0
-		};
-		assert_eq!(answers(&hub.saved(number)), [(true, vec![save])], "level {level}");
-	}
-}
-
-/// An older daemon keeps one save to run next and drops the ones between
-/// without a word: every caller still gets an end.
-#[cfg(desktop)]
-#[test]
-fn an_older_daemon_leaves_no_save_waiting() {
-	let old = crate::daemon::wire::SAVE_ANSWERS_LEVEL - 1;
-	let mut hub = OldHub::at(old);
-	assert!(!hub.files.answers_saves(hub.doc));
-	let saves: Vec<u64> = (0..3)
-		.map(|_| hub.files.save(hub.doc, None, None))
-		.collect();
-	// The first ran, the last ran next, the middle one was dropped.
-	assert_eq!(answers(&hub.failed(0)), [(false, saves)]);
-	assert_eq!(answers(&hub.failed(0)), [(false, vec![])]);
-	// Written, one answer covers them all.
-	let saves: Vec<u64> = (0..3)
-		.map(|_| hub.files.save(hub.doc, None, None))
-		.collect();
-	assert_eq!(answers(&hub.saved(0)), [(true, saves)]);
-	// A dropped Save As: the window gives up on it.
-	let lost = hub
-		.files
-		.save(hub.doc, Some(PathBuf::from("/w/b.txt")), None);
-	assert_eq!(answers(&hub.saved(0)), [(true, vec![])]);
-	assert!(!hub.files.give_up(hub.doc, lost));
-	assert_eq!(answers(&hub.files.poll().collect::<Vec<_>>()), [(false, vec![lost])]);
-	// Such a daemon would drop every window's text: it is not asked to.
-	hub.sent.lock().clear();
-	hub.files.discard(hub.doc);
-	assert!(hub.sent.lock().is_empty());
-}
-
-/// A link that goes down takes the answers with it: the saves sent fail.
-#[cfg(desktop)]
-#[test]
-fn a_lost_link_ends_the_saves_sent() {
-	let mut hub = OldHub::at(crate::daemon::wire::VERSION);
-	let save = hub.files.save(hub.doc, None, None);
-	hub.files.disconnect(LOCAL);
-	assert_eq!(answers(&hub.files.poll().collect::<Vec<_>>()), [(false, vec![save])]);
-}
-
-/// The hub runs every save asked, in order, and answers each to its window.
-#[test]
-fn saves_asked_in_a_row_are_each_answered() {
-	let (_dir, path) = fixture("a.txt", "text\n");
-	let hub = hub();
-	let (mut a, mut b) = (Window::open(&hub, &path), Window::open(&hub, &path));
-	a.type_at(0, "new ");
-	let other = b.files.save(b.doc, None, None);
-	let mut saves: Vec<u64> = (0..2).map(|_| a.files.save(a.doc, None, None)).collect();
-	let to = path.with_file_name("b.txt");
-	saves.push(a.files.save(a.doc, Some(to.clone()), None));
-	let ended = |w: &Window| -> Vec<u64> {
-		w.heard
-			.iter()
-			.filter_map(|e| match e {
-				FileEvent::Saved { saves, .. } => Some(saves.clone()),
-				_ => None,
-			})
-			.flatten()
-			.collect()
-	};
-	a.until(|w| ended(w).len() == 3);
-	assert_eq!(ended(&a), saves);
-	assert_eq!(std::fs::read_to_string(&to).unwrap(), "new text\n");
-	b.until(|w| !ended(w).is_empty());
-	assert_eq!(ended(&b), [other]);
 }
