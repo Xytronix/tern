@@ -30,14 +30,25 @@ use crate::session::hosts::{HostId, HostKind, HostState};
 #[derive(Default)]
 pub struct Page {
 	/// `#tn-ph-hosts`.
-	root: NodeId,
+	root:  NodeId,
 	/// It shows.
-	open: bool,
+	open:  bool,
+	/// The last launch ended while it restored: this one restored nothing,
+	/// and the page says so until a host is opened, once for the launch.
+	early: bool,
+	/// The page is still to open for that.
+	#[cfg(any(not(hosts), test))]
+	due:   bool,
+	/// The palette opened for that in a wide window, and still shows.
+	#[cfg(any(not(hosts), test))]
+	pick:  bool,
 }
 
 /// The page's inputs, including changes to an offer under the same address.
 #[derive(Default, PartialEq, Eq)]
 struct Listing {
+	/// Why no host was reopened ([`Page::early`]).
+	early:  bool,
 	hosts:  Vec<Item>,
 	#[cfg(native)]
 	saved:  Vec<OfferRow>,
@@ -142,6 +153,9 @@ fn render(ui: &mut Document, root: NodeId, list: &Listing) {
 			</header>
 			<div class="hp-body">
 				<h1 id="tn-ph-hosts-t" class="hp-t">{tr!("phone.hosts.hosts")}</h1>
+				if list.early {
+					<p class="hp-early" role="status">{tr!("phone.hosts.ended_early")}</p>
+				}
 				<div class="hp-list">
 					if !list.hosts.is_empty() {
 						<h3 class="ps-section">{tr!("phone.hosts.your_computers")}</h3>
@@ -332,6 +346,106 @@ fn status(state: &HostState, local: bool) -> (String, &'static str) {
 	(words.into_owned(), tone)
 }
 
+/// Whether a host was opened since the launch: one is in the window that has
+/// not failed, and is not there only for a tapped notification still to open
+/// its chat.
+#[cfg(any(not(hosts), test))]
+fn opened(app: &Tern) -> bool {
+	#[cfg(native)]
+	if super::push::click_waits(app) {
+		return false;
+	}
+	app.session
+		.hosts()
+		.iter()
+		.any(|h| !h.is_local() && !matches!(h.link.state, HostState::Failed(_)))
+}
+
+/// The window launched; `ended_early`: without its hosts, as the launch
+/// before ended while it restored them ([`crate::restore_guard`]).
+#[cfg(any(not(hosts), test))]
+pub const fn launched(app: &mut Tern, ended_early: bool) {
+	app.phone_ui.bar.hosts.early = ended_early;
+	app.phone_ui.bar.hosts.due = ended_early;
+}
+
+/// Makes way for the chat a tapped notification opens now, which the page,
+/// or the palette the launch opened in its place, would cover; a launch
+/// still to start on the page does not.
+#[cfg(native)]
+pub fn make_way(app: &mut Tern) {
+	#[cfg(any(not(hosts), test))]
+	{
+		app.phone_ui.bar.hosts.due = false;
+		if std::mem::take(&mut app.phone_ui.bar.hosts.pick)
+			&& super::palette::scope(app) == super::palette::Scope::Hosts
+		{
+			super::palette::close(app);
+		}
+	}
+	close(app);
+}
+
+/// Opens the page a launch that restored nothing starts on, and tells the
+/// launch's marker what the window holds (each frame).
+#[cfg(any(not(hosts), test))]
+pub fn watch_launch(app: &mut Tern) {
+	if std::mem::take(&mut app.phone_ui.bar.hosts.due) {
+		if super::phone::on(app) {
+			open(app);
+		} else {
+			stencil_kit::toast_level(
+				&mut app.ui,
+				stencil_kit::ToastLevel::Info,
+				&tr!("phone.hosts.ended_early"),
+				"",
+			);
+			hosts::open_pick(app, hosts::Pick::Switch);
+			app.phone_ui.bar.hosts.pick = true;
+		}
+	}
+	if app.phone_ui.bar.hosts.pick && !super::palette::is_open(app) {
+		app.phone_ui.bar.hosts.pick = false;
+	}
+	if app.phone_ui.bar.hosts.early && opened(app) {
+		app.phone_ui.bar.hosts.early = false;
+		sync(app);
+	}
+	let Some(guard) = &mut app.launch.guard else {
+		return;
+	};
+	let s = &app.session;
+	let held = s
+		.hosts()
+		.iter()
+		.any(|h| !h.is_local())
+		.then(|| crate::restore_guard::Held {
+			hosts:   s
+				.hosts()
+				.iter()
+				.filter(|h| {
+					// One whose link drops for a while has answered too.
+					!h.is_local()
+						&& matches!(
+							h.link.state,
+							HostState::Connected | HostState::Stalled | HostState::Reconnecting { .. }
+						)
+				})
+				.count(),
+			screens: s
+				.panes
+				.iter()
+				.filter(|p| {
+					crate::session::hosts::host_of(p.id) != crate::session::hosts::LOCAL
+						&& p.term.is_some()
+				})
+				.count(),
+		});
+	if let Some(at) = guard.frame(held, app.ui.now) {
+		app.ui.wake_at(at);
+	}
+}
+
 /// Rebuilds the list when the hosts changed, reusing the row of a host or an
 /// offer that is still there.
 pub fn sync(app: &mut Tern) {
@@ -341,6 +455,7 @@ pub fn sync(app: &mut Tern) {
 	#[cfg(native)]
 	let (saved, shared) = offers(app);
 	let next = Listing {
+		early: app.phone_ui.bar.hosts.early,
 		hosts: items(app),
 		#[cfg(native)]
 		saved,
@@ -891,5 +1006,52 @@ mod tests {
 		assert!(app.session.host(host).is_none(), "it left the window");
 		let saved: Vec<String> = remote::hosts().iter().map(|h| h.spec.to_string()).collect();
 		assert_eq!(saved, ["me@devbox"], "it stays saved");
+	}
+	/// A launch after one that ended early starts on the page, says why, and
+	/// a tap on a saved host opens it as ever.
+	#[test]
+	#[cfg(native)]
+	fn a_launch_after_an_early_end_starts_on_the_saved_hosts() {
+		use crate::{session::Session, settings};
+
+		stencil_platform::set_app_identity(<Tern as stencil_window::App>::identity());
+		let dir = tempfile::tempdir().expect("a config directory");
+		// SAFETY: nextest runs each test in a process of its own; nothing
+		// else reads the environment here.
+		unsafe { std::env::set_var(settings::CONFIG_DIR_ENV, dir.path()) };
+		std::fs::write(dir.path().join("hosts"), "me@devbox\n").expect("a hosts file");
+		let session = Session::new(settings::Settings::default(), dir.path().to_path_buf(), false);
+		let mut app = Tern::new(session);
+		app.ui.set_viewport(390.0, 844.0, 3.0);
+		for script in [super::super::phone::Script::Phone(None), super::super::phone::Script::NoHost]
+		{
+			script.run(&mut app).expect("the phone shell");
+		}
+		watch_launch(&mut app);
+		assert!(!is_open(&app), "a good launch");
+
+		launched(&mut app, true);
+		watch_launch(&mut app);
+		assert!(is_open(&app));
+		let shown = |app: &Tern, what: &str| app.ui.query_all(what).unwrap().len();
+		assert_eq!(shown(&app, ".hp-early"), 1, "it says why");
+		assert_eq!(saved(&app).len(), 1, "the host is there to open");
+
+		let host = app.session.stage_host("me@devbox").expect("the host opens");
+		watch_launch(&mut app);
+		sync(&mut app);
+		assert_eq!(shown(&app, ".hp-early"), 0);
+		disconnect(&mut app, host);
+		assert!(is_open(&app));
+		assert_eq!(saved(&app).len(), 1, "it left the window");
+		assert_eq!(shown(&app, ".hp-early"), 0, "it opened: nothing is left to explain");
+		close(&mut app);
+		watch_launch(&mut app);
+		assert!(!is_open(&app), "it opens by itself once");
+
+		launched(&mut app, true);
+		make_way(&mut app);
+		watch_launch(&mut app);
+		assert!(!is_open(&app), "a tapped notification opens its chat instead");
 	}
 }

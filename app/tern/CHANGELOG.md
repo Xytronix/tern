@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### iOS & Android
+
+- When Tern closes while it reopens your last chat, the next launch opens the list of hosts instead of the same chat
+
 ## 1.0.4
 
 ### Added
