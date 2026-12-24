@@ -471,15 +471,16 @@ fn panes_shed_on_a_memory_warning_mount_again_as_they_show() {
 	assert!(mounted(&app, away), "shown again, its transcript mounts");
 }
 
-/// The phone client never warms up a tab it did not show: its views, which
-/// would stay with their pictures, mount as the tab shows.
+/// The phone client, at any width, never warms up a tab it did not show: its
+/// views, which would stay with their pictures, mount as the tab shows.
 #[test]
 fn a_phone_mounts_a_tab_only_as_it_shows() {
-	for phone in [false, true] {
+	// At 1024 px, as on a tablet, the client wears no phone shell.
+	for (width, phone) in [(414.0, false), (414.0, true), (1024.0, true)] {
 		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
 		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 		app.session.set_wake(stencil_thread::Wake::Noop);
-		app.ui.set_viewport(414.0, 896.0, 2.0);
+		app.ui.set_viewport(width, 896.0, 2.0);
 		if phone {
 			crate::view::phone::Script::Phone(None)
 				.run(&mut app)
@@ -495,6 +496,8 @@ fn a_phone_mounts_a_tab_only_as_it_shows() {
 				Some(stencil_term::Terminal::remote(chat_screen(3), Played, &inbox));
 		}
 		app.render();
+		assert_eq!(crate::view::phone::client(&app), phone);
+		assert_eq!(crate::view::phone::on(&app), phone && width < 600.0);
 		let mounted = |app: &Tern, pane| app.stage.surfaces(pane).is_some_and(|v| !v.is_empty());
 		let mut t = 0.0;
 		for _ in 0..240 {
@@ -502,7 +505,7 @@ fn a_phone_mounts_a_tab_only_as_it_shows() {
 			frame_at(&mut app, t);
 		}
 		assert!(mounted(&app, shown));
-		assert_eq!(mounted(&app, away), !phone, "warmed up at rest, phone: {phone}");
+		assert_eq!(mounted(&app, away), !phone, "warmed up at rest, {width} px, phone: {phone}");
 
 		app.session.select_tab(1);
 		app.render();

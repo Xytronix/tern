@@ -17,7 +17,7 @@ versions (`src/changelog.rs`).
 
 #### iOS & Android
 
-- Tern decoded the pictures of chats you had not opened, on every host, and kept them in memory
+- While idle on phones and tablets, Tern loaded pictures from chats you had not opened
 
 ## 1.0.4
 
