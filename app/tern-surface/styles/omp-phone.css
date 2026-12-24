@@ -886,6 +886,107 @@
 		.sf-region.sf-main.sf-chat-reader [data-role^='omp.assistant'] > .sf-md .md a {
 			text-decoration-color: var(--accent-border);
 		}
+		/* the /live call panel: phase and voice model on top, the wave, the words coming in, then the
+		   call's controls across the card. The program sends phase, model and controls as one row after
+		   the words, the controls in a row of their own or (omp 19.8.8 and older) straight in it; both
+		   rows dissolve into the body, which places their parts by `order` */
+		.sf-region.sf-dock
+			.sf-col[data-role='omp.dock.dialog']:has(> .sf-card[data-role='omp.app.live']) {
+			border-radius: 28px;
+			box-shadow: inset 0 0 0 1px var(--l3);
+			-stencil-rim: none;
+		}
+		.sf-card[data-role='omp.app.live'] {
+			background-image: none;
+			> .sf-card-body {
+				flex-flow: row wrap;
+				align-items: center;
+				gap: 6px;
+				padding: 6px 12px 12px;
+				> * {
+					flex: 0 0 100%;
+				}
+			}
+			.sf-row:is([data-role='omp.actions'], [data-role='omp.app.live.controls']) {
+				display: contents;
+			}
+			.sf-row[data-role='omp.actions'] > .sf-spacer {
+				display: none;
+			}
+			.sf-row[data-role='omp.actions'] > :is(.sf-spinner, [data-role='omp.app.live.phase']) {
+				min-height: 44px;
+				padding-left: 7px;
+				font: 500 15px/20px var(--sans);
+			}
+			.sf-button[data-role='omp.app.qbtn'] {
+				height: 44px;
+				margin-left: auto;
+				border-radius: var(--ctl-r-touch);
+				font: 500 13px/18px var(--sans);
+			}
+			.sf-meter[data-role='omp.app.live.wave'] {
+				order: 1;
+				flex: 0 0 calc(100% - 10px);
+				margin: 0 5px 5px;
+				.sf-mt-wave {
+					height: 36px;
+				}
+			}
+			.sf-text[data-role='omp.app.live.transcript'] {
+				order: 2;
+				padding: 0 5px 8px;
+				font: 400 15px/20px var(--sans);
+				.sf-t-accent {
+					color: var(--t1);
+				}
+			}
+			.sf-button:is([data-role='omp.btn'], [data-role^='omp.app.ibtn']) {
+				order: 3;
+				height: 44px;
+				min-width: 44px;
+				padding: 0 6px;
+				border-radius: var(--ctl-r-touch);
+				font: 500 15px/20px var(--sans);
+				color: var(--t1);
+				background: var(--fill-2);
+				&:active {
+					background: var(--fill-4);
+				}
+				.ico {
+					width: 19px;
+					height: 19px;
+				}
+			}
+			.sf-button[data-role^='omp.app.ibtn'] {
+				order: 4;
+			}
+			.sf-button[data-role='omp.btn'] {
+				flex: 1 0 auto;
+				/* Mute as the microphone (view/live_phone.rs), inverted while muted; the speaker's
+				   button follows it, whatever order omp sends them in */
+				&.sf-live-mic {
+					flex: 1 0 44px;
+					&.on {
+						color: var(--bg-2);
+						background: var(--t1);
+						&:active {
+							background: var(--t2);
+						}
+					}
+				}
+				/* End call: one fixed red, not the theme's danger fill, because ending a call must stand
+				   out in every theme */
+				&.danger {
+					order: 5;
+					flex: 2 0 auto;
+					color: #fff;
+					background: var(--end-call-fill);
+					&:active {
+						background: var(--end-call-fill-press);
+					}
+				}
+			}
+		}
 	}
 }
 

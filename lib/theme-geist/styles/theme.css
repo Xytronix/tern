@@ -30,6 +30,10 @@
 	   theme (stencil_media::Backdrop): dark content on --plate-light, light on --plate-dark */
 	--plate-light: #fff;
 	--plate-dark: #000;
+	/* the End call button's red, under white text (4.9:1), and pressed: fixed, not --bad-fill,
+	   because ending a call must stand out in every theme */
+	--end-call-fill: #d52e43;
+	--end-call-fill-press: color-mix(in oklab, var(--end-call-fill), black 20%);
 	--a1: #44cfff;
 	--a2: #3b6cff;
 	--grad: linear-gradient(135deg, var(--a1), var(--a2));

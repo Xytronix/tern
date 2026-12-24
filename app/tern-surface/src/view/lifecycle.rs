@@ -39,6 +39,7 @@ impl View {
 			walk: Walk::default(),
 			dock_motion: DockMotion::default(),
 			composer: Composer::default(),
+			live: LiveCall::default(),
 			fit: Fits::default(),
 			transcript: Transcript {
 				blocks:        Blocks::new(),
@@ -602,6 +603,7 @@ impl View {
 		send_unsent(&mut cx);
 		changed |= redraw_edited(&mut cx);
 		changed |= sync_phone(&mut cx);
+		changed |= sync_live(&mut cx);
 		let blobs = env.surfaces.blob_version();
 		if cx.st.resources.blob_version != blobs {
 			cx.st.resources.blob_version = blobs;

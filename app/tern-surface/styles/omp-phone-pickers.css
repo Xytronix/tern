@@ -192,6 +192,53 @@
 					height: 20px;
 				}
 			}
+			/* without a search the subtitle says what a pick does: it wraps whole at the sheet's
+			   width, under Done, and a long one scrolls in its own box. The title is centered between
+			   the head actions and Done, which take the width their words need in any language, and
+			   moves off center before it is cut */
+			&.no-query {
+				.pk-head {
+					display: grid;
+					grid-template-columns: 1fr minmax(0, max-content) 1fr;
+					gap: 0 8px;
+					height: auto;
+					min-height: 54px;
+					padding: 5px 12px;
+				}
+				.pk-title {
+					display: contents;
+					.t {
+						grid-row: 1;
+						grid-column: 2;
+						align-self: center;
+					}
+					.sub {
+						display: block;
+						grid-row: 2;
+						grid-column: 1 / -1;
+						max-height: min(216px, 30vh);
+						margin: 0 8px 6px;
+						overflow-y: auto;
+						overscroll-behavior-y: contain;
+						scrollbar-width: thin;
+						white-space: pre-wrap;
+						overflow-wrap: anywhere;
+					}
+				}
+				.pk-head > .pk-hacts {
+					position: static;
+					grid-row: 1;
+					grid-column: 1;
+					justify-self: start;
+				}
+				.pk-esc {
+					position: static;
+					grid-row: 1;
+					grid-column: 3;
+					justify-self: end;
+					white-space: nowrap;
+				}
+			}
 
 			.pk-search {
 				flex: none;

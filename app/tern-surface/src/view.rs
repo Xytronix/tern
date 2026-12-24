@@ -153,6 +153,7 @@ mod fit;
 mod isolate;
 mod keyed;
 mod lifecycle;
+mod live_phone;
 mod motion;
 mod queries;
 mod state;
@@ -171,6 +172,7 @@ pub(crate) use self::{
 	fit::*,
 	isolate::*,
 	keyed::{Drawn as KeyedDrawn, keyed_children, keyed_rows, slots},
+	live_phone::*,
 	motion::*,
 	walk::*,
 };
@@ -1722,6 +1724,8 @@ pub struct State {
 	dock_motion:           DockMotion,
 	/// The dock's composer and the decos around it ([`Composer`]).
 	pub(crate) composer:   Composer,
+	/// What the view keeps of a call on a phone ([`LiveCall`]).
+	live:                  LiveCall,
 	/// The fit pass's registry and idle record ([`Fits`]).
 	fit:                   Fits,
 	/// `main`'s blocks, marks, fill and folds ([`Transcript`]).
