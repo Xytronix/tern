@@ -1538,7 +1538,12 @@ impl Views {
 							asks.push(Ask::OpenRow { pane, target });
 						}
 					},
-					Output::Event(event) => events.push(event),
+					Output::Event(event) => {
+						if sends(term.screen().surfaces(), m.key, &event) {
+							m.view.sent(ui, tern_surface::EditSent::Submit);
+						}
+						events.push(event);
+					},
 					// Typing a field kept until its program could read it.
 					Output::Typed(text) if open && !block => typed.push_str(&text),
 					Output::Typed(_) => {},

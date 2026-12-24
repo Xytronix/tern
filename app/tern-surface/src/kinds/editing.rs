@@ -388,6 +388,29 @@ pub fn line(text: &str, at: usize, down: bool) -> Option<usize> {
 /// keyboard drops the word it is composing).
 pub const EXPECT_MS: f64 = 5000.0;
 
+/// How long a sent message stays drawn (document ms) while the program draws
+/// on without telling what became of it.
+const SENT_MS: f64 = 60_000.0;
+
+/// How long a sent message stays drawn at most (document ms), whatever the
+/// program does.
+const SENT_CAP_MS: f64 = 300_000.0;
+
+/// How long a sent message stays drawn (document ms) once the frames prove
+/// that the program read its Return.
+///
+/// Another window on the same program returns credits too, so its frames may
+/// run ahead of the input on a slow link.
+const TAKEN_MS: f64 = 1000.0;
+
+/// How far past the newest frame drawn when input went out a frame proves
+/// that the program read that input.
+///
+/// A program has at most its 2 credits and 2 frames echoing input
+/// unacknowledged, and an `ack` follows the input sent before it: a frame
+/// this far on needed an `ack` sent after the input.
+const READ_FRAMES: u64 = 5;
+
 /// A program's text and caret (UTF-16): one it reported, or one it is
 /// expected to report ([`Predict`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -446,6 +469,11 @@ pub enum Sent<'a> {
 	Text(&'a str),
 	/// ⌫, unmodified.
 	Backspace,
+	/// A key that sends the draft (Return): the program empties its text.
+	Clear,
+	/// A press of the composer's Send button: as [`Sent::Clear`], but it
+	/// never acts on a list open at the caret.
+	Submit,
 	/// Any other key, or a paste: what it does to the text is unknown.
 	Other,
 }
@@ -522,12 +550,16 @@ struct Pending {
 /// When the program reports its state ([`Predict::reconcile`]): the newest
 /// expectation clears them all; an older one drops those through it; the
 /// state the program had when the oldest went out (the base) keeps them
-/// waiting; anything else drops them (its state wins). They wait as long as
-/// the program draws nothing after the latest input or match: it has not
-/// read that input yet. Once it draws ([`Predict::heard`]), they go after
-/// [`EXPECT_MS`] without a match ([`Predict::expire`]), so typing on while
-/// the program is slow never drops them, and input it took without showing
-/// never leaves them standing.
+/// waiting; anything else drops them (its state wins). They wait until the
+/// program's frames prove that it read the input ([`READ_FRAMES`]) and
+/// [`EXPECT_MS`] went by since it first drew after it ([`Predict::heard`]): a
+/// frame may have left before the input arrived, and input the program took
+/// without showing never leaves them standing.
+///
+/// After input of unknown effect they are in doubt ([`Predict::unknown`]):
+/// the typing since draws, but nothing sent to the program builds on it. An
+/// `edit` event is measured against the program's own text, which its `len`
+/// makes it take whole or not at all, so the next one still builds on it.
 #[derive(Clone, Debug, Default)]
 pub struct Predict {
 	/// The program's state when the oldest pending expectation went out.
@@ -538,6 +570,33 @@ pub struct Predict {
 	/// (document ms), where the wait runs from; `None` while it has drawn
 	/// nothing since.
 	drew:  Option<f64>,
+	/// The newest frame drawn.
+	frame: Option<u64>,
+	/// The newest frame drawn when the latest input went out.
+	after: Option<u64>,
+	/// Input of unknown effect the program may not have read.
+	doubt: Option<Doubt>,
+}
+
+/// Input of unknown effect went to the program ([`Predict::unknown`]).
+#[derive(Clone, Debug, Default)]
+struct Doubt {
+	/// The state the program shows before it reads that input, and whether it
+	/// showed it: another state after it proves the input read. `None` when
+	/// more input followed.
+	last:  Option<(Echo, bool)>,
+	/// The newest frame drawn when the latest input went out.
+	after: Option<u64>,
+	/// Whether typing followed that input: where it went is unknown.
+	typed: bool,
+}
+
+/// Whether `frame` proves that the program read input that went out after
+/// frame `after`.
+fn proves(frame: Option<u64>, after: Option<u64>) -> bool {
+	frame
+		.zip(after)
+		.is_some_and(|(frame, after)| frame >= after + READ_FRAMES)
 }
 
 impl Predict {
@@ -551,9 +610,86 @@ impl Predict {
 		self.queue.iter().any(|pending| pending.splice.is_some())
 	}
 
+	/// The newest expectation, `None` too while it holds typing in doubt:
+	/// what an edit sent to the program may build on.
+	pub fn foreseen(&self) -> Option<&Echo> {
+		self.newest().filter(|_| !self.typed_in_doubt())
+	}
+
+	/// Whether typing followed input of unknown effect the program may still
+	/// have to read.
+	fn typed_in_doubt(&self) -> bool {
+		self.doubt.as_ref().is_some_and(|doubt| doubt.typed)
+	}
+
+	/// Whether the program may have yet to show text typed since the last
+	/// input of unknown effect, drawn or not.
+	pub(super) fn unshown(&self) -> bool {
+		self
+			.newest()
+			.map_or_else(|| self.typed_in_doubt(), |e| !e.text.trim().is_empty())
+	}
+
+	/// More input goes out: in doubt, another state no longer proves all of
+	/// it read, and no edit builds on what is expected once it was `typed`.
+	pub(super) fn follow(&mut self, typed: bool) {
+		if let Some(doubt) = &mut self.doubt {
+			doubt.last = None;
+			doubt.after = self.frame;
+			doubt.typed |= typed;
+		}
+	}
+
+	/// Whether the program may still have to read input of unknown effect.
+	pub const fn doubtful(&self) -> bool {
+		self.doubt.is_some()
+	}
+
+	/// Input of unknown effect goes out while `shown` is the state expected:
+	/// drops what was expected and doubts what follows until the program read
+	/// it.
+	pub(super) fn unknown(&mut self, shown: impl FnOnce() -> Echo) {
+		let last = match (&self.doubt, self.queue.back()) {
+			(Some(_), _) => None,
+			(None, Some(newest)) => Some((newest.next.clone(), false)),
+			(None, None) => Some((shown(), true)),
+		};
+		self.queue.clear();
+		self.doubt = Some(Doubt { last, after: self.frame, typed: false });
+	}
+
+	/// Input went out that nothing expected can follow, `typed` when text the
+	/// program has yet to show is part of it: drops what was expected and
+	/// doubts what follows until the frames prove it read.
+	pub(super) fn lose(&mut self, typed: bool) {
+		self.queue.clear();
+		self.doubt = Some(Doubt { last: None, after: self.frame, typed });
+	}
+
+	/// Drops everything, doubt too: no program answers any more.
+	pub(super) fn forget(&mut self) {
+		self.queue.clear();
+		self.doubt = None;
+	}
+
+	/// The wait of what is expected starts over at the next frame.
+	pub(super) const fn restart(&mut self) {
+		self.drew = None;
+		self.after = self.frame;
+	}
+
+	/// The texts the program may show until it read the input expected, the
+	/// one it shows now first.
+	fn texts(&self) -> VecDeque<String> {
+		std::iter::once(&self.base)
+			.chain(self.queue.iter().map(|pending| &pending.next))
+			.map(|echo| echo.text.clone())
+			.collect()
+	}
+
 	/// Edits from the last acknowledged text to the newest prediction.
 	pub(super) fn splices(&self, now: f64) -> impl DoubleEndedIterator<Item = Splice> + Clone + '_ {
-		let current = !self.expired(now);
+		let current = !self.typed_in_doubt() && !self.expired(now);
 		self
 			.queue
 			.iter()
@@ -573,30 +709,61 @@ impl Predict {
 		if self.queue.is_empty() {
 			self.base = shown();
 		}
-		self.drew = None;
+		self.restart();
+		self.follow(false);
 		self.queue.push_back(Pending { next, splice });
 	}
 
-	/// The program drew at `now`: the expectations' wait starts, unless it
-	/// already runs. Whether it started (false without expectations).
-	pub const fn heard(&mut self, now: f64) -> bool {
-		if self.queue.is_empty() || self.drew.is_some() {
-			return false;
+	/// The program's frame `seq` was drawn at `now`: the expectations' wait
+	/// starts, unless it already runs.
+	pub fn heard(&mut self, now: f64, seq: u64) {
+		self.frame = Some(seq);
+		// A surface opened anew counts its frames afresh.
+		let since = |after: Option<u64>| Some(after.map_or(seq, |after| after.min(seq)));
+		self.after = since(self.after);
+		if let Some(doubt) = &mut self.doubt {
+			doubt.after = since(doubt.after);
 		}
-		self.drew = Some(now);
-		true
+		// Typing since builds on what the program showed before that input.
+		if self.queue.is_empty() {
+			self.settle();
+		}
+		if !self.queue.is_empty() && self.drew.is_none() {
+			self.drew = Some(now);
+		}
 	}
 
-	/// Drops every expectation: input with an unknown effect went out, or
-	/// the program's state no longer leads to them.
+	/// How long from `now` until the expectations may be over; `None` when
+	/// only a frame can tell.
+	pub(super) fn wait(&self, now: f64) -> Option<f64> {
+		let at = self.drew.filter(|_| !self.queue.is_empty())? + EXPECT_MS;
+		(at >= now).then_some(at - now)
+	}
+
+	/// Drops every expectation: the program's state no longer leads to them.
 	pub fn clear(&mut self) {
 		self.queue.clear();
+		self.settle();
 	}
 
-	/// Whether the expectations have waited past [`EXPECT_MS`] at `now`
-	/// since the program drew after the latest input or match.
+	/// Ends the doubt once the frames prove the input read.
+	fn settle(&mut self) {
+		if self
+			.doubt
+			.as_ref()
+			.is_some_and(|doubt| proves(self.frame, doubt.after))
+		{
+			self.doubt = None;
+		}
+	}
+
+	/// Whether the program read the latest input and the expectations have
+	/// waited past [`EXPECT_MS`] at `now` since it first drew after the latest
+	/// input or match.
 	pub fn expired(&self, now: f64) -> bool {
-		!self.queue.is_empty() && self.drew.is_some_and(|at| now - at > EXPECT_MS)
+		!self.queue.is_empty()
+			&& proves(self.frame, self.after)
+			&& self.drew.is_some_and(|at| now - at > EXPECT_MS)
 	}
 
 	/// Drops the expectations once [`Predict::expired`].
@@ -610,10 +777,19 @@ impl Predict {
 	/// `now`; see [`Predict`] for what that does to the expectations.
 	pub fn reconcile(&mut self, text: &str, cursor: usize, now: f64) {
 		self.expire(now);
+		if let Some((last, shown)) = self.doubt.as_mut().and_then(|d| d.last.as_mut()) {
+			if last.is(text, cursor) {
+				*shown = true;
+			} else if *shown {
+				self.doubt = None;
+			}
+		}
 		let Some(newest) = self.queue.back() else {
 			return;
 		};
 		if newest.next.is(text, cursor) {
+			// It read what was typed last, so all before it.
+			self.doubt = None;
 			self.clear();
 		} else if let Some(i) = self.queue.iter().position(|e| e.next.is(text, cursor)) {
 			self.base = self
@@ -623,10 +799,125 @@ impl Predict {
 				.expect("matched expectation")
 				.next;
 			// It read part of the input: the wait for the rest starts over.
-			self.drew = None;
+			self.restart();
 		} else if !self.base.is(text, cursor) {
 			self.clear();
 		}
+	}
+}
+
+/// Messages sent with Return that the program has not taken yet, kept to draw
+/// them whole: nothing sent to the program ever builds on this.
+///
+/// What is typed since is [`Predict`]'s, from an empty text on.
+#[derive(Clone, Debug)]
+pub(super) struct Outgoing {
+	/// Oldest first, never empty.
+	messages: VecDeque<Message>,
+	/// When the newest went out (document ms).
+	since:    f64,
+	/// When the program first drew after that, or after it last read part of
+	/// the input.
+	drew:     Option<f64>,
+	/// When its frames proved that it read the oldest one's Return.
+	read:     Option<f64>,
+}
+
+/// One message of an [`Outgoing`].
+#[derive(Clone, Debug)]
+struct Message {
+	/// The text sent.
+	text:  String,
+	/// The texts the program may still show before it reads the Return.
+	steps: VecDeque<String>,
+	/// The newest frame drawn when it went out.
+	after: Option<u64>,
+}
+
+impl Outgoing {
+	/// `sent` went out at `now`, after the messages of `before`; what `typed`
+	/// expected led to it, and starts over from an empty text.
+	pub fn add(before: Option<Self>, sent: Echo, typed: &mut Predict, now: f64) -> Self {
+		let steps = if typed.queue.is_empty() {
+			VecDeque::from([sent.text.clone()])
+		} else {
+			typed.texts()
+		};
+		let mut messages = before.map_or_default(|o| o.messages);
+		messages.push_back(Message { text: sent.text, steps, after: typed.frame });
+		typed.clear();
+		Self { messages, since: now, drew: None, read: None }
+	}
+
+	/// The texts sent, oldest first.
+	pub fn texts(&self) -> impl Iterator<Item = &str> {
+		self.messages.iter().map(|m| m.text.as_str())
+	}
+
+	/// The program shows `text`: whether a message is still on its way. Not
+	/// once it took them all, or shows a draft of its own.
+	pub fn reconcile(&mut self, text: &str) -> bool {
+		let at = self
+			.messages
+			.iter()
+			.enumerate()
+			.find_map(|(i, m)| Some((i, m.steps.iter().position(|step| step == text)?)));
+		let Some((message, step)) = at else {
+			return false;
+		};
+		if (message, step) != (0, 0) {
+			self.messages.drain(..message);
+			self.messages[0].steps.drain(..step);
+			self.drew = None;
+			self.read = None;
+		}
+		true
+	}
+
+	/// The program's frame `seq` was drawn at `now`.
+	pub fn heard(&mut self, now: f64, seq: u64) {
+		self.drew.get_or_insert(now);
+		for message in &mut self.messages {
+			message.after = Some(message.after.map_or(seq, |after| after.min(seq)));
+		}
+		if proves(Some(seq), self.messages[0].after) {
+			self.read.get_or_insert(now);
+		}
+	}
+
+	/// When (document ms) it is over if the program shows nothing new, `typed`
+	/// saying whether something was typed since.
+	pub fn ends(&self, typed: bool) -> f64 {
+		// The program shows all of it and goes on: it did not take it.
+		let whole = !typed && self.messages.len() == 1 && self.messages[0].steps.len() == 1;
+		let wait = if whole { EXPECT_MS } else { SENT_MS };
+		(self.since + SENT_CAP_MS)
+			.min(self.drew.map_or(f64::INFINITY, |at| at + wait))
+			.min(self.read.map_or(f64::INFINITY, |at| at + TAKEN_MS))
+	}
+
+	/// It is over for the oldest message ([`Outgoing::ends`]): whether the
+	/// program took that one and newer ones are still on their way.
+	pub fn advance(&mut self) -> bool {
+		let next =
+			self.read.is_some() && self.messages.len() > 1 && self.messages[0].steps[0].is_empty();
+		if next {
+			self.messages.pop_front();
+			self.drew = None;
+			self.read = None;
+		}
+		next
+	}
+
+	/// Whether the frames proved that the program read the oldest message.
+	pub const fn read(&self) -> bool {
+		self.read.is_some()
+	}
+
+	/// Whether the program took what was sent, now that it is over
+	/// ([`Outgoing::ends`]): it read the only message and shows no text.
+	pub fn taken(&self) -> bool {
+		self.read.is_some() && self.messages.len() == 1 && self.messages[0].steps[0].is_empty()
 	}
 }
 
@@ -874,7 +1165,7 @@ mod tests {
 	#[test]
 	fn an_older_expectation_drops_those_through_it() {
 		let mut p = typed_abc();
-		assert!(p.heard(10.0));
+		p.heard(10.0, 1);
 		p.reconcile("ab", 2, 10.0);
 		assert_eq!(p.newest(), Some(&echo("abc", 3)));
 		// The matched state is the new base: reporting it again waits on.
@@ -882,7 +1173,7 @@ mod tests {
 		assert_eq!(p.newest(), Some(&echo("abc", 3)));
 		// Its match restarted the wait, from the program's next frame.
 		assert!(!p.expired(20.0 + EXPECT_MS));
-		assert!(p.heard(20.0));
+		p.heard(20.0, 6);
 		assert!(p.expired(21.0 + EXPECT_MS));
 	}
 
@@ -897,28 +1188,101 @@ mod tests {
 	}
 
 	#[test]
-	fn expectations_wait_out_a_program_that_draws_nothing_then_expire() {
+	fn expectations_wait_until_the_frames_prove_the_input_read() {
 		let mut p = typed_abc();
 		// Drawing nothing, the program has not read the input, however long.
-		assert!(!p.expired(10.0 * EXPECT_MS));
 		let at = 10.0 * EXPECT_MS;
-		assert!(p.heard(at));
-		assert!(!p.heard(at + 1.0), "the wait already runs");
+		assert!(!p.expired(at));
+		p.heard(at, 7);
+		assert!(!p.expired(at + 10.0 * EXPECT_MS), "that frame may have left before");
+		p.heard(at + 1.0, 7 + READ_FRAMES);
 		assert!(!p.expired(at + EXPECT_MS));
-		// Typing on stops the wait until the program draws again.
+		assert!(p.expired(at + EXPECT_MS + 1.0));
+		// Typing on starts the wait over.
 		p.expect(|| echo("", 0), echo("abcd", 4), None);
-		assert!(!p.expired(at + 3.0 * EXPECT_MS));
-		assert!(p.heard(at + 3.0 * EXPECT_MS));
-		p.reconcile("", 0, at + 3.0 * EXPECT_MS);
+		assert!(!p.expired(at + 10.0 * EXPECT_MS));
+		p.reconcile("", 0, at + 10.0 * EXPECT_MS);
 		assert_eq!(p.newest(), Some(&echo("abcd", 4)), "the program has not read it yet");
-		// Drawing on without showing it, it took the input some other way.
-		assert!(p.expired(at + 4.0 * EXPECT_MS + 1.0));
-		p.reconcile("", 0, at + 4.0 * EXPECT_MS + 1.0);
+		p.heard(at, 7 + 2 * READ_FRAMES);
+		p.reconcile("", 0, at + EXPECT_MS + 1.0);
 		assert_eq!(p.newest(), None);
 		// A new queue takes its base and wait afresh.
 		p.expect(|| echo("x", 1), echo("xy", 2), None);
-		p.reconcile("x", 1, at + 6.0 * EXPECT_MS);
+		p.reconcile("x", 1, at + 60.0 * EXPECT_MS);
 		assert_eq!(p.newest(), Some(&echo("xy", 2)));
+	}
+
+	#[test]
+	fn doubt_ends_when_the_program_shows_or_its_frames_prove_the_key_read() {
+		let doubted = || {
+			let mut p = typed_abc();
+			p.heard(0.0, 3);
+			p.unknown(|| echo("", 0));
+			assert!(p.doubtful() && p.newest().is_none());
+			p
+		};
+		// The typing before the key, then what the key did.
+		let mut p = doubted();
+		p.reconcile("ab", 2, 1.0);
+		assert!(p.doubtful());
+		p.reconcile("abc", 3, 1.0);
+		assert!(p.doubtful(), "it has yet to read the key");
+		p.reconcile("abc", 0, 1.0);
+		assert!(!p.doubtful());
+		// Nothing shows: the frames tell.
+		let mut p = doubted();
+		p.heard(1.0, 2 + READ_FRAMES);
+		assert!(p.doubtful());
+		p.heard(1.0, 3 + READ_FRAMES);
+		assert!(!p.doubtful());
+		// An edit builds on the one before it. What is typed meanwhile draws,
+		// but no edit builds on it.
+		let mut p = doubted();
+		p.expect(|| echo("ab", 2), echo("", 0), None);
+		assert_eq!(p.foreseen(), Some(&echo("", 0)));
+		p.follow(true);
+		p.expect(|| echo("", 0), echo("x", 1), None);
+		assert_eq!((p.newest(), p.foreseen()), (Some(&echo("x", 1)), None));
+		p.reconcile("x", 1, 1.0);
+		assert!(!p.doubtful());
+	}
+
+	#[test]
+	fn sent_messages_go_one_by_one_as_the_program_shows_them_taken() {
+		let mut p = typed_abc();
+		let out = Outgoing::add(None, echo("abc", 3), &mut p, 0.0);
+		assert_eq!(p.newest(), None);
+		p.expect(Echo::default, echo("d", 1), None);
+		let mut out = Outgoing::add(Some(out), echo("d", 1), &mut p, 0.0);
+		for (shown, left) in [("", 2), ("ab", 2), ("abc", 2), ("", 1), ("d", 1)] {
+			assert!(out.reconcile(shown), "{shown:?}");
+			assert_eq!(out.texts().count(), left, "after {shown:?}");
+		}
+		assert!(!out.reconcile(""), "it took the last one");
+	}
+
+	#[test]
+	fn a_sent_message_ends_by_time_whatever_the_program_does() {
+		let message = |shows: &str| {
+			let mut p = Predict::default();
+			p.heard(0.0, 1);
+			if shows != "abc" {
+				p.expect(|| echo(shows, 0), echo("abc", 3), None);
+			}
+			Outgoing::add(None, echo("abc", 3), &mut p, 0.0)
+		};
+		assert_eq!(message("").ends(false), SENT_CAP_MS, "it drew nothing");
+		let mut part = message("a");
+		part.heard(10.0, 2);
+		assert_eq!(part.ends(false), 10.0 + SENT_MS);
+		let mut whole = message("abc");
+		whole.heard(10.0, 2);
+		assert_eq!(whole.ends(false), 10.0 + EXPECT_MS);
+		assert_eq!(whole.ends(true), 10.0 + SENT_MS, "typing since keeps it");
+		let mut read = message("");
+		read.heard(10.0, 1 + READ_FRAMES);
+		assert_eq!(read.ends(false), 10.0 + TAKEN_MS);
+		assert!(read.taken());
 	}
 
 	#[test]

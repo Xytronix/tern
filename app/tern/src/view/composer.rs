@@ -525,6 +525,23 @@ pub fn publish(app: &mut Tern) {
 		show(app, old, false);
 	}
 	app.input.host_text = pane.filter(|&id| show(app, id, true));
+	if let Some(old) = app.input.sending.filter(|&old| Some(old) != pane) {
+		let Tern { ui, session, stage, .. } = &mut *app;
+		if let Some(term) = session.pane(old).and_then(|p| p.term.as_ref())
+			&& let Some(view) = stage.surfaces_only_mut(old).and_then(|v| v.live_mut(term))
+		{
+			view.stop_sending(ui);
+		}
+	}
+	app.input.sending = pane.filter(|&id| {
+		let Tern { session, stage, .. } = &mut *app;
+		session
+			.pane(id)
+			.and_then(|p| p.term.as_ref())
+			.zip(stage.surfaces_only_mut(id))
+			.and_then(|(term, views)| views.live_mut(term))
+			.is_some_and(|view| view.sending())
+	});
 }
 
 /// Publishes pane `id`'s composer while `shown` ([`publish`]), else takes
@@ -560,7 +577,8 @@ pub fn published(app: &Tern, id: u64) -> bool {
 /// Input is about to go to pane `id`'s program
 /// (`TermPolicy::sending`): while its composer is published, what it
 /// does to the text is expected until the program shows it ([`sent`]):
-/// typing and a plain ⌫ are foreseen, other keys and pastes are not.
+/// typing, a plain ⌫ and the keys that send the draft are foreseen, other
+/// keys and pastes are not.
 /// A manual prompt takes over from Carly without waiting for a status change.
 pub fn sending(app: &mut Tern, id: u64, input: Sending<'_>) {
 	// The sleeping link sends the input or queues it behind the last local
@@ -580,6 +598,14 @@ pub fn sending(app: &mut Tern, id: u64, input: Sending<'_>) {
 	let sent = match input {
 		Sending::Text(text) => EditSent::Text(text),
 		Sending::Key(TermKey::Backspace, Mods::EMPTY, _) => EditSent::Backspace,
+		Sending::Key(key, mods, _)
+			if app
+				.session
+				.pane(id)
+				.is_some_and(|pane| submits_prompt(pane, key, mods)) =>
+		{
+			EditSent::Clear
+		},
 		Sending::Key(..) | Sending::Paste(_) => EditSent::Other,
 	};
 	self::sent(app, id, sent);
@@ -611,11 +637,12 @@ fn submits_prompt(pane: &Pane, key: TermKey, mods: Mods) -> bool {
 }
 
 /// Pane `id`'s program is about to get `sent` at its composer's caret:
-/// while the composer is published, the prediction of its text follows
+/// while the composer is published or has a message on its way, the
+/// prediction of its text follows
 /// ([`tern_surface::View::sent`]), the composer draws it, and the host
 /// reads the result.
 pub fn sent(app: &mut Tern, id: u64, sent: EditSent<'_>) {
-	if !published(app, id) {
+	if !published(app, id) && app.input.sending != Some(id) {
 		return;
 	}
 	let Tern { ui, session, stage, .. } = app;

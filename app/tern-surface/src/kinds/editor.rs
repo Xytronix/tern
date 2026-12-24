@@ -160,7 +160,8 @@ use xutf::Text as _;
 pub use self::clip::{Copied, CopiedDecor, OMP_RICHTEXT_FLAVOR, OMP_RICHTEXT_MIME};
 use self::markdown::{DrawnMath, Look, Preview};
 use super::editing::{
-	self, EXPECT_MS, Echo, Motion, Op, Plan, Predict, Sel, Sent, Splice, byte_to_utf16, len16,
+	self, EXPECT_MS, Echo, Motion, Op, Outgoing, Plan, Predict, Sel, Sent, Splice, byte_to_utf16,
+	len16,
 };
 use crate::{
 	icons,
@@ -476,9 +477,8 @@ struct Drawn {
 	md_math:     Vec<DrawnMath>,
 	/// IME composition at the caret.
 	preedit:     Option<Preedit>,
-	/// Typing kept or sent for the program ([`Ahead::shown`]), drawn at the
-	/// caret.
-	ahead:       String,
+	/// Typing kept or sent for the program ([`Ahead::shown`]).
+	ahead:       Typing,
 	/// Per-line gutter spans, drawn at the start of each line.
 	gutter:      Vec<Vec<Span>>,
 	/// Per-line end-of-line virtual text, drawn at the end of each line.
@@ -541,9 +541,17 @@ struct Ed {
 	/// The program's ghost (a suffix it suggests at its caret) as last
 	/// sent; none for a secret.
 	ghost:      String,
+	/// The program takes the draft on Return: a prompt composer, unless it
+	/// says `sendable: false`.
+	sendable:   bool,
 	/// The text and caret expected once the program reads the input sent
 	/// to it ([`editing::Predict`]).
 	predict:    Predict,
+	/// Messages sent that the program has not taken yet, drawn whole. Native
+	/// editing steps aside while there are any ([`Ed::aside`]).
+	outgoing:   Option<Outgoing>,
+	/// When (document ms) the timer dropping what is over runs ([`wait`]).
+	armed:      Option<f64>,
 	/// What the user edited while the program's link was lost
 	/// ([`go_offline`]), drawn in place of the program's text until the
 	/// program shows it ([`resend`]).
@@ -666,6 +674,48 @@ impl HostCaret {
 		let rect = ui.rect_now(node).raw();
 		*cache = Some(Self { node, generation, placement, scale, rect });
 		rect
+	}
+}
+
+/// Typing drawn ahead of the program ([`Ed::ahead_shown`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Typing {
+	/// Drawn at the caret.
+	at:    String,
+	/// Of a draft sent: what follows it.
+	after: Option<After>,
+}
+
+/// What draws after a draft the program has not taken yet.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct After {
+	/// The draft is [`Typing::at`] alone: the program's text is an older one
+	/// it does not extend, and does not draw.
+	whole:  bool,
+	/// Drafts sent since, a line each.
+	sent:   Vec<String>,
+	/// Typed since, on a line of its own: before and after the caret.
+	typing: (String, String),
+}
+
+impl Typing {
+	/// Whether it draws nothing.
+	const fn is_empty(&self) -> bool {
+		self.at.is_empty() && self.after.is_none()
+	}
+
+	/// How many characters draw with the program's `text`.
+	fn chars(&self, text: &str) -> usize {
+		let count = |s: &str| s.chars().count();
+		let after = self.after.as_ref().map_or(0, |a| {
+			a.sent.iter().map(|s| count(s)).sum::<usize>() + count(&a.typing.0) + count(&a.typing.1)
+		});
+		let text = if self.after.as_ref().is_some_and(|a| a.whole) {
+			""
+		} else {
+			text
+		};
+		count(text) + count(&self.at) + after
 	}
 }
 
@@ -916,7 +966,11 @@ impl Ed {
 		if let Some(u) = &self.unsent {
 			return Some((u.draft.text.as_str(), u.draft.cursor));
 		}
-		if let Some(e) = self.predict.newest().filter(|_| !self.predict.expired(now)) {
+		if let Some(e) = self
+			.predict
+			.foreseen()
+			.filter(|_| !self.predict.expired(now))
+		{
 			return Some((e.text.as_str(), e.cursor));
 		}
 		let d = self.drawn.as_ref()?;
@@ -930,6 +984,26 @@ impl Ed {
 			.map(|(text, cursor)| Echo { text: text.to_owned(), cursor })
 	}
 
+	/// Whether native editing steps aside: the program edits modally or
+	/// takes no edits, or a message is on its way to it.
+	const fn aside(&self) -> bool {
+		self.modal || self.outgoing.is_some()
+	}
+
+	/// The text and caret typing goes into, as drawn: [`Ed::echo`]'s, but
+	/// also what is only drawn, after a message sent or in doubt.
+	fn typing_echo(&self, now: f64) -> Option<Echo> {
+		if self.unsent.is_none() {
+			if let Some(newest) = self.predict.newest().filter(|_| !self.predict.expired(now)) {
+				return Some(newest.clone());
+			}
+			if self.outgoing.is_some() {
+				return Some(Echo::default());
+			}
+		}
+		self.echo(now)
+	}
+
 	/// Expects the program to show `next` after input sent just now. Never
 	/// for a field drawn as dots, whose drawing is not its text.
 	fn expect(&mut self, next: Echo, splice: Option<Splice>) {
@@ -937,14 +1011,28 @@ impl Ed {
 			return;
 		};
 		let reported = self.reported;
-		self
-			.predict
-			.expect(|| Echo { text: d.text.clone(), cursor: reported }, next, splice);
+		self.predict.expect(
+			|| {
+				if self.outgoing.is_some() {
+					Echo::default()
+				} else {
+					Echo { text: d.text.clone(), cursor: reported }
+				}
+			},
+			next,
+			splice,
+		);
 	}
 
 	fn expect_edit(&mut self, next: Echo, from: usize, to: usize, inserted: usize) {
 		let splice = (from != to || inserted != 0).then_some(Splice { from, to, inserted });
 		self.expect(next, splice);
+	}
+
+	/// [`Ed::expect_edit`] for a key the host wrote, not an `edit` event.
+	fn expect_typing(&mut self, next: Echo, from: usize, to: usize, inserted: usize) {
+		self.predict.follow(true);
+		self.expect_edit(next, from, to, inserted);
 	}
 
 	fn clear_prediction(&mut self) {
@@ -954,10 +1042,48 @@ impl Ed {
 		self.predict.clear();
 	}
 
+	/// Drops the messages sent and the typing expected that are over.
 	fn expire_prediction(&mut self, now: f64) {
+		while let Some(out) = &mut self.outgoing {
+			if now < out.ends(self.predict.newest().is_some()) {
+				return;
+			}
+			if !out.advance() {
+				let taken = out.taken();
+				self.end_outgoing(taken);
+			}
+		}
 		if self.predict.expired(now) {
 			self.clear_prediction();
 		}
+	}
+
+	/// No message is on its way any more. What was typed since stays expected
+	/// when the program took them (`taken`), else where it went is unknown,
+	/// and so is what follows until the program read the Return.
+	fn end_outgoing(&mut self, taken: bool) {
+		let Some(out) = self.outgoing.take() else {
+			return;
+		};
+		if taken {
+			self.predict.restart();
+		} else if !out.read() || self.predict.newest().is_some() {
+			self.predict.lose(self.predict.unshown());
+		}
+	}
+
+	/// Input whose effect on the text is unknown went to the program: drops
+	/// what was expected, and nothing builds on what is typed next until the
+	/// program read it ([`editing::Predict::unknown`]).
+	fn expect_unknown(&mut self) {
+		if self.predict.has_splices() {
+			self.sel = None;
+		}
+		let (reported, d) = (self.reported, &self.drawn);
+		self.predict.unknown(|| Echo {
+			text:   d.as_ref().map_or_default(|d| d.text.clone()),
+			cursor: reported,
+		});
 	}
 
 	/// Maps a caret in the text the program will hold back to its drawing.
@@ -997,9 +1123,9 @@ impl Ed {
 	/// typing when the ghost leads with it (else none, the program's next
 	/// frame places it anew); none at a native selection's head or at a
 	/// caret moved ahead of the program.
-	fn ghost_shown(&self, ahead: &str) -> &str {
-		if self.sel.is_none() && self.cursor == self.reported {
-			self.ghost.strip_prefix(ahead).unwrap_or_default()
+	fn ghost_shown(&self, ahead: &Typing) -> &str {
+		if self.sel.is_none() && self.cursor == self.reported && ahead.after.is_none() {
+			self.ghost.strip_prefix(&ahead.at).unwrap_or_default()
 		} else {
 			""
 		}
@@ -1028,26 +1154,45 @@ impl Ed {
 	/// The typing drawn at the caret over program text `text`: kept or sent
 	/// for the program ([`Ahead::shown`], as dots while [`Ed::masked`]), else
 	/// the typing expected there ([`Ed::expected_typing`]).
-	fn ahead_shown(&self, text: &str, now: f64) -> Cow<'_, str> {
+	fn ahead_shown(&self, text: &str, now: f64) -> Typing {
 		if self.ahead.sent.is_empty() && self.ahead.kept.is_empty() {
-			return Cow::Borrowed(self.expected_typing(text, now).unwrap_or_default());
+			return self.expected_typing(text, now).unwrap_or_default();
 		}
 		let ahead = self.ahead.shown();
-		Cow::Owned(if self.masked() { mask(&ahead) } else { ahead })
+		Typing { at: if self.masked() { mask(&ahead) } else { ahead }, after: None }
 	}
 
 	/// What the newest expectation types at the caret over program text
 	/// `text` while nothing is selected: `None` unless it inserts that and
 	/// changes nothing else (a ⌫ or an `edit` event draws once the program
-	/// echoes it).
-	fn expected_typing(&self, text: &str, now: f64) -> Option<&str> {
+	/// echoes it). Messages on their way ([`Ed::outgoing`]) draw whole, what
+	/// was typed since below them.
+	fn expected_typing(&self, text: &str, now: f64) -> Option<Typing> {
+		let (before, after) = text.split_at(utf16_to_byte(text, self.cursor));
+		if let Some(out) = &self.outgoing {
+			let mut sent = out.texts();
+			let first = sent.next()?;
+			let typed = first.strip_circumfix(before, after);
+			let typing = self.predict.newest().map_or_default(|e| {
+				let (left, right) = e.text.split_at(utf16_to_byte(&e.text, e.cursor));
+				(left.to_owned(), right.to_owned())
+			});
+			return Some(Typing {
+				at:    typed.unwrap_or(first).to_owned(),
+				after: Some(After {
+					whole: typed.is_none(),
+					sent: sent.map(str::to_owned).collect(),
+					typing,
+				}),
+			});
+		}
 		if self.sel.is_some() || self.predict.expired(now) {
 			return None;
 		}
 		let e = self.predict.newest()?;
-		let at = utf16_to_byte(text, self.cursor);
-		let typed = e.text.strip_circumfix(&text[..at], &text[at..])?;
-		(!typed.is_empty() && e.cursor == self.cursor + len16(typed)).then_some(typed)
+		let typed = e.text.strip_circumfix(before, after)?;
+		(!typed.is_empty() && e.cursor == self.cursor + len16(typed))
+			.then(|| Typing { at: typed.to_owned(), after: None })
 	}
 
 	/// The Markdown looks and typeset formulas of `text` around the caret and
@@ -1101,8 +1246,8 @@ impl Ed {
 		let (md, md_math) = self.md(&d.text, ui.now);
 		// No typing draws ahead of the program over a native selection.
 		let ahead = self.ahead_shown(&d.text, ui.now);
-		let ahead = (d.ahead != *ahead).then(|| ahead.into_owned());
-		let shown = self.ghost_shown(ahead.as_deref().unwrap_or(&d.ahead));
+		let shown = self.ghost_shown(&ahead);
+		let ahead = (d.ahead != ahead).then_some(ahead);
 		let ghost = (d.ghost != shown).then(|| shown.to_owned());
 		let Some(d) = self.drawn.as_mut() else { return };
 		if d.pieces != next
@@ -1374,14 +1519,20 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	let cursor = utf16_boundary(text, cursor.min(len));
 	// A selection made over the text expected (the host picking a word
 	// typed a moment ago) holds once the program's frame shows that text.
+	if ed.outgoing.as_mut().is_some_and(|out| !out.reconcile(text)) {
+		// It took them, or shows a draft of its own: its text tells which.
+		ed.outgoing = None;
+		ed.predict.restart();
+	}
 	ed.expire_prediction(ui.now);
-	let foreseen = ed.predict.newest().is_some_and(|e| e.text == text);
+	let foreseen = ed.predict.foreseen().is_some_and(|e| e.text == text);
 	let pending_text = ed.predict.has_splices();
 	// A secret's drawing is not its text, and keys go to the field the
 	// program focuses: input sent to this one went elsewhere.
 	if ed.masked() || !focused {
+		ed.end_outgoing(false);
 		ed.clear_prediction();
-	} else {
+	} else if ed.outgoing.is_none() {
 		ed.predict.reconcile(text, cursor, ui.now);
 	}
 	if edited {
@@ -1409,6 +1560,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	ed.anchor = anchor.map(|_| shown_sel.anchor);
 	ed.modal = mode.is_some() || readonly;
 	ed.prompt = prompt;
+	ed.sendable = prompt && p.bool("sendable") != Some(false);
 	ed.ghost.clear();
 	if !secret {
 		ed.ghost.push_str(p.str("ghost").unwrap_or_default());
@@ -1426,7 +1578,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	}
 	ed.decor = decor;
 	ed.atomic = cx.env.phone;
-	let ahead = ed.ahead_shown(&shown, ui.now).into_owned();
+	let ahead = ed.ahead_shown(&shown, ui.now);
 	let ghost = ed.ghost_shown(&ahead).to_owned();
 	mark_draft(ui, el, text, &ahead);
 	let (cursor, anchor) = ed.selection(ui.now);
@@ -1578,15 +1730,19 @@ pub fn is_secret(m: &Mounted) -> bool {
 	m.get::<Ed>().is_some_and(|ed| ed.secret.is_some())
 }
 
-/// Whether editor `m` shows blank text: the program's as last drawn or
-/// expected ([`Ed::state`]) is empty or whitespace, and the editor keeps
-/// no typing for it ([`holds`]). False before its first draw.
+/// Whether editor `m` shows blank text. False before its first draw.
+///
+/// The program's as last drawn or expected ([`Ed::state`]) is empty or
+/// whitespace, it has no typing yet to show ([`editing::Predict::unshown`]),
+/// and the editor keeps none for it ([`holds`]).
 pub fn is_blank(ui: &Document, m: &Mounted) -> bool {
+	let blank = |text: &str| text.trim().is_empty();
 	m.get::<Ed>().is_some_and(|ed| {
 		ed.ahead.kept.is_empty()
-			&& ed
-				.state(ui.now)
-				.is_some_and(|(text, _)| text.trim().is_empty())
+			&& ed.state(ui.now).is_some_and(|(text, _)| blank(text))
+			&& (ed.predict.expired(ui.now) || !ed.predict.unshown())
+			// What is expected after a message leaves out the program's text.
+			&& (ed.outgoing.is_none() || ed.drawn.as_ref().is_some_and(|d| blank(&d.text)))
 	})
 }
 
@@ -1650,10 +1806,9 @@ fn redraw_ahead(ui: &mut Document, m: &mut Mounted) -> bool {
 		return false;
 	};
 	let ahead = ed.ahead_shown(text, ui.now);
-	if ed.drawn.as_ref().is_some_and(|d| d.ahead == *ahead) {
+	if ed.drawn.as_ref().is_some_and(|d| d.ahead == ahead) {
 		return false;
 	}
-	let ahead = ahead.into_owned();
 	let ghost = ed.ghost_shown(&ahead).to_owned();
 	let (Some(flow), Some(caret), Some(d)) = (ed.text, ed.caret, ed.drawn.as_mut()) else {
 		return false;
@@ -1666,19 +1821,21 @@ fn redraw_ahead(ui: &mut Document, m: &mut Mounted) -> bool {
 	true
 }
 
-/// Marks editor `el` `.empty` while it draws nothing, and publishes how many
+/// Marks editor `el` `.empty` while it draws nothing and `.sent` while a
+/// message is on its way, and publishes how many
 /// characters it draws (the program's `text`, then the typing `ahead` at the
 /// caret) as `--sf-chars` on the composer holding it
 /// (`[data-composer-part=composer]`), for styles that react to typing.
-fn mark_draft(ui: &mut Document, el: NodeId, text: &str, ahead: &str) {
+fn mark_draft(ui: &mut Document, el: NodeId, text: &str, ahead: &Typing) {
 	ui.toggle_class(el, "empty", text.is_empty() && ahead.is_empty());
+	ui.toggle_class(el, "sent", ahead.after.is_some());
 	let composer = ui.ancestors(el).find(|&a| {
 		ui.attr(a, "data-composer-part")
 			.and_then(|v| v.text())
 			.is_some_and(|v| v == "composer")
 	});
 	if let Some(composer) = composer {
-		let chars = text.chars().count() + ahead.chars().count();
+		let chars = ahead.chars(text);
 		ui.style(composer).var("--sf-chars", chars);
 	}
 }
@@ -1709,7 +1866,13 @@ fn in_composer(doc: &TermDoc, node: &Node) -> bool {
 /// Whether native editing applies `op` to editor `m` now.
 ///
 /// Uses the same motion and selection rules as [`edit`], `local` as there.
+///
+/// While a message is on its way only undo, which then does nothing: passed
+/// on, ⌃Z would suspend the program.
 pub fn accepts(ui: &Document, m: &Mounted, op: Op<'_>, local: bool) -> bool {
+	if sending(m) {
+		return op == Op::Command(EditCommand::Undo);
+	}
 	edit_plan(ui, m, op, local).is_some()
 }
 
@@ -1721,7 +1884,7 @@ fn edit_plan(
 	op: Op<'_>,
 	local: bool,
 ) -> Option<(Plan, Option<Sel>, Option<f32>)> {
-	let ed = m.get::<Ed>().filter(|ed| !ed.modal)?;
+	let ed = m.get::<Ed>().filter(|ed| !ed.aside())?;
 	let d = ed.drawn.as_ref()?;
 	let flow = ed.text?;
 	let (text, cursor) = ed.state(ui.now)?;
@@ -1752,6 +1915,9 @@ pub fn edit(
 	op: Op<'_>,
 	local: bool,
 ) -> Option<Edited> {
+	if sending(m) {
+		return accepts(ui, m, op, local).then(Edited::default);
+	}
 	let (plan, sel, goal) = edit_plan(ui, m, op, local)?;
 	let el = m.el;
 	let now = ui.now;
@@ -1794,9 +1960,14 @@ pub fn edit(
 			ed.expect_edit(Echo { text, cursor }.replaced(from, to, &with), from, to, inserted);
 		},
 		// The program's next frame shows the text undone, whatever it was.
+		// Applied here (`local`), it never goes.
 		Plan::Undo => {
 			ed.sel = None;
-			ed.predict.clear();
+			if local {
+				ed.predict.clear();
+			} else {
+				ed.expect_unknown();
+			}
 			out.event = Some(json!({ "ev": "undo", "id": id }));
 		},
 	}
@@ -1808,14 +1979,24 @@ pub fn edit(
 /// (input that may never reach it) becomes its unsent draft, which native
 /// editing edits here from now on ([`drafted`]) and which goes to the
 /// program once the link is back ([`resend`]). False when nothing changed:
-/// it expected nothing new, already kept a draft, or is a secret.
+/// it expected nothing new, already kept a draft, is a secret, or its
+/// program has yet to answer ([`drafting`]).
 pub fn go_offline(m: &mut Mounted, now: f64) -> bool {
-	let Some(ed) = m.get::<Ed>() else {
-		return false;
-	};
-	if ed.unsent.is_some() || ed.masked() || ed.predict.expired(now) {
+	if unanswered(m)
+		|| m
+			.get::<Ed>()
+			.is_none_or(|ed| ed.unsent.is_some() || ed.masked() || ed.predict.expired(now))
+	{
 		return false;
 	}
+	drafted(m)
+}
+
+/// Native editing just applied an edit to editor `m` here ([`edit`] with
+/// `local`), as its program's link is lost or what was typed meanwhile has
+/// yet to reach it: the text and caret it now expects are the draft, sent
+/// again from scratch ([`resend`]). False when it expects nothing new.
+pub fn drafted(m: &mut Mounted) -> bool {
 	let ed = m.state::<Ed>();
 	let Some(draft) = ed.predict.newest().cloned() else {
 		return false;
@@ -1825,17 +2006,16 @@ pub fn go_offline(m: &mut Mounted, now: f64) -> bool {
 	true
 }
 
-/// Native editing just applied an edit to editor `m` here ([`edit`] with
-/// `local`), as its program's link is lost or what was typed meanwhile has
-/// yet to reach it: the text and caret it now expects are the draft, sent
-/// again from scratch ([`resend`]).
-pub fn drafted(m: &mut Mounted) {
-	let ed = m.state::<Ed>();
-	let Some(draft) = ed.predict.newest().cloned() else {
-		return;
-	};
-	ed.predict.clear();
-	ed.unsent = Some(Unsent { draft, over: None });
+/// Whether what is typed into editor `m` edits a draft kept here
+/// ([`drafted`]): it keeps one, or the link to its program is lost
+/// (`offline`).
+///
+/// Not after a message or input of unknown effect the program has yet to
+/// answer: whether a text it shows already holds what was typed since cannot
+/// be told (it may equal the message), so a draft could go into it twice.
+/// The link holds those keys and hands them over once, behind that input.
+pub fn drafting(m: &Mounted, offline: bool) -> bool {
+	unsent(m) || (offline && !unanswered(m))
 }
 
 /// Whether editor `m` keeps a draft its program has not shown yet
@@ -1868,7 +2048,9 @@ pub fn resend(m: &mut Mounted, id: &str, program: &str, now: f64) -> Option<Valu
 		&& over == program
 	{
 		if now - at > EXPECT_MS {
+			// That edit may still land.
 			ed.unsent = None;
+			ed.predict.lose(false);
 		}
 		return None;
 	}
@@ -1883,39 +2065,135 @@ pub fn resend(m: &mut Mounted, id: &str, program: &str, now: f64) -> Option<Valu
 ///
 /// Typing and ⌫ leave what the text and caret will become
 /// ([`editing::Predict`]), and the typing expected draws at the caret at
-/// once ([`Ed::expected_typing`]); anything else drops what was expected
-/// (its effect is unknown).
+/// once ([`Ed::expected_typing`]). A message sent stays drawn, marked
+/// (`.sent`), until the program takes it ([`editing::Outgoing`]). A press of
+/// Send that marks no message leaves what was expected. Anything else drops
+/// it: its effect is unknown, so no edit builds on what is typed after it,
+/// nor is that marked as sent.
 pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 	if m.get::<Ed>().is_none() {
 		return false;
 	}
 	let now = ui.now;
+	let el = m.el;
 	let ed = m.state::<Ed>();
 	ed.expire_prediction(now);
-	let Some(at) = ed.echo(now) else {
+	let Some(at) = ed.typing_echo(now) else {
 		return false;
 	};
+	let selected = ed.sel.is_some();
+	// What is typed after an unknown key has no known place below a message.
+	let lost = ed.outgoing.is_some() && ed.predict.doubtful();
 	match sent {
-		Sent::Text(typed) if !typed.is_empty() && !typed.contains(char::is_control) => {
-			ed.expect_edit(at.typed(typed), at.cursor, at.cursor, len16(typed));
+		Sent::Text(typed) if !lost && !typed.is_empty() && !typed.contains(char::is_control) => {
+			ed.expect_typing(at.typed(typed), at.cursor, at.cursor, len16(typed));
 		},
-		Sent::Backspace => {
+		Sent::Backspace if !lost => {
 			let next = at.backspace();
 			if next != at {
 				let from = next.cursor;
-				ed.expect_edit(next, from, at.cursor, 0);
+				ed.expect_typing(next, from, at.cursor, 0);
 			}
 		},
-		Sent::Text(_) | Sent::Other => ed.clear_prediction(),
+		// Return on nothing typed since the message.
+		Sent::Clear if !lost && ed.outgoing.is_some() && at.text.trim().is_empty() => {},
+		// A draft kept through a lost link holds its Return back itself.
+		Sent::Clear | Sent::Submit
+			if ed.sendable
+				&& !ed.modal
+				&& !ed.masked()
+				&& ed.unsent.is_none()
+				&& ed.ahead.sent.is_empty()
+				&& !ed.predict.doubtful()
+				&& !at.text.trim().is_empty() =>
+		{
+			ed.sel = None;
+			ed.anchor = None;
+			let before = ed.outgoing.take();
+			ed.outgoing = Some(Outgoing::add(before, at, &mut ed.predict, now));
+		},
+		Sent::Submit => ed.predict.follow(false),
+		_ if ed.unsent.is_some() || ed.masked() => ed.clear_prediction(),
+		_ if ed.outgoing.is_some() => {
+			ed.predict
+				.lose(matches!(sent, Sent::Text(_) | Sent::Backspace));
+		},
+		_ => ed.expect_unknown(),
+	}
+	if selected && ed.sel.is_none() {
+		ed.reselect(ui, el);
+		return true;
 	}
 	redraw_ahead(ui, m)
 }
 
-/// Editor `m`'s program drew at `now`: the wait of what the editor expects
-/// starts ([`editing::Predict::heard`]). Whether it started: the host then
-/// runs [`lapse`] once it may be over, as no frame may follow.
-pub fn heard(m: &mut Mounted, now: f64) -> bool {
-	m.get::<Ed>().is_some() && m.state::<Ed>().predict.heard(now)
+/// Whether a message is on its way from editor `m` to its program.
+pub fn sending(m: &Mounted) -> bool {
+	m.get::<Ed>().is_some_and(|ed| ed.outgoing.is_some())
+}
+
+/// Drops what editor `m` expects and draws as sent: its surface hibernated,
+/// so no program answers. Whether the drawing changed.
+pub fn forget(ui: &mut Document, m: &mut Mounted) -> bool {
+	if m.get::<Ed>().is_none() {
+		return false;
+	}
+	let ed = m.state::<Ed>();
+	ed.outgoing = None;
+	ed.clear_prediction();
+	ed.predict.forget();
+	redraw_ahead(ui, m)
+}
+
+/// Stops drawing the message on its way from editor `m`, and what was typed
+/// since: the link to its program is back, or another pane shows. Whether
+/// there was one.
+pub fn stop_sending(ui: &mut Document, m: &mut Mounted) -> bool {
+	if !sending(m) {
+		return false;
+	}
+	m.state::<Ed>().end_outgoing(false);
+	redraw_ahead(ui, m);
+	true
+}
+
+/// Frame `seq` of editor `m`'s program drew at `now`: the wait of what the
+/// editor expects starts ([`editing::Predict::heard`]).
+pub fn heard(m: &mut Mounted, now: f64, seq: u64) {
+	if m.get::<Ed>().is_none() {
+		return;
+	}
+	let ed = m.state::<Ed>();
+	ed.predict.heard(now, seq);
+	if let Some(out) = &mut ed.outgoing {
+		out.heard(now, seq);
+		// What was typed since waits for the message first.
+		ed.predict.restart();
+	}
+}
+
+/// Whether editor `m` waits for its program to answer for a message or for
+/// input of unknown effect.
+pub fn unanswered(m: &Mounted) -> bool {
+	m.get::<Ed>()
+		.is_some_and(|ed| ed.outgoing.is_some() || ed.predict.doubtful())
+}
+
+/// How long from `now` until what editor `m` expects or draws as sent may be
+/// over: the host then runs [`lapse`], as no frame may follow. `None` when
+/// nothing ends by time, or a timer runs by then.
+pub fn wait(m: &mut Mounted, now: f64) -> Option<f64> {
+	m.get::<Ed>()?;
+	let ed = m.state::<Ed>();
+	let wait = match &ed.outgoing {
+		Some(out) => (out.ends(ed.predict.newest().is_some()) - now).max(0.0),
+		None => ed.predict.wait(now)?,
+	} + 1.0;
+	if ed.armed.is_some_and(|at| at >= now && at <= now + wait) {
+		return None;
+	}
+	ed.armed = Some(now + wait);
+	Some(wait)
 }
 
 /// Drops what editor `m` expects once its wait is over without a match
@@ -1927,6 +2205,9 @@ pub fn lapse(ui: &mut Document, m: &mut Mounted) -> bool {
 	}
 	let el = m.el;
 	let ed = m.state::<Ed>();
+	if ed.armed.is_some_and(|at| at <= ui.now) {
+		ed.armed = None;
+	}
 	let selected = ed.sel.is_some();
 	ed.expire_prediction(ui.now);
 	if selected && ed.sel.is_none() {
@@ -1952,7 +2233,7 @@ pub fn select(
 	let el = m.el;
 	if m
 		.get::<Ed>()
-		.is_none_or(|ed| ed.modal || ed.drawn.is_none())
+		.is_none_or(|ed| ed.aside() || ed.drawn.is_none())
 	{
 		return None;
 	}
@@ -2002,7 +2283,7 @@ pub fn select(
 /// stale and nothing was read yet.
 pub fn host_text(ui: &Document, m: &mut Mounted) -> Option<HostText> {
 	let ed = m.get::<Ed>()?;
-	if ed.modal || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
+	if ed.aside() || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
 		return None;
 	}
 	let (scroll, flow) = (ed.scroll?, ed.text?);
@@ -2010,7 +2291,7 @@ pub fn host_text(ui: &Document, m: &mut Mounted) -> Option<HostText> {
 	let (text, cursor) = ed.state(now)?;
 	let (anchor, focus) = match ed.sel {
 		Some(s) => (s.anchor, s.head),
-		None if ed.predict.newest().is_none() => (ed.anchor.unwrap_or(cursor), cursor),
+		None if ed.predict.foreseen().is_none() => (ed.anchor.unwrap_or(cursor), cursor),
 		None => (cursor, cursor),
 	};
 	let text = text.to_owned();
@@ -2072,14 +2353,18 @@ fn live_completion(before: &str, preceding: Option<char>) -> bool {
 /// How many bytes of typing drawn at the caret (`cursor`, UTF-16 into the
 /// program's text) make drawing `d` show `text`, the text expected: 0 when
 /// the program's text is `text` itself, the typing's length when `text` is
-/// that with `d.ahead` typed at the caret; `None` when it shows other text.
+/// that with `d.ahead` typed at the caret; `None` when it shows other text,
+/// as while a draft sent draws.
 fn typed_in(d: &Drawn, cursor: usize, text: &str) -> Option<usize> {
+	if d.ahead.after.is_some() {
+		return None;
+	}
 	if d.text == text {
 		return Some(0);
 	}
 	let at = utf16_to_byte(&d.text, cursor);
 	let typed = text.strip_circumfix(&d.text[..at], &d.text[at..])?;
-	(!d.ahead.is_empty() && typed == d.ahead).then_some(typed.len())
+	(!d.ahead.is_empty() && typed == d.ahead.at).then_some(typed.len())
 }
 
 /// The text nodes drawing the text expected over drawing `d` ([`runs`]):
@@ -2280,13 +2565,23 @@ pub fn misspelling_at(ui: &Document, m: &Mounted, id: &str, at: Vec2) -> Option<
 
 /// The `edit` event replacing `typo` in editor `m` with `with`, the caret
 /// after it; `None` when the editor's text no longer holds the word there.
-pub fn replace(m: &Mounted, typo: &Misspelling, with: &str) -> Option<Value> {
-	let text = &m.get::<Ed>()?.drawn.as_ref()?.text;
+///
+/// It is measured against the text drawn: whether it still fits once the
+/// program reads what was typed before it is unknown.
+pub fn replace(m: &mut Mounted, typo: &Misspelling, with: &str) -> Option<Value> {
+	m.get::<Ed>().filter(|ed| ed.outgoing.is_none())?;
+	let ed = m.state::<Ed>();
+	let text = &ed.drawn.as_ref()?.text;
 	let bytes = utf16_to_byte(text, typo.range.start)..utf16_to_byte(text, typo.range.end);
-	(text.get(bytes) == Some(typo.word.as_str())).then(|| {
-		let (from, to) = (typo.range.start, typo.range.end);
-		edit_event(&typo.node, text, (from, to), with, from + len16(with))
-	})
+	if text.get(bytes) != Some(typo.word.as_str()) {
+		return None;
+	}
+	let (from, to) = (typo.range.start, typo.range.end);
+	let event = edit_event(&typo.node, text, (from, to), with, from + len16(with));
+	if ed.unsent.is_none() {
+		ed.expect_unknown();
+	}
+	Some(event)
 }
 
 /// Editor `m`'s text and caret (UTF-16) as native editing works on them
@@ -2307,7 +2602,7 @@ pub fn content(ui: &Document, m: &Mounted) -> Option<(String, usize)> {
 /// decorations.
 pub fn content_with_decor(ui: &Document, m: &Mounted) -> Option<(String, usize, Option<Value>)> {
 	let ed = m.get::<Ed>()?;
-	if ed.modal || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
+	if ed.aside() || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
 		return None;
 	}
 	let (text, cursor) = ed.state(ui.now)?;
@@ -2335,7 +2630,7 @@ pub fn has_content(ui: &Document, m: &Mounted) -> bool {
 /// [`content`], borrowed from editor `m`.
 fn editable<'m>(ui: &Document, m: &'m Mounted) -> Option<(&'m str, usize)> {
 	let ed = m.get::<Ed>()?;
-	if ed.modal || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
+	if ed.aside() || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
 		return None;
 	}
 	ed.state(ui.now)
@@ -2434,7 +2729,7 @@ fn pointer_down(st: &mut State, ui: &mut Document, ev: &mut Event, id: &str) {
 	let ed = m.state::<Ed>();
 	ed.word = None;
 	ed.host_held = false;
-	if ev.clicks != 2 || ui.direct(ev.pointer) || !native || ed.modal {
+	if ev.clicks != 2 || ui.direct(ev.pointer) || !native || ed.aside() {
 		return;
 	}
 	let Some(at) = ed.byte_under(ui, Vec2::new(ev.x, ev.y)) else {
@@ -2522,7 +2817,7 @@ fn caret_under(st: &mut State, ui: &mut Document, id: &str, at: Vec2) {
 	};
 	let el = m.el;
 	let ed = m.state::<Ed>();
-	let (Some(flow), Some(d), false) = (ed.text, &ed.drawn, ed.modal) else {
+	let (Some(flow), Some(d), false) = (ed.text, &ed.drawn, ed.aside()) else {
 		return;
 	};
 	let Some(runs) = runs(ui, flow, d) else {
@@ -2682,7 +2977,7 @@ fn pointer_up(st: &mut State, ui: &mut Document, ev: &Event, id: &str) {
 	if ui.direct(ev.pointer) && ui.has_class(el, "hosted") {
 		return;
 	}
-	let Some(ed) = m.get::<Ed>().filter(|ed| !ed.modal) else {
+	let Some(ed) = m.get::<Ed>().filter(|ed| !ed.aside()) else {
 		return;
 	};
 	let (Some(flow), Some(d)) = (ed.text, &ed.drawn) else {
@@ -3238,7 +3533,7 @@ fn flip_secret(st: &mut State, ui: &mut Document, id: &str) {
 	let text = if showing { real.to_owned() } else { mask(real) };
 	ed.showing = showing;
 	show_eye(ui, el, ed.eye, showing);
-	let ahead = ed.ahead_shown(&text, ui.now).into_owned();
+	let ahead = ed.ahead_shown(&text, ui.now);
 	let preedit = ed.preedit_shown();
 	let (cursor, anchor) = ed.selection(ui.now);
 	if let (Some(flow), Some(caret), Some(d)) = (ed.text, ed.caret, ed.drawn.as_mut()) {
@@ -3373,6 +3668,11 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 	let mut line = 0_usize;
 	let mut start = 0;
 	let mut gutter_pending = lined;
+	let after = d.ahead.after.as_ref();
+	// The caret goes on below a draft sent once something is typed there.
+	let below = after.filter(|a| {
+		d.preedit.is_some() || !(a.sent.is_empty() && a.typing.0.is_empty() && a.typing.1.is_empty())
+	});
 	for piece in &d.pieces {
 		// A replacement starts on this line even when its hidden text precedes
 		// the caret.
@@ -3382,28 +3682,14 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 		}
 		match piece {
 			Piece::Caret => {
-				if !d.ahead.is_empty() {
-					let ahead = ui.create(Tag::Span);
-					ui.add_class(ahead, "sf-ed-ahead");
-					ui.append_text(ahead, &d.ahead);
-					ui.append(flow, ahead);
-				}
-				if let Some(p) = &d.preedit {
-					let at = preedit_caret(p);
-					for (i, part) in [&p.text[..at], &p.text[at..]].into_iter().enumerate() {
-						if i == 1 {
-							ui.append(flow, caret);
-						}
-						if !part.is_empty() {
-							let marked = ui.create(Tag::Span);
-							ui.add_class(marked, "sf-ed-preedit");
-							ui.append_text(marked, part);
-							ui.append(flow, marked);
-						}
-					}
+				draw_ahead(ui, flow, &d.ahead.at, false);
+				if below.is_some() {
 					continue;
 				}
-				ui.append(flow, caret);
+				draw_caret(ui, flow, caret, d, false);
+				if d.preedit.is_some() {
+					continue;
+				}
 				// Typing drawn ahead of the program stands in for its
 				// placeholder; its ghost goes on after it ([`Ed::ghost_shown`]).
 				if !d.ghost.is_empty() {
@@ -3421,6 +3707,7 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 					ui.append(flow, ph);
 				}
 			},
+			Piece::Text { .. } if after.is_some_and(|a| a.whole) => {},
 			// The IME hides the selection, but decorations still index the source
 			// lines.
 			Piece::Text { selected: true, range, .. } if d.preedit.is_some() => {
@@ -3465,6 +3752,17 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 		}
 		draw_virt(ui, flow, d, line)
 	};
+	if let Some(After { sent, typing: (left, right), .. }) = below {
+		for sent in sent {
+			draw_ahead(ui, flow, &format!("\n{sent}"), false);
+		}
+		if d.preedit.is_some() || !(left.is_empty() && right.is_empty()) {
+			draw_ahead(ui, flow, &format!("\n{left}"), true);
+		}
+		draw_caret(ui, flow, caret, d, true);
+		draw_ahead(ui, flow, right, true);
+		return;
+	}
 	// A text ending in a line break ends on an empty line, which no line box
 	// holds unless something draws there: the line's virtual text, or the
 	// typing, a composition or ghost at a caret there.
@@ -3476,6 +3774,41 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 		ui.add_class(eol, "sf-ed-eol");
 		ui.set_attr(eol, "aria-hidden", "true");
 		ui.append(flow, eol);
+	}
+}
+
+/// Draws `text` typed ahead of the program with the extra class `next`; no
+/// span for no text.
+fn draw_ahead(ui: &mut Document, flow: NodeId, text: &str, next: bool) {
+	if text.is_empty() {
+		return;
+	}
+	let ahead = ui.create(Tag::Span);
+	ui.add_class(ahead, "sf-ed-ahead");
+	ui.toggle_class(ahead, "sf-ed-next", next);
+	ui.append_text(ahead, text);
+	ui.append(flow, ahead);
+}
+
+/// Draws the `caret`, in the IME composition while one is under way (`next`:
+/// below a message sent).
+fn draw_caret(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn, next: bool) {
+	let Some(p) = &d.preedit else {
+		ui.append(flow, caret);
+		return;
+	};
+	let at = preedit_caret(p);
+	for (i, part) in [&p.text[..at], &p.text[at..]].into_iter().enumerate() {
+		if i == 1 {
+			ui.append(flow, caret);
+		}
+		if !part.is_empty() {
+			let marked = ui.create(Tag::Span);
+			ui.add_class(marked, "sf-ed-preedit");
+			ui.toggle_class(marked, "sf-ed-next", next);
+			ui.append_text(marked, part);
+			ui.append(flow, marked);
+		}
 	}
 }
 
