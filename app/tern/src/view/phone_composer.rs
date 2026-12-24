@@ -18,14 +18,15 @@ use super::{
 	Tern, attach,
 	commands::Command,
 	phone_sheet::{self, Detent, Row, Spec},
-	picker, surface,
+	picker, softkeys, surface,
 	touch::{self, Haptic},
 };
-use crate::pulls::Pull;
+use crate::{gitinfo, pulls::Pull};
 
 /// Where the session works.
 struct Repo {
-	git:    Option<Checkout>,
+	/// The checkout, and what changed in it.
+	git:    Option<(Checkout, String)>,
 	/// The branch as the program tells it.
 	told:   Option<ComposerRow>,
 	pull:   Option<Pull>,
@@ -48,6 +49,8 @@ pub fn open(app: &mut Tern, pane: u64) {
 		.as_ref()
 		.and_then(|term| app.stage.surfaces(pane)?.composer_menu(term))
 		.unwrap_or_default();
+	// The sheet's own taps let go of the keys.
+	let typing = softkeys::may_focus(app);
 	let tags = app.session.chat_tags(pane);
 	let without = menu.without;
 	let repo = Repo {
@@ -55,7 +58,7 @@ pub fn open(app: &mut Tern, pane: u64) {
 			.session
 			.git_of(pane)
 			.filter(|_| !without.git)
-			.map(crate::gitinfo::chip),
+			.map(|git| (gitinfo::chip(git), gitinfo::marks(git))),
 		told:   menu.git.take(),
 		pull:   tags.pull.filter(|_| !without.pull),
 		folder: Some((place.label, place.path))
@@ -67,7 +70,7 @@ pub fn open(app: &mut Tern, pane: u64) {
 		.at(Detent::Medium);
 	phone_sheet::open(app, spec, move |app, parts| {
 		if attaches {
-			attach_rows(&mut app.ui, parts.page, pane);
+			attach_rows(&mut app.ui, parts.page, pane, typing);
 		}
 		repo_rows(app, parts.page, pane, repo);
 		session_rows(&mut app.ui, parts.page, pane, &tags.profile, menu);
@@ -82,14 +85,15 @@ fn then(doc: &mut Document, f: impl FnOnce(&mut Tern) + 'static) {
 	});
 }
 
-/// Photo Library, Take Photo, Choose Files.
-fn attach_rows(ui: &mut Document, page: NodeId, pane: u64) {
+/// Photo Library, Take Photo, Choose Files; `typing`, whether the prompt has
+/// the keys again after the picker.
+fn attach_rows(ui: &mut Document, page: NodeId, pane: u64, typing: bool) {
 	let group = phone_sheet::group(ui, page, &tr!("stage.attach.attach_files"));
 	for (label, icon, source) in attach::sources() {
 		Row::new(label)
 			.icon(icon)
 			.key("attach")
-			.on_click(move |doc| then(doc, move |app| attach::pick(app, pane, source)))
+			.on_click(move |doc| then(doc, move |app| attach::pick(app, pane, source, typing)))
 			.mount(ui, group);
 	}
 }
@@ -103,7 +107,7 @@ fn repo_rows(app: &mut Tern, page: NodeId, pane: u64, repo: Repo) {
 	let git_ok = Command::NewGitBlock.available(app);
 	let ui = &mut app.ui;
 	let group = phone_sheet::group(ui, page, &tr!("git.pages.branch"));
-	if let Some(git) = &repo.git {
+	if let Some((git, changes)) = &repo.git {
 		let (icon, name) = match (&git.branch, &git.commit) {
 			(Some(branch), _) => (Icon::Branch, branch.clone()),
 			(None, Some(commit)) => (Icon::Commit, commit.chars().take(7).collect()),
@@ -111,7 +115,7 @@ fn repo_rows(app: &mut Tern, page: NodeId, pane: u64, repo: Repo) {
 		};
 		Row::new(name)
 			.icon(icon)
-			.value(changes(git))
+			.value(changes.as_str())
 			.title(git.describe())
 			.disabled(!git_ok)
 			.key("git")
@@ -142,23 +146,6 @@ fn repo_rows(app: &mut Tern, page: NodeId, pane: u64, repo: Repo) {
 			})
 			.mount(ui, group);
 	}
-}
-
-/// `git`'s counts in the git marks, those at 0 left out.
-fn changes(git: &Checkout) -> String {
-	[
-		("!", git.conflicted),
-		("●", git.modified),
-		("+", git.staged),
-		("?", git.untracked),
-		("↑", git.ahead),
-		("↓", git.behind),
-	]
-	.into_iter()
-	.filter(|&(_, n)| n > 0)
-	.map(|(mark, n)| format!("{mark}{n}"))
-	.collect::<Vec<_>>()
-	.join(" ")
 }
 
 /// The thinking level, then the program's own: the context, facts, modes and
@@ -237,11 +224,10 @@ fn run(doc: &mut Document, pane: u64, act: ComposerAct) {
 	then(doc, move |app| {
 		let Tern { session, stage, .. } = &mut *app;
 		if let Some(term) = session.pane(pane).and_then(|p| p.term.as_ref())
-			&& let Some(view) = stage
+			&& stage
 				.surfaces_only_mut(pane)
-				.and_then(|views| views.editing_mut(term))
+				.is_some_and(|views| views.run_composer_row(term, &act))
 		{
-			view.run_composer_row(&act);
 			app.render();
 		}
 	});

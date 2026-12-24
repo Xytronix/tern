@@ -61,10 +61,12 @@ as the agent's ancestors.
 
 On a phone the composer is one row until the user types, and everything else
 in the bar is listed behind its + button. A composer that takes a message
-while a turn runs sets boolean `steer` on its container: while the bar holds
-a stop button (role `omp.composer.stop`) and the draft isn't empty, a
-`sendable` editor's Send takes that button's place and sends the action
-`submit` to the container. Without `steer`, the stop button stays.
+while a turn runs sets boolean `steer` on its container: while the bar shows
+a stop button (role `omp.composer.stop`, not `hidden`) and the draft isn't
+empty, a `sendable` editor's Send takes that button's place and sends the
+action `submit` to the container. Without `steer`, the stop button stays. An
+item the bar hides is not listed behind + either, and a `disabled` or `busy`
+button does nothing from there.
 
 A composer that asks a question in place of its draft sets boolean `ask` on
 its container. It then takes answers, not prompts: Tern never sends a prompt

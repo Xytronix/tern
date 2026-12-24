@@ -566,12 +566,15 @@
 				height: 18px;
 			}
 		}
-		/* ---------- the composer (view/composer_phone.rs): one box, its buttons 40px, in every chat
-		   style. Nobody typing (folded): +, who a message goes to, the microphone, Send, in one row.
+		/* ---------- the composer (view/composer_phone.rs): one box, its buttons 40px in
+		   44px targets, in every chat style. Nobody typing (folded): +, who a message goes to, the microphone, Send, in one row.
 		   Typing: the draft on top, and the model beside +. What else omp's bar holds is behind +; how
 		   full the context is, the ring in the model's button. omp's question in its place (above) is
 		   no composer: it keeps its opaque face */
-		.sf-chat-reader .sf-col[data-role^='omp.editor']:where(:not([data-role^='omp.editor.ask'])) {
+		.sf-chat-reader
+			.sf-col[data-composer-part='composer']:where(
+				:not([data-role^='omp.editor.ask'], [data-ask])
+			) {
 			--ph-btn: 40px;
 			gap: 0;
 			padding: 7px;
@@ -588,13 +591,13 @@
 			> .sf-meter[data-role='omp.composer.context'] {
 				display: none;
 			}
-			> :is([data-role='omp.composer.line'], .sf-editor) {
+			> :is([data-composer-part='fold-row'], .sf-editor) {
 				margin: 8px 11px 10px;
 			}
 			> :is([data-role='omp.composer.focus'], [data-role='omp.composer.to']) {
 				margin: 4px 11px 0;
 			}
-			> [data-role='omp.composer.chips'] {
+			> [data-composer-part='attachments'] {
 				margin: 5px 5px 0;
 			}
 		}
@@ -618,19 +621,22 @@
 			}
 		}
 		.sf-chat-reader.sf-folded
-			.sf-col[data-role^='omp.editor']
+			.sf-col[data-composer-part='composer']
 			> :is(
-				[data-role='omp.composer.line'],
-				[data-role='omp.composer.focus'],
+				[data-composer-part='fold-row'],
 				[data-role='omp.composer.to'],
-				[data-role='omp.composer.chips'],
+				[data-composer-part='attachments'],
 				.sf-editor
 			) {
+			min-height: 0;
+			overflow: hidden;
+			opacity: 0;
+			pointer-events: none;
 			margin-top: 0;
 			margin-bottom: 0;
 		}
-		.sf-chat-reader .sf-row[data-role='omp.composer.bar'],
-		.sf-chat-reader.sf-folded .sf-row[data-role='omp.composer.bar'] {
+		.sf-chat-reader .sf-row[data-composer-part='bar'],
+		.sf-chat-reader.sf-folded .sf-row[data-composer-part='bar'] {
 			gap: 4px;
 			min-height: var(--ph-btn);
 			margin: 0;
@@ -638,11 +644,11 @@
 				-stencil-vibrancy: none;
 			}
 			> :is(
-				[data-role='omp.composer.effort'],
+				[data-composer-part='effort'],
 				[data-role='omp.composer.mode'],
-				[data-role='omp.composer.rate'],
-				[data-role='omp.composer.extras'],
-				[data-role='omp.composer.usage'],
+				[data-composer-part='rate'],
+				[data-composer-part='extras'],
+				[data-composer-part='usage'],
 				.sf-elsewhere
 			) {
 				display: none;
@@ -682,6 +688,12 @@
 				&:active {
 					scale: 0.94;
 				}
+				/* a finger's target, 44px round the 40px disc */
+				&::after {
+					content: '';
+					position: absolute;
+					inset: -2px;
+				}
 			}
 			> .sf-attach:active,
 			> [data-role='omp.composer.dictation']:active {
@@ -693,8 +705,10 @@
 				background: var(--t1);
 				color: rgb(from var(--bg-2) r g b/1);
 			}
-			/* their labels are their names alone (omp-chat-reader.css) */
+			/* their labels are their names alone (omp-chat-reader.css); unclipped, for the target
+			   round the disc */
 			> :is([data-role='omp.composer.stop'], [data-role='omp.composer.skip']) {
+				overflow: visible;
 				color: transparent;
 			}
 			> [data-role='omp.composer.stop']::before {
@@ -711,11 +725,13 @@
 					scale: 1.25;
 				}
 			}
-			/* nothing to send: a tap there is one on the box */
+			/* nothing to send: Send takes the tap and does nothing (`PhoneRow::mutes`) */
 			&.sf-blank > [data-role='omp.composer.send'] {
 				background: var(--fill-2);
 				color: var(--t3);
-				pointer-events: none;
+				&:active {
+					scale: none;
+				}
 			}
 			/* something to send while a turn runs: Send takes Stop's place */
 			&.sf-steers > [data-role='omp.composer.stop'] {
@@ -753,8 +769,8 @@
 					background: var(--fill-2);
 				}
 			}
-			/* the model: a 34px pill in a 40px target, led by the context's ring */
-			> [data-role='omp.composer.model'] {
+			/* the model: a 34px pill in a 44px target, led by the context's ring */
+			> [data-composer-part='model'] {
 				order: 1;
 				position: relative;
 				flex: 0 1 auto;
@@ -769,16 +785,14 @@
 				&::after {
 					content: '';
 					position: absolute;
-					inset: -3px 0;
+					inset: -5px 0;
 				}
 				> :is(.sf-model-icon, .sf-effort) {
 					display: none;
 				}
 			}
 		}
-		.sf-chat-reader.sf-folded
-			.sf-row[data-role='omp.composer.bar']
-			> [data-role='omp.composer.model'] {
+		.sf-chat-reader.sf-folded .sf-row[data-composer-part='bar'] > [data-composer-part='model'] {
 			display: none;
 		}
 		.sf-ctx {

@@ -437,6 +437,41 @@ fn a_phone_composers_plus_opens_its_sheet_and_leaves_the_keyboard_as_it_was() {
 	assert!(has(&mut session, ".ps-composer .ps-row[data-key=level]"), "the levels to pick from");
 }
 
+/// A picker opened from + of a folded composer, cancelled, brings no keyboard;
+/// opened from one being typed in, it gives the keyboard back.
+#[test]
+fn a_picker_from_a_phones_plus_leaves_typing_as_it_was() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone_composer(&dir);
+	for open in [false, true] {
+		if open {
+			tap(&mut session, "[data-composer-part='composer']");
+			run(&mut session, "wait 700");
+		}
+		assert_eq!(typing(&mut session), open);
+		tap(&mut session, ".sf-attach");
+		run(&mut session, "wait 600");
+		tap(&mut session, ".ps-composer .ps-row[data-key=attach]");
+		run(&mut session, "wait 600");
+		run(&mut session, "dialog cancel");
+		run(&mut session, "wait 600");
+		assert_eq!(typing(&mut session), open, "typing before: {open}");
+		assert_eq!(has(&mut session, "#panel.ph-typing"), open);
+	}
+}
+
+/// The gray Send keeps a tap for itself: the composer stays folded.
+#[test]
+fn a_tap_on_a_phones_send_with_nothing_to_send_opens_no_keyboard() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone_composer(&dir);
+	assert!(has(&mut session, ".sf-blank > [data-role='omp.composer.send']"));
+	tap(&mut session, "[data-role='omp.composer.send']");
+	run(&mut session, "wait 600");
+	assert!(!typing(&mut session) && !has(&mut session, "#panel.ph-typing"));
+	assert!(has(&mut session, ".sf-dock.sf-folded"));
+}
+
 /// A bar whose `hostChips` names none of Tern's own chips keeps them out of
 /// the sheet too.
 #[test]

@@ -872,18 +872,19 @@ fn wakes(event: &Value) -> bool {
 }
 
 /// Whether `event` of surface `key` presses its prompt composer's Send, or
-/// submits the composer itself (a phone's Send while a turn runs).
+/// submits the composer itself (a phone's Send while a turn runs), which has
+/// to take it still ([`stencil_term::surface::part::sends`]).
 fn sends(surfaces: &stencil_term::Surfaces, key: SurfaceId, event: &Value) -> bool {
 	event.get("ev").and_then(Value::as_str) == Some("action")
 		&& event
 			.get("id")
 			.and_then(Value::as_str)
-			.and_then(|id| surfaces.get(key)?.doc().get(id))
-			.is_some_and(|node| {
-				node.role() == Some("omp.composer.send")
-					|| stencil_term::surface::part::composer(node) == Some("composer")
-						&& event.get("act").and_then(Value::as_str) == Some("submit")
+			.and_then(|id| {
+				let doc = surfaces.get(key)?.doc();
+				let act = event.get("act")?.as_str()?;
+				Some(stencil_term::surface::part::sends(doc, doc.get(id)?, act))
 			})
+			.unwrap_or(false)
 }
 
 /// The ask of a media output of surface `key` of pane `pane`
@@ -2008,6 +2009,22 @@ impl Views {
 		let surfaces = term.screen().surfaces();
 		let surface = surfaces.get(editing_id(surfaces)?)?;
 		self.editing(term)?.composer_menu(surface)
+	}
+
+	/// Runs `act`, a row's of [`Views::composer_menu`]
+	/// ([`View::run_composer_row`]); false when its item no longer offers it.
+	pub fn run_composer_row(
+		&mut self,
+		term: &Terminal,
+		act: &tern_surface::view::ComposerAct,
+	) -> bool {
+		let surfaces = term.screen().surfaces();
+		let Some(surface) = editing_id(surfaces).and_then(|id| surfaces.get(id)) else {
+			return false;
+		};
+		self
+			.editing_mut(term)
+			.is_some_and(|view| view.run_composer_row(surface, act))
 	}
 
 	/// [`Views::editing`], to edit through.

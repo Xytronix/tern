@@ -123,8 +123,8 @@
 			right: 0;
 			bottom: 0;
 		}
-		.sf-chat-reader .sf-col[data-role^='omp.editor'],
-		.sf-chat-reader.sf-folded .sf-col[data-role^='omp.editor'] {
+		.sf-chat-reader .sf-col[data-composer-part='composer'],
+		.sf-chat-reader.sf-folded .sf-col[data-composer-part='composer'] {
 			align-self: stretch;
 			width: auto;
 			min-height: 0;
@@ -137,18 +137,13 @@
 				line-height: 24px;
 			}
 		}
-		#panel.ph-typing .sf-chat-reader .sf-col[data-role^='omp.editor'] {
+		#panel.ph-typing .sf-chat-reader .sf-col[data-composer-part='composer'] {
 			margin-bottom: 8px;
 		}
 		/* opening, the placeholder leaves before the draft comes in (omp-composer.css) */
 		.sf-chat-reader:not(.sf-folded)
-			.sf-col[data-role^='omp.editor']
-			> :is(
-				[data-role='omp.composer.focus'],
-				[data-role='omp.composer.line'],
-				[data-role='omp.composer.chips'],
-				.sf-editor
-			) {
+			.sf-col[data-composer-part='composer']
+			> :is([data-composer-part='fold-row'], [data-composer-part='attachments'], .sf-editor) {
 			transition-delay: 0.08s, 0s;
 		}
 		/* held, a chat's composer lists its agents (surface agents.rs `list`) on a menu rising out of
@@ -157,10 +152,10 @@
 	   (phone_rise.rs seats it) and sinks back in as it closes. The join paints one opaque face,
 	   so while the menu is drawn the composer wears the menu's (until the joined menu leaves) and puts away
 	   what would cross the neck: its ring */
-		.sf-chat-reader .sf-col[data-role^='omp.editor'] {
+		.sf-chat-reader .sf-col[data-composer-part='composer'] {
 			-stencil-bridge: bridge(--ph-composer top 24px 24px);
 		}
-		body:has(> .pop.ph-risen) #panel .sf-chat-reader .sf-col[data-role^='omp.editor'] {
+		body:has(> .pop.ph-risen) #panel .sf-chat-reader .sf-col[data-composer-part='composer'] {
 			background: var(--ph-rise);
 			backdrop-filter: none;
 			box-shadow: none;

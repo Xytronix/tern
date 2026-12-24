@@ -538,6 +538,7 @@ fn common(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		set_attr_opt(ui, el, "data-state", p.str("state"));
 	}
 	set_attr_opt(ui, el, "data-composer-part", part::composer(node));
+	set_attr_opt(ui, el, "data-ask", part::asks(node).then_some("true"));
 	// The floating composer: its controls' tooltips clear it (kit tooltip
 	// placement).
 	set_attr_opt(
