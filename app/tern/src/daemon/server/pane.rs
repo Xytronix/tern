@@ -53,8 +53,8 @@ pub(super) struct Pane {
 	/// When the pane last accepted user, script, or plugin input (separate from
 	/// [`Self::wrote_at`] so script idle waits are unaffected).
 	pub(super) last_input_at: Instant,
-	/// When a window last showed or held it, as far as idle scans and what
-	/// windows say they show tell ([`super::idle_scrollback`]).
+	/// When a window last kept it from being trimmed, as of the last idle
+	/// scan or its end ([`super::idle_scrollback`]).
 	pub(super) viewed_at:     Instant,
 	/// The window key whose windows show it.
 	pub(super) window:        String,

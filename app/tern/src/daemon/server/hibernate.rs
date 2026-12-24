@@ -1408,7 +1408,7 @@ impl Daemon {
 	/// ([`Self::refresh_sleep_states`]).
 	pub(super) fn reload_idle(&mut self) {
 		let settings = Settings::load();
-		self.defaults.idle_scrollback = (&settings).into();
+		self.limit_idle((&settings).into());
 		let toggled = settings.hibernate.enabled != self.defaults.hibernate.enabled;
 		self.defaults.hibernate = settings.hibernate;
 		if toggled {

@@ -8,8 +8,10 @@
 //!
 //! - its program last wrote,
 //! - it last took input, typed, pasted, or sent by a script or plugin,
-//! - a window last showed it, or held it: out of sight but scrolled back, with
-//!   text selected or searched ([`super::Request::Held`]).
+//! - a window last kept it whole ([`Client::keeps`]): showed it, or held it out
+//!   of sight, scrolled back, with text selected or searched
+//!   ([`super::Request::Held`]),
+//! - the setting last changed.
 //!
 //! A program that runs without a word does not keep its pane busy, unless it
 //! says that it works or waits on its user. The usual limit
@@ -18,11 +20,26 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Daemon, wire};
+use super::{Client, Daemon, wire};
 use crate::{attention::AttentionState, settings::Settings};
 
+impl Client {
+	/// Whether it keeps pane `pane` of window key `window` from being trimmed:
+	/// a window that shows or holds it, is yet to say what it shows, or is too
+	/// old to say what it holds.
+	fn keeps(&self, pane: u64, window: &str) -> bool {
+		self.conn.ready
+			&& self.conn.kind.is_window()
+			&& self.key.sees(window)
+			&& (!self.view.said
+				|| self.conn.version < wire::IDLE_SCROLLBACK_LEVEL
+				|| self.view.shown.contains(&pane)
+				|| self.view.held.contains(&pane))
+	}
+}
+
 /// The user's limit on idle panes, read again at each idle scan.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct IdleScrollback {
 	/// The newest lines an idle pane keeps (0: all).
 	pub(super) lines: usize,
@@ -40,6 +57,30 @@ impl From<&Settings> for IdleScrollback {
 }
 
 impl Daemon {
+	/// Applies the user's limit, read from the settings. A changed one counts
+	/// idle time from now on: the panes idle by then do not lose lines while
+	/// its number is still being picked.
+	pub(super) fn limit_idle(&mut self, limit: IdleScrollback) {
+		if self.defaults.idle_scrollback != limit {
+			self.defaults.idle_scrollback = limit;
+			self.defaults.idle_since = Instant::now();
+		}
+	}
+
+	/// Client `id` is about to stop keeping panes whole, by leaving or by
+	/// saying anew what it shows or holds: those it kept idle from now on.
+	pub(super) fn restart_idle(&mut self, id: u64) {
+		let Some(client) = self.clients.get(&id) else {
+			return;
+		};
+		let now = Instant::now();
+		for (&pane, p) in &mut self.panes {
+			if client.keeps(pane, &p.window) {
+				p.viewed_at = now;
+			}
+		}
+	}
+
 	/// Notes which panes are being viewed, and trims those idle past the
 	/// user's limit. Panes that sleep, mirror tmux or belong to a plugin,
 	/// those on the alternate screen or with a live surface (a chat's window
@@ -51,23 +92,15 @@ impl Daemon {
 		let on = lines != 0 && lines < self.defaults.looks.scrollback && self.life.upgrade.is_none();
 		let mut trimmed = Vec::new();
 		for (&id, p) in &mut self.panes {
-			let (mut viewed, mut behind) = (false, false);
-			for c in self
-				.clients
-				.values()
-				.filter(|c| c.conn.ready && c.conn.kind.is_window() && c.key.sees(&p.window))
-			{
-				viewed |= !c.view.said || c.view.shown.contains(&id) || c.view.held.contains(&id);
-				behind |= c.conn.version < wire::IDLE_SCROLLBACK_LEVEL;
-			}
-			// Noted with the limit off too: turned on, it must not find a pane
-			// just left idle since long ago.
-			if viewed {
+			if self.clients.values().any(|c| c.keeps(id, &p.window)) {
 				p.viewed_at = now;
 			}
-			let active = p.wrote_at.max(p.last_input_at).max(p.viewed_at);
+			let active = p
+				.wrote_at
+				.max(p.last_input_at)
+				.max(p.viewed_at)
+				.max(self.defaults.idle_since);
 			if !on
-				|| behind
 				|| now.duration_since(active) < after
 				|| !p.sleep.is_awake()
 				|| p.shadow.is_some()
@@ -79,6 +112,8 @@ impl Daemon {
 			}
 			let screen = p.term.screen();
 			if screen.alt_screen()
+				// Mirrors get no fresh screen while an image is on its way.
+				|| !screen.can_save_live()
 				|| screen.surfaces().live().is_some()
 				|| screen
 					.status()
@@ -117,9 +152,9 @@ mod tests {
 
 	use super::{
 		super::{
-			Note, Reply, Request,
+			ClientKind, Note, Reply, Request,
 			state::Store,
-			tests::{applied, fed_pane, heard, synced, welcomed, written},
+			tests::{applied, fed_pane, heard, join, synced, welcomed, written},
 		},
 		*,
 	};
@@ -141,17 +176,32 @@ mod tests {
 		(daemon, window)
 	}
 
+	/// Window `id` of window key `window`.
+	fn welcomed_as(daemon: &mut Daemon, id: u64, window: &str) {
+		join(daemon, id);
+		daemon.note(Note::Request(id, Request::Hello {
+			version:  wire::VERSION,
+			identity: None,
+			kind:     ClientKind::Window,
+			window:   window.to_owned(),
+			fresh:    false,
+			every:    false,
+		}));
+	}
+
 	fn output(daemon: &mut Daemon, lines: std::ops::Range<usize>) {
 		for n in lines {
 			written(daemon, 7, format!("line {n}\r\n").as_bytes());
 		}
 	}
 
-	/// Pane 7 last did anything twice [`AFTER`] ago.
+	/// Pane 7 last did anything, and the limit last changed, twice [`AFTER`]
+	/// ago.
 	fn rest(daemon: &mut Daemon) {
 		let then = Instant::now()
 			.checked_sub(AFTER * 2)
 			.expect("the machine is up that long");
+		daemon.defaults.idle_since = then;
 		let p = daemon.panes.get_mut(&7).expect("the pane");
 		(p.wrote_at, p.last_input_at, p.viewed_at) = (then, then, then);
 	}
@@ -187,7 +237,7 @@ mod tests {
 	#[test]
 	fn a_pane_in_use_is_left_alone() {
 		type Use = fn(&mut Daemon);
-		let uses: [(&str, Use); 8] = [
+		let uses: [(&str, Use); 9] = [
 			("shown", |d| d.note(Note::Request(1, Request::Shown { panes: vec![7] }))),
 			("held", |d| d.note(Note::Request(1, Request::Held { panes: vec![7] }))),
 			("looked at between two scans", |d| {
@@ -203,6 +253,11 @@ mod tests {
 			("on the alternate screen", |d| {
 				written(d, 7, b"\x1b[?1049h");
 				rest(d);
+			}),
+			("receiving an image", |d| {
+				written(d, 7, b"\x1b_Ga=t,f=24,s=10,v=10,m=1;AAAA\x1b\\");
+				rest(d);
+				assert!(!d.panes[&7].term.screen().can_save_live());
 			}),
 			("showing a live surface", |d| {
 				let open = b"\x1b_tsp;o;{\"id\":\"s:1\",\"mode\":\"inline\"}\x1b\\";
@@ -221,6 +276,86 @@ mod tests {
 			daemon.trim_idle();
 			assert_eq!(kept(&daemon), before, "{name}");
 		}
+	}
+
+	/// Whatever kept the pane whole, its end starts the full delay: it does
+	/// not count from the last scan that saw the protection.
+	#[test]
+	fn a_pane_no_longer_protected_idles_the_full_delay() {
+		type Step = fn(&mut Daemon);
+		let ends: [(&str, Step, Step); 7] = [
+			(
+				"hidden",
+				|d| d.note(Note::Request(1, Request::Shown { panes: vec![7] })),
+				|d| d.note(Note::Request(1, Request::Shown { panes: vec![8] })),
+			),
+			(
+				"released",
+				|d| d.note(Note::Request(1, Request::Held { panes: vec![7] })),
+				|d| d.note(Note::Request(1, Request::Held { panes: vec![] })),
+			),
+			(
+				"left by the window showing it",
+				|d| d.note(Note::Request(1, Request::Shown { panes: vec![7] })),
+				|d| d.note(Note::Gone(1)),
+			),
+			(
+				"left by the window holding it",
+				|d| d.note(Note::Request(1, Request::Held { panes: vec![7] })),
+				|d| d.note(Note::Gone(1)),
+			),
+			(
+				"left by an older window",
+				|d| {
+					d.clients.get_mut(&1).unwrap().conn.version = wire::IDLE_SCROLLBACK_LEVEL - 1;
+				},
+				|d| d.note(Note::Gone(1)),
+			),
+			(
+				"seen by a window that now says what it shows",
+				|d| d.clients.get_mut(&1).unwrap().view.said = false,
+				|d| d.note(Note::Request(1, Request::Shown { panes: vec![] })),
+			),
+			(
+				"moved to another window's sessions",
+				|d| d.note(Note::Request(1, Request::Shown { panes: vec![7] })),
+				|d| {
+					welcomed_as(d, 2, "other");
+					d.note(Note::Request(2, Request::Shown { panes: vec![] }));
+					let layout = String::from(r#"{"panes":[{"id":7}]}"#);
+					d.note(Note::Request(2, Request::Layout(layout)));
+					assert_eq!(d.panes[&7].window, "other");
+				},
+			),
+		];
+		for (name, protect, end) in ends {
+			let (mut daemon, _window) = idle(100);
+			protect(&mut daemon);
+			// As if the last scan were long ago.
+			rest(&mut daemon);
+			end(&mut daemon);
+			daemon.trim_idle();
+			assert_eq!(kept(&daemon), 997, "just {name}");
+			rest(&mut daemon);
+			daemon.trim_idle();
+			assert_eq!(kept(&daemon), 100, "{name} for the whole delay");
+		}
+	}
+
+	/// The limit counts from when it was set: panes long idle before do not
+	/// lose lines while its number is still being picked.
+	#[test]
+	fn a_changed_limit_starts_the_delay_over() {
+		let (mut daemon, _window) = idle(100);
+		daemon.limit_idle(IdleScrollback { lines: 200, after: AFTER });
+		daemon.trim_idle();
+		assert_eq!(kept(&daemon), 997);
+		let since = daemon.defaults.idle_since;
+		daemon.limit_idle(IdleScrollback { lines: 200, after: AFTER });
+		assert_eq!(daemon.defaults.idle_since, since, "read again, not changed");
+		daemon.defaults.idle_since = since.checked_sub(AFTER * 2).unwrap();
+		daemon.trim_idle();
+		assert_eq!(kept(&daemon), 200);
 	}
 
 	/// A mirror in sync gets the screen again, and one that was away does not

@@ -545,6 +545,8 @@ struct ScreenDefaults {
 	/// What idle panes keep of their scrollback ([`idle_scrollback`]), read
 	/// again with it.
 	idle_scrollback: idle_scrollback::IdleScrollback,
+	/// When that last changed: panes idle at most since then.
+	idle_since:      Instant,
 }
 
 /// When the daemon idles out, stops, restarts or becomes another build.
@@ -1117,6 +1119,7 @@ impl Daemon {
 				lenses:          Registry::default(),
 				hibernate:       HibernateSettings::default(),
 				idle_scrollback: idle_scrollback::IdleScrollback::default(),
+				idle_since:      Instant::now(),
 			},
 			socket: socket.to_path_buf(),
 			local: Identity::local(),
@@ -2327,6 +2330,7 @@ impl Daemon {
 				}
 				let mut window_left = false;
 				let mut legacy_left = false;
+				self.restart_idle(id);
 				if let Some(mut client) = self.clients.remove(&id) {
 					window_left = client.conn.ready && client.conn.kind.is_window();
 					legacy_left = window_left && client.conn.version < wire::HIBERNATE_LEVEL;
@@ -2807,6 +2811,7 @@ impl Daemon {
 			// The network service orders its streams by it; here it says
 			// which panes somebody looks at.
 			Request::Shown { panes } => {
+				self.restart_idle(from);
 				let mut wake = Vec::new();
 				let mut every = false;
 				if let Some(client) = self.clients.get_mut(&from) {
@@ -2814,15 +2819,9 @@ impl Daemon {
 					client.view.shown = panes;
 					client.view.said = true;
 					for &pane in &client.view.shown {
-						let Some(p) = self.panes.get_mut(&pane) else {
-							continue;
-						};
-						if !client.key.sees(&p.window) {
-							continue;
-						}
-						// A look between two idle scans counts too.
-						p.viewed_at = Instant::now();
-						if let Sleep::Hibernated(h) = &mut p.sleep
+						if let Some(p) = self.panes.get_mut(&pane)
+							&& client.key.sees(&p.window)
+							&& let Sleep::Hibernated(h) = &mut p.sleep
 							&& h.wake_on_show
 						{
 							h.wake_on_show = false;
@@ -2841,6 +2840,7 @@ impl Daemon {
 				}
 			},
 			Request::Held { panes } => {
+				self.restart_idle(from);
 				if let Some(client) = self.clients.get_mut(&from) {
 					client.view.held = panes;
 				}
@@ -3375,6 +3375,7 @@ impl Daemon {
 		mut key: KeyState,
 		fresh: bool,
 	) {
+		self.restart_idle(id);
 		// Only the network service says who connects; a local connection
 		// cannot pass for a remote one.
 		let kind = match (identity.is_some(), kind) {

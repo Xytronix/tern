@@ -85,6 +85,8 @@ pub(super) struct Pull {
 	on:         bool,
 	/// A connection is up (welcomed, not lost since).
 	live:       bool,
+	/// Its daemon trims idle panes ([`wire::IDLE_SCROLLBACK_LEVEL`]).
+	trims:      bool,
 	/// The daemon run the mirrors' `seq`s count in (the last
 	/// [`wire::Reply::Panes`]'s).
 	epoch:      Option<u64>,
@@ -123,6 +125,7 @@ impl Pull {
 	/// window shows.
 	pub(super) fn welcomed(&mut self, version: u32, out: &mut Vec<Request>) {
 		self.on = version >= wire::PULL_LEVEL;
+		self.trims = version >= wire::IDLE_SCROLLBACK_LEVEL;
 		self.restart();
 		self.live = true;
 		if self.on && !self.held.is_empty() {
@@ -485,8 +488,9 @@ impl Pull {
 		let shown = &self.order[..self.shown];
 		let unchanged = match &self.told {
 			Some(told) => told == shown,
-			// Nothing shown yet: nothing to say.
-			None => shown.is_empty(),
+			// Nothing shown yet: nothing to say, but to a daemon that would
+			// take every pane for shown until it hears, once there are any.
+			None => shown.is_empty() && (!self.trims || self.order.is_empty()),
 		};
 		if !unchanged {
 			out.push(Request::Shown { panes: shown.to_vec() });

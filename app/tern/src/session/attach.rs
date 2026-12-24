@@ -2665,9 +2665,11 @@ impl Session {
 				.iter()
 				.filter(|p| host_of(p.id) == host.id && !order[..shown].contains(&p.id))
 				.filter(|p| {
-					p.term
-						.as_ref()
-						.is_some_and(|term| term.with_screen_summary(|s| s.in_use))
+					self.finding == Some(p.id)
+						|| p
+							.term
+							.as_ref()
+							.is_some_and(|term| term.with_screen_summary(|s| s.in_use))
 				})
 				.map(|p| native(p.id))
 				.collect();
