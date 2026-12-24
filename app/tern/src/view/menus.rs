@@ -246,10 +246,11 @@ pub fn toggle_below(app: &mut Tern, anchor: NodeId, items: Vec<MenuItem>) -> Opt
 /// left-aligned with it and growing from it (`.pop.up`): for a control at
 /// the window's foot (the phone composer's +).
 ///
-/// Under it where the window
-/// has no room above. The keys stay where they are
-/// ([`Menu::keep_focus`]): in the field the control stands by, so its
-/// keyboard, and the control on top of it, stay put under the menu.
+/// Under it where the window has more room there, and scrolling where neither
+/// side has room for all of it (a phone on its side over its keyboard), so
+/// `menu` has no submenus, which hang outside its box. The keys stay where
+/// they are ([`Menu::keep_focus`]): in the field the control stands by, so
+/// its keyboard, and the control on top of it, stay put under the menu.
 pub fn toggle_above(app: &mut Tern, anchor: NodeId, menu: Menu) -> Option<MenuHandle> {
 	/// Between the control and its menu, and the menu and the window's
 	/// edges (px).
@@ -261,7 +262,8 @@ pub fn toggle_above(app: &mut Tern, anchor: NodeId, menu: Menu) -> Option<MenuHa
 	let r = app.ui.rect_now(anchor).raw();
 	let menu = show(app, r.x, r.y, Some(anchor), menu.keep_focus());
 	app.ui.observe_layer_anchor(menu.root, |doc, node, at| {
-		doc.toggle_class(node, "up", at.side == Side::Above)
+		doc.toggle_class(node, "up", at.side == Side::Above);
+		doc.toggle_class(node, "scroll", at.constrained);
 	});
 	app.ui.set_layer_anchor_sizing(
 		menu.root,
@@ -271,7 +273,7 @@ pub fn toggle_above(app: &mut Tern, anchor: NodeId, menu: Menu) -> Option<MenuHa
 			gap:    GAP,
 			margin: GAP,
 		}),
-		AnchorSizing::Fixed(Overflow::Flip),
+		AnchorSizing::Fit,
 	);
 	Some(menu)
 }

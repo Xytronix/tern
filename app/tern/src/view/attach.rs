@@ -13,6 +13,10 @@
 //! has the keys again, to type on or to send. The composer offers the +
 //! only to a program that reads pastes ([`super::surface::attaches`]).
 //!
+//! While no key row rides the keyboard (Settings › Keyboard › Show key row)
+//! the menu also has the two keys a chat needs and a phone's keyboard
+//! lacks ([`ChatKey`]): a new line, as Return sends, and Escape.
+//!
 //! A browser's own chooser already offers the three: on the web client
 //! the + opens it at once, for pictures.
 
@@ -27,6 +31,8 @@ use stencil_i18n::tr;
 use stencil_kit::ToastLevel;
 #[cfg(native)]
 use stencil_kit::{Menu, MenuItem};
+#[cfg(native)]
+use stencil_ui::Key;
 use stencil_ui::{Blob, NodeId};
 use stencil_window::system::{DialogResult, FileFilter, OpenDialog, PickSource};
 #[cfg(native)]
@@ -38,7 +44,8 @@ use crate::session::hosts;
 
 /// Opens the + menu of pane `pane`'s composer over its button `anchor`
 /// (which toggles it): Photo Library, Take Photo and Choose Files, each
-/// asking its picker for what to attach ([`pick`]).
+/// asking its picker for what to attach ([`pick`]), then the keys the
+/// keyboard lacks ([`ChatKey`]) unless the key row has them.
 #[cfg(native)]
 pub fn menu(app: &mut Tern, pane: u64, anchor: NodeId) {
 	let item = |label: &str, icon: Icon, source: PickSource| {
@@ -47,13 +54,52 @@ pub fn menu(app: &mut Tern, pane: u64, anchor: NodeId) {
 			.on_click(move |doc| super::defer(doc, move |app| pick(app, pane, source)))
 	};
 	// Its rows are a thumb's (`.tn-attach-menu`, phone.css).
-	let menu = Menu::default().class("tn-attach-menu").items([
+	let mut menu = Menu::default().class("tn-attach-menu").items([
 		item(&tr!("stage.attach.photo_library"), Icon::Image, PickSource::Photos),
 		item(&tr!("stage.attach.take_photo"), Icon::Camera, PickSource::Camera),
 		item(&tr!("stage.attach.choose_files"), Icon::Folder, PickSource::Files),
 	]);
+	if app.session.focus_id() == Some(pane) && !super::extrakeys::shown(app) {
+		let key = |label: &str, icon: Icon, key: ChatKey| {
+			MenuItem::new(label)
+				.lead(icon)
+				.on_click(move |doc| super::defer(doc, move |app| press(app, pane, key)))
+		};
+		menu = menu.items([
+			MenuItem::separator(),
+			key(&tr!("stage.attach.new_line"), Icon::CornerDownLeft, ChatKey::NewLine),
+			key(&tr!("phone.extrakeys.key_escape"), Icon::X, ChatKey::Escape),
+		]);
+	}
 	if menus::toggle_above(app, anchor, menu).is_some() {
 		super::touch::haptic(app, Haptic::Light);
+	}
+}
+
+/// A key of the + menu.
+#[cfg(native)]
+#[derive(Clone, Copy)]
+enum ChatKey {
+	/// Breaks the line, as `^J` on the key row does.
+	NewLine,
+	/// Stops or cancels, as `esc` on the key row does.
+	Escape,
+}
+
+/// Presses `key` in pane `pane`'s prompt, which gets back the keys that the tap
+/// on the menu took: the keyboard stays up. Once the focus is in another pane
+/// (a notification brought it forward under the open menu) the key goes
+/// nowhere: it was not meant for the program there.
+#[cfg(native)]
+fn press(app: &mut Tern, pane: u64, key: ChatKey) {
+	menus::close(app);
+	if app.session.focus_id() != Some(pane) {
+		return;
+	}
+	menus::retype(app);
+	match key {
+		ChatKey::NewLine => super::extrakeys::press_new_line(app),
+		ChatKey::Escape => super::extrakeys::press_key(app, Key::Escape),
 	}
 }
 

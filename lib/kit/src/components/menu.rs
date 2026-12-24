@@ -1371,7 +1371,8 @@ mod tests {
 	use stencil_icons::{Icon, IconHandle};
 	use stencil_math::Vec2;
 	use stencil_ui::{
-		Document, Event, EventKind, InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton, Tag,
+		Document, Event, EventKind, InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton,
+		PointerType, Tag,
 	};
 
 	use super::{
@@ -1483,6 +1484,56 @@ mod tests {
 		assert!(doc.has_class(root, "scroll"));
 		assert!(m.y >= a.y + a.h, "clear of the anchor: {m:?}");
 		assert!(m.y + m.h <= 400.0 - 8.0 + 0.5, "inside the viewport: {m:?}");
+	}
+
+	/// A finger dragging over the rows of a menu taller than its room
+	/// scrolls it and chooses nothing.
+	#[test]
+	fn a_finger_scrolls_a_menu_taller_than_its_room() {
+		let log = Rc::default();
+		let (mut doc, _, root) =
+			open_under(rows(20, "Copy", &log), Vec2::new(800.0, 400.0), 20.0, 20.0);
+		doc.update(10_000.0);
+		let pointer = Pointer { kind: PointerType::Touch, id: 1, ..Pointer::MOUSE };
+		let (button, mods) = (PointerButton::Primary, Modifiers::default());
+		let Vec2 { x, y } = doc.rect(root).raw().center();
+		doc.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		doc.handle_input(InputEvent::PointerMove { x, y: y - 60.0, pointer, mods });
+		doc.handle_input(InputEvent::PointerUp { x, y: y - 60.0, button, pointer, mods });
+		assert!(doc.node(root).scroll[1] > 0.0, "it scrolled");
+		assert!(log.borrow().is_empty(), "nothing chosen: {:?}", log.borrow());
+	}
+
+	/// A finger resting on a row of a menu taller than its room, past the
+	/// long press's time, chooses the row as it lifts, as in a menu that fits;
+	/// dragging on from the rest scrolls and chooses nothing.
+	#[test]
+	fn a_finger_rests_on_a_row_of_a_scrolling_menu_and_chooses_it() {
+		for (n, scrolls) in [(3, false), (20, true)] {
+			for drag in [0.0, 60.0] {
+				let log = Rc::default();
+				let (mut doc, _, root) =
+					open_under(rows(n, "Copy", &log), Vec2::new(800.0, 400.0), 20.0, 20.0);
+				doc.update(10_000.0);
+				assert_eq!(doc.user_scrollable(root)[1], scrolls);
+				let pointer = Pointer { kind: PointerType::Touch, id: 1, ..Pointer::MOUSE };
+				let (button, mods) = (PointerButton::Primary, Modifiers::default());
+				let row = doc.query_all_in(root, ".mi").expect("rows")[2];
+				let Vec2 { x, y } = doc.rect(row).raw().center();
+				doc.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+				let rest = doc.host_config().tuning.long_press_ms + 200.0;
+				doc.update(10_000.0 + rest);
+				doc.run_callbacks();
+				if drag > 0.0 {
+					doc.handle_input(InputEvent::PointerMove { x, y: y - drag, pointer, mods });
+				}
+				doc.handle_input(InputEvent::PointerUp { x, y: y - drag, button, pointer, mods });
+				let chosen = usize::from(drag == 0.0);
+				assert_eq!(log.borrow().len(), chosen, "{n} rows, dragged {drag}");
+				let scrolled = doc.node(root).scroll[1] > 0.0;
+				assert_eq!(scrolled, scrolls && drag > 0.0, "{n} rows, dragged {drag}");
+			}
+		}
 	}
 
 	#[test]

@@ -78,6 +78,10 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 		(stencil_i18n::tr!("prefs.pages.show_hidden_files"), "dotfiles"),
 		(stencil_i18n::tr!("prefs.pages.auto_save"), "autosave"),
 		(
+			stencil_i18n::tr!("prefs.keyboard.show_key_row"),
+			"extra keys toolbar accessory bar hide esc escape tab ctrl alt arrows chat",
+		),
+		(
 			stencil_i18n::tr!("prefs.appearance.balance_splits"),
 			"equalize even out auto resize panes blocks",
 		),

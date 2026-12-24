@@ -28,6 +28,25 @@ fn key_row_missing_or_unusable_restores_the_built_in_keys() {
 }
 
 #[test]
+fn show_key_row_reads_its_choices_and_defaults_alone_on_an_unknown_one() {
+	for (word, choice) in [
+		("always", ShowKeyRow::Always),
+		("terminals", ShowKeyRow::Terminals),
+		("never", ShowKeyRow::Never),
+	] {
+		let settings = Settings::parse(format!(r#"{{"show_key_row":"{word}"}}"#).as_bytes());
+		assert_eq!(settings.show_key_row, choice);
+	}
+	for unknown in [r#""sometimes""#, "true", "null"] {
+		let text = format!(r#"{{"show_key_row":{unknown},"key_row":["paste"],"font_size":17}}"#);
+		let settings = Settings::parse(text.as_bytes());
+		assert_eq!(settings.show_key_row, ShowKeyRow::Terminals, "{unknown}");
+		assert_eq!(settings.key_row, [RowKey::Paste], "the settings beside it stay");
+		assert_eq!(settings.font_size, 17);
+	}
+}
+
+#[test]
 fn hibernate_defaults_partial_override_and_clamp() {
 	let defaults = HibernateSettings::default();
 	assert_eq!(

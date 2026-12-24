@@ -3,7 +3,8 @@
 # bar. One tap anywhere on its target opens its menu over it, here a finger's by the screen's
 # edge (the drawer's edge strip stands aside while the composer is open; the context line's
 # labels under its foot lie under it too): Photo Library, Take Photo, Choose Files
-# (phone-chat-attach-menu), each the system's own picker. A picture chosen alone goes to omp
+# (phone-chat-attach-menu), each the system's own picker, then New line and Escape: the key row
+# that has them stays with terminals. A picture chosen alone goes to omp
 # as a pasted image, which omp attaches to the prompt as it does a screenshot pasted on the
 # computer (phone-chat-attach-picked: headless answers with a file, no toast); other files go
 # as files.
@@ -23,8 +24,8 @@ home-indicator 0
 size 390 470 3
 wait 500
 shot phone-chat-attach
-touch down 1 10 398
-touch up 1 10 398
+touch down 1 10 446
+touch up 1 10 446
 wait 300
 shot phone-chat-attach-menu
 click ".pop > .mi"

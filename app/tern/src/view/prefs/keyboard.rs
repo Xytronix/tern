@@ -1,4 +1,4 @@
-//! Keyboard: on a touch client the key row's keys of your own
+//! Keyboard: on a touch client where the key row shows and its keys
 //! ([`key_row`]), on macOS the Option and Ctrl/⌘ keys and Secure Keyboard
 //! Entry, the global hotkeys, the quick terminal, whether input methods
 //! compose in terminals and editors, then the preset the defaults come from
@@ -40,7 +40,9 @@ use super::{At, TernPrefsModel};
 use crate::{
 	layout::Dir,
 	plugins::PluginKeys,
-	settings::{Binding, DEFAULT_PREFIX, KeymapPreset, OptionKey, QuickStyle, RowKey, Settings},
+	settings::{
+		Binding, DEFAULT_PREFIX, KeymapPreset, OptionKey, QuickStyle, RowKey, Settings, ShowKeyRow,
+	},
 	view::{
 		commands::Command,
 		keymap::{self, Action, Keymap},
@@ -489,10 +491,26 @@ fn quick_terminal(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMo
 	);
 }
 
-/// Touch clients: the built-in row in screen order, then any keys left
-/// off it. Custom chords and sequences have a strip of their own.
+/// Touch clients: where the row shows, then the built-in row in screen order,
+/// then any keys left off it. Custom chords and sequences have a strip of their
+/// own.
 fn key_row(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.keyboard.key_row"));
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.keyboard.show_key_row"),
+		&stencil_i18n::tr!("prefs.keyboard.show_key_row_hint"),
+		&[
+			(ShowKeyRow::Always, &stencil_i18n::tr!("prefs.pages.always")),
+			(ShowKeyRow::Terminals, &stencil_i18n::tr!("prefs.keyboard.only_in_terminals")),
+			(ShowKeyRow::Never, &stencil_i18n::tr!("prefs.pages.never")),
+		],
+		|s| s.show_key_row,
+		|s, v| s.show_key_row = v,
+	);
 	let settings = &model.settings;
 	let wrong: Vec<String> = settings
 		.extra_keys

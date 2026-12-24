@@ -157,6 +157,7 @@ pub(super) fn down(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput)
 		pos: p.pos,
 		origin: p.pos,
 		claimed: false,
+		pans: false,
 		no_click: false,
 		forced: false,
 		won: None,
@@ -227,6 +228,16 @@ impl Document {
 			&& press.button == PointerButton::Primary
 		{
 			press.focus = PressFocus::Preserve;
+		}
+	}
+
+	/// Lets a finger's drag pan although a handler prevents the press under
+	/// way. A row of a list keeps its press this way (it takes no focus, opens
+	/// no context menu and clicks however long the finger rested) in a list
+	/// that scrolls. A handler preventing a move still takes the drag.
+	pub const fn let_press_pan(&mut self) {
+		if let Some(press) = &mut self.input.press {
+			press.pans = true;
 		}
 	}
 }
@@ -397,6 +408,7 @@ pub(super) fn moved(doc: &mut Document, mut hit: Option<NodeId>, mut p: PointerI
 		&& press.pointer.id == p.pointer.id
 	{
 		press.claimed = true;
+		press.pans = false;
 	}
 	if !moved.is_prevented() {
 		match doc.input.drag {

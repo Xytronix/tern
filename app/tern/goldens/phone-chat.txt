@@ -2,7 +2,8 @@
 # composer, at a phone's type size, rests folded to one row: a pill floating over the home
 # indicator, concentric with the screen's corners. Nothing is focused until a finger taps the
 # composer: then it unfolds and spreads nearly to the window's edges, just over the keyboard (no
-# key row: that's for terminals). A tap on the transcript lets go again, so the keyboard goes down
+# key row: that's for terminals; + has New line and Escape, as omp reads pastes, which
+# `paste-events.txt` turns on). A tap on the transcript lets go again, so the keyboard goes down
 # and the composer folds back into its pill. The window short of its height, the home indicator
 # out of it, stands in for the keyboard being up.
 size 390 844 3
@@ -10,6 +11,7 @@ phone
 home-indicator 34
 ready
 surface-play "goldens/fixtures/omp-chat.jsonl" until 3
+feed "goldens/fixtures/paste-events.txt"
 wait 300
 shot phone-chat
 touch down 1 150 790

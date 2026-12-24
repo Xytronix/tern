@@ -417,6 +417,21 @@ pub enum CrossSessionClick {
 	Stay,
 }
 
+/// Where the key row above a touch keyboard shows
+/// ([`Settings::show_key_row`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowKeyRow {
+	/// Over every pane being typed in, chats too.
+	Always,
+	/// In terminals: over a chat's composer the row takes room from the
+	/// conversation, and + has its keys.
+	#[default]
+	Terminals,
+	/// Nowhere.
+	Never,
+}
+
 /// Built-in keys above a touch keyboard. Their identities don't change
 /// when their places do (including the arrows' swipe and hold actions).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1179,6 +1194,9 @@ pub struct Settings {
 	pub terminal_ime:            bool = TERMINAL_IME,
 	/// The same for file blocks' editors (code, text and Markdown).
 	pub editor_ime:              bool = true,
+	/// Where the key row above this device's software keyboard shows, keys of
+	/// your own ([`Settings::extra_keys`]) included.
+	pub show_key_row:            ShowKeyRow,
 	/// Built-in keys above this device's software keyboard, left to right.
 	#[serde(deserialize_with = "key_row_lenient")]
 	pub key_row:                 Vec<RowKey> = RowKey::ALL.to_vec(),

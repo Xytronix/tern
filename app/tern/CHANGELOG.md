@@ -27,6 +27,10 @@ versions (`src/changelog.rs`).
 - Fast terminal output uses a fifth to a third less CPU, and output full of links almost 90% less
 - Text, emoji and blurred panels use less video memory, and long formatted text wraps to a new width faster
 
+#### iOS & Android
+
+- The key row above the keyboard now hides while you write a chat message; **+** there has New line and Escape. Choose where it shows in Settings › Keyboard › Key row › Show key row
+
 ### Fixed
 
 - Links in scrollback could open another address after the window was resized while new links kept coming
@@ -116,6 +120,7 @@ versions (`src/changelog.rs`).
 #### iOS & Android
 
 - In Add host, the device's SSH public key could run off the right edge of the screen
+- Menus taller than the screen, such as on a phone on its side, did not scroll under a finger
 - The file toolbar blocked taps on a video's playback controls on phones; Info is now in the top right corner
 - Videos could go silent after seeking or restarting playback on some Android phones
 - Push notifications and Live Activity updates could stop until Tern restarted after a rate limit

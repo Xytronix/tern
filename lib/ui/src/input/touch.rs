@@ -589,7 +589,7 @@ pub(super) fn moved(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) ->
 				.input
 				.press
 				.filter(|press| press.pointer.id == id && doc.contains(press.target));
-			let kept = press.is_none_or(|press| press.claimed || press.explicit);
+			let kept = press.is_none_or(|press| (press.claimed && !press.pans) || press.explicit);
 			let drag = (!kept)
 				.then(|| drag_owner(doc, contact.target, moved))
 				.flatten();

@@ -20,7 +20,9 @@
 //! press what a hardware keyboard's keys would there. It's drawn at
 //! the window's foot on the iOS app and Android alike, whose windows shrink
 //! above the keyboard, phone shell or not ([`super::extrakeys`]); the web
-//! client, whose browser lays the keyboard over the page, has none. While the
+//! client, whose browser lays the keyboard over the page, has none. Where it
+//! shows is Settings › Keyboard › Show key row: by default wherever a chat's
+//! composer with a + doesn't have the keys. While the
 //! focused pane is a chat, `#panel`
 //! carries `.ph-chat`, and while the user types into a pane `.ph-typing`
 //! ([`sync`]): the phone shell floats a chat's folded composer as a pill over
@@ -38,6 +40,7 @@ use super::{
 	Tern,
 	reactive::{self, Change, Phase, Reaction},
 };
+use crate::settings::ShowKeyRow;
 
 const EXTRA_KEYS: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/extrakeys.css");
 
@@ -483,7 +486,7 @@ fn blur_field_doc(doc: &mut Document) {
 /// The focused pane's input has the
 /// keys (a terminal's, or a chat's composer's, which keeps it focused), or
 /// its completion sheet, which they type on in, with nothing covering the
-/// pane.
+/// pane, and the row shows there ([`crate::settings::ShowKeyRow`]).
 pub fn key_row(app: &Tern) -> bool {
 	let Some(grid) = app
 		.session
@@ -492,10 +495,36 @@ pub fn key_row(app: &Tern) -> bool {
 	else {
 		return false;
 	};
+	let wanted = match app.session.settings.show_key_row {
+		ShowKeyRow::Always => true,
+		ShowKeyRow::Terminals => !composing(app),
+		ShowKeyRow::Never => false,
+	};
 	// The welcome (no host yet) covers the panes: no terminal takes keys.
-	!super::phone::greets(app)
+	wanted
+		&& !super::phone::greets(app)
 		&& (grid.focused(&app.ui) || completing(app))
 		&& app.ui.children(grid.cover()).is_empty()
+}
+
+/// Whether the focused pane's keys go to a chat's composer with a +, whose
+/// menu has what the row would ([`super::attach`]).
+///
+/// Whatever else takes them needs the row: a full-screen program run from the
+/// chat (an editor), omp's interactive console, an answer to omp's question,
+/// and the field of a program that has no composer or reads no pastes
+/// ([`super::surface::attaches`]).
+fn composing(app: &Tern) -> bool {
+	let Some(pane) = app.session.focused() else {
+		return false;
+	};
+	!super::extrakeys::full_screen(app)
+		&& pane
+			.term
+			.as_ref()
+			.zip(app.stage.surfaces(pane.id))
+			.and_then(|(term, views)| views.editing(term))
+			.is_some_and(|view| view.composes_with_attach(&app.ui))
 }
 
 /// Whether the completion sheet (`super::complete`) holds focus.

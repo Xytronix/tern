@@ -9,6 +9,11 @@
 //! the foot there too ([`place_row`]). The row scrolls horizontally when
 //! the selected caps don't fit.
 //!
+//! Settings › Keyboard › Show key row says where: in terminals (the default),
+//! everywhere or nowhere ([`crate::settings::ShowKeyRow`]). The user's own keys
+//! go with it. By default only a chat's composer whose + menu has New line and
+//! Escape in its place ([`super::attach`]) goes without.
+//!
 //! - By default: `esc tab ctrl alt ← ↓ ↑ →`, Paste, Enter and Hide keyboard.
 //!   The arrows edit a command line as well as moving in a full-screen program.
 //! - Swiping up on an arrow presses its page key, as Termux's row does: `←`
@@ -460,7 +465,7 @@ fn chord_label(chord: Chord) -> String {
 /// Typing is into a pane's input (`typing`: `#panel.ph-typing`, which only
 /// a touch client sets), in the layer the focused pane asks for: a chat's
 /// (`chat`: its composer has the keys), else its program's; hidden, it lets
-/// go of what it held. The user's own keys follow their setting. Runs after
+/// go of what it held. The user's own keys ride the row. Runs after
 /// each press and render.
 pub fn sync(app: &mut Tern, typing: bool, chat: bool) {
 	if !DRAWN {
@@ -577,11 +582,17 @@ fn press_mine(app: &mut Tern, i: usize) {
 }
 
 /// Whether the focused pane's program shows the alternate screen.
-fn full_screen(app: &Tern) -> bool {
+pub(super) fn full_screen(app: &Tern) -> bool {
 	app.session
 		.focused()
 		.and_then(|p| p.term.as_ref())
 		.is_some_and(|t| t.screen().alt_screen())
+}
+
+/// Whether the row shows.
+#[cfg(native)]
+pub(super) const fn shown(app: &Tern) -> bool {
+	app.phone_ui.softkeys.extra.shown
 }
 
 /// Whether the shown row holds modifiers for the next character typed
@@ -614,6 +625,13 @@ pub fn text(app: &mut Tern, text: &str) -> bool {
 /// (the Terminal Actions sheet's Home, End, Page up and Page down).
 pub fn press_key(app: &mut Tern, key: Key) {
 	press(app, key, Held::default());
+}
+
+/// Breaks the line in the chat's composer the focused pane shows (`^J`, as on
+/// the chat's ctrl layer: Return sends).
+#[cfg(native)]
+pub(super) fn press_new_line(app: &mut Tern) {
+	press(app, Key::Char('j'), Held { ctrl: true, alt: false });
 }
 
 /// Where the row stands (automation state).
@@ -1033,9 +1051,13 @@ mod tests {
 
 		use stencil_ui::{Pointer, PointerButton, PointerType};
 
-		use crate::{session::Session, settings::Settings};
+		use crate::{
+			session::Session,
+			settings::{Settings, ShowKeyRow},
+		};
 
-		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let settings = Settings { show_key_row: ShowKeyRow::Always, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
 		app.ui.set_viewport(390.0, 844.0, 1.0);
 		phone::Script::Phone(None)
 			.run(&mut app)
@@ -1182,9 +1204,13 @@ mod tests {
 	fn a_chats_composer_gets_the_row_as_hardware_keys() {
 		use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
-		use crate::{session::Session, settings::Settings};
+		use crate::{
+			session::Session,
+			settings::{Settings, ShowKeyRow},
+		};
 
-		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let settings = Settings { show_key_row: ShowKeyRow::Always, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
 		app.ui.set_viewport(390.0, 844.0, 1.0);
 		phone::Script::Phone(None)
 			.run(&mut app)
@@ -1243,5 +1269,429 @@ mod tests {
 			(Some(Key::Enter), false, true),
 			(Some(Key::Escape), false, false),
 		]);
+	}
+
+	/// The phone client with the keyboard up over its pane, `show` chosen:
+	/// the app, the pane and the pane's input.
+	#[cfg(native)]
+	fn typing(show: crate::settings::ShowKeyRow) -> (Tern, u64, NodeId) {
+		use crate::{session::Session, settings::Settings};
+
+		let settings = Settings {
+			show_key_row: show,
+			extra_keys: vec![String::from("ctrl+b>%")],
+			..Settings::default()
+		};
+		let mut app = Tern::new(Session::new(settings, std::path::PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(390.0, 508.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone client");
+		app.render();
+		let id = app.session.focus_id().expect("a pane");
+		let input = app.stage.grid(&app.ui, id).expect("its grid").input();
+		app.ui.focus(input);
+		super::super::softkeys::resume(&mut app, true);
+		(app, id, input)
+	}
+
+	/// Runs what printed `bytes` in pane `id`.
+	#[cfg(native)]
+	fn play(app: &mut Tern, id: u64, bytes: &[u8]) {
+		let mut screen = stencil_term::Screen::with_config(80, 24, stencil_term::Config {
+			surfaces: true,
+			..stencil_term::Config::default()
+		});
+		screen.feed(bytes);
+		app.session.pane_mut(id).expect("the pane").term = Some(stencil_term::Terminal::remote(
+			screen,
+			crate::session::tests::Played,
+			&stencil_term::Inbox::new(),
+		));
+		app.render();
+	}
+
+	/// Runs omp in pane `id`: a chat, whose composer has a + as omp reads
+	/// pastes.
+	#[cfg(native)]
+	fn dock_composer(app: &mut Tern, id: u64) {
+		let mut term = super::super::surface::omp_chat(json!({}), crate::session::tests::Played);
+		term.screen_mut().feed(PASTES);
+		app.session.pane_mut(id).expect("the pane").term = Some(term);
+		app.render();
+	}
+
+	/// Turns on paste events (mode 5522), as omp does.
+	#[cfg(native)]
+	const PASTES: &[u8] = b"\x1b[?5522h";
+
+	/// Whether the row shows, the pane ending where it starts, or at the
+	/// window's foot without it.
+	#[cfg(native)]
+	fn row_shows(app: &mut Tern) -> bool {
+		let now = app.ui.now;
+		app.ui.update(now + 1000.0);
+		let extra = &app.phone_ui.softkeys.extra;
+		let shown = app.ui.attr(extra.row, "hidden").is_none();
+		let row = app.ui.rect(extra.row).raw();
+		let pane = app.ui.rect(app.regions.panel).raw();
+		let end = if shown { row.y } else { app.ui.viewport.h };
+		assert!((pane.y + pane.h - end).abs() < 0.5, "shown {shown}: the pane ends at {pane:?}");
+		shown
+	}
+
+	/// Show key row decides where the row rides the keyboard: over both a
+	/// chat and a terminal, a terminal alone, or neither, the user's keys
+	/// with it.
+	#[test]
+	#[cfg(native)]
+	fn show_key_row_picks_chats_and_terminals() {
+		use crate::settings::ShowKeyRow;
+
+		for (show, terminal, chat) in [
+			(ShowKeyRow::Always, true, true),
+			(ShowKeyRow::Terminals, true, false),
+			(ShowKeyRow::Never, false, false),
+		] {
+			let (mut app, id, _) = typing(show);
+			assert_eq!(row_shows(&mut app), terminal, "{show:?} in a terminal");
+			dock_composer(&mut app, id);
+			assert_eq!(row_shows(&mut app), chat, "{show:?} in a chat");
+			let mine = app.phone_ui.softkeys.extra.mine[0].cap;
+			assert_eq!(app.ui.rect(mine).raw().h > 0.0, chat, "{show:?}: the user's keys");
+		}
+	}
+
+	/// The choice changing, or the focus moving between a chat and a
+	/// terminal, moves the row at once: the keyboard stays up, and a ctrl
+	/// latched or locked and an alt go with the row.
+	#[test]
+	#[cfg(native)]
+	fn the_row_goes_and_comes_with_the_keyboard_up() {
+		use crate::settings::ShowKeyRow;
+
+		let (mut app, chat, input) = typing(ShowKeyRow::Always);
+		dock_composer(&mut app, chat);
+		assert!(row_shows(&mut app));
+		tap(&mut app, CTRL, 1);
+		tap(&mut app, CTRL, 2);
+		tap(&mut app, RowKey::Alt as usize, 1);
+		assert_eq!(state(&app)["locked"], true);
+		let choose = |app: &mut Tern, show: ShowKeyRow| {
+			super::super::defer(&mut app.ui, move |app| app.session.settings.show_key_row = show);
+			app.drain_deferred();
+		};
+		choose(&mut app, ShowKeyRow::Terminals);
+		assert!(!row_shows(&mut app), "the choice takes effect at once");
+		let row = state(&app);
+		assert_eq!([&row["ctrl"], &row["locked"], &row["alt"]], [false, false, false]);
+		assert!(!text(&mut app, "e"), "the next letter is typed plain");
+		assert_eq!(app.ui.focused(), Some(input), "the chat keeps the keys");
+		assert!(super::super::softkeys::engaged(&app), "the keyboard stays up");
+
+		app.session.new_tab();
+		app.render();
+		let terminal = app.session.focus_id().expect("the new tab's pane");
+		assert_ne!(terminal, chat);
+		let theirs = app.stage.grid(&app.ui, terminal).expect("its grid").input();
+		assert_eq!(app.ui.focused(), Some(theirs), "typing goes on in the terminal");
+		assert!(row_shows(&mut app), "a terminal has the row");
+		tap(&mut app, CTRL, 1);
+		assert!(holds_mods(&app));
+
+		app.session.focus(chat);
+		app.render();
+		assert_eq!(app.ui.focused(), Some(input), "typing goes on in the chat");
+		assert!(!row_shows(&mut app), "a chat has none");
+		assert_eq!(state(&app)["ctrl"], false, "ctrl let go with the row");
+
+		choose(&mut app, ShowKeyRow::Always);
+		assert!(row_shows(&mut app));
+		assert_eq!(app.ui.focused(), Some(input));
+	}
+
+	/// A program that takes the pane over from the chat (an editor omp
+	/// opened) and omp's interactive console are terminals, with the row.
+	#[test]
+	#[cfg(native)]
+	fn a_terminal_over_a_chat_keeps_the_row() {
+		use crate::settings::ShowKeyRow;
+
+		let (mut app, id, _) = typing(ShowKeyRow::Terminals);
+		dock_composer(&mut app, id);
+		assert!(!row_shows(&mut app));
+
+		let feed = |app: &mut Tern, bytes: &[u8]| {
+			let term = app.session.pane_mut(id).and_then(|p| p.term.as_mut());
+			term.expect("its terminal").screen_mut().feed(bytes);
+			app.render();
+		};
+		let recording = include_str!("../../goldens/fixtures/omp-console-minimized.jsonl");
+		let minimized = recording.rfind(r#"{"t":"#).expect("a line");
+		let minimized = recording[..minimized]
+			.rfind(r#""s":2,"#)
+			.expect("the second frame");
+		let minimized = recording[..minimized].rfind('\n').expect("its line") + 1;
+		let (shown, minimized) = recording.split_at(minimized);
+		play(&mut app, id, &[&super::super::surface::recorded(shown)[..], PASTES].concat());
+		assert!(row_shows(&mut app), "omp's console");
+		feed(&mut app, &super::super::surface::recorded(minimized));
+		assert!(!row_shows(&mut app), "the composer has the keys again");
+
+		feed(&mut app, b"\x1b[?1049h");
+		assert!(row_shows(&mut app), "a full-screen program");
+		feed(&mut app, b"\x1b[?1049l");
+		assert!(!row_shows(&mut app));
+	}
+
+	/// Opens the + menu of pane `id`'s composer: its rows.
+	#[cfg(native)]
+	fn plus_menu(app: &mut Tern, id: u64) -> Vec<NodeId> {
+		let plus = app.ui.query_all(".sf-attach").expect("selector")[0];
+		super::super::attach::menu(app, id, plus);
+		let now = app.ui.now;
+		app.ui.update(now + 1000.0);
+		// The one opened before may still be on its way out.
+		let menus = app.ui.query_all(".tn-attach-menu").expect("menus");
+		let &menu = menus.last().expect("the menu");
+		app.ui.query_all_in(menu, ".mi").expect("rows")
+	}
+
+	/// A finger's tap on the one of `rows` labelled `label`.
+	#[cfg(native)]
+	fn tap_row(app: &mut Tern, rows: &[NodeId], label: &str) {
+		use stencil_ui::{Pointer, PointerButton, PointerType};
+
+		let &row = rows
+			.iter()
+			.find(|&&row| app.ui.text_content(row).contains(label))
+			.expect(label);
+		let at = app.ui.rect(row).raw().center();
+		let pointer = Pointer { kind: PointerType::Touch, id: 5, ..Pointer::MOUSE };
+		let (button, mods) = (PointerButton::Primary, Modifiers::default());
+		let (x, y) = (at.x, at.y);
+		app.ui
+			.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		app.drain_deferred();
+		app.ui
+			.handle_input(InputEvent::PointerUp { x, y, button, pointer, mods });
+		app.drain_deferred();
+	}
+
+	/// The composer's + offers New line and Escape while no row rides the
+	/// keyboard, and each reaches the composer with the keyboard still up;
+	/// under the row, which has both, it offers what to attach alone.
+	#[test]
+	#[cfg(native)]
+	fn a_chat_without_the_row_has_its_keys_in_the_plus_menu() {
+		use std::{cell::RefCell, rc::Rc};
+
+		use crate::settings::ShowKeyRow;
+
+		let (mut app, id, input) = typing(ShowKeyRow::Terminals);
+		dock_composer(&mut app, id);
+		let body = app.ui.body();
+		let seen = Rc::new(RefCell::new(Vec::new()));
+		let log = Rc::clone(&seen);
+		app.ui
+			.on_capture_event(body, EventKind::KeyDown, move |_, ev: &mut Event| {
+				let ctrl = ev.mods.secondary || ev.mods.primary;
+				log.borrow_mut().push((ev.key, ctrl));
+			});
+		for label in ["New line", "Escape"] {
+			let rows = plus_menu(&mut app, id);
+			tap_row(&mut app, &rows, label);
+			assert!(!super::super::menus::is_open(&app), "{label} closes the menu");
+			assert_eq!(app.ui.focused(), Some(input), "{label}: the composer has the keys");
+			assert!(super::super::softkeys::engaged(&app), "{label}: the keyboard stays up");
+		}
+		assert_eq!(*seen.borrow(), [(Some(Key::Char('j')), true), (Some(Key::Escape), false)]);
+
+		app.session.settings.show_key_row = ShowKeyRow::Always;
+		app.render();
+		assert_eq!(plus_menu(&mut app, id).len(), 3, "the row has the keys");
+	}
+
+	/// A notification brings another pane forward under the open + menu: the
+	/// menu's keys were the chat's, so the program there gets none of them.
+	#[test]
+	#[cfg(native)]
+	fn the_plus_menus_keys_never_reach_another_pane() {
+		use std::{cell::RefCell, rc::Rc};
+
+		use crate::settings::ShowKeyRow;
+
+		let (mut app, chat, _) = typing(ShowKeyRow::Terminals);
+		dock_composer(&mut app, chat);
+		app.session.new_tab();
+		app.render();
+		let other = app.session.focus_id().expect("the new tab's pane");
+		assert_ne!(other, chat);
+		let theirs = app.stage.grid(&app.ui, other).expect("its grid").input();
+		let body = app.ui.body();
+		let seen = Rc::new(RefCell::new(Vec::new()));
+		let log = Rc::clone(&seen);
+		app.ui
+			.on_capture_event(body, EventKind::KeyDown, move |_, ev: &mut Event| {
+				log.borrow_mut().push(ev.key);
+			});
+		for label in ["New line", "Escape"] {
+			app.session.focus(chat);
+			app.render();
+			// The chat heard of its focus before the menu opened: heard later,
+			// it would claim the focus back from the other pane.
+			app.ui.dispatch_pending();
+			app.drain_deferred();
+			let rows = plus_menu(&mut app, chat);
+			super::super::notices::bring_forward(&mut app, Some(other));
+			assert!(super::super::menus::is_open(&app), "{label}: the menu is still there to tap");
+			tap_row(&mut app, &rows, label);
+			assert!(!super::super::menus::is_open(&app), "{label} closes the menu");
+			assert_eq!(app.session.focus_id(), Some(other), "{label}: the other pane stays in front");
+			assert!(seen.borrow().is_empty(), "{label} is the chat's alone");
+			assert_eq!(app.ui.focused(), Some(theirs), "{label}: typing goes on in the other pane");
+		}
+	}
+
+	/// What docks a field but no composer with a + has no New line or Escape
+	/// but the row's: a program's plain editor (the SDK's chat example), and
+	/// a composer whose program reads no pastes.
+	#[test]
+	#[cfg(native)]
+	fn a_docked_field_without_a_plus_keeps_the_row() {
+		use crate::settings::ShowKeyRow;
+
+		let (mut app, id, _) = typing(ShowKeyRow::Terminals);
+		let open = json!({"id": "s1", "mode": "inline"});
+		let frame = json!({"sf": "s1", "s": 1, "ops": [
+			["add", "main", "s1", null, {"id": "main", "k": "col"}],
+			["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+				{"id": "ed", "k": "editor", "p": {"text": ""}},
+			]}],
+			["focus", "ed"],
+		]});
+		let plain = format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\").into_bytes();
+		play(&mut app, id, &plain);
+		assert!(row_shows(&mut app), "a plain editor");
+		play(&mut app, id, &[&plain[..], PASTES].concat());
+		assert!(row_shows(&mut app), "a plain editor that reads pastes");
+
+		let term = super::super::surface::omp_chat(json!({}), crate::session::tests::Played);
+		app.session.pane_mut(id).expect("the pane").term = Some(term);
+		app.render();
+		assert!(row_shows(&mut app), "a composer that reads no pastes");
+		let term = app.session.pane_mut(id).and_then(|p| p.term.as_mut());
+		term.expect("its terminal").screen_mut().feed(PASTES);
+		app.render();
+		assert!(!row_shows(&mut app), "its + is there once it does");
+	}
+
+	/// An answer omp takes in place of its composer (the custom-answer
+	/// editor), or over it folded (a question's field), is sent by Return as
+	/// a prompt is, and has no +: the row's ctrl layer breaks its lines.
+	#[test]
+	#[cfg(native)]
+	fn an_answer_to_omp_keeps_the_row() {
+		use super::super::surface::recorded;
+		use crate::settings::ShowKeyRow;
+
+		let (mut app, id, _) = typing(ShowKeyRow::Terminals);
+		let editor = include_str!("../../goldens/fixtures/omp-panel-hook-editor.jsonl");
+		let ask = include_str!("../../goldens/fixtures/omp-ask.jsonl");
+		let asked = ask.find(r#"["focus","u.input"]"#).expect("the question");
+		let asked = asked + ask[asked..].find('\n').expect("its line");
+		for (what, recording) in [("a custom answer", editor), ("a question", &ask[..asked])] {
+			play(&mut app, id, &[&recorded(recording)[..], PASTES].concat());
+			assert!(row_shows(&mut app), "{what}");
+			assert_eq!(state(&app)["layer"], "chat", "{what}: ctrl's layer has ^J");
+		}
+
+		// The composer giving way to a field, on screen until it faded.
+		dock_composer(&mut app, id);
+		assert!(!row_shows(&mut app));
+		let frame = json!({"sf": "s:1", "s": 5, "ops": [
+			["del", "k"],
+			["add", "q", "e", null, {"id": "q", "k": "editor", "p": {"text": ""}}],
+			["focus", "q"],
+		]});
+		let term = app.session.pane_mut(id).and_then(|p| p.term.as_mut());
+		let frame = format!("\x1b_tsp;f;{frame}\x1b\\");
+		term
+			.expect("its terminal")
+			.screen_mut()
+			.feed(frame.as_bytes());
+		app.render();
+		assert!(app.phone_ui.softkeys.extra.shown, "at once");
+	}
+
+	/// On a phone on its side the keyboard leaves less height than the +
+	/// menu's rows take: it keeps to the window and a finger scrolls to
+	/// Escape, the keyboard staying up.
+	#[test]
+	#[cfg(native)]
+	fn the_plus_menu_scrolls_to_escape_in_a_short_window() {
+		use std::{cell::Cell, rc::Rc};
+
+		use stencil_ui::{Pointer, PointerButton, PointerType};
+
+		use crate::settings::ShowKeyRow;
+
+		let (mut app, id, input) = typing(ShowKeyRow::Terminals);
+		dock_composer(&mut app, id);
+		app.ui.set_viewport(844.0, 190.0, 1.0);
+		app.render();
+		assert!(!row_shows(&mut app));
+		let plus = app.ui.query_all(".sf-attach").expect("selector")[0];
+		super::super::attach::menu(&mut app, id, plus);
+		let now = app.ui.now;
+		app.ui.update(now + 1000.0);
+		let menu = app.ui.query_all(".tn-attach-menu").expect("selector")[0];
+		let card = app.ui.rect(menu).raw();
+		assert!(card.y >= 0.0 && card.bottom() <= 190.0, "in the window: {card:?}");
+		let rows = app.ui.query_all_in(menu, ".mi").expect("rows");
+		let &escape = rows.last().expect("Escape");
+		assert!(app.ui.text_content(escape).contains("Escape"));
+
+		let pressed = Rc::new(Cell::new(false));
+		let seen = Rc::clone(&pressed);
+		let body = app.ui.body();
+		app.ui
+			.on_capture_event(body, EventKind::KeyDown, move |_, ev: &mut Event| {
+				seen.set(ev.key == Some(Key::Escape));
+			});
+		let pointer = Pointer { kind: PointerType::Touch, id: 5, ..Pointer::MOUSE };
+		let (button, mods) = (PointerButton::Primary, Modifiers::default());
+		let send = |app: &mut Tern, ev: InputEvent| {
+			app.ui.handle_input(ev);
+			app.drain_deferred();
+			let now = app.ui.now;
+			app.ui.update(now + 16.0);
+		};
+		let x = card.center().x;
+		let from = card.bottom() - 20.0;
+		send(&mut app, InputEvent::PointerDown { x, y: from, button, clicks: 1, pointer, mods });
+		for step in 1..=14_u8 {
+			let y = 10.0_f32.mul_add(-f32::from(step), from);
+			send(&mut app, InputEvent::PointerMove { x, y, pointer, mods });
+		}
+		send(&mut app, InputEvent::PointerUp { x, y: from - 140.0, button, pointer, mods });
+		let now = app.ui.now;
+		app.ui.update(now + 2000.0);
+		assert!(super::super::menus::is_open(&app), "scrolling keeps it open");
+		assert_eq!(app.ui.focused(), Some(input), "scrolling leaves the keyboard up");
+		let row = app.ui.rect(escape).raw();
+		assert!(row.y >= card.y && row.bottom() <= card.bottom(), "Escape in {card:?}: {row:?}");
+
+		let at = row.center();
+		let (x, y) = (at.x, at.y);
+		send(&mut app, InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		// A slow press chooses too.
+		let now = app.ui.now;
+		app.ui.update(now + 700.0);
+		app.ui.run_callbacks();
+		send(&mut app, InputEvent::PointerUp { x, y, button, pointer, mods });
+		assert!(pressed.get(), "Escape reaches the composer");
+		assert_eq!(app.ui.focused(), Some(input), "the composer has the keys");
+		assert!(super::super::softkeys::engaged(&app), "the keyboard stays up");
 	}
 }

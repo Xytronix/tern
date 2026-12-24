@@ -67,7 +67,14 @@ motion** pauses animations and videos and switches slides without fading.
 
 ## Mobile key row
 
-In the iOS and Android apps, swipe sideways above the keyboard to reach
+**Settings › Keyboard › Key row › Show key row** (`show_key_row`) says where
+the iOS and Android apps show a row of keys above the keyboard: `"always"`,
+`"terminals"` (the default) or `"never"`. In a chat without the row, **+** in
+the message box has **New line** and **Escape**, and a tap on the
+conversation hides the keyboard. With `"terminals"`, the row still shows
+where there is no **+**, such as while you answer a question from omp.
+
+Swipe sideways on the row to reach
 more keys, including Paste, Enter and Hide keyboard. In **Settings ›
 Keyboard › Key row**, use the arrows to reorder keys, × to remove one
 and + to put it back. The order stays on this device. Swipe up on an
