@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### iOS & Android
+
+- Tern decoded the pictures of chats you had not opened, on every host, and kept them in memory
+
 ## 1.0.4
 
 ### Added

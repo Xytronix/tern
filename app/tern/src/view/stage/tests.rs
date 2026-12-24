@@ -471,6 +471,47 @@ fn panes_shed_on_a_memory_warning_mount_again_as_they_show() {
 	assert!(mounted(&app, away), "shown again, its transcript mounts");
 }
 
+/// The phone client never warms up a tab it did not show: its views, which
+/// would stay with their pictures, mount as the tab shows.
+#[test]
+fn a_phone_mounts_a_tab_only_as_it_shows() {
+	for phone in [false, true] {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(414.0, 896.0, 2.0);
+		if phone {
+			crate::view::phone::Script::Phone(None)
+				.run(&mut app)
+				.unwrap();
+		}
+		app.session.new_tab();
+		let away = app.session.focus_id().expect("the second tab's pane");
+		app.session.select_tab(0);
+		let shown = app.session.focus_id().expect("the first tab's pane");
+		let inbox = stencil_term::Inbox::new();
+		for pane in [shown, away] {
+			app.session.pane_mut(pane).expect("the pane").term =
+				Some(stencil_term::Terminal::remote(chat_screen(3), Played, &inbox));
+		}
+		app.render();
+		let mounted = |app: &Tern, pane| app.stage.surfaces(pane).is_some_and(|v| !v.is_empty());
+		let mut t = 0.0;
+		for _ in 0..240 {
+			t += 8.33;
+			frame_at(&mut app, t);
+		}
+		assert!(mounted(&app, shown));
+		assert_eq!(mounted(&app, away), !phone, "warmed up at rest, phone: {phone}");
+
+		app.session.select_tab(1);
+		app.render();
+		frame_at(&mut app, t + 8.33);
+		deliver(&mut app);
+		assert!(mounted(&app, away), "it mounts as it shows");
+	}
+}
+
 /// The daemon starts waking sleeping pane `id` of `app`.
 fn wakes(app: &mut Tern, client: &Client, id: u64) {
 	let native = crate::session::hosts::native(id);

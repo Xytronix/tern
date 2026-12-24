@@ -69,7 +69,8 @@
 //! up holds no frame either: their transcripts fill in a few blocks a frame,
 //! unseen, then fade in ([`tern_surface::View::pace`]), as do those whose
 //! output moved their window off everything it held while out of sight
-//! ([`tern_surface::View::returned`]).
+//! ([`tern_surface::View::returned`]). The phone client warms nothing up
+//! ([`cold`]).
 
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
@@ -2168,7 +2169,14 @@ pub(super) fn resting(app: &Tern) -> bool {
 /// the shown one first, then the other sessions'): one drawing a grid whose
 /// screen came, which its tab lays out but which has not laid out since it
 /// mounted, in a tab the stage does not show.
+///
+/// None on the phone client: a view stays once mounted, decoded pictures
+/// included, so warming up would hold every chat of every host in the little
+/// memory a phone gives an app.
 fn cold(app: &Tern) -> Option<u64> {
+	if super::phone::client(app) {
+		return None;
+	}
 	let shown = shown(app).map(|t| t.id);
 	let one = super::phone::on(app);
 	let (order, _) = app.session.sync_order();
