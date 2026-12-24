@@ -1389,6 +1389,21 @@ impl Document {
 		true
 	}
 
+	/// Drops the composition under way in text field `node`, as blurring it
+	/// would, when what it was for no longer has the field, and has the
+	/// host's input method drop its own
+	/// ([`HostRequest::EndComposition`](crate::HostRequest::EndComposition)).
+	/// False without one.
+	pub fn drop_composition(&mut self, node: NodeId) -> bool {
+		if self.node(node).input.field().preedit.is_none() {
+			return false;
+		}
+		compose(self, node, String::new(), None);
+		self.input.end_composition = true;
+		self.input.dropped_compositions += 1;
+		true
+	}
+
 	/// Gives text field `node` `behavior` (its editing beyond plain text;
 	/// [`FieldBehavior`]), replacing any it had, or plain text editing
 	/// again (`None`).

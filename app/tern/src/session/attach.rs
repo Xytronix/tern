@@ -3218,7 +3218,7 @@ impl Session {
 							.hibernate_meta
 							.as_ref()
 							.is_some_and(|held| held.rebuilt && held.shows_as(&meta));
-					p.instance = instance;
+					p.enter_instance(instance, true);
 					p.cold_search = None;
 					p.hibernated = true;
 					p.waking = false;
@@ -4408,8 +4408,10 @@ fn install_taken_terminal(
 		pane.reset_for_restart();
 	} else {
 		pane.wake_error = None;
+		// Another window may have restarted it.
+		pane.replaced |= taken.restart_id != 0;
 	}
-	pane.instance = taken.instance;
+	pane.enter_instance(taken.instance, false);
 	if let Some(histories) = histories {
 		histories.retain(|(id, inst, _)| *id != pane.id || *inst == taken.instance);
 	}

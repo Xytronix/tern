@@ -391,6 +391,19 @@ impl View {
 			.is_some_and(|field| part::in_staying_composer(doc, field))
 	}
 
+	/// Whether node `id` has the program's focus, as last drawn.
+	pub fn focuses(&self, id: &str) -> bool {
+		self.st.borrow().editing.focus.as_deref() == Some(id)
+	}
+
+	/// The editor with the program's focus, as last drawn: a composition is
+	/// drawn there ([`Self::compose`]).
+	pub fn focused_editor(&self) -> Option<String> {
+		let st = self.st.borrow();
+		let id = st.editing.focus.as_ref()?;
+		matches!(st.nodes.get(id)?.kind, Kind::Editor | Kind::Input).then(|| id.clone())
+	}
+
 	/// Draws the host's IME composition `preedit` at the focused editor's
 	/// caret, and none in any other (`None`: no composition). Keys and the
 	/// commit still go to the program, whose next frame shows the text; a

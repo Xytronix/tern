@@ -1072,9 +1072,11 @@ pub struct InputState {
 	pub(crate) paste_primary: bool,
 	/// A view took typing ([`HostRequest::HidePointer`]).
 	pub(crate) hide_pointer: bool,
-	/// The app committed a composition itself
+	/// The app ended a composition itself
 	/// ([`HostRequest::EndComposition`]).
 	pub(crate) end_composition: bool,
+	/// How many compositions the app dropped ([`Document::drop_composition`]).
+	pub(crate) dropped_compositions: u64,
 	/// A finger or pen tapped (its press clicked; [`HostRequest::Tapped`]).
 	pub(crate) tapped: Option<PointerType>,
 	/// The edit menu to show ([`Document::show_edit_menu`];
@@ -1315,6 +1317,13 @@ impl InputState {
 		if let Some(out_drag) = self.start_drag() {
 			out.push(HostRequest::StartDrag(out_drag));
 		}
+	}
+
+	/// How many compositions the app dropped in a field that kept the focus
+	/// ([`Document::drop_composition`]), each of which starts the host's input
+	/// method afresh there.
+	pub const fn dropped_compositions(&self) -> u64 {
+		self.dropped_compositions
 	}
 
 	/// The button held down since a pointer press the document saw, until

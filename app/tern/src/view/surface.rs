@@ -76,7 +76,10 @@
 //! document clock ([`Plays`], [`pump`]), whichever pane has focus by then,
 //! so a recorded turn streams in while the script moves elsewhere.
 
-use std::{cell::Cell, collections::VecDeque, fmt, path::PathBuf, rc::Rc, str::FromStr, sync::Arc};
+use std::{
+	cell::Cell, cmp::Ordering, collections::VecDeque, fmt, path::PathBuf, rc::Rc, str::FromStr,
+	sync::Arc,
+};
 
 use serde_json::{Value, json};
 #[cfg(native)]
@@ -192,6 +195,36 @@ pub struct Views {
 	notes_rev:     Option<u64>,
 	/// Whether the pane has the keys ([`Views::follow_keys`]).
 	keys:          Rc<Cell<Keys>>,
+	/// What the grid's field typed into as of the last sync. Kept here, not
+	/// in the view: a surface that closes takes its view along, while a
+	/// composition goes on in the grid's field.
+	typing:        Option<Typing>,
+}
+
+/// An editor the grid's field types into ([`Views::typing`]).
+struct Typing {
+	key:    SurfaceId,
+	/// The surface's wire id.
+	sf:     String,
+	/// The surface slept: its program, once awake, has it back under the same
+	/// wire id but a later handle.
+	asleep: bool,
+	editor: String,
+}
+
+impl Typing {
+	/// Whether `surface` is the one typed into. The wire id alone does not say
+	/// so: the pane's next program may open the same one (omp's first is
+	/// always `s:1`). A pane that wakes goes on counting handles where it
+	/// slept, while a program restarted there counts from 1 again.
+	fn is_in(&self, surface: &stencil_term::Surface) -> bool {
+		self.sf == surface.id()
+			&& match surface.key().cmp(&self.key) {
+				Ordering::Less => false,
+				Ordering::Equal => !self.asleep || surface.is_hibernated(),
+				Ordering::Greater => self.asleep,
+			}
+	}
 }
 
 /// Whether a pane has the keys ([`PaneCx::focused`]).
@@ -1285,6 +1318,43 @@ impl Views {
 		});
 		// The IME composition in the grid's field draws in the edited view's
 		// focused editor, at the caret the field sits at ([`Self::place_caret`]).
+		// One the program moved the keys away from, or whose surface closed,
+		// ends there, as on a blur: it must not commit into the field that has
+		// them now.
+		let editing = self
+			.mounted
+			.iter()
+			.find(|m| Some(m.key) == edited)
+			.and_then(|m| Some((&m.view, surfaces.get(m.key)?)));
+		let stays = match (&mut self.typing, editing) {
+			(Some(typing), Some((view, surface))) if typing.is_in(surface) => {
+				if view.focuses(&typing.editor) {
+					typing.key = surface.key();
+					typing.asleep = surface.is_hibernated();
+					true
+				} else {
+					// A long chat wakes over several frames, its composer last.
+					let doc = surface.doc();
+					typing.key != surface.key()
+						&& doc.focus().is_none()
+						&& (doc.get("dock")).is_none_or(|dock| dock.children().is_empty())
+				}
+			},
+			_ => false,
+		};
+		if !stays {
+			let now = editing.and_then(|(view, surface)| {
+				Some(Typing {
+					editor: view.focused_editor()?,
+					key:    surface.key(),
+					sf:     surface.id().to_owned(),
+					asleep: surface.is_hibernated(),
+				})
+			});
+			if std::mem::replace(&mut self.typing, now).is_some() {
+				ui.drop_composition(grid.input());
+			}
+		}
 		let preedit = grid.composition(ui).cloned();
 		for m in &mut self.mounted {
 			m.view
@@ -2564,6 +2634,14 @@ pub(super) fn plan(
 }
 
 impl Views {
+	/// The pane's program was replaced: a composition for the old one, in its
+	/// surface or at the cells, ends, though the new one may open a surface of
+	/// the same handle and id.
+	pub fn replaced(&mut self, ui: &mut Document, grid: &Grid) {
+		self.typing = None;
+		ui.drop_composition(grid.input());
+	}
+
 	/// Height needed by the controls open over this pane.
 	pub(super) fn float_height(&self, ui: &Document) -> Option<f32> {
 		self

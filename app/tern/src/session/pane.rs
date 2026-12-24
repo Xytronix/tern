@@ -228,6 +228,9 @@ pub struct Pane {
 	/// Request id of the in-flight atomic restart (`Request::RestartPane`), if
 	/// any.
 	pub(crate) restart_id:    Option<u64>,
+	/// A restart replaced its program since its view last synced
+	/// ([`crate::view::surface::Views::replaced`]).
+	pub(crate) replaced:      bool,
 	/// Latest daemon instance generation observed for this pane.
 	pub(super) instance:      u64,
 	/// It sleeps and its wake is under way: its live screen follows.
@@ -632,6 +635,35 @@ impl Pane {
 		}
 	}
 
+	/// Its daemon's screen of lifecycle `instance` takes the place of the one
+	/// shown, `asleep` or live. Any step but falling asleep and waking counts
+	/// as a restart, which a window whose link was down hears of in no other
+	/// way; so does a sleep called off, which looks the same here though its
+	/// program goes on. The window may not have heard of a wake either: with a
+	/// surface, the surface's handle tells that from a restart
+	/// (`view::surface`); without one, it counts as a restart.
+	pub(super) fn enter_instance(&mut self, instance: u64, asleep: bool) {
+		let known = match self.instance {
+			// This window started it, and no screen told its first instance.
+			0 if self.term.is_some() => 1,
+			// Its first screen here.
+			0 => instance,
+			known => known,
+		};
+		let keeps = if self.hibernated {
+			!asleep
+				&& (self.waking
+					|| self
+						.hibernate_meta
+						.as_ref()
+						.is_some_and(|m| !m.header.is_empty()))
+		} else {
+			asleep
+		};
+		self.replaced |= instance > known + u64::from(keeps);
+		self.instance = instance;
+	}
+
 	/// Retire the previous job only once the daemon has replaced it.
 	pub(super) fn reset_for_restart(&mut self) {
 		self.wake_error = None;
@@ -664,6 +696,7 @@ impl Pane {
 		}
 		self.restarting = false;
 		self.restart_id = None;
+		self.replaced = true;
 		self.term = None;
 		self.ended = None;
 		self.hibernated = false;
@@ -1181,6 +1214,7 @@ impl Pane {
 			hibernated: false,
 			restarting: false,
 			restart_id: None,
+			replaced: false,
 			instance: 0,
 			waking: false,
 			keep_awake: false,
