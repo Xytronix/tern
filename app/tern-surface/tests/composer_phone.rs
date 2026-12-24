@@ -520,8 +520,150 @@ fn the_rows_buttons_take_a_finger_44px_wide_and_tall() {
 	assert!(takes_44px(&mut p, stop));
 }
 
+/// A draft addressed to an agent says so over the text; folded, that row
+/// leaves with the text.
+#[test]
+fn a_folded_composer_keeps_no_room_for_the_drafts_addressee() {
+	let mut p = full("one");
+	let col = p.el("n").expect("composer");
+	p.focused = false;
+	settle(&mut p);
+	let one = p.app.ui.rect(col).raw().h;
+
+	p.frame(json!([["add", "to", "n", "line", {"id": "to", "k": "row", "p": {
+		"role": "omp.composer.to", "ref": "UxDialogs", "status": "running"}, "c": [
+		{"id": "to.name", "k": "text", "p": {"role": "omp.composer.to.name", "text": "UxDialogs",
+			"wrap": "none"}},
+		{"id": "to.clear", "k": "button", "p": {"text": "Main", "size": "sm",
+			"actions": {"click": "composer.to.clear"}}},
+	]}]]));
+	settle(&mut p);
+	let folded = p.app.ui.rect(col).raw().h;
+	assert!((folded - one).abs() < 0.5, "one row: {folded}, without an addressee {one}");
+	p.focused = true;
+	settle(&mut p);
+	assert!(shows(&p, p.el("to").expect("addressee")), "typing, it shows");
+}
+
+/// omp's bar sends a growing gap in place of missing facts. The phone's row
+/// has its own order: no gap takes the caption's room or parts + and the
+/// model.
+#[test]
+fn a_bars_growing_gap_takes_no_room_in_the_phones_row() {
+	let mut p = full("one");
+	p.frame(json!([
+		["del", "extras"],
+		["add", "gap", "bar", "model", {"id": "gap", "k": "row", "p": {"grow": 1}}],
+		["add", "space", "bar", "model", {"id": "space", "k": "spacer", "p": {"grow": 1}}],
+	]));
+	for focused in [true, false] {
+		p.focused = focused;
+		settle(&mut p);
+		let plus = find(&p, ".sf-attach").expect("+");
+		let next = if focused {
+			p.el("model")
+		} else {
+			find(&p, ".sf-caption")
+		};
+		let end = p.app.ui.rect(plus).raw().right();
+		let start = p.app.ui.rect(next.expect("beside +")).raw().x;
+		assert!(start - end < 10.0, "focused: {focused}, {start} after + ending at {end}");
+	}
+}
+
+/// A read-only view of a subagent has a composer with nothing but its header:
+/// there is no row to fold to, so the header and its way back stay.
+#[test]
+fn a_composer_without_a_bar_keeps_its_header_on_a_phone() {
+	let mut p = Pane::new();
+	p.phone = true;
+	p.focused = false;
+	let root = p.app.ui.root();
+	p.app.ui.add_class(root, "tn-phone");
+	p.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col"}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"role": "omp.editor", "composerPart": "composer",
+				"foldUnfocused": true}, "c": [
+				{"id": "head", "k": "row", "p": {"role": "omp.composer.focus"}, "c": [
+					{"id": "agent", "k": "text", "p": {"role": "omp.composer.agent", "text": "Scout"}},
+					{"id": "exit", "k": "row", "p": {"role": "omp.composer.exit",
+						"actions": {"click": "focus:Main"}}, "c": [
+						{"id": "back", "k": "text", "p": {"text": "Back"}},
+					]},
+				]},
+			]},
+		]}],
+	]));
+	settle(&mut p);
+	for folded in [false, true] {
+		p.frame(json!([["set", "n", {"folded": folded}]]));
+		settle(&mut p);
+		let exit = p.el("exit").expect("the way back");
+		let events = tap(&mut p, exit);
+		assert!(sent(&events, "exit", "focus:Main"), "folded by the program: {folded}, {events:?}");
+	}
+}
+
+/// A plugin's composer may hold its editor directly, with no row around it:
+/// the box is the field there too, and folds to the same one row as omp's.
+#[test]
+fn an_editor_directly_in_the_composer_is_no_field_inside_the_box() {
+	const LOOK: [Property; 5] = [
+		Property::BackgroundColor,
+		Property::BoxShadow,
+		Property::PaddingTop,
+		Property::PaddingLeft,
+		Property::BorderTopLeftRadius,
+	];
+	let look = |p: &Pane| {
+		let style = p.app.ui.node(p.el("ed").expect("editor")).style();
+		LOOK.map(|property| style.computed.get(property).clone())
+	};
+	// Where the text and + start in the box.
+	let starts = |p: &Pane| {
+		let plus = find(p, ".sf-attach").expect("+");
+		let x = |el: NodeId| p.app.ui.rect_now(el).raw().x;
+		let col = x(p.el("n").expect("composer"));
+		[x(p.el("ed").expect("editor")) - col, x(plus) - col]
+	};
+	let mut omp = full("one");
+	let (field, at) = (look(&omp), starts(&omp));
+	omp.focused = false;
+	settle(&mut omp);
+	let col = omp.el("n").expect("composer");
+	let row = omp.app.ui.rect(col).raw().h;
+
+	let mut p = Pane::new();
+	p.phone = true;
+	let root = p.app.ui.root();
+	p.app.ui.add_class(root, "tn-phone");
+	p.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col"}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"composerPart": "composer"}, "c": [
+				{"id": "ed", "k": "editor", "p": {"text": "one", "cursor": 3, "sendable": true}},
+				{"id": "bar", "k": "row", "p": {"composerPart": "bar"}, "c": [
+					{"id": "model", "k": "text", "p": {"composerPart": "model", "text": "echo"}},
+				]},
+			]},
+		]}],
+		["focus", "ed"],
+	]));
+	settle(&mut p);
+	assert_eq!(look(&p), field, "typing, as omp's");
+	assert_eq!(starts(&p), at, "typing, where omp's do");
+	let col = p.el("n").expect("composer");
+
+	p.focused = false;
+	settle(&mut p);
+	let folded = p.app.ui.rect(col).raw().h;
+	assert!((folded - row).abs() < 0.5, "one row: {folded}, omp's {row}");
+}
+
 /// A program that names its composer's parts, with none of omp's roles, has
-/// the phone's row too: what + lists is not in the row as well.
+/// the phone's row too: what + lists is not in the row as well, clickable
+/// one-line texts included. Stop and the context have no part, only a role.
 #[test]
 fn a_composer_without_omps_roles_has_the_phones_row() {
 	let mut p = Pane::new();
@@ -531,16 +673,21 @@ fn a_composer_without_omps_roles_has_the_phones_row() {
 	p.frame(json!([
 		["add", "main", "s1", null, {"id": "main", "k": "col"}],
 		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
-			{"id": "n", "k": "col", "p": {"composerPart": "composer"}, "c": [
+			{"id": "n", "k": "col", "p": {"composerPart": "composer", "steer": true}, "c": [
+				{"id": "ctx", "k": "meter", "p": {"role": "omp.composer.context", "value": 0.6}},
 				{"id": "line", "k": "row", "p": {"composerPart": "fold-row"}, "c": [
-					{"id": "ed", "k": "editor", "p": {"text": "one", "cursor": 3}},
+					{"id": "ed", "k": "editor", "p": {"text": "one", "cursor": 3, "sendable": true}},
 				]},
 				{"id": "bar", "k": "row", "p": {"composerPart": "bar"}, "c": [
-					{"id": "model", "k": "text", "p": {"composerPart": "model", "text": "Demo Model"}},
+					{"id": "model", "k": "text", "p": {"composerPart": "model", "text": "Demo Model",
+						"wrap": "none", "actions": {"click": "model"}}},
 					{"id": "extras", "k": "status", "p": {"composerPart": "extras"}, "c": [
 						{"id": "plan", "k": "seg", "p": {"text": "Plan"}},
 					]},
-					{"id": "cost", "k": "text", "p": {"composerPart": "usage", "text": "$0.24"}},
+					{"id": "cost", "k": "text", "p": {"composerPart": "usage", "text": "$0.24",
+						"wrap": "none", "actions": {"click": "cost"}}},
+					{"id": "stop", "k": "text", "p": {"role": "omp.composer.stop", "text": "Stop",
+						"wrap": "none", "actions": {"click": "interrupt"}}},
 				]},
 			]},
 		]}],
@@ -548,10 +695,15 @@ fn a_composer_without_omps_roles_has_the_phones_row() {
 	]));
 	settle(&mut p);
 	let labels: Vec<String> = menu(&p).rows.into_iter().map(|r| r.label).collect();
-	assert_eq!(labels, ["Plan", "$0.24"]);
+	assert_eq!(labels, ["Context", "Plan", "$0.24"]);
+	let ring = find(&p, ".sf-ctx").expect("the ring");
+	let ring = p.app.ui.rect(ring).raw();
+	assert!(ring.w >= 14.0 && ring.h >= 14.0, "in a model that is a text too: {ring:?}");
 	for id in ["extras", "cost"] {
 		assert!(!shows(&p, p.el(id).expect(id)), "{id} is behind +");
 	}
+	assert!(find(&p, ".sf-send").is_some(), "the draft steers the turn");
+	assert!(!shows(&p, p.el("stop").expect("stop")), "one button in the slot");
 	let plus = find(&p, ".sf-attach").expect("+");
 	assert!(takes_44px(&mut p, plus));
 	let (col, model) = (p.el("n").expect("composer"), p.el("model").expect("model"));
@@ -582,6 +734,35 @@ fn the_models_button_carries_how_full_the_context_is() {
 		let meter = p.el("ctx").expect("meter");
 		assert_eq!(attr(&p, meter, "data-level").as_deref(), Some(level));
 		assert_eq!(attr(&p, ring, "data-level").as_deref(), Some(level), "at {at}, as the meter");
+	}
+}
+
+/// A mode's bud on the draft's row is outlined with the box.
+#[test]
+fn the_box_knows_when_a_modes_bud_stands_on_it() {
+	let mut p = full("one");
+	assert!(find(&p, ".sf-budded").is_none());
+	p.frame(json!([["add", "bud", "line", null, {"id": "bud", "k": "row", "p": {
+		"role": "omp.composer.mode"}, "c": [{"id": "bud.t", "k": "text", "p": {"text": "Plan"}}]}]]));
+	settle(&mut p);
+	assert_eq!(find(&p, ".sf-budded"), p.el("n"));
+	p.frame(json!([["del", "bud"]]));
+	settle(&mut p);
+	settle(&mut p);
+	assert!(find(&p, ".sf-budded").is_none());
+}
+
+/// Settings › Context line off (the shell's `tn-no-context`): no ring, the
+/// model's own icon in its place.
+#[test]
+fn without_the_context_line_the_model_keeps_its_icon() {
+	let mut p = full("one");
+	let (ring, icon) = (find(&p, ".sf-ctx").expect("ring"), p.el("model.icon").expect("icon"));
+	let root = p.app.ui.root();
+	for off in [false, true, false] {
+		p.app.ui.toggle_class(root, "tn-no-context", off);
+		settle(&mut p);
+		assert_eq!((shows(&p, ring), shows(&p, icon)), (!off, off), "off: {off}");
 	}
 }
 
@@ -720,6 +901,36 @@ fn a_disabled_or_busy_button_does_nothing_from_plus() {
 	assert!(sent(&p.events(), "mode", "mode.fast"));
 }
 
+/// An action the program withdrew since + listed it does not run, as a tap on
+/// the item itself no longer does.
+#[test]
+fn an_action_withdrawn_since_plus_listed_it_does_nothing() {
+	let mut p = full("");
+	p.frame(json!([["add", "mode", "bar", null, {"id": "mode", "k": "row", "p": {
+		"role": "omp.composer.mode", "actions": {"click": "mode.fast"}}, "c": [
+		{"id": "mode.name", "k": "text", "p": {"text": "Fast"}}]}]]));
+	settle(&mut p);
+	let listed = menu(&p);
+	let row = |label: &str| {
+		let row = listed.rows.iter().find(|r| r.label == label).expect(label);
+		row.act.clone().expect("acts")
+	};
+	let (mode, mark) = (row("Fast"), row("Compacts on send"));
+	let level = listed.effort.expect("a level").levels[0].1.clone();
+	p.frame(json!([
+		["set", "mode", {"actions": null}],
+		["set", "ctx", {"marks": null}],
+		["set", "fx", {"actions": null}],
+	]));
+	settle(&mut p);
+	p.events();
+	for act in [&mode, &mark, &level] {
+		assert!(!run_row(&mut p, act), "{act:?}");
+	}
+	p.sync();
+	assert!(p.events().is_empty());
+}
+
 #[test]
 fn plus_lists_what_the_row_has_no_room_for() {
 	let mut p = full("");
@@ -741,6 +952,50 @@ fn plus_lists_what_the_row_has_no_room_for() {
 		json!({"ev": "action", "id": "fx", "act": "thinking.set", "value": "off", "sf": "s1"}),
 		json!({"ev": "action", "id": "ctx", "act": "compaction.cancel", "sf": "s1"}),
 	]);
+}
+
+/// The parts that leave the row are listed in any shape, not only omp's: a
+/// level that is a text or the glyph itself, a rate without a number, extras
+/// without facts in them.
+#[test]
+fn plus_lists_parts_that_are_not_shaped_like_omps() {
+	let mut p = full("");
+	p.frame(json!([
+		["del", "fx"], ["del", "extras"], ["del", "cost"], ["del", "ctx"],
+		["add", "level", "bar", null, {"id": "level", "k": "text", "p": {
+			"composerPart": "effort", "text": "Careful", "actions": {"click": "careful"}}}],
+		["add", "rate", "bar", null, {"id": "rate", "k": "text", "p": {
+			"composerPart": "rate", "text": "42 tok/s", "actions": {"click": "speed"}}}],
+		["add", "facts", "bar", null, {"id": "facts", "k": "text", "p": {
+			"composerPart": "extras", "text": "Read only", "actions": {"click": "access"}}}],
+	]));
+	settle(&mut p);
+	let listed = menu(&p);
+	assert!(listed.effort.is_none());
+	for (id, label, act) in [
+		("level", "Careful", "careful"),
+		("rate", "42 tok/s", "speed"),
+		("facts", "Read only", "access"),
+	] {
+		assert!(!shows(&p, p.el(id).expect(id)), "{id} left the row");
+		let row = listed.rows.iter().find(|r| r.label == label).expect(label);
+		p.events();
+		assert!(run_row(&mut p, row.act.as_ref().expect("acts")), "{id}");
+		p.sync();
+		assert!(sent(&p.events(), id, act), "{id}");
+	}
+	assert_eq!(listed.rows.len(), 3, "{:?}", listed.rows);
+
+	p.frame(json!([["del", "level"], ["add", "fx", "bar", null, {"id": "fx", "k": "effort", "p": {
+		"composerPart": "effort", "level": "high", "actions": {"click": "cycle"}}}]]));
+	settle(&mut p);
+	let listed = menu(&p);
+	let effort = listed.effort.expect("the level");
+	assert_eq!((effort.level.as_str(), listed.rows.len()), ("high", 2), "listed once");
+	p.events();
+	assert!(run_row(&mut p, effort.step.as_ref().expect("steps")));
+	p.sync();
+	assert!(sent(&p.events(), "fx", "cycle"));
 }
 
 /// An ACP agent's spending has a title without the amount.

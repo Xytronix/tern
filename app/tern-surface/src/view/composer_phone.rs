@@ -8,19 +8,22 @@
 //! (`.sf-blank` on the bar), and Send in Stop's place once there is, while a
 //! turn runs (`button.sf-deco.sf-send`, `.sf-steers` on the bar).
 //!
-//! The bar's other items have no room beside a thumb's buttons: the sheet
-//! hides them (omp-phone.css) and + lists them ([`View::composer_menu`]).
+//! The bar's facts, modes, level and spending have no room beside a thumb's
+//! buttons: the sheet hides them (omp-phone.css) and + lists them
+//! ([`View::composer_menu`]).
 
 use super::*;
 
-/// The composer's buttons, whose press is neither a paste ([`composer_hold`])
-/// nor a wish to type: a folded composer stays folded under it.
+/// The composer's buttons (the links of its viewing header among them), whose
+/// press is neither a paste ([`composer_hold`]) nor a wish to type: a folded
+/// composer stays folded under it.
 pub const COMPOSER_BUTTONS: &str = concat!(
 	".sf-attach,.sf-send,",
 	"[data-role='omp.composer.send'],",
 	"[data-role='omp.composer.stop'],",
 	"[data-role='omp.composer.skip'],",
-	"[data-role='omp.composer.dictation']",
+	"[data-role='omp.composer.dictation'],",
+	"[data-role='omp.composer.focus'] .sf-act"
 );
 
 /// What the view adds to a phone's composer row, while drawn.
@@ -93,6 +96,8 @@ pub struct Without {
 /// The session's thinking level and the levels it can take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffortRow {
+	/// The node that has it.
+	pub node:   String,
 	/// What it is.
 	pub label:  String,
 	/// The level it is at.
@@ -123,6 +128,27 @@ fn shown(node: &Node) -> bool {
 /// Whether the program shows `node` and everything around it.
 fn reachable(doc: &Document, node: &Node) -> bool {
 	std::iter::successors(Some(node), |n| doc.get(n.parent()?)).all(shown)
+}
+
+/// The marks of `meter` that act, each with its action.
+fn acting_marks(meter: &Node) -> impl Iterator<Item = (Props<'_>, &str)> {
+	Props(meter.props()).arr("marks").iter().filter_map(|mark| {
+		let mark = Props(mark.as_object()?);
+		Some((mark, mark.str("act")?))
+	})
+}
+
+/// Whether a phone's composer has a row to fold to: its bar. One without (a
+/// read-only view of a subagent: a header with the way back) stays open. A
+/// question in the composer's place folds as its own sheet has it.
+pub(super) fn has_row(st: &State, doc: &Document) -> bool {
+	composer_bar(st, doc).is_some()
+		|| composer_node(st, doc).is_some_and(|col| {
+			part::asks(col)
+				|| col
+					.role()
+					.is_some_and(|role| role.starts_with("omp.editor.ask"))
+		})
 }
 
 /// The dock composer's context meter.
@@ -320,6 +346,42 @@ fn row_of(doc: &Document, node: &Node) -> Option<ComposerRow> {
 	})
 }
 
+/// The rows of the bar's extras `node`: one for each fact in it, or one for
+/// all of it when it holds none or is what a tap acts on.
+fn extras_rows(doc: &Document, node: &Node) -> Vec<ComposerRow> {
+	let rows: Vec<_> = doc.children(node).filter_map(|n| row_of(doc, n)).collect();
+	let whole = click(node).is_some() && rows.iter().all(|row| row.act.is_none());
+	if rows.is_empty() || whole {
+		return row_of(doc, node).into_iter().collect();
+	}
+	rows
+}
+
+/// The bar's rate `node`: its number beside what it is, or what it says when
+/// it has no number.
+fn rate_row(doc: &Document, node: &Node) -> Option<ComposerRow> {
+	let p = Props(node.props());
+	let title = p
+		.str("title")
+		.and_then(|t| t.lines().next())
+		.unwrap_or_default();
+	let mut row = match p.num("value") {
+		Some(rate) => {
+			let rate = format!("{rate:.0} {}", p.str("unit").unwrap_or_default());
+			let rate = rate.trim_end().to_owned();
+			let (label, value) = if title.is_empty() {
+				(rate, String::new())
+			} else {
+				(title.to_owned(), rate)
+			};
+			ComposerRow { label, value, title: String::new(), icon: None, act: click(node) }
+		},
+		None => row_of(doc, node)?,
+	};
+	row.icon = row.icon.or(Some(Icon::Gauge));
+	Some(row)
+}
+
 impl View {
 	/// What + lists of the dock's composer on a phone: what its one row has
 	/// no room for. `None` while there is no composer.
@@ -352,11 +414,8 @@ impl View {
 			});
 			// A mark that acts: the compaction waiting for the next send,
 			// which its tap cancels.
-			for mark in p.arr("marks") {
-				let Some(mark) = mark.as_object().map(Props) else {
-					continue;
-				};
-				let (Some(act), Some(title)) = (mark.str("act"), mark.str("title")) else {
+			for (mark, act) in acting_marks(meter) {
+				let Some(title) = mark.str("title") else {
 					continue;
 				};
 				menu.rows.push(ComposerRow {
@@ -376,10 +435,11 @@ impl View {
 			git:   !takes_chip(Some(bar), "git"),
 			pull:  !takes_chip(Some(bar), "pull"),
 		};
+		menu.effort = effort_row(&st, doc);
 		for node in doc.children(bar).filter(|n| shown(bar) && shown(n)) {
 			match part::composer(node) {
 				Some("extras") => {
-					for row in doc.children(node).filter_map(|n| row_of(doc, n)) {
+					for row in extras_rows(doc, node) {
 						if row.act.as_ref().is_some_and(|a| a.act == "status.git") {
 							menu.git = Some(row);
 						} else {
@@ -387,17 +447,14 @@ impl View {
 						}
 					}
 				},
-				Some("rate") => {
-					let p = Props(node.props());
-					if let Some(rate) = p.num("value") {
-						menu.rows.push(ComposerRow {
-							label: p.str("title").unwrap_or_default().to_owned(),
-							value: format!("{rate:.0} {}", p.str("unit").unwrap_or_default()),
-							title: String::new(),
-							icon:  Some(Icon::Gauge),
-							act:   click(node),
-						});
-					}
+				Some("rate") => menu.rows.extend(rate_row(doc, node)),
+				// The level's own row says what this one holds ([`effort_row`]).
+				Some("effort") if menu.effort.as_ref().is_some_and(|e| e.node == node.id()) => {},
+				Some("effort") => {
+					menu.rows.extend(
+						row_of(doc, node)
+							.map(|row| ComposerRow { icon: row.icon.or(Some(Icon::Brain)), ..row }),
+					);
 				},
 				Some("usage") => {
 					if let Some(mut row) = row_of(doc, node) {
@@ -419,22 +476,26 @@ impl View {
 				_ => {},
 			}
 		}
-		menu.effort = effort_row(&st, doc);
 		Some(menu)
 	}
 
 	/// Runs `act`, a row's of [`View::composer_menu`], on the next sync, as a
 	/// click on the item does. False, and nothing runs, once the program has
-	/// taken the item away, hidden it or made it inert since it was listed.
+	/// taken the item away, hidden it, made it inert or withdrawn the action
+	/// since it was listed.
 	pub fn run_composer_row(&mut self, surface: &Surface, act: &ComposerAct) -> bool {
 		let doc = surface.doc();
+		let mut st = self.st.borrow_mut();
 		let offered = doc.get(&act.node).is_some_and(|node| {
-			reachable(doc, node) && (node.kind() != Kind::Button || click(node).is_some())
+			reachable(doc, node)
+				&& (click(node).as_ref() == Some(act)
+					|| acting_marks(node).any(|(_, mark)| mark == act.act)
+					|| effort_row(&st, doc)
+						.is_some_and(|effort| effort.levels.iter().any(|(_, level)| level == act)))
 		});
 		if !offered {
 			return false;
 		}
-		let mut st = self.st.borrow_mut();
 		queue_act(&mut st, &act.node, None, &act.act, Modifiers::default());
 		st.dirty = true;
 		true
@@ -458,6 +519,7 @@ fn effort_row(st: &State, doc: &Document) -> Option<EffortRow> {
 		})
 		.collect();
 	Some(EffortRow {
+		node: session.node,
 		label: tr!("effort.thinking_effort").into_owned(),
 		level: session.level,
 		levels,

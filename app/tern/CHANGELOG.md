@@ -20,6 +20,12 @@ versions (`src/changelog.rs`).
 - **One composer box in chats**: it grows as you type, + holds files, the branch and session facts, and Send returns while the agent works once you type
 - Chats on a phone hide the microphone button, which recorded on the computer instead of the phone
 
+### Fixed
+
+#### iOS & Android
+
+- Viewing a read-only subagent on a phone hid its name and Back
+
 ## 1.0.4
 
 ### Added

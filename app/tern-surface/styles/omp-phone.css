@@ -567,7 +567,8 @@
 			}
 		}
 		/* ---------- the composer (view/composer_phone.rs): one box, its buttons 40px in
-		   44px targets, in every chat style. Nobody typing (folded): +, who a message goes to, the microphone, Send, in one row.
+		   44px targets, in every chat style. Nobody typing (folded): +, who a message goes to, the
+		   microphone, Send, in one row.
 		   Typing: the draft on top, and the model beside +. What else omp's bar holds is behind +; how
 		   full the context is, the ring in the model's button. omp's question in its place (above) is
 		   no composer: it keeps its opaque face */
@@ -594,8 +595,37 @@
 			> :is([data-composer-part='fold-row'], .sf-editor) {
 				margin: 8px 11px 10px;
 			}
+			/* the box is the field: its editor is no well inside it, in a row or on its own */
+			.sf-editor {
+				padding: 0;
+				border-radius: 0;
+				background: none;
+				box-shadow: none;
+			}
+			/* nor are its rows narrowed or inset past the box's own padding, as a plain column's in the
+			   dock are (omp-chat-reader.css) */
+			> :is(.sf-editor, .sf-row[data-composer-part]) {
+				align-self: stretch;
+				width: auto;
+				max-width: none;
+			}
+			> :is(
+				.sf-editor,
+				.sf-row[data-composer-part='bar'],
+				.sf-row[data-composer-part]:not([data-role])
+			) {
+				padding-inline: 0;
+			}
 			> :is([data-role='omp.composer.focus'], [data-role='omp.composer.to']) {
 				margin: 4px 11px 0;
+			}
+			/* alone (a read-only view of a subagent), the header is the box's one row: no draft to
+			   set off */
+			> [data-role='omp.composer.focus']:only-child {
+				height: var(--ph-btn);
+				margin: 0 5px 0 11px;
+				padding-bottom: 0;
+				box-shadow: none;
 			}
 			> [data-composer-part='attachments'] {
 				margin: 5px 5px 0;
@@ -606,10 +636,7 @@
 			box-shadow: inset 0 0 0 1px var(--accent-ring);
 		}
 		/* under a mode's bud the outline runs round both (omp-composer.css), in place of the ring */
-		.sf-chat-reader:not(.sf-folded)
-			.sf-col[data-role^='omp.editor']:has(
-				> [data-role='omp.composer.line'] > [data-role='omp.composer.mode']
-			) {
+		.sf-chat-reader:not(.sf-folded) .sf-col[data-composer-part='composer'].sf-budded {
 			--bud-at: 28px;
 			box-shadow: none;
 			&::after {
@@ -622,18 +649,19 @@
 		}
 		.sf-chat-reader.sf-folded
 			.sf-col[data-composer-part='composer']
-			> :is(
-				[data-composer-part='fold-row'],
-				[data-role='omp.composer.to'],
-				[data-composer-part='attachments'],
-				.sf-editor
-			) {
+			> :is([data-composer-part='fold-row'], [data-composer-part='attachments'], .sf-editor) {
 			min-height: 0;
 			overflow: hidden;
 			opacity: 0;
 			pointer-events: none;
 			margin-top: 0;
 			margin-bottom: 0;
+		}
+		/* the draft's addressee is no row the view folds shut (composer.rs `composer_rows`) */
+		.sf-chat-reader.sf-folded
+			.sf-col[data-composer-part='composer']
+			> [data-role='omp.composer.to'] {
+			display: none;
 		}
 		.sf-chat-reader .sf-row[data-composer-part='bar'],
 		.sf-chat-reader.sf-folded .sf-row[data-composer-part='bar'] {
@@ -651,6 +679,11 @@
 				[data-composer-part='usage'],
 				.sf-elsewhere
 			) {
+				display: none;
+			}
+			/* a growing gap (an empty row, a spacer) spreads a desktop's bar; here the caption takes the
+			   room between the buttons */
+			> :is(.sf-row:empty, .sf-col:empty, .sf-spacer) {
 				display: none;
 			}
 			/* the row's buttons, open and folded; a Send the program takes no tap on (omp's while it
@@ -787,12 +820,22 @@
 					position: absolute;
 					inset: -5px 0;
 				}
-				> :is(.sf-model-icon, .sf-effort) {
+				> .sf-effort {
 					display: none;
+				}
+				/* a model that is a mere text lays its ring out as a row's does */
+				&:where(.sf-text) {
+					display: inline-flex;
+					align-items: center;
 				}
 			}
 		}
 		.sf-chat-reader.sf-folded .sf-row[data-composer-part='bar'] > [data-composer-part='model'] {
+			display: none;
+		}
+		/* Settings › Context line: on, the ring stands in for the model's own icon; off, no ring */
+		&:not(.tn-no-context) .sf-model-icon,
+		&.tn-no-context .sf-ctx {
 			display: none;
 		}
 		.sf-ctx {
@@ -838,8 +881,8 @@
 			}
 		}
 		/* the HUD's chips: 44px to a finger, drawn where they were (their padding taken back by a
-		   negative margin) */
-		.sf-region.sf-dock .sf-row:not([data-role='omp.composer.bar']) > .sf-text.sf-act.nowrap {
+		   negative margin); the composer's bar sizes its own */
+		.sf-region.sf-dock .sf-row:not([data-composer-part='bar']) > .sf-text.sf-act.nowrap {
 			display: inline-flex;
 			align-items: center;
 			justify-content: center;

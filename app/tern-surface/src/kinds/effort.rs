@@ -79,7 +79,13 @@ pub(crate) fn session(st: &State, doc: &TermDoc) -> Option<Session> {
 		let Some(part @ ("effort" | "model")) = part::composer(chip) else {
 			continue;
 		};
-		let Some(glyph) = doc.children(chip).find(|n| n.kind() == Kind::Effort) else {
+		// A program may send the glyph itself as the part.
+		let glyph = if chip.kind() == Kind::Effort {
+			Some(chip)
+		} else {
+			doc.children(chip).find(|n| n.kind() == Kind::Effort)
+		};
+		let Some(glyph) = glyph else {
 			continue;
 		};
 		let p = Props(glyph.props());

@@ -187,7 +187,7 @@ fn item_row(item: ComposerRow, pane: u64, key: &'static str) -> Row {
 /// The thinking level: a tap offers the others, or takes the next one when
 /// the program only steps through them.
 fn effort_row(ui: &mut Document, group: NodeId, pane: u64, effort: EffortRow) {
-	let EffortRow { label, level, levels, step } = effort;
+	let EffortRow { label, level, levels, step, .. } = effort;
 	let row = Row::new(label.clone())
 		.icon(Icon::Brain)
 		.value(level.clone())

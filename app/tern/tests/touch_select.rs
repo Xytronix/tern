@@ -555,6 +555,50 @@ fn a_sleeping_composers_plus_lists_its_items_and_a_row_wakes_the_pane() {
 	assert!(waking(&mut session), "the level picked wakes it");
 }
 
+/// A read-only view of a subagent has nothing to type into: Back shows
+/// without a tap on the composer first, and brings no keyboard.
+#[test]
+fn back_from_a_read_only_subagent_on_a_phone_opens_no_keyboard() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone_composer(&dir);
+	let fixture = std::fs::read_to_string("goldens/fixtures/phone-composer.jsonl").expect("fixture");
+	let mut lines: Vec<serde_json::Value> = fixture
+		.lines()
+		.map(|line| serde_json::from_str(line).expect("a line"))
+		.collect();
+	let composer = lines
+		.iter_mut()
+		.find_map(|line| composer_of(line))
+		.expect("the composer");
+	composer["c"] = json!([{"id": "head", "k": "row", "p": {"role": "omp.composer.focus"}, "c": [
+		{"id": "agent", "k": "text", "p": {"role": "omp.composer.agent", "text": "Scout"}},
+		{"id": "exit", "k": "row", "p": {"role": "omp.composer.exit",
+			"actions": {"click": "focus:Main"}}, "c": [
+			{"id": "back", "k": "text", "p": {"text": "Back"}},
+		]},
+	]}]);
+	let path = dir.path().join("read-only.jsonl");
+	let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+	std::fs::write(&path, lines.join("\n")).expect("written");
+	run(&mut session, &format!("surface-play {:?} until 1", path.to_str().expect("UTF-8")));
+	run(&mut session, "wait 700");
+	assert_tappable(&mut session, "[data-role='omp.composer.exit']");
+	tap(&mut session, "[data-role='omp.composer.exit']");
+	assert!(!typing(&mut session) && !has(&mut session, "#panel.ph-typing"));
+}
+
+/// The composer's node (`omp.editor`) somewhere in `value`.
+fn composer_of(value: &mut serde_json::Value) -> Option<&mut serde_json::Value> {
+	if value["p"]["role"] == "omp.editor" {
+		return Some(value);
+	}
+	match value {
+		serde_json::Value::Array(items) => items.iter_mut().find_map(composer_of),
+		serde_json::Value::Object(map) => map.values_mut().find_map(composer_of),
+		_ => None,
+	}
+}
+
 #[test]
 fn stop_in_a_phones_folded_composer_opens_no_keyboard() {
 	let dir = tempfile::tempdir().expect("shots");
