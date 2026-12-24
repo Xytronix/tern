@@ -225,8 +225,9 @@ hover; a thought step reads "Thought for 3s" by a brain. A tool whose `access` i
 files and the accent when it ran an outside program, its tooltip in words
 (`"read"` leaves none). The Spotlight notes on a step (role
 `omp.tool.spotlight`) always fold: the line reads their star and the tokens they
-saved together ("★ 2.2k"), a click on it running the first note's `click` action
-(omp opens the comparison). A run shows the lines of its last five steps, the
+saved together ("★ 2.2k"), held-out results counted as in the head, a click on
+it running the first note's `click` action (omp opens the comparison).
+A run shows the lines of its last five steps, the
 head naming the tools and count of the steps before those (their icons and
 "+12"); a thought read in full (Tern's *Fold thinking* off) counts a step per
 step of its rail, so the head holds the first ones of a long thought. While the

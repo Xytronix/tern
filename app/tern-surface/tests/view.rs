@@ -18868,6 +18868,32 @@ fn a_run_whose_spotlight_notes_have_no_count_still_opens_its_results() {
 	assert_eq!(pane.events().len(), 1, "offered again, it opens them once");
 }
 
+/// A step can carry held-out and applied notes together: its line and the head
+/// of a run without others count them alike.
+#[test]
+fn a_steps_spotlight_figure_leaves_out_what_was_held_out_as_the_heads_does() {
+	for (second, figure) in [("saved 1.8K toks", "1.8k"), ("held out · would save 400 toks", "700")]
+	{
+		let mut pane = Pane::new();
+		pane.work = true;
+		let [step, held] = spotlit(0, "held out · would save 300 toks", &json!({}));
+		let [_, second] = spotlit(1, second, &json!({}));
+		pane.main(&[
+			json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+			step,
+			held,
+			second,
+			answer("a"),
+		]);
+		let head = with_class(&pane, "sf-work-head")[0];
+		let row = pane.child(work_line(&pane, "Step 0"), "sf-work-row");
+		for at in [head, row] {
+			let spot = pane.child(at, "sf-work-spot");
+			assert_eq!(pane.child_text(spot, "sf-work-spot-count"), figure);
+		}
+	}
+}
+
 #[test]
 fn the_spotlight_total_adds_up_exact_counts_when_the_notes_have_them() {
 	let mut pane = Pane::new();

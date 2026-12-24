@@ -79,9 +79,10 @@
 //! the line reads their star and the tokens they saved together ("★ 2.2k",
 //! [`Spot`]), always shown, and a click on it runs the first note's click
 //! action. The head shows the sum for the whole run, whether its steps are
-//! folded or shown, without what held-back notes would have saved
-//! ([`Spot::total`]); a click on it runs a note's `run` action, naming all the
-//! run's notes ([`spotlight_run`]).
+//! folded or shown; a click on it runs a note's `run` action, naming all the
+//! run's notes ([`spotlight_run`]). Neither counts what held-back notes would
+//! have saved, unless all of its notes were held back ([`Spot::figure`],
+//! [`Spot::total`]).
 //! Which steps show ([`Projection::update`]):
 //! - a run shows its last [`RECENT`] + 1 steps, working or not, holding the
 //!   ones before them only when two or more (else they show); a thought reading
@@ -1213,6 +1214,12 @@ impl Spot {
 		let accent = |s: &Self| s.tone.as_deref() == Some("accent");
 		(!accent(current) && accent(self))
 			|| (accent(current) == accent(self) && current.star.is_none() && self.star.is_some())
+	}
+
+	/// The figure a step's line shows, by the rule of the run's
+	/// [`Self::total`].
+	fn figure(&self) -> f64 {
+		self.applied.unwrap_or(self.saved)
 	}
 
 	/// The run's total and the step that lends it a star and tone. Held-back
@@ -2402,7 +2409,7 @@ fn draw(ui: &mut UiDocument, el: NodeId, line: &mut LineBody, step: &Step) {
 		None => ui.remove_attr(line.ic, "title"),
 	}
 	let spot = step.spot.as_ref();
-	line.spot.draw(ui, spot.map(|s| (s, s.saved)), false);
+	line.spot.draw(ui, spot.map(|s| (s, s.figure())), false);
 	match spot {
 		Some(s) => ui.set_attr(line.spot.el, "title", s.title.clone()),
 		None => ui.remove_attr(line.spot.el, "title"),
