@@ -85,8 +85,12 @@ reach it as an event it drops.
   before you read it. The keys still reach you as typed and in order, so a
   Return typed after the text sends it. On iPhone and iPad the system's
   caret sits after it while the input travels to you.
-- After a key or paste whose effect Tern cannot foresee, no `edit` builds on
-  typing you have not shown until your frames tell that you read it.
+- After a key or paste whose effect Tern cannot foresee, no `edit` replaces
+  typing you have not shown until you show it, your frames tell that you read
+  it, or a time limit ends the wait (a minute after a frame, five minutes
+  without one). What replaces only text typed since that key reaches you as ⌫
+  and typed text; anything else reaches you as the key or text it is, at your
+  `cursor`.
 - A message sent from a prompt composer (Return, or a click on
   `omp.composer.send`) stays drawn whole, dimmed, while you still show an
   older part of it. It goes once you show an empty text or a draft of your

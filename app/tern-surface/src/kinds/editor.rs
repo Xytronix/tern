@@ -584,6 +584,9 @@ struct Ed {
 	/// ([`select`]: its long press or double tap, Android's): the lift is
 	/// that selection's, not a click placing the caret ([`pointer_up`]).
 	host_held:  bool,
+	/// The text and selection the host's text system read as the open
+	/// composition began ([`host_text`]); `None`: none.
+	read:       Option<(String, (usize, usize))>,
 	/// The x (viewport px) a run of ↑/↓ keeps to.
 	goal:       Option<f32>,
 	/// Where the caret is drawn: its offset from the text flow's padding
@@ -783,6 +786,16 @@ pub struct Misspelling {
 	pub guesses: Vec<String>,
 }
 
+/// Keys that replace what was typed last where no `edit` event may
+/// ([`editing::Predict::open`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retype {
+	/// How often to press ⌫.
+	pub erase: usize,
+	/// Text to type then; a paste when it holds a control character.
+	pub text:  String,
+}
+
 /// What a native edit hands the host ([`crate::View::edit`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Edited {
@@ -790,6 +803,8 @@ pub struct Edited {
 	pub event: Option<Value>,
 	/// What goes on the clipboard.
 	pub copy:  Option<Copied>,
+	/// Keys for the program, after the event if there is one.
+	pub keys:  Option<Retype>,
 	/// The input still goes on to the program, after the event: text typed
 	/// over a picker's selected query, which the event clears first.
 	pub pass:  bool,
@@ -966,15 +981,62 @@ impl Ed {
 		if let Some(u) = &self.unsent {
 			return Some((u.draft.text.as_str(), u.draft.cursor));
 		}
-		if let Some(e) = self
-			.predict
-			.foreseen()
-			.filter(|_| !self.predict.expired(now))
-		{
+		if let Some(e) = self.predict.newest().filter(|_| !self.predict.expired(now)) {
 			return Some((e.text.as_str(), e.cursor));
 		}
 		let d = self.drawn.as_ref()?;
 		Some((d.text.as_str(), self.cursor))
+	}
+
+	/// Whether typing in doubt draws: what replaces text goes as keys
+	/// ([`Ed::retype`]).
+	fn open(&self) -> bool {
+		self.unsent.is_none() && self.predict.open()
+	}
+
+	/// The keys replacing `from..to` of the text expected (`text`, its caret
+	/// at `cursor`) with `with`: ⌫ back to where the two differ, then the
+	/// rest typed. `None` when that would take back text not typed as keys
+	/// since the input in doubt.
+	fn retype(
+		&self,
+		text: &str,
+		cursor: usize,
+		(from, to): (usize, usize),
+		with: &str,
+	) -> Option<Retype> {
+		if to > cursor {
+			return None;
+		}
+		let bytes = |at: usize| utf16_to_byte(text, at);
+		let wanted = [&text[..bytes(from)], with, &text[bytes(to)..bytes(cursor)]].concat();
+		let pasted = with.contains(char::is_control);
+		let run = self.predict.run();
+		let mut at = Echo { text: text[..bytes(cursor)].to_owned(), cursor };
+		let mut erase = 0;
+		while !wanted.starts_with(&at.text) || (pasted && at.cursor > from) {
+			at = at.backspace();
+			erase += 1;
+			if cursor - at.cursor > run {
+				return None;
+			}
+		}
+		Some(Retype { erase, text: wanted[at.text.len()..].to_owned() })
+	}
+
+	/// The text the host's text system may read and the selection in it
+	/// (bytes), `None` while native editing steps aside from it.
+	fn host_read(&self, now: f64) -> Option<(String, (usize, usize))> {
+		if self.aside() || self.secret.is_some() || !self.ahead.kept.is_empty() {
+			return None;
+		}
+		let (text, cursor) = self.state(now)?;
+		let (anchor, focus) = match self.sel {
+			Some(s) => (s.anchor, s.head),
+			None if self.predict.newest().is_none() => (self.anchor.unwrap_or(cursor), cursor),
+			None => (cursor, cursor),
+		};
+		Some((text.to_owned(), (utf16_to_byte(text, anchor), utf16_to_byte(text, focus))))
 	}
 
 	/// [`Ed::state`], owned.
@@ -991,15 +1053,10 @@ impl Ed {
 	}
 
 	/// The text and caret typing goes into, as drawn: [`Ed::echo`]'s, but
-	/// also what is only drawn, after a message sent or in doubt.
+	/// but from an empty text after a message sent.
 	fn typing_echo(&self, now: f64) -> Option<Echo> {
-		if self.unsent.is_none() {
-			if let Some(newest) = self.predict.newest().filter(|_| !self.predict.expired(now)) {
-				return Some(newest.clone());
-			}
-			if self.outgoing.is_some() {
-				return Some(Echo::default());
-			}
+		if self.unsent.is_none() && self.outgoing.is_some() && self.predict.newest().is_none() {
+			return Some(Echo::default());
 		}
 		self.echo(now)
 	}
@@ -1033,6 +1090,7 @@ impl Ed {
 	fn expect_typing(&mut self, next: Echo, from: usize, to: usize, inserted: usize) {
 		self.predict.follow(true);
 		self.expect_edit(next, from, to, inserted);
+		self.predict.mark_typed();
 	}
 
 	fn clear_prediction(&mut self) {
@@ -1053,9 +1111,10 @@ impl Ed {
 				self.end_outgoing(taken);
 			}
 		}
-		if self.predict.expired(now) {
-			self.clear_prediction();
+		if self.predict.expired(now) && self.predict.has_splices() {
+			self.sel = None;
 		}
+		self.predict.expire(now);
 	}
 
 	/// No message is on its way any more. What was typed since stays expected
@@ -1525,7 +1584,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 		ed.predict.restart();
 	}
 	ed.expire_prediction(ui.now);
-	let foreseen = ed.predict.foreseen().is_some_and(|e| e.text == text);
+	let foreseen = ed.predict.newest().is_some_and(|e| e.text == text);
 	let pending_text = ed.predict.has_splices();
 	// A secret's drawing is not its text, and keys go to the field the
 	// program focuses: input sent to this one went elsewhere.
@@ -1681,6 +1740,11 @@ pub fn compose(ui: &mut Document, m: &mut Mounted, preedit: Option<&Preedit>) ->
 	let ed = m.state::<Ed>();
 	if ed.preedit.as_ref() == preedit {
 		return false;
+	}
+	match (&ed.preedit, preedit) {
+		(None, Some(_)) => ed.read = ed.host_read(ui.now),
+		(Some(_), None) => ed.read = None,
+		_ => {},
 	}
 	ed.preedit = preedit.cloned();
 	ed.revealed = None;
@@ -1896,6 +1960,14 @@ fn edit_plan(
 	};
 	let sel = ed.sel_for(text, op, cursor, ui.now, &mut drawn_at);
 	let plan = ed.plan(text, cursor, sel, op, ui.now, drawn_at, local)?;
+	// What no keys can do goes on to the program as the key it is.
+	if !local
+		&& sel.is_none()
+		&& ed.open()
+		&& let Plan::Replace { from, to, text: with, .. } = &plan
+	{
+		ed.retype(text, cursor, (*from, *to), with)?;
+	}
 	Some((plan, sel, goal))
 }
 
@@ -1955,9 +2027,35 @@ pub fn edit(
 			ed.anchor = None;
 			ed.sel = None;
 			out.copy = copy.map(|copy| ed.copied(copy, from, now));
+			if !local && ed.open() {
+				// What follows an empty insert goes where that leaves the caret.
+				let keys = ed
+					.retype(&text, cursor, (from, to), &with)
+					.filter(|_| to == cursor || op != Op::Insert(""));
+				// Text no keys can put there goes in at the caret; ⌫ only drops
+				// the selection, as it would take back other text.
+				out.keys =
+					keys.or_else(|| (!with.is_empty()).then_some(Retype { erase: 0, text: with }));
+				retyped(ui, m, out.keys.as_ref());
+				m.state::<Ed>().reselect(ui, el);
+				return Some(out);
+			}
+			// The program drops the event when the input in doubt changed its
+			// text: what is typed must not go with it.
+			let (with, typed) = if !local && ed.predict.doubtful() {
+				(String::new(), with)
+			} else {
+				(with, String::new())
+			};
 			let inserted = len16(&with);
 			out.event = Some(edit_event(id, &text, (from, to), &with, from + inserted));
 			ed.expect_edit(Echo { text, cursor }.replaced(from, to, &with), from, to, inserted);
+			if !typed.is_empty() {
+				out.keys = Some(Retype { erase: 0, text: typed });
+				retyped(ui, m, out.keys.as_ref());
+				m.state::<Ed>().reselect(ui, el);
+				return Some(out);
+			}
 		},
 		// The program's next frame shows the text undone, whatever it was.
 		// Applied here (`local`), it never goes.
@@ -1973,6 +2071,21 @@ pub fn edit(
 	}
 	ed.reselect(ui, el);
 	Some(out)
+}
+
+/// `keys` go to editor `m`'s program: expects what they leave ([`sent`]).
+fn retyped(ui: &mut Document, m: &mut Mounted, keys: Option<&Retype>) {
+	let Some(Retype { erase, text }) = keys else {
+		return;
+	};
+	for _ in 0..*erase {
+		sent(ui, m, Sent::Backspace);
+	}
+	if text.contains(char::is_control) {
+		sent(ui, m, Sent::Other);
+	} else if !text.is_empty() {
+		sent(ui, m, Sent::Text(text));
+	}
 }
 
 /// The program's link is lost: what editor `m` expects it to show at `now`
@@ -2084,6 +2197,10 @@ pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 	let selected = ed.sel.is_some();
 	// What is typed after an unknown key has no known place below a message.
 	let lost = ed.outgoing.is_some() && ed.predict.doubtful();
+	// No event replaced the selection: the input goes in at the caret.
+	if ed.open() {
+		ed.sel = None;
+	}
 	match sent {
 		Sent::Text(typed) if !lost && !typed.is_empty() && !typed.contains(char::is_control) => {
 			ed.expect_typing(at.typed(typed), at.cursor, at.cursor, len16(typed));
@@ -2241,6 +2358,10 @@ pub fn select(
 	let ed = m.state::<Ed>();
 	ed.expire_prediction(now);
 	let Echo { text, cursor } = ed.echo(now)?;
+	// It picked in a text that changed under its composition.
+	if ed.read.as_ref().is_some_and(|(read, _)| *read != text) {
+		return Some(Edited::default());
+	}
 	let len = len16(&text);
 	let sel = snap_sel(ed.edit_decor(now), Sel { anchor: anchor.min(len), head: focus.min(len) });
 	let (anchor, focus) = (utf16_boundary(&text, sel.anchor), utf16_boundary(&text, sel.head));
@@ -2281,21 +2402,19 @@ pub fn select(
 /// (the program's, or that with the typing expected at its caret,
 /// [`Ed::expected_typing`]), an IME composition draws in it, or layout is
 /// stale and nothing was read yet.
+///
+/// Under an open composition it stays as read last, though a message starts
+/// or ends or the program shows other text: Android's keyboard drops the
+/// word it is composing at any other text, or at none.
 pub fn host_text(ui: &Document, m: &mut Mounted) -> Option<HostText> {
-	let ed = m.get::<Ed>()?;
-	if ed.aside() || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
-		return None;
-	}
-	let (scroll, flow) = (ed.scroll?, ed.text?);
 	let now = ui.now;
-	let (text, cursor) = ed.state(now)?;
-	let (anchor, focus) = match ed.sel {
-		Some(s) => (s.anchor, s.head),
-		None if ed.predict.foreseen().is_none() => (ed.anchor.unwrap_or(cursor), cursor),
-		None => (cursor, cursor),
-	};
-	let text = text.to_owned();
-	let selection = (utf16_to_byte(&text, anchor), utf16_to_byte(&text, focus));
+	let ed = m.get::<Ed>()?;
+	let mut read = ed.host_read(now);
+	if ed.preedit.is_some() && read.as_ref().map(|r| &r.0) != ed.read.as_ref().map(|r| &r.0) {
+		read.clone_from(&ed.read);
+	}
+	let (text, selection) = read?;
+	let (scroll, flow) = (ed.scroll?, ed.text?);
 	let live = ed.prompt
 		&& match &ed.preedit {
 			Some(p) if p.text.contains(char::is_whitespace) => false,
@@ -2829,7 +2948,7 @@ fn caret_under(st: &mut State, ui: &mut Document, id: &str, at: Vec2) {
 		return;
 	};
 	let at = byte_to_utf16(&d.text, b);
-	let event = place(ed, id, at, ui.now);
+	let event = place(ed, id, at, ui.now, st.host.offline);
 	ed.goal = None;
 	ed.reselect(ui, el);
 	if let Some(event) = event {
@@ -2843,7 +2962,13 @@ fn caret_under(st: &mut State, ui: &mut Document, id: &str, at: Vec2) {
 /// click does: the native selection goes, and the `edit` event moving the
 /// program's caret is returned when it moved. Coordinates from the last
 /// drawing are translated through pending edits before sending an event.
-fn place(ed: &mut Ed, id: &str, shown: usize, now: f64) -> Option<Value> {
+///
+/// Not while the link is lost (`offline`) behind input of unknown effect:
+/// what is typed next goes as keys, where the program's own caret is.
+fn place(ed: &mut Ed, id: &str, shown: usize, now: f64, offline: bool) -> Option<Value> {
+	if offline && ed.predict.doubtful() {
+		return None;
+	}
 	let shown = snap_at(ed.decor.iter().map(EditDecor::from), shown, Ordering::Equal);
 	ed.anchor = None;
 	ed.sel = None;
@@ -3025,7 +3150,7 @@ fn pointer_up(st: &mut State, ui: &mut Document, ev: &Event, id: &str) {
 		ed.select_drawn(sel, now);
 		None
 	} else {
-		click.and_then(|at| place(ed, id, at, now))
+		click.and_then(|at| place(ed, id, at, now, st.host.offline))
 	};
 	ed.goal = None;
 	ed.reselect(ui, el);

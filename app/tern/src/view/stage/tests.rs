@@ -1200,6 +1200,83 @@ fn a_draft_sent_to_a_busy_program_goes_exactly_once() {
 	}
 }
 
+/// A phone keyboard correcting a word typed after a key of unknown effect
+/// reaches the program as ⌫ and typed text behind it, never as
+/// an `edit` event and never as the word a second time.
+#[test]
+fn a_keyboard_correction_the_program_cannot_take_as_an_edit_goes_as_keys() {
+	for (word, with, keys_sent) in [
+		((3, 6), "the", "\x7f\x7f\x7fhe "),
+		((6, 7), "", "\x7f"),
+		((3, 7), "a\nb", "\x7f\x7f\x7f\x7fa\nb"),
+		// The word before that key stays; what is typed over it still goes.
+		((0, 3), "X", "X"),
+		((0, 3), "a\nb", "a\nb"),
+		((0, 3), "", ""),
+	] {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let pane = app.session.focus_id().unwrap();
+		let mut screen = chat_screen(1);
+		screen.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\",\"send\"]}\x1b\\");
+		let frame = serde_json::json!({"sf": "s1", "s": 2, "ops": [["set", "ed", {"text": "one", "cursor": 3}]]});
+		screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		let (term, rx) = capture_terminal(screen);
+		app.session.pane_mut(pane).unwrap().term = Some(term);
+		let mut t = 0.0;
+		let mut play = |app: &mut Tern| {
+			for _ in 0..5 {
+				t += 100.0;
+				app.stage.reclaim_terms(&mut app.session);
+				deliver(app);
+				app.render();
+				frame_at(app, t);
+			}
+		};
+		play(&mut app);
+		rx.drain().for_each(drop);
+		let key = InputEvent::KeyDown {
+			key:      Key::Escape,
+			mods:     Modifiers::default(),
+			repeat:   false,
+			physical: Default::default(),
+		};
+		for event in [
+			key,
+			InputEvent::Text("teh ".to_owned()),
+			InputEvent::Select { anchor: word.0, focus: word.1 },
+			if with.is_empty() {
+				InputEvent::KeyDown {
+					key:      Key::Backspace,
+					mods:     Modifiers::default(),
+					repeat:   false,
+					physical: Default::default(),
+				}
+			} else {
+				InputEvent::Text(with.to_owned())
+			},
+		] {
+			app.stage.lend_terms(&mut app.session);
+			app.ui.handle_input(event);
+			app.stage.reclaim_terms(&mut app.session);
+			deliver(&mut app);
+		}
+		play(&mut app);
+		let bytes: Vec<u8> = rx.drain().flatten().collect();
+		assert!(
+			captured_events(&bytes)
+				.iter()
+				.all(|event| event["ev"] != "edit")
+		);
+		let mut keys = String::from_utf8(bytes).unwrap();
+		while let Some(from) = keys.find("\x1b_") {
+			let len = keys[from..].find("\x1b\\").expect("a whole event") + 2;
+			keys.replace_range(from..from + len, "");
+		}
+		assert_eq!(keys, format!("\x1bteh {keys_sent}"));
+	}
+}
+
 /// Typing while the link to a remote chat is lost and back reaches the agent
 /// once, whatever was typed before it (a message it equals or starts, or
 /// none), when the program answers (before the draft is given up or after)

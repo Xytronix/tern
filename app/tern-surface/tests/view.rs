@@ -3,6 +3,7 @@
 
 use std::{
 	cell::{Cell, RefCell},
+	collections::{HashSet, VecDeque},
 	fmt::Write as _,
 	iter,
 	rc::Rc,
@@ -6735,9 +6736,6 @@ fn a_hosted_composer_publishes_only_the_edges_of_inline_references() {
 	let &[(start, _), (end, x)] = last.stops.last_chunk().expect("reference edges");
 	assert_eq!((start, end), (text.len() - chip.len(), text.len()));
 	assert!((host.caret.x - x).abs() < 2.0, "host and editor agree on the trailing edge");
-	// The host reads typing ahead of the program again once its frames prove
-	// that it read both keys.
-	draw_on(&mut pane, 5);
 	pane.view.sent(&mut pane.app.ui, EditSent::Text(" next"));
 	pane.sync();
 	let typed = publish(&mut pane);
@@ -7384,7 +7382,7 @@ fn no_edit_builds_on_typing_before_an_unknown_key() {
 	pane.view.sent(&mut pane.app.ui, EditSent::Other);
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("x"));
 	assert_eq!(typing_drawn(&pane), "one{x}|", "typing since draws at the program's caret");
-	assert_eq!(edits(&mut pane, &all), [(0, 3, 3)], "and nothing builds on it");
+	assert!(edits(&mut pane, &all).is_empty(), "and nothing replaces text over it");
 
 	// An edit still builds on the one before it, which the program takes
 	// whole or not at all, until typing goes between them.
@@ -7393,7 +7391,7 @@ fn no_edit_builds_on_typing_before_an_unknown_key() {
 	pane.view.sent(&mut pane.app.ui, EditSent::Other);
 	assert_eq!(edits(&mut pane, &[word, word].concat()), [(8, 13, 13), (4, 8, 8)]);
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("x"));
-	assert_eq!(edits(&mut pane, &word), [(8, 13, 13)], "the program's own text again");
+	assert!(edits(&mut pane, &word).is_empty(), "the key goes itself");
 
 	// Its frames tell that it read the key.
 	let mut pane = busy_composer("one");
@@ -7660,6 +7658,408 @@ fn messages_read_at_once_end_without_a_further_frame() {
 	assert_eq!((typing_drawn(&pane).as_str(), marked(&pane)), ("|", false));
 }
 
+/// What the host's text system reads of `pane`'s composer: the text and the
+/// selection in it (bytes).
+fn host_reads(pane: &mut Pane) -> Option<(String, (usize, usize))> {
+	let host = pane.view.host_text(&mut pane.app.ui, true)?;
+	Some((host.text, host.selection))
+}
+
+/// The program shows `text` in `pane`'s composer, its caret at `cursor`.
+fn shows(pane: &mut Pane, text: &str, cursor: usize) {
+	pane.frame(json!([["set", "ed", {"text": text, "cursor": cursor}]]));
+	pane.sync();
+}
+
+/// A program reading its input late: a composer in Tern's protocol.
+struct Program {
+	text:   String,
+	cursor: usize,
+	/// The messages it was sent.
+	sent:   Vec<String>,
+	/// What it has yet to read.
+	input:  VecDeque<Input>,
+}
+
+#[derive(Clone, Debug)]
+enum Input {
+	Text(String),
+	Backspace,
+	Return,
+	/// A key Tern cannot foresee: ←, Home, or one that changes nothing.
+	Key(u32),
+	Edit(Value),
+}
+
+impl Program {
+	fn new(text: &str) -> Self {
+		Self {
+			text:   text.to_owned(),
+			cursor: text.len(),
+			sent:   Vec::new(),
+			input:  VecDeque::new(),
+		}
+	}
+
+	/// Reads one input; false without any.
+	fn read(&mut self) -> bool {
+		let Some(input) = self.input.pop_front() else {
+			return false;
+		};
+		match input {
+			Input::Text(text) => {
+				self.text.insert_str(self.cursor, &text);
+				self.cursor += text.len();
+			},
+			Input::Backspace if self.cursor > 0 => {
+				self.cursor -= 1;
+				self.text.remove(self.cursor);
+			},
+			Input::Return if !self.text.is_empty() => {
+				self.sent.push(std::mem::take(&mut self.text));
+				self.cursor = 0;
+			},
+			Input::Key(0) => self.cursor = self.cursor.saturating_sub(1),
+			Input::Key(1) => self.cursor = 0,
+			Input::Edit(event) => {
+				let at = |key: &str| event[key].as_u64().expect("an offset") as usize;
+				if at("len") == self.text.len() {
+					let with = event["text"].as_str().expect("a text");
+					self.text.replace_range(at("from")..at("to"), with);
+					self.cursor = at("cursor");
+				}
+			},
+			_ => {},
+		}
+		true
+	}
+
+	/// `input` goes to it and to `pane`'s view as Tern writes it.
+	fn write(&mut self, pane: &mut Pane, input: Input) {
+		let sent = match &input {
+			Input::Text(text) if text.contains(char::is_control) => EditSent::Other,
+			Input::Text(text) => EditSent::Text(text),
+			Input::Backspace => EditSent::Backspace,
+			Input::Return => EditSent::Clear,
+			Input::Key(_) | Input::Edit(_) => EditSent::Other,
+		};
+		pane.view.sent(&mut pane.app.ui, sent);
+		self.input.push_back(input);
+	}
+
+	/// `op` as Tern applies it: natively, else as the key or text `input`.
+	fn apply(&mut self, pane: &mut Pane, op: EditOp<'_>, input: Option<Input>) {
+		// The grid keeps from the program what the composer accepts, and what
+		// that then does not take is gone.
+		let accepted = pane.view.accepts(&pane.app.ui, op);
+		let edited = pane.view.edit(&mut pane.app.ui, op);
+		assert_eq!(edited.is_some(), accepted, "{op:?}");
+		let pass = edited.as_ref().is_none_or(|edited| edited.pass);
+		if let Some(edited) = edited {
+			self.input.extend(edited.event.map(Input::Edit));
+			if let Some(keys) = edited.keys {
+				let erase = std::iter::repeat_n(Input::Backspace, keys.erase);
+				self.input.extend(erase);
+				if !keys.text.is_empty() {
+					self.input.push_back(Input::Text(keys.text));
+				}
+			}
+		}
+		if let Some(input) = input.filter(|_| pass) {
+			self.write(pane, input);
+		}
+	}
+
+	fn insert(&mut self, pane: &mut Pane, text: &str) {
+		self.apply(pane, EditOp::Insert(text), Some(Input::Text(text.to_owned())));
+	}
+
+	fn backspace(&mut self, pane: &mut Pane) {
+		self.apply(pane, EditOp::Command(EditCommand::DeleteBackward), Some(Input::Backspace));
+	}
+
+	/// The host's text system selects `from..to`, as a long press or a tap.
+	fn pick(&mut self, pane: &mut Pane, from: usize, to: usize) -> bool {
+		let edited = pane.view.host_select(&mut pane.app.ui, from, to);
+		let event = edited.and_then(|edited| edited.event);
+		let moved = event.is_some();
+		self.input.extend(event.map(Input::Edit));
+		moved
+	}
+}
+
+/// Text, ⌫ or a paste over a word picked while typing after a key of unknown
+/// effect is on its way: with the typing shown it replaces the word; before
+/// that it replaces what was typed since as keys, and over anything else text
+/// goes in at the caret and ⌫ only drops the selection.
+#[test]
+fn nothing_typed_over_a_word_picked_in_doubt_is_lost() {
+	let typed = "one two";
+	for (input, over_first, over_last, not_placed) in [
+		("X", "X two", "one X", "one twoX"),
+		("", " two", "one ", "one two"),
+		("a\nb", "a\nb two", "one a\nb", "one twoa\nb"),
+	] {
+		for phone in [false, true] {
+			for (from, shown, wanted) in [
+				(0, true, over_first),
+				(4, true, over_last),
+				(4, false, over_last),
+				(0, false, not_placed),
+			] {
+				let case = format!("{input:?} {phone} {from} {shown}");
+				let mut pane = busy_composer("one");
+				let mut omp = Program::new("one");
+				omp.write(&mut pane, Input::Key(9));
+				omp.write(&mut pane, Input::Text(" two".to_owned()));
+				if phone {
+					omp.pick(&mut pane, from, from + 3);
+				} else {
+					let select = |pane: &mut Pane, cmd| {
+						pane
+							.view
+							.edit(&mut pane.app.ui, EditOp::Command(cmd))
+							.expect("native")
+					};
+					if from == 0 {
+						omp.input.extend(
+							select(&mut pane, EditCommand::MoveDocStart { extend: false })
+								.event
+								.map(Input::Edit),
+						);
+						select(&mut pane, EditCommand::MoveWordRight { extend: true });
+					} else {
+						select(&mut pane, EditCommand::MoveWordLeft { extend: true });
+					}
+				}
+				if shown {
+					while omp.read() {}
+					shows(&mut pane, &omp.text, omp.cursor);
+					assert_eq!(omp.text, typed);
+				}
+				if input.is_empty() {
+					omp.backspace(&mut pane);
+				} else {
+					omp.insert(&mut pane, input);
+				}
+				while omp.read() {}
+				// On a desktop the caret stood before the word picked.
+				let wanted = match (phone, from, shown, input) {
+					(false, 0, false, "") => typed.to_owned(),
+					(false, 0, false, _) => format!("{input}{typed}"),
+					_ => wanted.to_owned(),
+				};
+				assert_eq!(omp.text, wanted, "{case}");
+				shows(&mut pane, &omp.text, omp.cursor);
+				assert_eq!(typing_drawn(&pane).replace('|', ""), wanted, "{case}");
+			}
+		}
+	}
+}
+
+/// The program showing where typing after a key of unknown effect went ends
+/// what holds an edit back, though it then draws nothing more: a tap moves its
+/// caret, and what is typed over a selection replaces it.
+#[test]
+fn an_idle_program_that_showed_the_typing_takes_edits_again() {
+	for input in ["X", "", "a\nb"] {
+		for pick in [(0, 0), (0, 3)] {
+			let mut pane = busy_composer("abc");
+			let mut omp = Program::new("abc");
+			omp.write(&mut pane, Input::Key(0));
+			omp.write(&mut pane, Input::Text("x".to_owned()));
+			while omp.read() {
+				shows(&mut pane, &omp.text, omp.cursor);
+			}
+			assert_eq!((typing_drawn(&pane).as_str(), omp.text.as_str()), ("abx|c", "abxc"));
+			assert_eq!(omp.pick(&mut pane, pick.0, pick.1), pick == (0, 0), "a tap goes");
+			while omp.read() {}
+			if input.is_empty() {
+				omp.backspace(&mut pane);
+			} else {
+				omp.insert(&mut pane, input);
+			}
+			while omp.read() {}
+			let rest = if pick == (0, 0) { "abxc" } else { "c" };
+			assert_eq!(omp.text, format!("{input}{rest}"));
+		}
+	}
+}
+
+/// Keys, keys of unknown effect, selections, edits and messages, read late by
+/// a program whose frames arrive later still: each character typed reaches it
+/// once, and once it is idle nothing is left in doubt.
+#[test]
+fn input_a_slow_program_reads_is_never_lost_or_doubled() {
+	for seed in 0..60_u32 {
+		let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+		let mut roll = |n: u32| {
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+			state % n
+		};
+		let mut pane = busy_composer("");
+		let mut omp = Program::new("");
+		let mut frames: VecDeque<(String, usize)> = VecDeque::new();
+		let mut typed = Vec::new();
+		let mut held = HashSet::new();
+		let mut next = ('!'..='~')
+			.chain('\u{100}'..='\u{17f}')
+			.filter(|c| c.is_ascii());
+		let read = |omp: &mut Program, held: &mut HashSet<char>| {
+			let some = omp.read();
+			let all: Vec<char> = omp.sent.concat().chars().chain(omp.text.chars()).collect();
+			let once: HashSet<char> = all.iter().copied().filter(|&c| c != '\n').collect();
+			let breaks = all.iter().filter(|&&c| c == '\n').count();
+			assert_eq!(once.len() + breaks, all.len(), "seed {seed}: doubled in {all:?}");
+			held.extend(once);
+			some
+		};
+		for _ in 0..60 {
+			match roll(12) {
+				0..=3 => {
+					let Some(c) = next.next() else { break };
+					typed.push(c);
+					omp.insert(&mut pane, &c.to_string());
+				},
+				4 => {
+					let (Some(a), Some(b)) = (next.next(), next.next()) else {
+						break;
+					};
+					typed.extend([a, b]);
+					omp.insert(&mut pane, &format!("{a}\n{b}"));
+				},
+				5 => omp.backspace(&mut pane),
+				6 => omp.write(&mut pane, Input::Key(roll(3))),
+				7 | 8 => {
+					if let Some((text, _)) = host_reads(&mut pane) {
+						let len = text.len() as u32 + 1;
+						let (a, b) = (roll(len) as usize, roll(len) as usize);
+						omp.pick(&mut pane, a.min(b), a.max(b));
+					}
+				},
+				9 => {
+					let op = [
+						EditCommand::MoveWordLeft { extend: true },
+						EditCommand::SelectAll,
+						EditCommand::MoveLeft { extend: false },
+					][roll(3) as usize];
+					omp.apply(&mut pane, EditOp::Command(op), None);
+				},
+				10 if roll(4) == 0 => omp.write(&mut pane, Input::Return),
+				_ => {
+					for _ in 0..roll(4) {
+						if read(&mut omp, &mut held) {
+							frames.push_back((omp.text.clone(), omp.cursor));
+						}
+					}
+				},
+			}
+			if roll(3) == 0
+				&& let Some((text, cursor)) = frames.pop_front()
+			{
+				shows(&mut pane, &text, cursor);
+			}
+		}
+		while read(&mut omp, &mut held) {}
+		for c in &typed {
+			assert!(held.contains(c), "seed {seed}: {c:?} never reached it");
+		}
+		// One last frame, and no more.
+		shows(&mut pane, &omp.text, omp.cursor);
+		pass(&mut pane, 61_000.0);
+		let mut drawn = omp.text.clone();
+		drawn.insert(omp.cursor, '|');
+		let selected = !all(&pane, ".sf-ed-sel").is_empty();
+		if !selected {
+			assert_eq!(typing_drawn(&pane), drawn, "seed {seed}");
+		}
+		assert_eq!(host_reads(&mut pane).map(|host| host.0), Some(omp.text.clone()), "seed {seed}");
+		pane.view.sent(&mut pane.app.ui, EditSent::Text("Z"));
+		pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+		assert!(marked(&pane), "seed {seed}: nothing is in doubt");
+	}
+}
+
+/// What the host's text system reads never changes under an open composition,
+/// though a message ends meanwhile, however it ends: Android's keyboard drops
+/// the word it is composing at any other text, or at none.
+#[test]
+fn the_text_the_host_reads_holds_still_under_a_composition() {
+	use stencil_ui::input::Preedit;
+	let compose = |pane: &mut Pane, text: &str| {
+		let preedit = Preedit { text: text.into(), cursor: None };
+		pane.view.compose(&mut pane.app.ui, Some(&preedit));
+		pane.sync();
+	};
+	let ends: [fn(&mut Pane); 3] = [
+		|pane| {
+			draw_on(pane, 5);
+			pass(pane, 1100.0);
+		},
+		|pane| shows(pane, "restored", 8),
+		|pane| {
+			pane.view.set_offline(true, pane.now);
+			pane.sync();
+			pane.view.set_offline(false, pane.now);
+			pane.sync();
+		},
+	];
+	for end in ends {
+		let mut pane = busy_composer("");
+		draw_on(&mut pane, 1);
+		pane.view.sent(&mut pane.app.ui, EditSent::Text("yes"));
+		pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+		let during = host_reads(&mut pane);
+		compose(&mut pane, "and");
+		assert_eq!(host_reads(&mut pane), during);
+		end(&mut pane);
+		assert!(!marked(&pane));
+		assert_eq!(host_reads(&mut pane), during);
+		compose(&mut pane, "");
+		assert!(host_reads(&mut pane).is_some(), "the composition is over");
+	}
+	// Composing as the message goes out (Return on the key row).
+	let mut pane = busy_composer("one");
+	let before = host_reads(&mut pane);
+	compose(&mut pane, "and");
+	pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+	assert_eq!((host_reads(&mut pane), marked(&pane)), (before, true));
+
+	// Typing after a key of unknown effect: its echo changes nothing.
+	let mut pane = busy_composer("");
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.view.sent(&mut pane.app.ui, EditSent::Text("hello "));
+	let typed = Some(("hello ".to_owned(), (6, 6)));
+	assert_eq!(host_reads(&mut pane), typed);
+	compose(&mut pane, "wor");
+	shows(&mut pane, "hello ", 6);
+	assert_eq!(host_reads(&mut pane), typed);
+}
+
+/// While the link is lost behind a key of unknown effect, a click moves no
+/// caret: what is typed next goes as keys, where the program's own is.
+#[test]
+fn a_click_behind_a_lost_link_moves_no_caret_typing_would_miss() {
+	for doubt in [false, true] {
+		let mut pane = busy_composer("abc");
+		if doubt {
+			pane.view.sent(&mut pane.app.ui, EditSent::Other);
+		}
+		pane.view.set_offline(true, pane.now);
+		pane.sync();
+		let text = all(&pane, ".sf-ed-text")[0];
+		let at = pane.app.ui.rect(text).raw();
+		let at = Vec2::new(at.x + 1.0, at.center().y);
+		pane.press(at, 1);
+		pane.release(at);
+		pane.sync();
+		let drawn = if doubt { "abc|" } else { "|abc" };
+		assert_eq!(typing_drawn(&pane), drawn, "doubt: {doubt}");
+	}
+}
+
 /// A message that ends before the program read its Return leaves that on its
 /// way: no edit builds on what is typed next until the program read it.
 #[test]
@@ -7670,7 +8070,7 @@ fn no_edit_builds_on_typing_after_a_message_the_program_never_read() {
 	pane.view.stop_sending(&mut pane.app.ui);
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("x"));
 	assert_eq!(typing_drawn(&pane), "one{x}|");
-	assert_eq!(edits(&mut pane, &all), [(0, 3, 3)], "the program's own text alone");
+	assert!(edits(&mut pane, &all).is_empty());
 }
 
 /// A transcript drawn anew (a compaction) says nothing about a message on its

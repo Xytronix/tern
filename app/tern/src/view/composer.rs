@@ -692,6 +692,8 @@ pub fn select(app: &mut Tern, id: u64, anchor: usize, focus: usize) -> bool {
 		keep_draft(app, id, false);
 	}
 	publish(app);
+	// The text that follows goes over the range, in the same turn too.
+	super::keys::publish(app);
 	app.render();
 	true
 }

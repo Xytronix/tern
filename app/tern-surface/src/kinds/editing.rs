@@ -542,6 +542,9 @@ pub(super) fn project_selection(mut sel: Sel, splices: impl Iterator<Item = Spli
 struct Pending {
 	next:   Echo,
 	splice: Option<Splice>,
+	/// It went as a key at the caret, which the program never drops as it may
+	/// an `edit` event.
+	typed:  bool,
 }
 
 /// The program's text and caret as expected after input it has not echoed
@@ -553,13 +556,14 @@ struct Pending {
 /// waiting; anything else drops them (its state wins). They wait until the
 /// program's frames prove that it read the input ([`READ_FRAMES`]) and
 /// [`EXPECT_MS`] went by since it first drew after it ([`Predict::heard`]): a
-/// frame may have left before the input arrived, and input the program took
-/// without showing never leaves them standing.
+/// frame may have left before the input arrived. A program that draws no
+/// more proves nothing, so time alone ends them too ([`SENT_MS`],
+/// [`SENT_CAP_MS`]).
 ///
 /// After input of unknown effect they are in doubt ([`Predict::unknown`]):
-/// the typing since draws, but nothing sent to the program builds on it. An
-/// `edit` event is measured against the program's own text, which its `len`
-/// makes it take whole or not at all, so the next one still builds on it.
+/// the typing since draws, but no `edit` event replaces any text over it. One
+/// measured against the program's own text still may, as its `len` makes the
+/// program take it whole or not at all, and so may the next one.
 #[derive(Clone, Debug, Default)]
 pub struct Predict {
 	/// The program's state when the oldest pending expectation went out.
@@ -574,6 +578,8 @@ pub struct Predict {
 	frame: Option<u64>,
 	/// The newest frame drawn when the latest input went out.
 	after: Option<u64>,
+	/// When the wait was first looked at since the latest input or match.
+	since: Option<f64>,
 	/// Input of unknown effect the program may not have read.
 	doubt: Option<Doubt>,
 }
@@ -589,6 +595,9 @@ struct Doubt {
 	after: Option<u64>,
 	/// Whether typing followed that input: where it went is unknown.
 	typed: bool,
+	/// Whether the program had shown all input before that one: what it shows
+	/// as expected since then proves it read, and not just the input before.
+	alone: bool,
 }
 
 /// Whether `frame` proves that the program read input that went out after
@@ -610,10 +619,29 @@ impl Predict {
 		self.queue.iter().any(|pending| pending.splice.is_some())
 	}
 
-	/// The newest expectation, `None` too while it holds typing in doubt:
-	/// what an edit sent to the program may build on.
-	pub fn foreseen(&self) -> Option<&Echo> {
-		self.newest().filter(|_| !self.typed_in_doubt())
+	/// Whether the newest expectation holds typing in doubt: no `edit` event
+	/// replaces text of it.
+	pub(super) fn open(&self) -> bool {
+		self.typed_in_doubt() && !self.queue.is_empty()
+	}
+
+	/// The input just expected went as a key at the caret.
+	pub(super) fn mark_typed(&mut self) {
+		if let Some(sent) = self.queue.back_mut() {
+			sent.typed = true;
+		}
+	}
+
+	/// How much of the newest expectation before the caret (UTF-16) went as
+	/// keys, one after the other: ⌫ takes that back wherever it landed.
+	pub(super) fn run(&self) -> usize {
+		self
+			.queue
+			.iter()
+			.fold(0, |run: usize, sent| match sent.splice {
+				Some(s) if sent.typed => run.saturating_sub(s.to - s.from) + s.inserted,
+				_ => 0,
+			})
 	}
 
 	/// Whether typing followed input of unknown effect the program may still
@@ -654,8 +682,10 @@ impl Predict {
 			(None, Some(newest)) => Some((newest.next.clone(), false)),
 			(None, None) => Some((shown(), true)),
 		};
+		let alone = self.queue.is_empty() && self.doubt.as_ref().is_none_or(|d| d.alone && !d.typed);
 		self.queue.clear();
-		self.doubt = Some(Doubt { last, after: self.frame, typed: false });
+		self.restart();
+		self.doubt = Some(Doubt { last, after: self.frame, typed: false, alone });
 	}
 
 	/// Input went out that nothing expected can follow, `typed` when text the
@@ -663,7 +693,8 @@ impl Predict {
 	/// doubts what follows until the frames prove it read.
 	pub(super) fn lose(&mut self, typed: bool) {
 		self.queue.clear();
-		self.doubt = Some(Doubt { last: None, after: self.frame, typed });
+		self.restart();
+		self.doubt = Some(Doubt { last: None, after: self.frame, typed, alone: false });
 	}
 
 	/// Drops everything, doubt too: no program answers any more.
@@ -675,6 +706,7 @@ impl Predict {
 	/// The wait of what is expected starts over at the next frame.
 	pub(super) const fn restart(&mut self) {
 		self.drew = None;
+		self.since = None;
 		self.after = self.frame;
 	}
 
@@ -689,7 +721,7 @@ impl Predict {
 
 	/// Edits from the last acknowledged text to the newest prediction.
 	pub(super) fn splices(&self, now: f64) -> impl DoubleEndedIterator<Item = Splice> + Clone + '_ {
-		let current = !self.typed_in_doubt() && !self.expired(now);
+		let current = !self.expired(now);
 		self
 			.queue
 			.iter()
@@ -711,7 +743,7 @@ impl Predict {
 		}
 		self.restart();
 		self.follow(false);
-		self.queue.push_back(Pending { next, splice });
+		self.queue.push_back(Pending { next, splice, typed: false });
 	}
 
 	/// The program's frame `seq` was drawn at `now`: the expectations' wait
@@ -728,16 +760,30 @@ impl Predict {
 		if self.queue.is_empty() {
 			self.settle();
 		}
-		if !self.queue.is_empty() && self.drew.is_none() {
+		if self.waits() && self.drew.is_none() {
 			self.drew = Some(now);
 		}
 	}
 
-	/// How long from `now` until the expectations may be over; `None` when
-	/// only a frame can tell.
-	pub(super) fn wait(&self, now: f64) -> Option<f64> {
-		let at = self.drew.filter(|_| !self.queue.is_empty())? + EXPECT_MS;
-		(at >= now).then_some(at - now)
+	/// Whether anything is expected or in doubt.
+	const fn waits(&self) -> bool {
+		!self.queue.is_empty() || self.doubtful()
+	}
+
+	/// How long from `now` until what is expected and in doubt may be over;
+	/// `None` without any.
+	pub(super) fn wait(&mut self, now: f64) -> Option<f64> {
+		if !self.waits() {
+			return None;
+		}
+		let cap = *self.since.get_or_insert(now) + SENT_CAP_MS;
+		self
+			.drew
+			.into_iter()
+			.flat_map(|at| [at + EXPECT_MS, at + SENT_MS])
+			.chain([cap])
+			.find(|&at| at >= now)
+			.map(|at| at - now)
 	}
 
 	/// Drops every expectation: the program's state no longer leads to them.
@@ -757,19 +803,25 @@ impl Predict {
 		}
 	}
 
-	/// Whether the program read the latest input and the expectations have
-	/// waited past [`EXPECT_MS`] at `now` since it first drew after the latest
-	/// input or match.
+	/// Whether what is expected and in doubt waited too long at `now` (see
+	/// [`Predict`]).
 	pub fn expired(&self, now: f64) -> bool {
-		!self.queue.is_empty()
-			&& proves(self.frame, self.after)
-			&& self.drew.is_some_and(|at| now - at > EXPECT_MS)
+		let wait = if proves(self.frame, self.after) {
+			EXPECT_MS
+		} else {
+			SENT_MS
+		};
+		self.waits()
+			&& (self.drew.is_some_and(|at| now - at > wait)
+				|| self.since.is_some_and(|at| now - at > SENT_CAP_MS))
 	}
 
-	/// Drops the expectations once [`Predict::expired`].
+	/// Drops the expectations and the doubt once [`Predict::expired`].
 	pub fn expire(&mut self, now: f64) {
 		if self.expired(now) {
-			self.clear();
+			self.forget();
+		} else if self.waits() {
+			self.since.get_or_insert(now);
 		}
 	}
 
@@ -789,7 +841,9 @@ impl Predict {
 		};
 		if newest.next.is(text, cursor) {
 			// It read what was typed last, so all before it.
-			self.doubt = None;
+			if self.doubt.as_ref().is_some_and(|doubt| doubt.alone) {
+				self.doubt = None;
+			}
 			self.clear();
 		} else if let Some(i) = self.queue.iter().position(|e| e.next.is(text, cursor)) {
 			self.base = self
@@ -1242,12 +1296,30 @@ mod tests {
 		// but no edit builds on it.
 		let mut p = doubted();
 		p.expect(|| echo("ab", 2), echo("", 0), None);
-		assert_eq!(p.foreseen(), Some(&echo("", 0)));
+		assert!(!p.open());
 		p.follow(true);
 		p.expect(|| echo("", 0), echo("x", 1), None);
-		assert_eq!((p.newest(), p.foreseen()), (Some(&echo("x", 1)), None));
+		assert!(p.open());
+		p.reconcile("x", 1, 1.0);
+		assert!(p.doubtful() && !p.open(), "that may be typing before the key");
+		let mut p = Predict::default();
+		p.unknown(|| echo("", 0));
+		p.follow(true);
+		p.expect(|| echo("", 0), echo("x", 1), None);
 		p.reconcile("x", 1, 1.0);
 		assert!(!p.doubtful());
+		// A program that draws no more: time tells.
+		for (drew, wait) in [(true, SENT_MS), (false, SENT_CAP_MS)] {
+			let mut p = doubted();
+			if drew {
+				p.heard(0.0, 4);
+			}
+			p.expire(0.0);
+			p.expire(wait);
+			assert!(p.doubtful());
+			p.expire(wait + 1.0);
+			assert!(!p.doubtful());
+		}
 	}
 
 	#[test]

@@ -90,8 +90,8 @@ use stencil_termview::{Align, Cover, Fit, Grid, GridHandle, Target};
 use stencil_ui::{Document, EventKind, Key, KeyPress, Modifiers, NodeId, ui};
 use stencil_window::grammar::{Arg, Grammar};
 use tern_surface::{
-	Caption, CaptionState, Chat, ChatWidth, EditOp, Edited, Env, Hosts, Intro, Output, Ran, RunId,
-	Shell, View,
+	Caption, CaptionState, Chat, ChatWidth, EditOp, Edited, Env, Hosts, Intro, Output, Ran, Retype,
+	RunId, Shell, View,
 	find::{Hit, Query},
 	view::DoubleLeft,
 };
@@ -2239,6 +2239,16 @@ impl Views {
 		if let Some(event) = edited.event.take() {
 			term.respond(|s| s.surface_event(&event));
 			self.hear(event);
+		}
+		if let Some(Retype { erase, text }) = edited.keys.take() {
+			for _ in 0..erase {
+				let _ = term.press(stencil_term::Key::Backspace, stencil_term::Mods::EMPTY);
+			}
+			if text.contains(char::is_control) {
+				term.paste(&text, Vec::new());
+			} else if !text.is_empty() {
+				term.write(text.as_bytes());
+			}
 		}
 		Some(edited)
 	}

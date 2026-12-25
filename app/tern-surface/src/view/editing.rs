@@ -124,6 +124,7 @@ impl View {
 		if drafting {
 			kinds::editor::drafted(m);
 			edited.event = None;
+			edited.keys = None;
 			st.editing.redraw.push(id.clone());
 			st.editing.waiting = true;
 		}
