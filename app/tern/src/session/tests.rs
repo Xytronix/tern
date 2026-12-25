@@ -336,6 +336,47 @@ fn home_overrides_an_empty_sessions_last_folder() {
 }
 
 #[test]
+#[cfg(desktop)]
+fn an_empty_session_starts_in_a_picked_omp_worktree_but_not_in_an_inherited_one() {
+	let tmp = tempfile::tempdir().expect("a folder");
+	let root = tmp.path().canonicalize().expect("its path");
+	let (repo, worktrees) = (root.join("repo"), root.join("wt"));
+	let tree = worktrees.join("task");
+	for dir in [&repo, &worktrees] {
+		std::fs::create_dir(dir).expect("a folder");
+	}
+	let git = |args: &[&str]| {
+		let status = std::process::Command::new("git")
+			.args(["-c", "user.name=t", "-c", "user.email=t@t"])
+			.args(args)
+			.current_dir(&repo)
+			.status()
+			.expect("git runs");
+		assert!(status.success(), "git {args:?}");
+	};
+	git(&["init", "-q"]);
+	git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+	git(&["worktree", "add", "-q", tree.to_str().expect("UTF-8")]);
+	// SAFETY: nextest runs each test in a process of its own; nothing
+	// else reads the environment here.
+	unsafe { std::env::set_var("OMP_WORKTREE_DIR", &worktrees) };
+
+	let mut s = session();
+	let pane = s.focus_id().expect("a pane");
+	s.pane_mut(pane).expect("the pane").dir.path = tree.clone();
+	s.close_tab(s.nav.active);
+	assert_eq!(s.tab_dir(), repo, "a closed terminal left it");
+	s.start_empty_in(&tree);
+	s.new_tab();
+	assert_eq!(s.focused().expect("a pane").dir.path, tree, "picked");
+	s.close_tab(s.nav.active);
+	assert_eq!(s.tab_dir(), repo, "the terminal opened there left it");
+	s.start_empty_in(&tree);
+	s.settings.new_tabs = TabDir::Home;
+	assert_eq!(s.tab_dir(), PathBuf::from("/tmp"), "the start folder wins");
+}
+
+#[test]
 fn stay_holds_presses_on_other_sessions_tabs_only() {
 	let mut s = session();
 	let here = s.nav.active;

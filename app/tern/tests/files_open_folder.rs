@@ -99,6 +99,42 @@ fn open_folder_replaces_the_tree_a_closed_tab_left() {
 }
 
 #[test]
+fn open_folder_shows_a_hidden_folder_inside_the_tree_a_closed_tab_left() {
+	let mut window = Window::open("open-folder-hidden");
+	let old = window.old.clone();
+	let hidden = old.join(".config");
+	std::fs::create_dir(&hidden).expect("a folder");
+	window.session.app().session.settings.file_tree.hidden = false;
+	window.run("files show");
+	window.run("files wait");
+	window.run("tab close");
+	assert_eq!(window.root(), Some(old));
+	window.open_from_palette(&hidden);
+	assert_eq!(window.root(), Some(hidden.clone()));
+	assert_eq!(window.new_tab_dir(), hidden);
+}
+
+#[test]
+fn a_folder_picked_in_a_remote_session_is_not_its_next_tabs() {
+	let mut window = Window::open("open-folder-remote");
+	let new = window.new.clone();
+	let session = &mut window.session.app().session;
+	session.settings.close_empty_sessions = false;
+	let host = session.stage_host("me@example.com").expect("a host");
+	session.new_space_on(host, None);
+	// Shows the session, so that its tab is the one that closes.
+	window.run("files show");
+	window.run("tab close");
+	window.open_from_palette(&new);
+	assert_eq!(window.root(), Some(new));
+	let session = &window.session.app().session;
+	assert!(session.tab().is_none());
+	assert_eq!(session.current_host(), host);
+	// The host expands `~`; the pick names a folder of this machine.
+	assert_eq!(window.new_tab_dir(), Path::new("~"));
+}
+
+#[test]
 fn only_a_folder_opened_in_an_empty_session_moves_its_next_tab() {
 	let mut window = Window::open("open-folder-with-a-tab");
 	let (old, new) = (window.old.clone(), window.new.clone());
