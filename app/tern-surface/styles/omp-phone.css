@@ -840,6 +840,7 @@
 		}
 		.sf-ctx {
 			--sf-ctx-ink: var(--accent);
+			order: -1;
 			flex: none;
 			width: 14px;
 			height: 14px;
@@ -879,6 +880,10 @@
 			&.sf-drafted > .sf-caption-name {
 				display: none;
 			}
+		}
+		/* no + leads the row: the text starts where the draft does */
+		.sf-chat-reader .sf-row[data-composer-part='bar']:not(:has(> .sf-attach)) > .sf-caption {
+			padding-left: 11px;
 		}
 		/* the HUD's chips: 44px to a finger, drawn where they were (their padding taken back by a
 		   negative margin); the composer's bar sizes its own */

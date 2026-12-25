@@ -313,13 +313,16 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 				s.full.clone()
 			} else {
 				let total = text::width(&s.full).max(1);
+				let ring = cx.st.beside_ring(cx.ui, el);
 				#[expect(
 					clippy::cast_possible_truncation,
 					clippy::cast_sign_loss,
 					clippy::cast_precision_loss,
 					reason = "a small positive character count"
 				)]
-				let cols = ((total as f32) * width / natural).floor().max(1.0) as usize;
+				let cols = ((total as f32) * (width - ring) / (natural - ring))
+					.floor()
+					.max(1.0) as usize;
 				// In sans the estimate is an average: "…" is about two
 				// letters wide, and the letters kept may run wider than the
 				// text's mean. Two cells fewer keep a cut inside the edge.

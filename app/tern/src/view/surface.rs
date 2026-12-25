@@ -524,6 +524,20 @@ pub struct PaneCx<'a> {
 	/// Pictures and files can be attached to its program's prompt
 	/// ([`tern_surface::Env::attach`], [`attaches`]).
 	pub attach:   bool,
+	/// What the + of its composer adds on a phone ([`offers`]).
+	pub offers:   tern_surface::view::Offers,
+}
+
+/// What the + of pane `id`'s composer adds on a phone to what the program puts
+/// in its bar ([`super::phone_composer`]).
+pub fn offers(session: &crate::session::Session, id: u64) -> tern_surface::view::Offers {
+	session
+		.pane(id)
+		.map_or_default(|p| tern_surface::view::Offers {
+			attach: attaches(p),
+			place:  !p.is_carly() && !p.dir.path.as_os_str().is_empty(),
+			git:    session.git_of(id).is_some(),
+		})
 }
 
 /// Whether pictures and files can be attached to `pane`'s program's prompt:
@@ -1050,6 +1064,7 @@ fn env<'a>(
 		images: Some(window.images.resolver(pane.id, pane.dir.clone(), None)),
 		images_version: window.images.revision(),
 		attach: cx.touch_client && pane.attach,
+		offers: pane.offers,
 		// The draft editor stands over the tab as a glimpse does: the
 		// phone, which has no glimpses, keeps the composer's own.
 		draft_editor: !cx.phone,

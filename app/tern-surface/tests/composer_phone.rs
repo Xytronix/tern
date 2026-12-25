@@ -9,7 +9,7 @@ use tern_surface::{
 	view::{ComposerAct, ComposerMenu},
 };
 
-use crate::support::Pane;
+use crate::support::{Pane, apc};
 
 /// A phone pane whose dock holds `extra` (omp's activity line, its pill, its
 /// tray) before the composer, whose bar holds the usage.
@@ -404,6 +404,27 @@ fn a_hidden_stop_gives_its_place_to_no_second_send() {
 	}
 }
 
+/// A program that shows its own Send beside Stop keeps both: no second Send,
+/// and Stop still there to tap.
+#[test]
+fn a_send_shown_beside_stop_leaves_both_in_place() {
+	let mut p = full("Then test");
+	p.frame(json!([["add", "stop", "bar", null, {"id": "stop", "k": "text", "p": {
+		"role": "omp.composer.stop", "text": "Stop", "actions": {"click": "interrupt"}}}]]));
+	settle(&mut p);
+	assert!(find(&p, ".sf-send").is_none(), "one Send");
+	for (id, act) in [("send", "submit"), ("stop", "interrupt")] {
+		let el = p.el(id).expect(id);
+		assert!(shows(&p, el), "{id}");
+		let events = tap(&mut p, el);
+		assert!(sent(&events, id, act), "{events:?}");
+	}
+	// A Send that takes no tap is a hint the sheet hides: Tern's stands in.
+	p.frame(json!([["set", "send", {"actions": null}]]));
+	settle(&mut p);
+	assert!(find(&p, ".sf-send").is_some() && !shows(&p, p.el("stop").expect("stop")));
+}
+
 /// Text the editor keeps until its program reads input goes ahead of the
 /// Send that is to send it.
 #[test]
@@ -636,6 +657,7 @@ fn an_editor_directly_in_the_composer_is_no_field_inside_the_box() {
 
 	let mut p = Pane::new();
 	p.phone = true;
+	p.attach = true;
 	let root = p.app.ui.root();
 	p.app.ui.add_class(root, "tn-phone");
 	p.frame(json!([
@@ -664,12 +686,30 @@ fn an_editor_directly_in_the_composer_is_no_field_inside_the_box() {
 /// A program that names its composer's parts, with none of omp's roles, has
 /// the phone's row too: what + lists is not in the row as well, clickable
 /// one-line texts included. Stop and the context have no part, only a role.
+/// So it is in a chat and in a surface no chat style draws.
 #[test]
 fn a_composer_without_omps_roles_has_the_phones_row() {
+	for chat in [true, false] {
+		has_the_phones_row(chat);
+	}
+}
+
+/// A phone pane whose program opened its surface without a role, as a chat or
+/// not.
+fn roleless(chat: bool) -> Pane {
 	let mut p = Pane::new();
 	p.phone = true;
 	let root = p.app.ui.root();
 	p.app.ui.add_class(root, "tn-phone");
+	p.screen
+		.feed(&apc("x", &json!({"id": "s1", "keep": false})));
+	p.screen
+		.feed(&apc("o", &json!({"id": "s1", "mode": "inline", "chat": chat})));
+	p
+}
+
+fn has_the_phones_row(chat: bool) {
+	let mut p = roleless(chat);
 	p.frame(json!([
 		["add", "main", "s1", null, {"id": "main", "k": "col"}],
 		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
@@ -700,9 +740,10 @@ fn a_composer_without_omps_roles_has_the_phones_row() {
 	let ring = p.app.ui.rect(ring).raw();
 	assert!(ring.w >= 14.0 && ring.h >= 14.0, "in a model that is a text too: {ring:?}");
 	for id in ["extras", "cost"] {
-		assert!(!shows(&p, p.el(id).expect(id)), "{id} is behind +");
+		assert!(!shows(&p, p.el(id).expect(id)), "{id} is behind +, chat: {chat}");
 	}
-	assert!(find(&p, ".sf-send").is_some(), "the draft steers the turn");
+	let send = find(&p, ".sf-send").expect("the draft steers the turn");
+	assert!(takes_44px(&mut p, send));
 	assert!(!shows(&p, p.el("stop").expect("stop")), "one button in the slot");
 	let plus = find(&p, ".sf-attach").expect("+");
 	assert!(takes_44px(&mut p, plus));
@@ -712,6 +753,118 @@ fn a_composer_without_omps_roles_has_the_phones_row() {
 	p.focused = false;
 	settle(&mut p);
 	assert!(p.app.ui.rect(col).raw().h < open && !shows(&p, model), "folded, the row alone");
+}
+
+/// A program's composer whose bar holds a model named `model` alone, and none
+/// of the host's chips.
+fn bare(model: &str) -> Pane {
+	let mut p = roleless(true);
+	p.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col"}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"composerPart": "composer"}, "c": [
+				{"id": "ed", "k": "editor", "p": {"text": "one", "cursor": 3, "sendable": true}},
+				{"id": "bar", "k": "row", "p": {"composerPart": "bar", "hostChips": []}, "c": [
+					{"id": "model", "k": "text", "p": {"composerPart": "model", "text": model,
+						"wrap": "none", "actions": {"click": "model"}}},
+				]},
+			]},
+		]}],
+		["focus", "ed"],
+	]));
+	settle(&mut p);
+	p
+}
+
+/// A model that is a text too long for the row is cut to fit, and cut again
+/// as it changes: the ring leads what is left of it.
+#[test]
+fn the_context_ring_leads_a_model_name_cut_to_fit() {
+	let long = "provider/a-model-with-a-very-long-name".repeat(6);
+	let mut p = bare(&long);
+	p.frame(json!([["add", "ctx", "n", "ed", {"id": "ctx", "k": "meter", "p": {
+		"role": "omp.composer.context", "value": 0.6}}]]));
+	let model = p.el("model").expect("model");
+	for text in [long.clone(), "Demo Model".to_owned(), format!("other/{long}")] {
+		p.frame(json!([["set", "model", {"text": text}]]));
+		for _ in 0..3 {
+			settle(&mut p);
+			p.fit();
+			let shown = p.app.ui.text_content(model);
+			assert_eq!(shown.contains('…'), text.len() > 20, "{shown}");
+			let ring = p.app.ui.rect(find(&p, ".sf-ctx").expect("the ring")).raw();
+			let chip = p.app.ui.rect(model).raw();
+			assert!(ring.x - chip.x < 16.0 && ring.w >= 14.0, "{ring:?} leads {chip:?}: {shown}");
+			let ui = &p.app.ui;
+			let end = ui
+				.children(model)
+				.iter()
+				.map(|&el| ui.rect_now(el).raw().right());
+			let end = end.fold(0.0, f32::max);
+			assert!(end <= chip.right(), "{end} runs past {chip:?}: {shown}");
+		}
+	}
+}
+
+/// + shows only while it lists something: of the program's or the host's.
+#[test]
+fn plus_shows_only_while_it_has_something_to_list() {
+	let mut p = bare("Demo Model");
+	let plus = |p: &mut Pane| {
+		settle(p);
+		find(p, ".sf-attach").is_some()
+	};
+	assert!(!plus(&mut p), "nothing to list");
+
+	p.frame(json!([["add", "cost", "bar", null, {"id": "cost", "k": "text", "p": {
+		"composerPart": "usage", "text": "$0.24"}}]]));
+	assert!(plus(&mut p), "the bar's spending");
+	p.frame(json!([["set", "cost", {"hidden": true}]]));
+	assert!(!plus(&mut p), "hidden, it is not listed");
+
+	p.place = ("notes".into(), "~/notes".into());
+	assert!(!plus(&mut p), "a chip the bar leaves out");
+	p.frame(json!([["set", "bar", {"hostChips": ["place"]}]]));
+	assert!(plus(&mut p), "the folder");
+	p.place = Default::default();
+	assert!(!plus(&mut p));
+
+	p.attach = true;
+	assert!(plus(&mut p), "files to attach");
+	p.attach = false;
+	assert!(!plus(&mut p));
+	p.tags.0 = "work".into();
+	assert!(plus(&mut p), "the profile");
+}
+
+/// A surface no chat style draws takes the phone's composer look for a
+/// composer alone: other docks, and every dock off a phone, keep their own.
+#[test]
+fn a_plain_surfaces_dock_changes_its_look_only_for_a_phones_composer() {
+	let mut p = roleless(false);
+	p.frame(json!([
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "note", "k": "text", "p": {"text": "Ready"}},
+		]}],
+	]));
+	settle(&mut p);
+	let styled = |p: &Pane| find(p, ".sf-chat-reader").is_some();
+	assert!(!styled(&p), "no composer");
+	p.frame(json!([["add", "n", "dock", null, {"id": "n", "k": "col", "p": {
+		"composerPart": "composer"}, "c": [
+		{"id": "ed", "k": "editor", "p": {"text": ""}},
+		{"id": "bar", "k": "row", "p": {"composerPart": "bar"}},
+	]}]]));
+	settle(&mut p);
+	assert!(styled(&p));
+	assert!(find(&p, ".sf-main.sf-chat-reader").is_none(), "what it shows over it stays its own");
+	p.phone = false;
+	settle(&mut p);
+	assert!(!styled(&p), "a tablet");
+	p.phone = true;
+	p.frame(json!([["del", "n"]]));
+	settle(&mut p);
+	assert!(!styled(&p), "the composer left");
 }
 
 #[test]

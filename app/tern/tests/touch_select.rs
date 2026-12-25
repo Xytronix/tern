@@ -494,6 +494,51 @@ fn a_phone_composers_sheet_leaves_out_the_chips_its_program_does_not_take() {
 	}
 }
 
+/// A composer with nothing for + to list shows none until its program takes
+/// pastes, which the host can then attach to, or lets Tern list the folder.
+#[test]
+fn a_phone_composers_plus_waits_for_something_to_list() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	let play = |session: &mut Session<Tern>, name: &str, bar: serde_json::Value| {
+		let mut ops = vec![
+			json!({"verb": "q", "body": {"q": "hello", "v": [1], "app": "demo"}}),
+			json!({"verb": "o", "body": {"id": "s:1", "mode": "inline", "title": "demo", "chat": true}}),
+		];
+		ops.push(json!({"verb": "f", "body": {"sf": "s:1", "s": 1, "ops": [
+			["add", "main", "s:1", null, {"id": "main", "k": "col"}],
+			["add", "dock", "s:1", null, {"id": "dock", "k": "col", "c": [
+				{"id": "n", "k": "col", "p": {"composerPart": "composer"}, "c": [
+					{"id": "ed", "k": "editor", "p": {"text": "", "cursor": 0, "sendable": true}},
+					{"id": "bar", "k": "row", "p": bar, "c": [
+						{"id": "model", "k": "text", "p": {"composerPart": "model", "text": "Demo"}},
+					]},
+				]},
+			]}],
+		]}}));
+		let lines: Vec<String> = ops
+			.into_iter()
+			.map(|mut op| {
+				op["t"] = json!(0);
+				op["dir"] = json!("out");
+				op.to_string()
+			})
+			.collect();
+		let path = dir.path().join(name);
+		std::fs::write(&path, lines.join("\n") + "\n").expect("written");
+		run(session, &format!("surface-play {:?}", path.to_str().expect("UTF-8")));
+		run(session, "wait 700");
+		assert!(has(session, ".sf-dock [data-composer-part=bar]"), "the composer");
+	};
+	play(&mut session, "folder.jsonl", json!({"composerPart": "bar"}));
+	assert!(has(&mut session, ".sf-attach"), "the folder");
+	play(&mut session, "bare.jsonl", json!({"composerPart": "bar", "hostChips": []}));
+	assert!(!has(&mut session, ".sf-attach"), "nothing to list");
+	run(&mut session, r#"feed "goldens/fixtures/paste-events.txt""#);
+	run(&mut session, "wait 700");
+	assert!(has(&mut session, ".sf-attach"), "files to attach");
+}
+
 /// The + of a sleeping chat lists what its bar holds, and a row wakes the
 /// pane with its action, as the bar's own controls do.
 #[test]
@@ -555,10 +600,40 @@ fn a_sleeping_composers_plus_lists_its_items_and_a_row_wakes_the_pane() {
 	assert!(waking(&mut session), "the level picked wakes it");
 }
 
-/// A read-only view of a subagent has nothing to type into: Back shows
-/// without a tap on the composer first, and brings no keyboard.
+/// A read-only view of a subagent has nothing to type into: its ways back
+/// show without a tap on the composer first, and bring no keyboard, whether
+/// omp's roles or a program's own parts mark them.
 #[test]
 fn back_from_a_read_only_subagent_on_a_phone_opens_no_keyboard() {
+	let omp = json!({"p": {"role": "omp.editor"}, "c": [
+		{"id": "head", "k": "row", "p": {"role": "omp.composer.focus"}, "c": [
+			{"id": "crumb", "k": "text", "p": {"role": "omp.composer.crumb", "text": "Planner",
+				"actions": {"click": "focus:Planner"}}},
+			{"id": "agent", "k": "text", "p": {"role": "omp.composer.agent", "text": "Scout"}},
+			{"id": "exit", "k": "row", "p": {"role": "omp.composer.exit",
+				"actions": {"click": "focus:Main"}}, "c": [
+				{"id": "back", "k": "text", "p": {"text": "Back"}},
+			]},
+		]},
+	]});
+	let own = json!({"p": {"composerPart": "composer"}, "c": [
+		{"id": "head", "k": "row", "c": [
+			{"id": "crumb", "k": "text", "p": {"composerPart": "crumb", "text": "Planner",
+				"actions": {"click": "show:planner"}}},
+			{"id": "agent", "k": "text", "p": {"text": "Scout"}},
+			{"id": "exit", "k": "row", "p": {"composerPart": "exit",
+				"actions": {"click": "show:main"}}, "c": [
+				{"id": "back", "k": "text", "p": {"text": "Back"}},
+			]},
+		]},
+	]});
+	for (name, view) in [("omp's roles", omp), ("its own parts", own)] {
+		ways_back_open_no_keyboard(name, &view);
+	}
+}
+
+/// The demo chat with its composer's props and children replaced by `view`'s.
+fn ways_back_open_no_keyboard(name: &str, view: &serde_json::Value) {
 	let dir = tempfile::tempdir().expect("shots");
 	let mut session = phone_composer(&dir);
 	let fixture = std::fs::read_to_string("goldens/fixtures/phone-composer.jsonl").expect("fixture");
@@ -570,21 +645,23 @@ fn back_from_a_read_only_subagent_on_a_phone_opens_no_keyboard() {
 		.iter_mut()
 		.find_map(|line| composer_of(line))
 		.expect("the composer");
-	composer["c"] = json!([{"id": "head", "k": "row", "p": {"role": "omp.composer.focus"}, "c": [
-		{"id": "agent", "k": "text", "p": {"role": "omp.composer.agent", "text": "Scout"}},
-		{"id": "exit", "k": "row", "p": {"role": "omp.composer.exit",
-			"actions": {"click": "focus:Main"}}, "c": [
-			{"id": "back", "k": "text", "p": {"text": "Back"}},
-		]},
-	]}]);
+	for key in ["p", "c"] {
+		composer[key] = view[key].clone();
+	}
 	let path = dir.path().join("read-only.jsonl");
 	let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
 	std::fs::write(&path, lines.join("\n")).expect("written");
 	run(&mut session, &format!("surface-play {:?} until 1", path.to_str().expect("UTF-8")));
 	run(&mut session, "wait 700");
-	assert_tappable(&mut session, "[data-role='omp.composer.exit']");
-	tap(&mut session, "[data-role='omp.composer.exit']");
-	assert!(!typing(&mut session) && !has(&mut session, "#panel.ph-typing"));
+	for part in ["crumb", "exit"] {
+		let selector = format!("[data-composer-part='{part}']");
+		assert_tappable(&mut session, &selector);
+		tap(&mut session, &selector);
+		assert!(
+			!typing(&mut session) && !has(&mut session, "#panel.ph-typing"),
+			"{part}, marked by {name}"
+		);
+	}
 }
 
 /// The composer's node (`omp.editor`) somewhere in `value`.

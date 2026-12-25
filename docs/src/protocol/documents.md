@@ -59,21 +59,23 @@ provides the mouse Back action; each `"crumb"` part with a click action is a
 level between the main session and the agent shown, in order. Tern reads them
 as the agent's ancestors.
 
-On a phone the composer is one row until the user types. The bar's
-`"extras"`, `"rate"`, `"usage"` and `"effort"` parts, and each child with the
-role `omp.composer.mode`, leave the row and are listed behind its + button;
-the `"model"` part shows while the user types. Any other child stays in the
-row, so give one that switches a mode that role. Empty rows and spacers take
-no room there. An item the bar hides is not listed behind + either. A
-`disabled` or `busy` button does nothing from there, nor does an item whose
-action you removed after the user opened the list. A composer without a bar
-doesn't fold on a phone.
+On a phone the composer is one row until the user types. It has Tern's look
+there, with or without `chat: true` on the surface. The bar's `"extras"`,
+`"rate"`, `"usage"` and `"effort"` parts, and each child with the role
+`omp.composer.mode`, leave the row and are listed behind its + button; the
+`"model"` part shows while the user types. Any other child stays in the row,
+so give one that switches a mode that role. Empty rows and spacers take no
+room there. An item the bar hides is not listed behind + either. A `disabled`
+or `busy` button does nothing from there, nor does an item whose action you
+removed after the user opened the list. The + button shows only while it has
+something to list. A composer without a bar doesn't fold on a phone.
 
 A composer that takes a message while a turn runs sets boolean `steer` on its
 container. On a phone, while the bar shows a stop button (role
 `omp.composer.stop`, not `hidden`) and the draft isn't empty, a `sendable`
 editor's Send takes that button's place and sends the action `submit` to the
-container. Without `steer`, the stop button stays.
+container. Without `steer`, or while the bar shows a send button of its own
+(role `omp.composer.send`), the stop button stays.
 
 A composer that asks a question in place of its draft sets boolean `ask` on
 its container. It then takes answers, not prompts: Tern never sends a prompt

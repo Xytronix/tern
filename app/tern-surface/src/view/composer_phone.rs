@@ -14,15 +14,17 @@
 
 use super::*;
 
-/// The composer's buttons (the links of its viewing header among them), whose
-/// press is neither a paste ([`composer_hold`]) nor a wish to type: a folded
-/// composer stays folded under it.
+/// The composer's buttons (its ways back and the links of omp's viewing
+/// header among them), whose press is neither a paste ([`composer_hold`]) nor
+/// a wish to type: a folded composer stays folded under it.
 pub const COMPOSER_BUTTONS: &str = concat!(
 	".sf-attach,.sf-send,",
 	"[data-role='omp.composer.send'],",
 	"[data-role='omp.composer.stop'],",
 	"[data-role='omp.composer.skip'],",
 	"[data-role='omp.composer.dictation'],",
+	"[data-composer-part='exit'],",
+	"[data-composer-part='crumb'],",
 	"[data-role='omp.composer.focus'] .sf-act"
 );
 
@@ -41,6 +43,20 @@ impl PhoneRow {
 	/// Whether a click on node `id` does nothing: Send with nothing to send.
 	pub(super) fn mutes(&self, id: &str) -> bool {
 		self.mute.as_deref() == Some(id)
+	}
+}
+
+impl State {
+	/// How much of text `el`'s width, as laid out, a context ring leading it
+	/// and its padding keep from its letters; 0 without a ring.
+	pub(crate) fn beside_ring(&self, ui: &stencil_ui::Document, el: NodeId) -> f32 {
+		let kids = ui.children(el);
+		let ring = self.composer.phone.ring.filter(|ring| kids.contains(ring));
+		let Some(run) = ring.and_then(|ring| kids.iter().find(|&&kid| kid != ring)) else {
+			return 0.0;
+		};
+		let lead = ui.rect_now(*run).raw().x - ui.rect_now(el).raw().x;
+		lead + ui.node(el).layout().padding.right
 	}
 }
 
@@ -91,6 +107,17 @@ pub struct Without {
 	pub git:   bool,
 	/// The checkout's pull request.
 	pub pull:  bool,
+}
+
+/// What the host's + sheet adds on a phone ([`Env::offers`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offers {
+	/// Pictures and files to attach.
+	pub attach: bool,
+	/// The folder.
+	pub place:  bool,
+	/// The checkout.
+	pub git:    bool,
 }
 
 /// The session's thinking level and the levels it can take.
@@ -229,8 +256,14 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 		cx.ui
 			.toggle_class(mic, "sf-elsewhere", idle && !cx.env.run_code);
 	}
-	let steers =
-		!blank && child("omp.composer.stop").is_some_and(shown) && part::takes_submit(doc, col);
+	// A program that shows its own Send beside Stop needs no other; one that
+	// takes no tap is a hint the sheet hides.
+	let own_send = child("omp.composer.send").is_some_and(shown)
+		&& send.is_some_and(|(_, el)| !cx.ui.has_class(el, "sf-phone-hint"));
+	let steers = !blank
+		&& !own_send
+		&& child("omp.composer.stop").is_some_and(shown)
+		&& part::takes_submit(doc, col);
 	cx.ui.toggle_class(el, "sf-steers", steers);
 	sync_send(cx, &mut row, el, steers);
 	let chip = doc
@@ -300,8 +333,10 @@ fn sync_ring(cx: &mut Cx<'_>, row: &mut PhoneRow, chip: Option<&Node>, meter: Op
 		cx.ui.set_attr(el, "role", "img");
 		el
 	});
-	let first = cx.ui.children(host).first().copied();
-	if first != Some(el) {
+	// The sheet's `order` keeps it leading: a text that fits its name draws
+	// its runs before any child it does not know.
+	if cx.ui.parent(el) != Some(host) {
+		let first = cx.ui.children(host).first().copied();
 		cx.ui.insert_before(host, el, first);
 	}
 	let p = Props(meter.props());
@@ -382,13 +417,30 @@ fn rate_row(doc: &Document, node: &Node) -> Option<ComposerRow> {
 	Some(row)
 }
 
+/// Whether + has anything to list on a phone, of the host's ([`Env::offers`],
+/// [`Env::tags`]) or the bar's own ([`View::composer_menu`]).
+pub(super) fn lists(cx: &Cx<'_>) -> bool {
+	let (env, doc) = (cx.env, cx.doc());
+	let bar = composer_bar(cx.st, doc);
+	env.offers.attach
+		|| !env.tags.profile.is_empty()
+		|| (env.offers.place && takes_chip(bar, "place"))
+		|| (env.offers.git && takes_chip(bar, "git"))
+		|| (env.tags.pull.is_some() && takes_chip(bar, "pull"))
+		|| View::menu(cx.st, doc)
+			.is_some_and(|m| m.git.is_some() || m.effort.is_some() || !m.rows.is_empty())
+}
+
 impl View {
 	/// What + lists of the dock's composer on a phone: what its one row has
 	/// no room for. `None` while there is no composer.
 	pub fn composer_menu(&self, surface: &Surface) -> Option<ComposerMenu> {
-		let st = self.st.borrow();
-		let doc = surface.doc();
-		let col = composer_node(&st, doc)?;
+		Self::menu(&self.st.borrow(), surface.doc())
+	}
+
+	/// [`View::composer_menu`] of `doc`.
+	fn menu(st: &State, doc: &Document) -> Option<ComposerMenu> {
+		let col = composer_node(st, doc)?;
 		let mut menu = ComposerMenu {
 			title: st
 				.composer
@@ -427,7 +479,7 @@ impl View {
 				});
 			}
 		}
-		let Some(bar) = composer_bar(&st, doc) else {
+		let Some(bar) = composer_bar(st, doc) else {
 			return Some(menu);
 		};
 		menu.without = Without {
@@ -435,7 +487,7 @@ impl View {
 			git:   !takes_chip(Some(bar), "git"),
 			pull:  !takes_chip(Some(bar), "pull"),
 		};
-		menu.effort = effort_row(&st, doc);
+		menu.effort = effort_row(st, doc);
 		for node in doc.children(bar).filter(|n| shown(bar) && shown(n)) {
 			match part::composer(node) {
 				Some("extras") => {

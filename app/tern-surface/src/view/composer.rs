@@ -655,11 +655,17 @@ pub(super) fn composer_hold(st: &mut State, ui: &stencil_ui::Document, ev: &mut 
 
 /// Keeps + as a `button.sf-deco.sf-attach` leading the dock's composer bar
 /// (after the program's mark) while the host can attach to the prompt
-/// ([`Env::attach`]), and always on a phone, where it lists the bar's other
-/// items too ([`View::composer_menu`]): a tap asks the host what to attach
+/// ([`Env::attach`]), on a phone while it has anything to list ([`lists`]),
+/// the bar's other items among it: a tap asks the host what to attach
 /// ([`Output::Attach`]). Nowhere without a bar. True when the DOM changed.
 pub(super) fn sync_attach(cx: &mut Cx<'_>) -> bool {
-	let host = bar_el(cx).filter(|_| cx.env.attach || cx.env.phone);
+	let host = bar_el(cx).filter(|_| {
+		if cx.env.phone {
+			lists(cx)
+		} else {
+			cx.env.attach
+		}
+	});
 	let old = cx
 		.st
 		.composer

@@ -26,6 +26,12 @@ versions (`src/changelog.rs`).
 
 - Viewing a read-only subagent on a phone hid its name and Back
 
+### Removed
+
+#### Plugins
+
+- The `spend` prop of a `text`: phones list a composer's cost behind + as the program wrote it
+
 ## 1.0.4
 
 ### Added

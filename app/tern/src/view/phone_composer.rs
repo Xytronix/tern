@@ -42,7 +42,7 @@ pub fn open(app: &mut Tern, pane: u64) {
 	let Some(p) = app.session.pane(pane) else {
 		return;
 	};
-	let attaches = surface::attaches(p);
+	let offers = surface::offers(&app.session, pane);
 	let place = app.session.place(p);
 	let mut menu = p
 		.term
@@ -61,15 +61,14 @@ pub fn open(app: &mut Tern, pane: u64) {
 			.map(|git| (gitinfo::chip(git), gitinfo::marks(git))),
 		told:   menu.git.take(),
 		pull:   tags.pull.filter(|_| !without.pull),
-		folder: Some((place.label, place.path))
-			.filter(|(label, _)| !without.place && !label.is_empty()),
+		folder: (offers.place && !without.place).then_some((place.label, place.path)),
 	};
 	touch::haptic(app, Haptic::Light);
 	let spec = Spec::new(menu.title.clone())
 		.class("ps-composer")
 		.at(Detent::Medium);
 	phone_sheet::open(app, spec, move |app, parts| {
-		if attaches {
+		if offers.attach {
 			attach_rows(&mut app.ui, parts.page, pane, typing);
 		}
 		repo_rows(app, parts.page, pane, repo);
