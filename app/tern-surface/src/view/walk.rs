@@ -216,6 +216,7 @@ impl Mounted {
 			drawn: 0,
 			folded_stub: false,
 			lead: Vec::new(),
+			decor: None,
 			state: None,
 		}
 	}

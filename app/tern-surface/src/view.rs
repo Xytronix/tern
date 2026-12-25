@@ -1555,6 +1555,11 @@ pub struct Mounted {
 	/// walk projects them onto whichever child comes first after each
 	/// placement ([`lead`]).
 	pub(crate) lead:        Vec<NodeId>,
+	/// A decoration its owner put ahead of the kind's own content in `el`: a
+	/// kind that fits that content to the element leaves the decoration its
+	/// room. Counts only while it is a child of `el`, so removing the element
+	/// is enough to let go of it.
+	pub(crate) decor:       Option<NodeId>,
 	/// Kind-specific state.
 	pub state:              Option<Box<dyn Any>>,
 }

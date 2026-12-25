@@ -6,7 +6,8 @@
 //! needs: how full the context is as a ring in the model chip
 //! (`span.sf-deco.sf-ctx`), Send grayed while there is nothing to send
 //! (`.sf-blank` on the bar), and Send in Stop's place once there is, while a
-//! turn runs (`button.sf-deco.sf-send`, `.sf-steers` on the bar).
+//! turn runs (`button.sf-deco.sf-send`, `.sf-steers` on the bar). Without a +
+//! ([`sync_attach`]) the bar is `.sf-no-attach`: its text leads the row.
 //!
 //! The bar's facts, modes, level and spending have no room beside a thumb's
 //! buttons: the sheet hides them (omp-phone.css) and + lists them
@@ -43,20 +44,6 @@ impl PhoneRow {
 	/// Whether a click on node `id` does nothing: Send with nothing to send.
 	pub(super) fn mutes(&self, id: &str) -> bool {
 		self.mute.as_deref() == Some(id)
-	}
-}
-
-impl State {
-	/// How much of text `el`'s width, as laid out, a context ring leading it
-	/// and its padding keep from its letters; 0 without a ring.
-	pub(crate) fn beside_ring(&self, ui: &stencil_ui::Document, el: NodeId) -> f32 {
-		let kids = ui.children(el);
-		let ring = self.composer.phone.ring.filter(|ring| kids.contains(ring));
-		let Some(run) = ring.and_then(|ring| kids.iter().find(|&&kid| kid != ring)) else {
-			return 0.0;
-		};
-		let lead = ui.rect_now(*run).raw().x - ui.rect_now(el).raw().x;
-		lead + ui.node(el).layout().padding.right
 	}
 }
 
@@ -209,7 +196,7 @@ fn program_send<'d>(cx: &Cx<'d>, bar: &'d Node) -> Option<(&'d str, NodeId)> {
 }
 
 /// Keeps a phone's composer row (see the module docs); true when the DOM
-/// changed. Runs once the editor drew what was typed.
+/// changed. Runs once the editor drew what was typed, after [`sync_attach`].
 pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 	let before = cx.ui.generation();
 	let doc = cx.doc();
@@ -226,8 +213,9 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 			cx.ui.remove(el);
 		}
 		if let Some((_, bar, el)) = found {
-			cx.ui.remove_class(el, "sf-blank");
-			cx.ui.remove_class(el, "sf-steers");
+			for class in ["sf-blank", "sf-steers", "sf-no-attach"] {
+				cx.ui.remove_class(el, class);
+			}
 			if let Some((_, send)) = program_send(cx, bar) {
 				cx.ui.remove_attr(send, "aria-disabled");
 			}
@@ -237,6 +225,8 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 	let child = |role: &str| doc.children(bar).find(|n| n.role() == Some(role));
 	let blank = blank(cx, col);
 	cx.ui.toggle_class(el, "sf-blank", blank);
+	let plus = cx.st.composer.attach.is_some();
+	cx.ui.toggle_class(el, "sf-no-attach", !plus);
 	let send = program_send(cx, bar);
 	if let Some((_, el)) = send {
 		cx.ui
@@ -338,6 +328,9 @@ fn sync_ring(cx: &mut Cx<'_>, row: &mut PhoneRow, chip: Option<&Node>, meter: Op
 	if cx.ui.parent(el) != Some(host) {
 		let first = cx.ui.children(host).first().copied();
 		cx.ui.insert_before(host, el, first);
+		if let Some(m) = chip.and_then(|n| cx.st.nodes.get_mut(n.id())) {
+			m.decor = Some(el);
+		}
 	}
 	let p = Props(meter.props());
 	let value = p.num("value");

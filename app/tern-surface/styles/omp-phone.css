@@ -882,7 +882,7 @@
 			}
 		}
 		/* no + leads the row: the text starts where the draft does */
-		.sf-chat-reader .sf-row[data-composer-part='bar']:not(:has(> .sf-attach)) > .sf-caption {
+		.sf-chat-reader .sf-row[data-composer-part='bar'].sf-no-attach > .sf-caption {
 			padding-left: 11px;
 		}
 		/* the HUD's chips: 44px to a finger, drawn where they were (their padding taken back by a

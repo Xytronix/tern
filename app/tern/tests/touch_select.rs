@@ -14,7 +14,10 @@ use tern::{
 		identity::Identity,
 		wire,
 	},
-	session::hosts::native,
+	session::{
+		hosts::native,
+		tmux::{Mirror, Tmux},
+	},
 	view::Tern,
 };
 
@@ -598,6 +601,85 @@ fn a_sleeping_composers_plus_lists_its_items_and_a_row_wakes_the_pane() {
 	tap(&mut session, ".ps-composer .ps-row[data-key=level]");
 	run(&mut session, "wait 600");
 	assert!(waking(&mut session), "the level picked wakes it");
+}
+
+/// A program's end of a terminal: what is sent to it, for as long as the test
+/// listens.
+struct Sent(flume::Sender<Vec<u8>>);
+
+impl stencil_term::Link for Sent {
+	fn write(&mut self, bytes: &[u8]) {
+		drop(self.0.send(bytes.to_vec()));
+	}
+
+	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		None
+	}
+
+	fn clear(&mut self) {}
+}
+
+/// A chat inside tmux is drawn over the pane tmux runs in: its + lists what
+/// its own bar holds, and a row acts in its program.
+#[test]
+fn the_plus_of_a_chat_inside_tmux_lists_its_items_and_a_row_acts_in_it() {
+	const MIRROR: u64 = 900;
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	let app = session.app();
+	// A render hands the session its terminals back from the grids.
+	app.render();
+	let host = app.session.focus_id().expect("a pane");
+	let pane = app.session.pane_mut(host).expect("the pane");
+	let screen = pane.term.as_ref().expect("its terminal").screen();
+	let (cols, rows) = (screen.cols(), screen.rows());
+	let config = stencil_term::Config { surfaces: true, ..stencil_term::Config::default() };
+	let mut screen = stencil_term::Screen::with_config(cols, rows, config);
+	let open = json!({"id": "s1", "mode": "inline", "chat": true});
+	let frame = json!({"sf": "s1", "s": 1, "ops": [
+		["add", "main", "s1", null, {"id": "main", "k": "col"}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"composerPart": "composer"}, "c": [
+				{"id": "ed", "k": "editor", "p": {"text": "", "cursor": 0, "sendable": true}},
+				{"id": "bar", "k": "row", "p": {"composerPart": "bar"}, "c": [
+					{"id": "fast", "k": "text", "p": {"role": "omp.composer.mode", "text": "Fast",
+						"actions": {"click": "mode.fast"}}},
+				]},
+			]},
+		]}],
+		["focus", "ed"],
+	]});
+	screen.feed(format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	let (tx, rx) = flume::unbounded();
+	let term = stencil_term::Terminal::remote(screen, Sent(tx), &stencil_term::Inbox::new());
+	let overlay = wire::TmuxOverlay { pane: MIRROR, col: 0, row: 0, cols, rows, active: true };
+	pane.tmux = Some(Tmux {
+		view:    wire::TmuxView {
+			cols,
+			rows,
+			overlays: vec![overlay],
+			mirrors: vec![MIRROR],
+			..wire::TmuxView::default()
+		},
+		mirrors: vec![Mirror { id: MIRROR, term: Some(term) }],
+	});
+	app.render();
+	run(&mut session, "wait 700");
+
+	tap(&mut session, ".sf-attach");
+	run(&mut session, "wait 600");
+	assert_eq!(session.app().session.focus_id(), Some(host));
+	assert!(has(&mut session, ".ps-composer .ps-row[data-key=fact]"), "the mode in its bar");
+	assert!(!has(&mut session, ".ps-composer .ps-row[data-key=folder]"), "none of Tern's own");
+	tap(&mut session, ".ps-composer .ps-row[data-key=fact]");
+	run(&mut session, "wait 600");
+	let bytes: Vec<u8> = rx.drain().flatten().collect();
+	let sent = String::from_utf8_lossy(&bytes);
+	assert!(sent.contains(r#""act":"mode.fast""#), "{sent:?}");
 }
 
 /// A read-only view of a subagent has nothing to type into: its ways back

@@ -34,19 +34,21 @@ struct Repo {
 	folder: Option<(String, String)>,
 }
 
-/// The + of pane `pane`'s composer: its sheet rises.
+/// The + of pane `pane`'s composer: its sheet rises. A tmux pane mirror's
+/// ([`super::tmux`]) lists its program's items alone, as its bar shows none
+/// of Tern's chips.
 pub fn open(app: &mut Tern, pane: u64) {
-	if app.session.focus_id() != Some(pane) {
-		app.session.focus(pane);
+	let host = app.session.mirror_host(pane).unwrap_or(pane);
+	if app.session.focus_id() != Some(host) {
+		app.session.focus(host);
 	}
-	let Some(p) = app.session.pane(pane) else {
+	if app.session.pane(host).is_none() {
 		return;
-	};
+	}
 	let offers = surface::offers(&app.session, pane);
-	let place = app.session.place(p);
-	let mut menu = p
-		.term
-		.as_ref()
+	let mut menu = app
+		.session
+		.term_or_mirror_mut(pane)
 		.and_then(|term| app.stage.surfaces(pane)?.composer_menu(term))
 		.unwrap_or_default();
 	// The sheet's own taps let go of the keys.
@@ -61,7 +63,14 @@ pub fn open(app: &mut Tern, pane: u64) {
 			.map(|git| (gitinfo::chip(git), gitinfo::marks(git))),
 		told:   menu.git.take(),
 		pull:   tags.pull.filter(|_| !without.pull),
-		folder: (offers.place && !without.place).then_some((place.label, place.path)),
+		folder: app
+			.session
+			.pane(pane)
+			.filter(|_| offers.place && !without.place)
+			.map(|p| {
+				let place = app.session.place(p);
+				(place.label, place.path)
+			}),
 	};
 	touch::haptic(app, Haptic::Light);
 	let spec = Spec::new(menu.title.clone())
@@ -217,12 +226,13 @@ fn effort_row(ui: &mut Document, group: NodeId, pane: u64, effort: EffortRow) {
 	row.mount(ui, group);
 }
 
-/// Closes the sheet and runs an action of pane `pane`'s composer; asleep, the
-/// pane wakes with it ([`surface::Ask::WakeWithAction`]).
+/// Closes the sheet and runs an action of pane (or tmux pane mirror) `pane`'s
+/// composer; asleep, the pane wakes with it
+/// ([`surface::Ask::WakeWithAction`]).
 fn run(doc: &mut Document, pane: u64, act: ComposerAct) {
 	then(doc, move |app| {
 		let Tern { session, stage, .. } = &mut *app;
-		if let Some(term) = session.pane(pane).and_then(|p| p.term.as_ref())
+		if let Some(term) = session.term_or_mirror_mut(pane)
 			&& stage
 				.surfaces_only_mut(pane)
 				.is_some_and(|views| views.run_composer_row(term, &act))

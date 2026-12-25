@@ -837,6 +837,76 @@ fn plus_shows_only_while_it_has_something_to_list() {
 	assert!(plus(&mut p), "the profile");
 }
 
+/// Without a + the row's text starts where the draft does, and the bar says
+/// so to the sheet.
+#[test]
+fn the_rows_text_moves_in_while_no_plus_leads_it() {
+	let mut p = bare("Demo Model");
+	let bar = p.el("bar").expect("bar");
+	for plus in [false, true, false] {
+		p.attach = plus;
+		settle(&mut p);
+		assert_eq!(find(&p, ".sf-attach").is_some(), plus);
+		assert_eq!(p.app.ui.has_class(bar, "sf-no-attach"), !plus, "+: {plus}");
+		let caption = find(&p, ".sf-caption").expect("the row's text");
+		let inset = p.app.ui.node(caption).layout().padding.left;
+		assert_eq!(inset, if plus { 0.0 } else { 11.0 }, "+: {plus}");
+	}
+	p.phone = false;
+	settle(&mut p);
+	assert!(!p.app.ui.has_class(bar, "sf-no-attach"), "a phone's row alone");
+}
+
+/// A card a program anchors to a part that left the row, as the part's action
+/// from + may open it, goes beside the composer; one whose part the program
+/// hides itself stays hidden with it.
+#[test]
+fn a_card_anchored_to_a_part_behind_plus_shows_beside_the_composer() {
+	let mut p = full("one");
+	let ui = &mut p.app.ui;
+	let layer = ui.children(ui.body())[2];
+	ui.set_style(layer, "position:absolute;left:0;top:0;width:800px;height:600px".to_owned());
+	p.frame(json!([["del", "fx"], ["add", "level", "bar", null, {"id": "level", "k": "text", "p": {
+		"composerPart": "effort", "text": "Careful", "actions": {"click": "careful"}}}]]));
+	settle(&mut p);
+	let row = menu(&p).rows.into_iter().find(|r| r.label == "Careful");
+	let act = row.and_then(|r| r.act).expect("listed with its action");
+	p.events();
+	assert!(run_row(&mut p, &act));
+	p.sync();
+	assert!(sent(&p.events(), "level", "careful"));
+
+	p.frame(json!([["add", "layer", "s1", null, {"id": "layer", "k": "col", "c": [
+		{"id": "ov", "k": "overlay", "p": {"anchor": {"node": "level"}}, "c": [
+			{"id": "ov.t", "k": "text", "p": {"text": "How careful?"}},
+		]},
+	]}]]));
+	settle(&mut p);
+	let card = p.child(p.el("ov").expect("overlay"), "sf-ov-card");
+	let lost = |p: &Pane| p.app.ui.has_class(card, "lost");
+	assert!(!shows(&p, p.el("level").expect("level")), "the part has no box to stand beside");
+	assert!(!lost(&p), "the card shows");
+	let composer = p.el("n").expect("composer");
+	let (at, by) = (p.app.ui.rect(card).raw(), p.app.ui.rect(composer).raw());
+	let gap = (at.y - by.bottom()).max(by.y - at.bottom());
+	assert!(at.h > 0.0 && (0.0..=12.0).contains(&gap), "{at:?} beside {by:?}");
+
+	for hidden in [true, false] {
+		p.frame(json!([["set", "level", {"hidden": hidden}]]));
+		settle(&mut p);
+		assert_eq!(lost(&p), hidden, "hidden by the program: {hidden}");
+	}
+
+	// The model leaves the row as the composer folds.
+	p.frame(json!([["set", "ov", {"anchor": {"node": "model"}}]]));
+	for focused in [true, false] {
+		p.focused = focused;
+		settle(&mut p);
+		assert_eq!(shows(&p, p.el("model").expect("model")), focused);
+		assert!(!lost(&p), "focused: {focused}");
+	}
+}
+
 /// A surface no chat style draws takes the phone's composer look for a
 /// composer alone: other docks, and every dock off a phone, keep their own.
 #[test]
