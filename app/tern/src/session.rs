@@ -1968,6 +1968,15 @@ impl Session {
 		}
 	}
 
+	/// Has the current space's next tab start in `dir`, a folder of this
+	/// machine, when the space is empty and local: with a tab open, new ones
+	/// follow its focused pane.
+	pub(crate) fn start_empty_in(&mut self, dir: &Path) {
+		if self.tab().is_none() && self.current_host() == hosts::LOCAL {
+			self.nav.last_dirs.insert(self.space, dir.to_path_buf());
+		}
+	}
+
 	/// Opens a tab in the current space with one pane running `launch` (in
 	/// [`Self::new_tab`]'s directory unless it names one), and makes it
 	/// active; returns the pane. `None` when `launch` names a block type its

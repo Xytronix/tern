@@ -1741,7 +1741,8 @@ pub fn collapse_all(app: &mut Tern) {
 	app.render();
 }
 
-/// Picks a local folder and pins it (Open folder…).
+/// Picks a local folder and pins it (Open folder…); an empty session's next
+/// tab starts there.
 pub fn open_folder(app: &mut Tern) {
 	let dialog = stencil_window::system::OpenDialog {
 		title: Some(stencil_i18n::tr!("files_carly.files_mod.open_folder_2").into_owned()),
@@ -1754,6 +1755,7 @@ pub fn open_folder(app: &mut Tern) {
 			if let stencil_window::system::DialogResult::Open { files, .. } = result
 				&& let Some(path) = files.into_iter().next()
 			{
+				app.session.start_empty_in(&path);
 				open_dir(app, &FileRef { host: hosts::LOCAL, path });
 			}
 		});
