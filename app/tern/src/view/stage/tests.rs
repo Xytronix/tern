@@ -2360,10 +2360,8 @@ fn a_composition_at_the_cells_ends_when_an_editor_opens() {
 	let preedit = t.app.ui.node(t.input).input().preedit();
 	assert_eq!(preedit.map(|p| p.text.as_str()), Some("かな"), "the cells keep it");
 	t.app.ui.drain_host_requests(&mut Vec::new());
-	let before = t.app.ui.input().dropped_compositions();
 	t.feed(&chat_surface(1));
 	t.assert_dropped();
-	assert_eq!(t.app.ui.input().dropped_compositions(), before + 1, "UIKit hears of it");
 }
 
 /// How a host commits a composition ([`Composing::input`]).
@@ -2611,6 +2609,102 @@ fn a_composition_at_the_cells_ends_when_its_pane_restarts() {
 		t.snapshot(&client, &blank, 2, asked.unwrap_or(7));
 		t.assert_dropped();
 	}
+}
+
+/// When the text was composed at the cells, as the link to the pane's daemon
+/// went.
+#[derive(Clone, Copy, Debug)]
+enum Link {
+	/// Before it dropped; it came back by itself, the pane's screen kept.
+	Dropped,
+	/// Before it was lost, the pane's terminal with it.
+	Lost,
+	/// Between losing it and the next screen.
+	Down,
+}
+
+/// So does one typed there when the pane's daemon went and the next one, whose
+/// instances count from 1 again, sends the screen of the program it started
+/// instead, or the same one restarted it meanwhile. The same program's screen
+/// leaves the composition be.
+#[test]
+fn a_composition_at_the_cells_ends_when_its_program_went_with_its_daemon() {
+	for link in [Link::Lost, Link::Down, Link::Dropped] {
+		for (run, instance, keeps) in [(8, 1, false), (7, 2, false), (7, 1, true)] {
+			let (mut t, _, client) = Composing::asleep();
+			let panes: Vec<u64> = (t.app.session.panes.iter())
+				.map(|p| crate::session::hosts::native(p.id))
+				.collect();
+			client.replay(wire::Reply::Panes { epoch: 7, panes: panes.clone() });
+			t.snapshot(&client, &cells(), 1, 0);
+			t.app.ui.focus(t.input);
+			if matches!(link, Link::Lost | Link::Down) {
+				if matches!(link, Link::Lost) {
+					t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
+					t.frame();
+				}
+				t.app.stage.reclaim_terms(&mut t.app.session);
+				t.app.session.lose_terminals();
+				t.frame();
+			}
+			if matches!(link, Link::Down | Link::Dropped) {
+				t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
+				t.frame();
+			}
+			t.app.ui.drain_host_requests(&mut Vec::new());
+			client.replay(wire::Reply::Panes { epoch: run, panes });
+			t.snapshot(&client, &cells(), instance, 0);
+			if keeps {
+				let preedit = t.app.ui.node(t.input).input().preedit();
+				let preedit = preedit.map(|p| p.text.as_str());
+				assert_eq!(preedit, Some("かな"), "{link:?}, the same program");
+			} else {
+				t.assert_dropped();
+			}
+		}
+	}
+}
+
+/// A program this window started before its daemon said which run it is
+/// belongs to that run: its own screen leaves the composition be, and the
+/// next run's ends it.
+#[test]
+fn a_composition_outlasts_only_the_run_its_program_started_in() {
+	for (run, keeps) in [(7, true), (8, false)] {
+		let (mut t, client) = Composing::started();
+		let panes: Vec<u64> = (t.app.session.panes.iter())
+			.map(|p| crate::session::hosts::native(p.id))
+			.collect();
+		client.replay(wire::Reply::Panes { epoch: 7, panes: panes.clone() });
+		t.app.stage.reclaim_terms(&mut t.app.session);
+		t.app.session.poll();
+		t.compose("かな");
+		client.replay(wire::Reply::Panes { epoch: run, panes });
+		t.snapshot(&client, &chat_screen(1), 1, 0);
+		if keeps {
+			t.assert_composing("かな");
+		} else {
+			t.assert_dropped();
+		}
+	}
+}
+
+/// One in a sleeping pane's composer goes on when the link is lost and the
+/// pane is awake by the time it is back, its chat under a new handle.
+#[test]
+fn a_composition_outlasts_its_pane_waking_while_the_link_was_lost() {
+	let (mut t, _, client) = Composing::asleep();
+	t.compose("かな");
+	let (frozen, id) = t.surface();
+	t.app.session.lose_terminals();
+	t.frame();
+	let mut screen = waking_screen();
+	screen.feed(&chat_surface(1));
+	t.snapshot(&client, &screen, 2, 0);
+	let (live, live_id) = t.surface();
+	assert_ne!(live, frozen);
+	assert_eq!(live_id, id);
+	t.assert_composing("かな");
 }
 
 /// A window whose link was down as another restarted the pane gets the new

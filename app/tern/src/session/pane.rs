@@ -228,9 +228,13 @@ pub struct Pane {
 	/// Request id of the in-flight atomic restart (`Request::RestartPane`), if
 	/// any.
 	pub(crate) restart_id:    Option<u64>,
-	/// A restart replaced its program since its view last synced
+	/// Another program took its program's place since its view last synced
 	/// ([`crate::view::surface::Views::replaced`]).
 	pub(crate) replaced:      bool,
+	/// The program it last showed: the daemon run it is in
+	/// ([`crate::daemon::client::Client::screen_run`]) and its lifecycle
+	/// instance there. Kept while its daemon is gone, unlike `instance`.
+	pub(super) known:         Option<(Option<u64>, u64)>,
 	/// Latest daemon instance generation observed for this pane.
 	pub(super) instance:      u64,
 	/// It sleeps and its wake is under way: its live screen follows.
@@ -635,33 +639,66 @@ impl Pane {
 		}
 	}
 
-	/// Its daemon's screen of lifecycle `instance` takes the place of the one
-	/// shown, `asleep` or live. Any step but falling asleep and waking counts
-	/// as a restart, which a window whose link was down hears of in no other
-	/// way; a sleep called off keeps the instance while its program goes
-	/// on. The window may not have heard of a wake either: with a
-	/// surface, the surface's handle tells that from a restart
-	/// (`view::surface`); without one, it counts as a restart.
-	pub(super) fn enter_instance(&mut self, instance: u64, asleep: bool) {
-		let known = match self.instance {
-			// This window started it, and no screen told its first instance.
-			0 if self.term.is_some() => 1,
-			// Its first screen here.
-			0 => instance,
-			known => known,
-		};
+	/// This window started its program, in daemon run `run` or here (`None`),
+	/// in place of any it showed. No screen tells its first instance.
+	pub(super) const fn started(&mut self, run: Option<u64>) {
+		self.replaced |= self.known.is_some();
+		self.known = Some((run, 1));
+	}
+
+	/// Its daemon said which run it is: that of a program this window started
+	/// there before it did.
+	pub(super) fn listed(&mut self, run: u64) {
+		if self.instance == 0
+			&& let Some((known @ None, _)) = &mut self.known
+			&& self
+				.term
+				.as_ref()
+				.is_some_and(stencil_term::Terminal::is_remote)
+		{
+			*known = Some(run);
+		}
+	}
+
+	/// The screen of lifecycle `instance` in daemon run `run` takes the place
+	/// of the one shown, `asleep` or live. Another run started its programs
+	/// anew, or took them over, which nothing tells apart. In the same run any
+	/// step but falling asleep and waking counts as a restart, which a window
+	/// whose link was down hears of in no other way; a sleep called off keeps
+	/// the instance while its program goes on. The window may not have heard
+	/// of a wake either: with a surface, the surface's handle tells that from
+	/// a restart (`view::surface`); without one, it counts as a restart.
+	pub(super) fn enter_instance(&mut self, run: Option<u64>, instance: u64, asleep: bool) {
 		let keeps = if self.hibernated {
-			!asleep
-				&& (self.waking
-					|| self
-						.hibernate_meta
-						.as_ref()
-						.is_some_and(|m| !m.header.is_empty()))
+			!asleep && (self.waking || self.sleeps_in_surface())
 		} else {
 			asleep
 		};
-		self.replaced |= instance > known + u64::from(keeps);
+		self.replaced |= self
+			.known
+			.is_some_and(|(known_run, known)| run != known_run || instance > known + u64::from(keeps));
+		self.known = Some((run, instance));
 		self.instance = instance;
+	}
+
+	/// Its daemon is gone, and its instance count and sleep with it. It may
+	/// be awake by the time the link is back ([`Self::enter_instance`]).
+	pub(super) fn leave_instance(&mut self) {
+		if self.hibernated
+			&& self.sleeps_in_surface()
+			&& let Some((_, instance)) = &mut self.known
+		{
+			*instance += 1;
+		}
+		self.instance = 0;
+	}
+
+	/// Whether its program slept with a surface open.
+	fn sleeps_in_surface(&self) -> bool {
+		self
+			.hibernate_meta
+			.as_ref()
+			.is_some_and(|m| !m.header.is_empty())
 	}
 
 	/// Retire the previous job only once the daemon has replaced it.
@@ -1215,6 +1252,7 @@ impl Pane {
 			restarting: false,
 			restart_id: None,
 			replaced: false,
+			known: None,
 			instance: 0,
 			waking: false,
 			keep_awake: false,
