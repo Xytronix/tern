@@ -11,7 +11,7 @@
 		   the wider layout. */
 		.sf-main:where(.sf-chat-reader, .sf-chat-spine, .sf-chat-console),
 		.sf-main:where(.sf-chat-reader, .sf-chat-spine, .sf-chat-console)
-			:where(:not([data-chat-part='prompt'] .sf-md, [data-chat-part='prompt'] .sf-md *, [data-chat-part='reply'] .sf-md, [data-chat-part='reply'] .sf-md *)),
+			:where(:not([data-chat-part='prompt'] .sf-md, [data-chat-part='prompt'] .sf-md *, [data-chat-part='reply'] .sf-md, [data-chat-part='reply'] .sf-md *, .sf-md:is([data-chat-part='prompt'], [data-chat-part='reply']), .sf-md:is([data-chat-part='prompt'], [data-chat-part='reply']) *)),
 		.sf-main:where(.sf-chat-reader, .sf-chat-spine, .sf-chat-console)
 			:is([data-chat-part='thought'], .sf-tool, .sf-block)
 			:where(*),
@@ -71,11 +71,11 @@
 			-stencil-hold: var(--tp-hold-wide, 0.97);
 		}
 		/* a prompt is its bubble, as in Messages: the row beside it takes no touch, and the bubble
-		   alone presses in */
+		   alone (its Markdown, without a card) presses in */
 		.sf-main [data-chat-part='prompt'] {
 			-stencil-hold: auto;
 			pointer-events: none;
-			> .sf-card-body {
+			> :is(.sf-card-body, .sf-md, .md) {
 				-stencil-hold: var(--tp-hold-wide, 0.97);
 				pointer-events: auto;
 			}

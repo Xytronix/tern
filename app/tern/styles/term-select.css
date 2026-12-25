@@ -85,10 +85,9 @@
 		}
 	}
 	/* over a chat's prose the labels need the composer's denser face, frosted */
-	:scope .tv-tsel.chat .ts-pill {
-		background: var(--composer-face);
-		/* controls-lint: allow floating selection toolbar */
-		backdrop-filter: glass(frosted, var(--glass-tint));
+	:scope .tv-tsel.chat {
+		--pop-fill: var(--composer-face);
+		--pop-filter: var(--pop-filter-dense);
 	}
 	:scope .tv-tsel-anchor.below > .ts-menu {
 		bottom: auto;

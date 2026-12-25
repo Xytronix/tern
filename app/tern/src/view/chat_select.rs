@@ -14,7 +14,8 @@
 //! The first tap beside the menu only drops the selection ([`press`]); a pan
 //! keeps it, and so does a reply redrawn as it streams in ([`restore`]), also
 //! under a dragged handle, which puts only the pill away until it is let go.
-//! It goes with its text: changed, removed or in another pane.
+//! It goes with its text: changed, removed or in another pane. Another
+//! width lays the pages out again.
 
 use stencil_i18n::tr;
 use stencil_math::Vec2;
@@ -24,7 +25,10 @@ use stencil_ui::{
 	TouchText, css::Property as P, input, ui,
 };
 use tern_icons::Icon;
-use tern_surface::select::{self, Held};
+use tern_surface::{
+	notes::Selected,
+	select::{self, Held},
+};
 
 use super::{
 	GridOwner, Tern,
@@ -45,12 +49,30 @@ pub struct Over {
 	anchor:           NodeId,
 	/// The message.
 	held:             Held,
+	/// The surface it is in.
+	surface:          SurfaceId,
+	/// Whether the pane's program had exited when `held` was read.
+	ended:            bool,
+	/// Width the menu's pages were laid out for (px).
+	room:             f32,
 	/// The selection's ends the menu was built for.
 	selection:        (TextPos, TextPos),
 	/// Its ends at the last layout: a finger still down extends it.
 	seen:             (TextPos, TextPos),
-	/// Where those are in the message's text, and the text between them.
-	span:             ((usize, usize), String),
+	/// Where those are in the message.
+	span:             Span,
+}
+
+/// Where a selection is in its message, to find it again once redrawn.
+#[derive(Clone, Debug)]
+struct Span {
+	/// Its ends in the message's drawn text.
+	ends:   (usize, usize),
+	/// The drawn text between them.
+	text:   String,
+	/// The Markdown source it is drawn from, which stays in place as more
+	/// streams in; empty when its ends are in none (a formula).
+	source: Vec<Selected>,
 }
 
 /// A finger's press beside the menu while it shows, where it landed: lifted
@@ -170,11 +192,12 @@ pub(in crate::view) fn touched(doc: &mut Document, root: NodeId, what: TouchText
 
 /// A handle of the selection was taken: its pill goes until the finger lifts.
 fn grabbed(app: &mut Tern) {
-	let Some((pill, mut over)) = app
+	let Some(pill) = app
 		.phone_ui
 		.term_select
 		.menu()
-		.and_then(|m| Some((m.root, m.chat.clone()?)))
+		.filter(|menu| menu.chat.is_some())
+		.map(|menu| menu.root)
 	else {
 		return;
 	};
@@ -183,16 +206,27 @@ fn grabbed(app: &mut Tern) {
 	}
 	// Taking it can have turned the selection around.
 	if let Some(now) = ends(&app.ui) {
-		saw(app, &mut over, now);
+		saw(app, now);
 	}
 }
 
 /// Notes the selection's ends `now`, for [`restore`].
-fn saw(app: &mut Tern, over: &mut Over, now: (TextPos, TextPos)) {
-	if now != over.seen {
+fn saw(app: &mut Tern, now: (TextPos, TextPos)) {
+	let Some((pane, over)) = app
+		.phone_ui
+		.term_select
+		.menu()
+		.and_then(|m| Some((m.pane, m.chat.as_ref()?)))
+	else {
+		return;
+	};
+	if now == over.seen {
+		return;
+	}
+	let span = span(app, pane, over.surface, &over.held, now);
+	if let Some(over) = app.phone_ui.term_select.over_mut() {
 		over.seen = now;
-		over.span = span(&app.ui, over.held.el, now);
-		app.phone_ui.term_select.over(over.clone());
+		over.span = span;
 	}
 }
 
@@ -232,8 +266,8 @@ fn texts(ui: &Document, root: NodeId) -> Vec<(NodeId, &str)> {
 	out
 }
 
-/// Where text between `ends` is in the text of `message`, and that text.
-fn span(ui: &Document, message: NodeId, ends: (TextPos, TextPos)) -> ((usize, usize), String) {
+/// Where `ends` are in the drawn text of `message`, and that text.
+fn drawn(ui: &Document, message: NodeId, ends: (TextPos, TextPos)) -> ((usize, usize), String) {
 	let mut all = String::new();
 	let (mut a, mut b) = (0, 0);
 	for (n, text) in texts(ui, message) {
@@ -244,59 +278,100 @@ fn span(ui: &Document, message: NodeId, ends: (TextPos, TextPos)) -> ((usize, us
 		}
 		all.push_str(text);
 	}
-	let text = all.get(a.min(b)..a.max(b)).unwrap_or_default().to_owned();
-	((a, b), text)
+	((a, b), all)
 }
 
-/// Selects again what `over` had selected after its message was redrawn with
-/// the same text there, as a streaming reply's end is with each piece.
-fn restore(app: &mut Tern, over: &Over) -> Option<(TextPos, TextPos)> {
+/// Where the selection, between `ends`, is in message `held` of `surface`.
+fn span(app: &Tern, pane: u64, surface: SurfaceId, held: &Held, ends: (TextPos, TextPos)) -> Span {
 	let ui = &app.ui;
-	let &((a, b), ref was) = &over.span;
-	let (start, end) = (a.min(b), a.max(b));
-	let all = texts(ui, over.held.el);
-	let mut at = 0;
-	let (mut from, mut to) = (None, None);
-	let mut now = String::with_capacity(was.len());
-	for (n, text) in all {
-		let (lo, hi) = (start.max(at) - at, end.max(at) - at);
-		if lo < text.len() && hi > 0 {
-			let hi = hi.min(text.len());
-			now.push_str(text.get(lo..hi)?);
-			from.get_or_insert_with(|| TextPos::new(ui, n, lo));
-			to = Some(TextPos::new(ui, n, hi));
-		}
-		at += text.len();
+	let ((a, b), all) = drawn(ui, held.el, ends);
+	let (from, to) = (a.min(b), a.max(b));
+	let source = || {
+		let view = app.stage.surfaces(pane)?.view(surface)?;
+		let term = terminal(app, pane)?;
+		let source = view.held_source(ui, term.screen().surfaces().get(surface)?, &held.id);
+		// Only when it leads back to the same text.
+		let back = drawn(ui, held.el, view.drawn_from(ui, &source)?).0;
+		(back == (from, to)).then_some(source)
+	};
+	Span {
+		ends:   (a, b),
+		text:   all.get(from..to).unwrap_or_default().to_owned(),
+		source: source().unwrap_or_default(),
 	}
-	if now != *was {
-		return None;
-	}
-	let (from, to) = (from?, to?);
+}
+
+/// Selects again what the menu's selection had after its message was redrawn:
+/// what its Markdown source draws now, else the same text in the same place.
+fn restore(app: &mut Tern) -> Option<(TextPos, TextPos)> {
+	let menu = app.phone_ui.term_select.menu()?;
+	let over = menu.chat.as_ref()?;
+	let Span { ends: (a, b), text, source } = &over.span;
+	let (from, to) = app
+		.stage
+		.surfaces(menu.pane)
+		.and_then(|views| views.view(over.surface)?.drawn_from(&app.ui, source))
+		.or_else(|| same_text(&app.ui, over.held.el, *a.min(b), text))?;
 	// A drag goes on from the anchor.
 	let (anchor, focus) = if a > b { (to, from) } else { (from, to) };
 	app.ui.select_text(anchor, focus);
 	ends(&app.ui)
 }
 
+/// The ends of `was` at byte `start` of the drawn text of `message`, while it
+/// is there.
+fn same_text(
+	ui: &Document,
+	message: NodeId,
+	start: usize,
+	was: &str,
+) -> Option<(TextPos, TextPos)> {
+	let end = start + was.len();
+	let mut left = was;
+	let mut at = 0;
+	let (mut from, mut to) = (None, None);
+	for (n, text) in texts(ui, message) {
+		let (lo, hi) = (start.max(at) - at, end.max(at) - at);
+		if lo < text.len() && hi > 0 {
+			let hi = hi.min(text.len());
+			left = left.strip_prefix(text.get(lo..hi)?)?;
+			from.get_or_insert_with(|| TextPos::new(ui, n, lo));
+			to = Some(TextPos::new(ui, n, hi));
+		}
+		at += text.len();
+	}
+	left.is_empty().then_some((from?, to?))
+}
+
+/// Pane `pane`'s terminal; a program that exited leaves its transcript.
+fn terminal(app: &Tern, pane: u64) -> Option<&stencil_term::Terminal> {
+	let pane = app.session.pane(pane)?;
+	pane.term.as_ref().or(pane.ended.as_ref())
+}
+
 /// Message `at` is in, in pane `pane`.
 fn held(app: &Tern, pane: u64, at: NodeId) -> Option<(SurfaceId, Held)> {
-	let pane = app.session.pane(pane)?;
-	// A program that exited leaves its transcript.
-	let term = pane.term.as_ref().or(pane.ended.as_ref())?;
-	app.stage.surfaces(pane.id)?.held(&app.ui, term, at)
+	let term = terminal(app, pane)?;
+	app.stage.surfaces(pane)?.held(&app.ui, term, at)
+}
+
+/// Whether pane `pane`'s program has exited.
+fn ended(app: &Tern, pane: u64) -> bool {
+	app.session.pane(pane).is_some_and(|p| p.ended.is_some())
 }
 
 /// Keeps the menu at its text after each layout; drops both once the text is
 /// gone or out of reach. A reply that finished gets its Copy Response.
 pub(in crate::view) fn follow(app: &mut Tern) {
-	let Some((pane, pill, mut over)) = app
+	let Some((pane, pill, over)) = app
 		.phone_ui
 		.term_select
 		.menu()
-		.and_then(|m| Some((m.pane, m.root, m.chat.clone()?)))
+		.and_then(|m| Some((m.pane, m.root, m.chat.as_ref()?)))
 	else {
 		return;
 	};
+	let (anchor, seen, room) = (over.anchor, over.seen, over.room);
 	let there = super::phone::on(app)
 		&& app.session.focus_id() == Some(pane)
 		&& app.ui.contains(over.layer)
@@ -306,22 +381,22 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 		return;
 	}
 	if let Some(now) = ends(&app.ui) {
-		saw(app, &mut over, now);
+		saw(app, now);
 	} else {
 		// Cleared while its text stands, something else took its place (the
 		// composer's own selection, a copy); a redraw leaves an end stale.
-		let (from, to) = over.seen;
 		let redrawn = app.ui.state::<Shown>(app.ui.body()).is_some()
-			&& !(from.is_current(&app.ui) && to.is_current(&app.ui));
-		let Some(now) = redrawn.then(|| restore(app, &over)).flatten() else {
+			&& !(seen.0.is_current(&app.ui) && seen.1.is_current(&app.ui));
+		let Some(now) = redrawn.then(|| restore(app)).flatten() else {
 			end(app);
 			return;
 		};
-		if over.selection == over.seen {
+		if let Some(over) = app.phone_ui.term_select.over_mut()
+			&& over.selection == seen
+		{
 			over.selection = now;
 		}
-		over.seen = now;
-		app.phone_ui.term_select.over(over.clone());
+		saw(app, now);
 	}
 	if !app.ui.contains(pill) {
 		// Let go while its text was being redrawn, nothing offered the menu.
@@ -330,20 +405,36 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 		}
 		return;
 	}
-	// A turn that ends brings its copy; the program's own goes with it.
-	let ended = app.session.pane(pane).is_some_and(|p| p.ended.is_some());
-	if (ended || over.held.copy.is_none())
-		&& held(app, pane, over.seen.0.node).is_some_and(|(_, held)| held.copy != over.held.copy)
-	{
+	// None while the selected lines are out of sight.
+	let wide = app.ui.box_size(pill).w;
+	if (wide > 0.0 && wide != room) || copies_anew(app, pane) {
 		show(app, pane);
 		return;
 	}
-	place(app, pane, &over);
+	place(app, pane, anchor);
+}
+
+/// Whether the message under the menu copies whole another way than it
+/// offers: a turn that ends brings its copy; the program's own goes with it.
+fn copies_anew(app: &mut Tern, pane: u64) -> bool {
+	let ended = ended(app, pane);
+	let Some(over) = over(app) else {
+		return false;
+	};
+	if over.held.copy.is_some() && over.ended == ended {
+		return false;
+	}
+	let anew =
+		held(app, pane, over.seen.0.node).is_some_and(|(_, held)| held.copy != over.held.copy);
+	if let Some(over) = app.phone_ui.term_select.over_mut() {
+		over.ended = ended;
+	}
+	anew
 }
 
 /// Puts the menu's band over the selected lines in sight: the menu goes above
 /// them, below where there is no room, else at the top of them.
-fn place(app: &mut Tern, pane: u64, over: &Over) {
+fn place(app: &mut Tern, pane: u64, anchor: NodeId) {
 	let Some((root, dock)) = app
 		.stage
 		.grid(&app.ui, pane)
@@ -366,21 +457,21 @@ fn place(app: &mut Tern, pane: u64, over: &Over) {
 	};
 	let (mut top, bottom) = (lines.y.max(view.y), lines.bottom().min(floor));
 	let out = top >= bottom;
-	ui.toggle_class(over.anchor, "gone", out);
+	ui.toggle_class(anchor, "gone", out);
 	if out {
 		return;
 	}
 	let above = lines.y - view.y >= ROOM;
 	let below = !above && floor - lines.bottom() >= ROOM;
-	ui.toggle_class(over.anchor, "below", below);
-	ui.toggle_class(over.anchor, "inside", !above && !below);
+	ui.toggle_class(anchor, "below", below);
+	ui.toggle_class(anchor, "inside", !above && !below);
 	if !above && !below && lines.y >= view.y {
 		// Under the first line, clear of the start's handle.
 		top = (top + rects[0].h).min(bottom);
 	}
 	let zoom = ui.zoom_of(root).at_least(0.01).factor();
 	ui.set_style(
-		over.anchor,
+		anchor,
 		InlineStyle::new()
 			.with(P::Top, (top - view.y) / zoom)
 			.with(P::Height, (bottom - top) / zoom),
@@ -437,9 +528,18 @@ fn show(app: &mut Tern, pane: u64) {
 		rest:  rest_items(app, pane, page, held.el),
 	};
 	let pages = paginate(app, menu, pill, page, items);
-	let span = span(&app.ui, held.el, selection);
-	let over = Over { layer, anchor, held, selection, seen: selection, span };
-	place(app, pane, &over);
+	let over = Over {
+		layer,
+		anchor,
+		surface,
+		ended: ended(app, pane),
+		room: app.ui.box_size(menu).w,
+		selection,
+		seen: selection,
+		span: span(app, pane, surface, &held, selection),
+		held,
+	};
+	place(app, pane, anchor);
 	let body = app.ui.body();
 	app.ui.set_state(body, Shown(layer));
 	app.phone_ui

@@ -5,7 +5,11 @@ use serde_json::{Value, json};
 use stencil_harness::{Session, Viewport};
 use stencil_i18n::LanguagePref;
 use stencil_math::Vec2;
-use stencil_ui::{TextPos, input::selection_text};
+use stencil_ui::{
+	TextPos,
+	css::{self, Property},
+	input::selection_text,
+};
 use tern::view::Tern;
 
 struct Chat {
@@ -444,6 +448,49 @@ fn a_selection_outlives_the_stream_and_goes_with_its_text() {
 	assert_eq!(chat.count(".ts-menu"), 0);
 }
 
+/// Markdown that closes around the selection as it streams in redraws its
+/// text without the markers, the same words stay selected, and a handle held
+/// meanwhile goes on.
+#[test]
+fn a_selection_outlives_markdown_closing_around_it() {
+	let reply = |text: &str| {
+		json!([{"id": "a", "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": "a.t", "k": "md", "p": {"text": text, "stream": true}},
+		]}])
+	};
+	for (text, word, piece) in [
+		("It runs **nightly", "nightly", "**"),
+		("It runs **nightly", "nightly", "** and `daily"),
+		("Both *run and **run", "run", "** late"),
+		("See [the guide", "guide", "](https://example.com) first"),
+	] {
+		let mut chat = Chat::of("omp.session", &reply(text));
+		let at = chat.word("a", word);
+		chat.hold(at);
+		assert_eq!(chat.selected(), word, "{text}");
+		chat.append("a.t", piece, 2);
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), (word, 1), "{text}{piece}");
+		chat.append("a.t", " again", 3);
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), (word, 1), "{text}{piece}");
+	}
+
+	let mut chat = Chat::of("omp.session", &reply("It runs **nightly"));
+	let at = chat.word("a", "nightly");
+	chat.hold(at);
+	let grip = chat.grip(false);
+	chat.run(&format!("touch down 1 {} {}", grip.x, grip.y));
+	chat.append("a.t", "**", 2);
+	assert_eq!(chat.selected(), "nightly", "under the finger");
+	let x = chat.word("a", "runs").x;
+	chat.run(&format!("touch move 1 {x} {} steps 4", grip.y));
+	chat.run("wait 50");
+	let held = chat.selected();
+	assert!(held.len() > "nightly".len() && held.ends_with("nightly"), "{held}");
+	chat.run(&format!("touch up 1 {x} {}", grip.y));
+	chat.run("wait 400");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (held, 1));
+}
+
 /// Text streaming into the paragraph while a handle is held leaves the
 /// selection, the handle goes on moving its end, and the lift brings the menu
 /// back.
@@ -568,6 +615,85 @@ fn page_one_fits_the_pill_in_long_languages_and_narrow_phones() {
 			let off = label.center().y - middle;
 			assert!(off.abs() <= 1.0, "{language} {width} {class}: {off} px off the icons");
 		}
+	}
+}
+
+/// A phone layout that gets narrower or wider under the menu lays its pages
+/// out again: every item of page one stays inside the pill.
+#[test]
+fn the_pages_follow_the_width_in_place() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "read_rows");
+	chat.hold(at);
+	let wide = chat.pages();
+	for (width, same) in [(300, false), (390, true)] {
+		chat.run(&format!("size {width} 844 3"));
+		chat.run("wait 700");
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("read_rows", 1), "{width}");
+		let pages = chat.pages();
+		assert_eq!(pages == wide, same, "{width}: {pages:?}");
+		assert_eq!(pages[0].last().map(String::as_str), Some("More Actions"), "{width}");
+		let ui = &chat.session.app().ui;
+		let rect = |n| ui.rect_now(n).raw();
+		let pill = rect(ui.query_all(".ts-pill").expect("selector")[0]);
+		assert!(pill.x >= 0.0 && pill.right() <= width as f32, "{width}: {pill:?}");
+		let items = ui
+			.query_all(".ts-page:not([hidden]) .ts-item")
+			.expect("selector");
+		for &item in &items {
+			let r = rect(item);
+			assert!(
+				r.w >= 40.0 && r.x >= pill.x - 0.5 && r.right() <= pill.right() + 0.5,
+				"{width}: {r:?} in {pill:?}"
+			);
+		}
+	}
+	chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+	chat.tap(".ts-page:not([hidden]) .ts-arrow.prev");
+	chat.tap(".ts-more");
+	assert_eq!(chat.count(".sf-hold"), 1);
+}
+
+/// A message that is itself Markdown selects and copies as one holding some.
+#[test]
+fn a_message_that_is_markdown_itself_selects_and_copies() {
+	let main = json!([
+		{"id": "u", "k": "md", "p": {"text": "Please look", "chatPart": "prompt"}},
+		{"id": "a", "k": "md", "p": {"text": "Looking around", "chatPart": "reply"}},
+		{"id": "v", "k": "col", "p": {"chatPart": "prompt"}, "c": [
+			{"id": "v.t", "k": "md", "p": {"text": "Thanks again"}},
+		]},
+	]);
+	for (node, word, label, whole) in [
+		("u", "look", "Copy Message", "Please look"),
+		("a", "around", "Copy Response", "Looking around"),
+		("v", "again", "Copy Message", "Thanks again"),
+	] {
+		let mut chat = Chat::of("agent.session", &main);
+		let at = chat.word(node, word);
+		chat.hold(at);
+		assert_eq!(chat.selected(), word);
+		assert_eq!(chat.pages()[0][..2], ["Copy", label]);
+		chat.tap(".ts-whole");
+		assert_eq!(chat.copied().as_deref(), Some(whole));
+	}
+}
+
+/// Increase Contrast takes the glass off the menu, as off all that floats.
+#[test]
+fn the_menu_drops_its_glass_under_increased_contrast() {
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	for (on, plain) in [("off", false), ("on", true)] {
+		chat.run(&format!("increase-contrast {on}"));
+		chat.run("wait 100");
+		let ui = &chat.session.app().ui;
+		let pill = ui.query_all(".ts-pill").expect("selector")[0];
+		let style = &ui.node(pill).style().computed;
+		let glass =
+			matches!(style.get(Property::BackdropFilter), css::Value::Filters(f) if !f.is_empty());
+		assert_eq!(glass, !plain, "{on}");
 	}
 }
 

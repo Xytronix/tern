@@ -8,11 +8,13 @@ use stencil_term::{
 	Document, Kind, Node, Surface,
 	surface::part::{self, Chat},
 };
-use stencil_ui::{Document as UiDocument, NodeId};
+use stencil_ui::{Document as UiDocument, NodeId, TextPos};
 
 use crate::{
 	Haptic,
 	hold::{self, CodeAt},
+	kinds,
+	notes::{self, Of, Selected},
 	page::{self, Content},
 	props::Props,
 	view::{self, Output, View},
@@ -70,6 +72,49 @@ impl View {
 			own_text(doc, node)
 		};
 		Some(Held { id, el, user, copy })
+	}
+
+	/// The Markdown source of what the window's text selection covers of
+	/// message `id` of `surface`, per node; empty when some of it has none.
+	pub fn held_source(&self, ui: &UiDocument, surface: &Surface, id: &str) -> Vec<Selected> {
+		let st = self.st.borrow();
+		let doc = surface.doc();
+		let mut out = Vec::new();
+		let mut take = |node: &Node| {
+			if node.kind() != Kind::Md {
+				return true;
+			}
+			if let Some(m) = st.nodes.get(node.id()) {
+				out.extend(notes::selected(ui, doc, node, m));
+			}
+			false
+		};
+		if let Some(message) = doc.get(id)
+			&& take(message)
+		{
+			hold::walk(doc, message, &mut take);
+		}
+		if out.iter().any(|part| part.range.of != Of::Source) {
+			out.clear();
+		}
+		out
+	}
+
+	/// The ends of the text now drawn from `source` ([`Self::held_source`]):
+	/// Markdown that closed or opened around it moved them. `None` once the
+	/// source there is another.
+	pub fn drawn_from(&self, ui: &UiDocument, source: &[Selected]) -> Option<(TextPos, TextPos)> {
+		let st = self.st.borrow();
+		let mut ends = None;
+		for Selected { range, text, .. } in source {
+			let m = st.nodes.get(&range.node)?;
+			if kinds::md::source(m)?.get(range.from..range.to)? != text {
+				return None;
+			}
+			let (from, to) = kinds::md::text_span(ui, m, range.from, range.to)?;
+			ends = Some((ends.map_or(from, |(first, _)| first), to));
+		}
+		ends
 	}
 
 	/// Copies a message whole, as the hold menu's Copy row does.
@@ -145,10 +190,11 @@ fn copying(doc: &Document, node: &Node, user: bool, omp: bool) -> Option<HeldCop
 	own_text(doc, node)
 }
 
-/// The text of message `node`, without its thoughts and tools.
-fn own_text(doc: &Document, node: &Node) -> Option<HeldCopy> {
+/// The text of message `node`, itself Markdown or holding some, without its
+/// thoughts and tools.
+fn own_text<'d>(doc: &'d Document, node: &'d Node) -> Option<HeldCopy> {
 	let mut text = Vec::new();
-	hold::walk(doc, node, &mut |n| {
+	let mut take = |n: &'d Node| {
 		if view::is_thought(n) || n.kind() == Kind::Tool {
 			return false;
 		}
@@ -157,7 +203,10 @@ fn own_text(doc: &Document, node: &Node) -> Option<HeldCopy> {
 			return false;
 		}
 		true
-	});
+	};
+	if take(node) {
+		hold::walk(doc, node, &mut take);
+	}
 	text.retain(|t| !t.is_empty());
 	(!text.is_empty()).then(|| HeldCopy::Text(text.join("\n\n")))
 }

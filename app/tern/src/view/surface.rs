@@ -2610,6 +2610,11 @@ impl Views {
 	}
 
 	/// The view drawing surface `key`.
+	pub fn view(&self, key: SurfaceId) -> Option<&View> {
+		self.mounted.iter().find(|m| m.key == key).map(|m| &m.view)
+	}
+
+	/// [`Self::view`], mutably.
 	pub fn view_mut(&mut self, key: SurfaceId) -> Option<&mut View> {
 		self
 			.mounted

@@ -70,11 +70,9 @@ impl State {
 		self.menu.as_ref()
 	}
 
-	/// The chat text under the menu showing was redrawn: it is over `over`.
-	pub(super) fn over(&mut self, over: super::chat_select::Over) {
-		if let Some(menu) = &mut self.menu {
-			menu.chat = Some(over);
-		}
+	/// The chat message's text the menu showing is over.
+	pub(super) fn over_mut(&mut self) -> Option<&mut super::chat_select::Over> {
+		self.menu.as_mut()?.chat.as_mut()
 	}
 
 	/// Notes the menu showing.
