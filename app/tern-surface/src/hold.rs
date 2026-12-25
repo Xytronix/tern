@@ -51,6 +51,7 @@ use crate::{
 	kinds::{self, chips},
 	page::{self, Content},
 	props::Props,
+	select,
 	view::{self, Cx, Output, State},
 };
 
@@ -486,8 +487,8 @@ fn held_block(ui: &UiDocument, el: NodeId) -> Option<NodeId> {
 	None
 }
 
-/// A prompt's or reply's menu. Its preview is the turn's markdown text, its
-/// thoughts left out.
+/// A prompt's or reply's menu. Its preview is the turn's markdown and plain
+/// text, its thoughts left out.
 fn turn(cx: &Cx<'_>, doc: &Document, node: &Node, user: bool) -> Menu {
 	let (n, of) = turn_number(doc, node);
 	// The turn's own list for a long press, else (an omp before it) its
@@ -496,7 +497,7 @@ fn turn(cx: &Cx<'_>, doc: &Document, node: &Node, user: bool) -> Menu {
 	let toolbar = rows.is_empty();
 	let mut time = None;
 	let mut usage = None;
-	let mut mds = Vec::new();
+	let mut texts = Vec::new();
 	walk(doc, node, &mut |n| {
 		if view::is_thought(n) {
 			return false;
@@ -538,8 +539,8 @@ fn turn(cx: &Cx<'_>, doc: &Document, node: &Node, user: bool) -> Menu {
 			}));
 			return false;
 		}
-		if n.kind() == Kind::Md {
-			mds.push(n);
+		if n.kind() == Kind::Md || select::says(node, n) {
+			texts.push(n);
 			return false;
 		}
 		// Into the toolbars too: their icons are the rows (above).
@@ -552,9 +553,16 @@ fn turn(cx: &Cx<'_>, doc: &Document, node: &Node, user: bool) -> Menu {
 		head.push_str(time.trim());
 	}
 	let mut blocks = Vec::new();
-	for md in mds {
-		let el = cx.st.nodes.get(md.id()).map(|m| m.el);
-		md_blocks(cx.ui, el, md, &mut blocks);
+	if node.kind() == Kind::Md || select::says(node, node) {
+		texts.push(node);
+	}
+	for n in texts {
+		if n.kind() == Kind::Md {
+			let el = cx.st.nodes.get(n.id()).map(|m| m.el);
+			md_blocks(cx.ui, el, n, &mut blocks);
+		} else {
+			blocks.push(Block { text: view::copy_text(doc, n), look: Look::Prose, src: None });
+		}
 	}
 	let lift = Lift { blocks, class: user.then_some("user") };
 	(node.id().to_owned(), lift, Some(head), rows, usage)

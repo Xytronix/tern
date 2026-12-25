@@ -16,6 +16,10 @@
 //! under a dragged handle, which puts only the pill away until it is let go.
 //! It goes with its text: changed, removed or in another pane. Another
 //! width lays the pages out again.
+//!
+//! A chat in a tmux pane drawn over its tmux client ([`super::tmux`]) has the
+//! menu too: "pane" here is a pane's id or such a mirror's, whose host pane
+//! has the keys.
 
 use stencil_i18n::tr;
 use stencil_math::Vec2;
@@ -31,7 +35,7 @@ use tern_surface::{
 };
 
 use super::{
-	GridOwner, Tern,
+	Tern,
 	term_select::{self, Menu},
 	touch::{self, Haptic},
 };
@@ -79,6 +83,16 @@ struct Span {
 /// there, it drops the selection.
 #[derive(Clone, Copy, Debug)]
 struct Outside(Vec2);
+
+/// The pane whose grid this state is on ([`listen`]).
+#[derive(Clone, Copy, Debug)]
+struct Source(u64);
+
+/// Answers fingers selecting chat text in pane `id`'s grid `root`.
+pub(in crate::view) fn listen(doc: &mut Document, root: NodeId, id: u64) {
+	doc.set_state(root, Source(id));
+	doc.receive_action::<TouchText>(root, |doc, root, what| touched(doc, root, *what));
+}
 
 /// Listens to the presses beside the menu.
 pub(in crate::view) fn install(app: &mut Tern) {
@@ -153,8 +167,8 @@ fn drop_selection(doc: &mut Document) {
 /// A finger did `what` to the text selection starting in pane grid `root`.
 /// Taken when that is a chat message's in the phone shell; the document's own
 /// menus answer the rest.
-pub(in crate::view) fn touched(doc: &mut Document, root: NodeId, what: TouchText) -> bool {
-	let Some(&GridOwner { id, .. }) = doc.state::<GridOwner>(root) else {
+fn touched(doc: &mut Document, root: NodeId, what: TouchText) -> bool {
+	let Some(&Source(id)) = doc.state::<Source>(root) else {
 		return false;
 	};
 	let ours = doc.has_class(doc.root(), "tn-phone")
@@ -345,8 +359,10 @@ fn same_text(
 
 /// Pane `pane`'s terminal; a program that exited leaves its transcript.
 fn terminal(app: &Tern, pane: u64) -> Option<&stencil_term::Terminal> {
-	let pane = app.session.pane(pane)?;
-	pane.term.as_ref().or(pane.ended.as_ref())
+	match app.session.pane(pane) {
+		Some(pane) => pane.term.as_ref().or(pane.ended.as_ref()),
+		None => app.session.mirror_term(pane),
+	}
 }
 
 /// Message `at` is in, in pane `pane`.
@@ -372,9 +388,12 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 		return;
 	};
 	let (anchor, seen, room) = (over.anchor, over.seen, over.room);
+	let keys = app.session.mirror_host(pane).unwrap_or(pane);
 	let there = super::phone::on(app)
-		&& app.session.focus_id() == Some(pane)
+		&& app.session.focus_id() == Some(keys)
 		&& app.ui.contains(over.layer)
+		// Its tmux client scrolled back or resized: the overlay is out of sight.
+		&& app.ui.closest(over.layer, ".tn-tmux-ov.off").is_none()
 		&& app.ui.contains(over.held.el);
 	if !there {
 		end(app);
@@ -566,7 +585,7 @@ fn first_items(
 	pane: u64,
 	page: NodeId,
 	surface: SurfaceId,
-	held: &Held,
+	message: &Held,
 ) -> Vec<NodeId> {
 	let copy = tr!("phone.term_select.copy");
 	let mut out = vec![term_select::item(app, page, &copy, "ts-copy", None, move |app| {
@@ -575,20 +594,24 @@ fn first_items(
 		}
 		end(app);
 	})];
-	if let Some(copy) = held.copy.clone() {
-		let label = if held.user {
+	if let Some(copy) = message.copy.clone() {
+		let label = if message.user {
 			tr!("phone.chat_select.copy_message")
 		} else {
 			tr!("phone.chat_select.copy_response")
 		};
 		out.push(term_select::item(app, page, &label, "ts-whole", None, move |app| {
+			// As it reads now: it can have gone on under the menu.
+			let now = over(app)
+				.and_then(|over| held(app, pane, over.seen.0.node))
+				.and_then(|(_, held)| held.copy);
 			end(app);
 			let Tern { ui, stage, .. } = app;
 			if let Some(view) = stage
 				.surfaces_only_mut(pane)
 				.and_then(|views| views.view_mut(surface))
 			{
-				view.copy_held(ui, copy.clone());
+				view.copy_held(ui, now.unwrap_or_else(|| copy.clone()));
 			}
 			app.render();
 		}));
@@ -700,7 +723,7 @@ fn rest_items(app: &mut Tern, pane: u64, page: NodeId, message: NodeId) -> Vec<N
 	app.ui
 		.set_attr(whole, "aria-label", tr!("phone.chat_select.select_message"));
 	out.extend([paragraph, whole]);
-	// Find searches a running program's pane only.
+	// Find searches a running program's own pane only, no tmux pane's overlay.
 	if app.session.pane(pane).is_some_and(|p| p.ended.is_none()) {
 		let label = tr!("phone.term_actions.find");
 		out.push(term_select::item(app, page, &label, "ts-find", None, move |app| {
@@ -726,8 +749,7 @@ fn rest_items(app: &mut Tern, pane: u64, page: NodeId, message: NodeId) -> Vec<N
 /// a draft from here.
 fn takes_aside(app: &Tern, pane: u64) -> bool {
 	app.session
-		.pane(pane)
-		.and_then(|p| p.term.as_ref())
+		.term_or_mirror(pane)
 		.and_then(|term| term.screen().surfaces().active_inline())
 		.is_some_and(stencil_term::Surface::speaks_omp)
 		&& super::draft::draft(app, pane).is_some()
@@ -742,8 +764,7 @@ fn ask_aside(app: &mut Tern, pane: u64, text: &str) {
 	let (text, cursor) = aside(&draft.text, draft.cursor, &super::composer::quote(text));
 	let Tern { ui, session, stage, .. } = app;
 	let told = session
-		.pane_mut(pane)
-		.and_then(|p| p.term.as_mut())
+		.term_or_mirror_mut(pane)
 		.zip(stage.surfaces_only_mut(pane))
 		.is_some_and(|(term, views)| views.redraft(ui, term, &draft.node, &text, cursor));
 	if told {

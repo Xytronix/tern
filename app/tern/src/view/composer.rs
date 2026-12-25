@@ -784,9 +784,10 @@ pub fn release(app: &mut Tern) {
 /// Pane `id`'s selected transcript text ([`super::read::selection`]) quoted
 /// for a reply ([`quote`]), when its program has a docked composer (its
 /// focused editor sits in the dock, [`stencil_termview::Grid::set_caret`])
-/// and the selection lies outside the dock; `None` otherwise.
+/// and the selection lies outside the dock; `None` otherwise. `id` may be a
+/// tmux pane mirror's.
 pub fn reply_quote(app: &Tern, id: u64) -> Option<String> {
-	let term = app.session.pane(id)?.term.as_ref()?;
+	let term = app.session.term_or_mirror(id)?;
 	let dock = app.stage.grid(&app.ui, id)?.dock();
 	let caret = app.stage.surfaces(id)?.editing(term)?.caret(&app.ui)?;
 	if !app.ui.ancestors(caret).any(|a| a == dock) {
@@ -809,15 +810,18 @@ pub fn reply_quote(app: &Tern, id: u64) -> Option<String> {
 /// its own undo) without sending it, and gives the pane's grid the keys.
 /// A sleeping pane takes it into its draft here and wakes to take it over;
 /// one without a composer to edit gets the paste, which its daemon holds.
+/// For a tmux pane mirror `id` its host pane, whose tmux client takes the
+/// keys, gets them.
 pub fn reply(app: &mut Tern, id: u64, quoted: &str) {
-	if app.session.focus_id() != Some(id) {
-		app.session.focus(id);
+	let keys = app.session.mirror_host(id).unwrap_or(id);
+	if app.session.focus_id() != Some(keys) {
+		app.session.focus(keys);
 	}
 	let asleep = sleeping(app, id);
 	if !asleep {
 		app.paste_into(id, quoted, Vec::new());
 	}
-	if let Some(handle) = app.stage.grid_handle(id) {
+	if let Some(handle) = app.stage.grid_handle(keys) {
 		handle.focus(&mut app.ui);
 	}
 	if asleep {

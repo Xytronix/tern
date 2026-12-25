@@ -1,16 +1,53 @@
 //! Text selected with a finger in a chat message on the phone: what its menu
 //! offers and does, where it stands, and what ends it.
 
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use stencil_harness::{Session, Viewport};
 use stencil_i18n::LanguagePref;
 use stencil_math::Vec2;
+use stencil_term::{Config, Inbox, Link, Screen, Terminal};
 use stencil_ui::{
 	TextPos,
 	css::{self, Property},
 	input::selection_text,
 };
-use tern::view::Tern;
+use tern::{
+	daemon::wire::{TmuxOverlay, TmuxView},
+	session::tmux::{Mirror, Tmux},
+	view::Tern,
+};
+
+/// The mirror of the tmux pane [`Chat::in_tmux`] draws.
+const MIRROR: u64 = 9_000;
+
+/// What the program in a tmux pane is sent.
+#[derive(Clone, Default)]
+struct Sent(Arc<Mutex<String>>);
+
+impl Link for Sent {
+	fn write(&mut self, bytes: &[u8]) {
+		self.0.lock().push_str(&String::from_utf8_lossy(bytes));
+	}
+
+	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+	fn paste(&mut self, text: &str, _: Vec<(String, Vec<u8>)>) {
+		self.0.lock().push_str(text);
+	}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		None
+	}
+
+	fn clear(&mut self) {}
+
+	fn answers_surfaces(&self) -> bool {
+		true
+	}
+}
 
 struct Chat {
 	session: Session<Tern>,
@@ -43,6 +80,50 @@ impl Chat {
 		chat
 	}
 
+	/// The recorded chat up to its second frame, in a tmux pane that fills the
+	/// tmux client of the phone's pane, with what the program there is sent.
+	fn in_tmux() -> (Self, Sent) {
+		let mut chat = Self::new();
+		let app = chat.session.app();
+		// Takes the terminal back from the grid it is lent to between frames.
+		let host = app.session.focus_id().expect("a pane");
+		app.paste_into(host, "", Vec::new());
+		let pane = app.session.pane_mut(host).expect("the pane");
+		let screen = pane.term.as_ref().expect("it runs").screen();
+		let (cols, rows) = (screen.cols(), screen.rows());
+		let mut screen =
+			Screen::with_config(cols, rows, Config { surfaces: true, ..Config::default() });
+		let recording = include_str!("../goldens/fixtures/phone-chat-select.jsonl");
+		for line in recording.lines().take(5) {
+			let line: Value = serde_json::from_str(line).expect("a TSP recording");
+			let verb = line["verb"].as_str().expect("a verb");
+			screen.feed(format!("\x1b_tsp;{verb};{}\x1b\\", line["body"]).as_bytes());
+		}
+		let sent = Sent::default();
+		pane.tmux = Some(Tmux {
+			view:    TmuxView {
+				cols,
+				rows,
+				overlays: vec![TmuxOverlay {
+					pane: MIRROR,
+					cols,
+					rows,
+					active: true,
+					..Default::default()
+				}],
+				mirrors: vec![MIRROR],
+				..TmuxView::default()
+			},
+			mirrors: vec![Mirror {
+				id:   MIRROR,
+				term: Some(Terminal::remote(screen, sent.clone(), &Inbox::default())),
+			}],
+		});
+		app.render();
+		chat.run("wait 700");
+		(chat, sent)
+	}
+
 	fn new() -> Self {
 		let dir = tempfile::tempdir().expect("shots");
 		let args = vec![String::from("--dir"), dir.path().to_string_lossy().into_owned()];
@@ -70,10 +151,14 @@ impl Chat {
 
 	/// The program streams `text` onto the end of Markdown `id`, as frame `s`.
 	fn append(&mut self, id: &str, text: &str, s: u32) {
+		self.frame(&json!([["text", id, "append", text]]), s);
+	}
+
+	/// The program sends `ops` as frame `s`.
+	fn frame(&mut self, ops: &Value, s: u32) {
 		let path = self.dir.path().join("append.jsonl");
-		let line = json!({"t": 0, "dir": "out", "verb": "f", "body": {"sf": "s:1", "s": s, "ops": [
-			["text", id, "append", text],
-		]}});
+		let line =
+			json!({"t": 0, "dir": "out", "verb": "f", "body": {"sf": "s:1", "s": s, "ops": ops}});
 		std::fs::write(&path, format!("{line}\n")).expect("write the piece");
 		self.run(&format!("surface-play \"{}\"", path.display()));
 		self.run("wait 100");
@@ -880,4 +965,132 @@ fn turning_the_phone_ends_the_selection() {
 	chat.run("size 844 390 3");
 	chat.run("wait 700");
 	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// A chat in a tmux pane, drawn over its tmux client, has the same menu, and
+/// what it sends reaches the program in that tmux pane.
+#[test]
+fn a_chat_in_a_tmux_pane_has_the_menu_too() {
+	let (mut chat, _) = Chat::in_tmux();
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	assert_eq!(chat.selected(), "merge");
+	assert_eq!(chat.pages()[0], ["Copy", "Copy Response", "Quote", "More Actions"]);
+	assert_eq!(chat.count("#panel.ph-typing"), 0, "the keyboard stays down");
+	chat.tap(".ts-copy");
+	assert_eq!(chat.copied().as_deref(), Some("merge"));
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+	chat.hold(at);
+	chat.tap(".ts-more");
+	assert_eq!(chat.count(".sf-hold"), 1);
+
+	// Out of sight, it leaves no menu to take the next tap.
+	let (mut chat, _) = Chat::in_tmux();
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	assert_eq!(chat.count(".ts-menu"), 1);
+	let app = chat.session.app();
+	let host = app.session.focus_id().expect("a pane");
+	let tmux = app.session.pane_mut(host).and_then(|p| p.tmux.as_mut());
+	tmux.expect("the tmux client").view.cols += 1;
+	app.render();
+	chat.run("wait 100");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+
+	for (item, next, gets) in [
+		(".ts-whole", false, "copy-answer"),
+		(".ts-quote", false, "> merge"),
+		(".ts-aside", true, "/btw > merge"),
+	] {
+		let (mut chat, sent) = Chat::in_tmux();
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		if next {
+			chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+		}
+		chat.tap(item);
+		let sent = sent.0.lock();
+		assert!(sent.contains(gets), "{item}: {sent}");
+	}
+}
+
+/// The last reply of a program without a copy action copies its own text once
+/// nothing says its turn runs, as it reads when tapped.
+#[test]
+fn a_finished_last_reply_without_a_copy_action_copies_its_text() {
+	let main = json!([
+		{"id": "u", "k": "col", "p": {"chatPart": "prompt"}, "c": [
+			{"id": "u.t", "k": "md", "p": {"text": "Please look"}},
+		]},
+		{"id": "a", "k": "col", "p": {"chatPart": "reply"}, "c": [
+			{"id": "a.t", "k": "md", "p": {"text": "Found nothing"}},
+		]},
+	]);
+	let mut chat = Chat::of("agent.session", &main);
+	let at = chat.word("a", "nothing");
+	chat.hold(at);
+	assert_eq!(chat.pages()[0][..2], ["Copy", "Copy Response"]);
+	chat.append("a.t", " so far", 2);
+	chat.tap(".ts-whole");
+	assert_eq!(chat.copied().as_deref(), Some("Found nothing so far"));
+
+	let mut chat = Chat::of("agent.session", &main);
+	chat.frame(
+		&json!([["add", "dock", "s:1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "w", "k": "row", "p": {"chatPart": "working"}, "c": [
+				{"id": "w.t", "k": "text", "p": {"text": "Looking"}},
+			]},
+		]}]]),
+		2,
+	);
+	chat.run("wait 700");
+	let at = chat.word("a", "nothing");
+	chat.hold(at);
+	assert!(!chat.pages().concat().iter().any(|i| i == "Copy Response"), "its turn runs");
+	chat.frame(&json!([["del", "w"], ["set", "a.t", {"stream": true}]]), 3);
+	assert!(!chat.pages().concat().iter().any(|i| i == "Copy Response"), "it streams");
+	chat.frame(&json!([["set", "a.t", {"stream": false}]]), 4);
+	assert_eq!(chat.pages()[0][1], "Copy Response");
+}
+
+/// Messages built of plain `text`, in whatever holds them, select and copy as
+/// Markdown ones do; a labelled text keeps the message menu.
+#[test]
+fn a_message_of_plain_text_selects_and_copies() {
+	let text = |id: &str, t: &str| json!({"id": id, "k": "text", "p": {"spans": [{"t": t}]}});
+	let main = json!([
+		{"id": "u", "k": "col", "p": {"chatPart": "prompt"}, "c": [text("u.t", "Please look")]},
+		{"id": "a", "k": "col", "p": {"chatPart": "reply"}, "c": [
+			text("a.t", "Looking around"),
+			{"id": "a.l", "k": "text", "p": {"text": "Interrupted", "role": "label"}},
+		]},
+		{"id": "v", "k": "text", "p": {"text": "Thanks again", "chatPart": "prompt"}},
+		{"id": "w", "k": "card", "p": {"chatPart": "prompt"}, "c": [text("w.t", "One more")]},
+		{"id": "x", "k": "message", "p": {"chatPart": "prompt"}, "c": [text("x.t", "Last one")]},
+	]);
+	for (node, word, label, whole) in [
+		("u", "look", "Copy Message", "Please look"),
+		("a", "around", "Copy Response", "Looking around"),
+		("v", "again", "Copy Message", "Thanks again"),
+		("w", "more", "Copy Message", "One more"),
+		("x", "Last", "Copy Message", "Last one"),
+	] {
+		let mut chat = Chat::of("agent.session", &main);
+		let at = chat.word(node, word);
+		chat.hold(at);
+		assert_eq!(chat.selected(), word, "{node}");
+		assert_eq!(chat.pages()[0][..2], ["Copy", label], "{node}");
+		chat.tap(".ts-whole");
+		assert_eq!(chat.copied().as_deref(), Some(whole), "{node}");
+		chat.hold(at);
+		chat.tap(".ts-more");
+		let ui = &chat.session.app().ui;
+		let held = ui.query_all(".sf-hold-b").expect("selector");
+		let held: Vec<_> = held.iter().map(|&b| ui.text_content(b)).collect();
+		assert_eq!(held, [whole], "{node}");
+	}
+	let mut chat = Chat::of("agent.session", &main);
+	let at = chat.word("a", "Interrupted");
+	chat.hold(at);
+	assert_eq!((chat.selected(), chat.count(".sf-hold")), (String::new(), 1));
 }

@@ -4,6 +4,8 @@
 //! The menu copies the whole message, opens the hold menu
 //! ([`crate::hold`]) or a code block's page ([`crate::page`]) through the view.
 
+use std::borrow::Cow;
+
 use stencil_term::{
 	Document, Kind, Node, Surface,
 	surface::part::{self, Chat},
@@ -160,27 +162,36 @@ impl View {
 /// How message `node` copies whole. omp's action copies the one reply it is
 /// on; an agent chat's sits on its turn's last reply and copies the whole turn,
 /// so the replies before it use it too. A reply without an action copies its
-/// own text once its turn is over.
+/// own text once its turn is over: another prompt follows, or nothing says it
+/// runs (the dock's working row, text still streaming in).
 fn copying(doc: &Document, node: &Node, user: bool, omp: bool) -> Option<HeldCopy> {
 	if let Some(copy) = copy_act(doc, node) {
 		return Some(copy);
 	}
 	if !user {
 		let main = doc.get("main")?;
-		let mut later = doc
+		let later = doc
 			.children(main)
 			.skip_while(|block| block.id() != node.id())
 			.skip(1);
 		let mut turn = None;
-		let over = later.any(|block| match part::chat(block) {
-			Some(Chat::Prompt) => true,
-			Some(Chat::Reply) => {
-				turn = copy_act(doc, block);
-				turn.is_some()
-			},
-			_ => false,
-		});
-		if !over {
+		let mut over = false;
+		let mut live = streams(doc, node);
+		for block in later {
+			match part::chat(block) {
+				Some(Chat::Prompt) => over = true,
+				Some(Chat::Reply) => {
+					turn = copy_act(doc, block);
+					over = turn.is_some();
+					live |= streams(doc, block);
+				},
+				_ => {},
+			}
+			if over {
+				break;
+			}
+		}
+		if !over && (live || working(doc)) {
 			return None;
 		}
 		if !omp && turn.is_some() {
@@ -190,16 +201,64 @@ fn copying(doc: &Document, node: &Node, user: bool, omp: bool) -> Option<HeldCop
 	own_text(doc, node)
 }
 
-/// The text of message `node`, itself Markdown or holding some, without its
-/// thoughts and tools.
+/// Whether some of reply `node` still streams in: its text or a thought.
+fn streams(doc: &Document, node: &Node) -> bool {
+	let live = |n: &Node| Props(n.props()).flag("stream") || (view::is_thought(n) && part::live(n));
+	let mut found = live(node);
+	hold::walk(doc, node, &mut |n| {
+		found = found || live(n);
+		!found
+	});
+	found
+}
+
+/// Whether the dock shows the row saying a turn runs.
+fn working(doc: &Document) -> bool {
+	let Some(dock) = doc.get("dock") else {
+		return false;
+	};
+	let mut found = false;
+	hold::walk(doc, dock, &mut |n| {
+		if found || Props(n.props()).flag("hidden") {
+			return false;
+		}
+		found = part::chat(n) == Some(Chat::Working);
+		!found
+	});
+	found
+}
+
+/// Whether `node` is a `text` saying what message `message` says.
+///
+/// That is the message itself, or one right in its body without a role (one
+/// with a role labels it, as omp's "Interrupted" does). `omp-chat-touch.css`
+/// lets a finger select the same ones.
+pub fn says(message: &Node, node: &Node) -> bool {
+	if node.kind() != Kind::Text || node.id() == message.id() {
+		return node.kind() == Kind::Text;
+	}
+	let p = Props(message.props());
+	node.parent() == Some(message.id())
+		&& node.role().is_none()
+		&& !["head", "end"]
+			.iter()
+			.any(|slot| p.str(slot) == Some(node.id()))
+}
+
+/// The text of message `node`, itself Markdown or `text` or holding some,
+/// without its thoughts and tools.
 fn own_text<'d>(doc: &'d Document, node: &'d Node) -> Option<HeldCopy> {
-	let mut text = Vec::new();
+	let mut text: Vec<Cow<'d, str>> = Vec::new();
 	let mut take = |n: &'d Node| {
 		if view::is_thought(n) || n.kind() == Kind::Tool {
 			return false;
 		}
 		if n.kind() == Kind::Md {
-			text.push(n.text().trim());
+			text.push(Cow::Borrowed(n.text().trim()));
+			return false;
+		}
+		if says(node, n) {
+			text.push(Cow::Owned(view::copy_text(doc, n).trim().to_owned()));
 			return false;
 		}
 		true

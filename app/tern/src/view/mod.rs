@@ -257,7 +257,7 @@ pub(crate) use reactive::{defer, defer_tracked};
 use stencil_kit::Theme;
 use stencil_termview::{GridHandle, GridMenu, Sending, TermAction, TermPolicy};
 use stencil_ui::{
-	Document, NodeId, Sheet, TouchText,
+	Document, NodeId, Sheet,
 	css::{Keyword, Property},
 	sheet,
 };
@@ -1584,9 +1584,7 @@ fn input_grid(doc: &Document, node: NodeId) -> Option<GridHandle> {
 /// `stencil-termview`.
 pub(super) fn wire_grid_actions(doc: &mut Document, grid: GridHandle, id: u64) {
 	doc.set_state(grid.root(), GridOwner { id, grid });
-	doc.receive_action::<TouchText>(grid.root(), |doc, root, what| {
-		chat_select::touched(doc, root, *what)
-	});
+	chat_select::listen(doc, grid.root(), id);
 	doc.on_action::<TermAction>(grid.root(), move |doc, action| {
 		let action = action.clone();
 		// Typing and scrubbing restyle what they touch; the rest may
