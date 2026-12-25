@@ -80,6 +80,8 @@ fn a_lost_hosts_panes_keep_their_text_until_their_screens_come_again() {
 	// Lost again, and its program is gone when the host is back, each time.
 	for _ in 0..2 {
 		s.lose_host(one);
+		let said = s.pane(lost).and_then(|p| p.error.as_deref());
+		assert_eq!(said, Some("Lost the connection to one"), "what its bar says");
 		s.restart(lost);
 		assert!(s.pane(lost).is_some_and(|p| p.kept().is_some()), "nothing can start there");
 		let layout = serde_json::to_string(&s.structure(one)).expect("structure serializes");
@@ -453,45 +455,189 @@ fn a_shown_prompt_outlives_its_gone_session() {
 	}
 }
 
-/// A prompt whose program still runs as its host is back is that program's
-/// again: no draft repeats it, also when one was made of it meanwhile, and
-/// nothing is sent.
+/// What a host says of its pane `id`, whose chat fell asleep as `screen`
+/// shows it.
+fn sleeping(id: u64, screen: &stencil_term::Screen) -> crate::daemon::wire::Reply {
+	use stencil_term::{Config, FrozenSurfaceArchive, Screen, SurfaceEnv};
+
+	let chat = screen.surfaces().active_inline().expect("its chat");
+	let heights = std::collections::HashMap::<String, f32>::new();
+	let archive = FrozenSurfaceArchive::from_surface(chat, &heights, 6).expect("a main region");
+	let loaded: Vec<u32> = archive.header.chunks.iter().map(|c| c.index).collect();
+	let chunks: Vec<_> = loaded
+		.iter()
+		.map(|&chunk| archive.decode_chunk(chunk).expect("a chunk"))
+		.collect();
+	let mut tail = Screen::with_config(40, 10, Config { surfaces: true, ..Config::default() });
+	tail.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	tail.load_hibernated_surface(&archive.header, &chunks);
+	crate::daemon::wire::Reply::Hibernated {
+		pane:             native(id),
+		snapshot:         17,
+		title:            String::new(),
+		cwd:              String::new(),
+		cols:             40,
+		rows:             10,
+		omp_session_file: None,
+		keep_awake:       false,
+		header:           Bytes::from(archive.encode_header()),
+		tail_screen:      Bytes::from(tail.save()),
+		tail_chunks:      0,
+		loaded_chunks:    loaded,
+		wake_error:       None,
+		instance:         1,
+		history_lines:    0,
+	}
+}
+
+/// A prompt its host still has as it is back, in a chat awake or asleep, is
+/// that chat's again: no draft repeats it, also when one was made of it
+/// meanwhile or is open in the editor just then, and nothing is sent. One
+/// edited there is the user's and stays, as does an older draft.
 #[test]
 fn a_shown_prompt_is_its_running_programs_again() {
 	use serde_json::json;
+	use stencil_ui::InputEvent;
 
-	use crate::daemon::wire::{Reply, Request, VERSION};
+	use crate::{
+		daemon::wire::{Reply, Request, VERSION},
+		view::{Tern, draft},
+	};
 
-	for opened in [false, true] {
-		let shown = || composing("fix the login page", json!({}));
-		let (mut s, host, id) = window(VERSION, shown());
-		s.lose_host(host);
-		let pane = s.pane_mut(id).expect("the pane");
-		assert!(pane.composed.is_some(), "held until the host says");
-		if opened {
-			pane.keep_composed();
-			assert_eq!(pane.unsent.as_deref(), Some("fix the login page"));
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Draft {
+		Unopened,
+		Closed,
+		Open,
+		Edited,
+		Older,
+	}
+
+	const PROMPT: &str = "fix the login page";
+	let shown = || {
+		let mut screen = composing(PROMPT, json!({}));
+		let hello = json!({"q": "hello", "v": [1], "app": "omp", "features": ["edit"]});
+		screen.feed(format!("\x1b_tsp;q;{hello}\x1b\\").as_bytes());
+		screen
+	};
+	let drafts = [Draft::Open, Draft::Unopened, Draft::Closed, Draft::Edited, Draft::Older];
+	for (was, asleep) in drafts
+		.into_iter()
+		.flat_map(|was| [(was, false), (was, true)])
+	{
+		let (s, host, id) = window(VERSION, shown());
+		let mut app = Tern::new(s);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		if was == Draft::Older {
+			let pane = app.session.pane_mut(id).expect("the pane");
+			pane.keep_unsent(String::from("an older one"));
 		}
-		let (client, sent) = returns(&mut s, host, VERSION);
-		client.replay(Reply::Snapshot {
-			pane:       native(id),
-			cols:       40,
-			rows:       10,
-			exited:     None,
-			keep_open:  false,
-			screen:     Bytes::from(shown().save()),
-			instance:   1,
-			restart_id: 0,
+		app.session.lose_host(host);
+		app.render();
+		let pane = app.session.pane(id).expect("the pane");
+		assert!(pane.composed.is_some(), "held until the host says");
+		if was != Draft::Unopened {
+			assert!(draft::open(&mut app, id));
+		}
+		if was == Draft::Closed {
+			assert!(draft::close(&mut app));
+			let pane = app.session.pane(id).expect("the pane");
+			assert_eq!(pane.unsent.as_deref(), Some(PROMPT));
+		}
+
+		let (client, sent) = returns(&mut app.session, host, VERSION);
+		client.replay(if asleep {
+			sleeping(id, &shown())
+		} else {
+			Reply::Snapshot {
+				pane:       native(id),
+				cols:       40,
+				rows:       10,
+				exited:     None,
+				keep_open:  false,
+				screen:     Bytes::from(shown().save()),
+				instance:   1,
+				restart_id: 0,
+			}
 		});
-		s.apply_daemon();
-		let pane = s.pane(id).expect("the pane");
-		assert!(pane.term.is_some() && pane.kept().is_none(), "live again");
-		assert!(pane.composed.is_none() && pane.unsent.is_none(), "opened: {opened}");
+		app.session.apply_daemon();
+		app.render();
+		if was == Draft::Edited {
+			app.ui
+				.handle_input(InputEvent::Text(String::from("please ")));
+			app.drain_deferred();
+		}
+		if draft::is_open(&app) {
+			assert!(draft::close(&mut app));
+		}
+
+		let pane = app.session.pane(id).expect("the pane");
+		assert!(pane.kept().is_none() && pane.hibernated == asleep, "its host has it");
+		let kept = match was {
+			Draft::Unopened | Draft::Closed | Draft::Open => None,
+			Draft::Edited => Some("please fix the login page"),
+			Draft::Older => Some("an older one"),
+		};
+		assert_eq!(pane.unsent.as_deref(), kept, "{was:?}, asleep: {asleep}");
+		assert!(pane.composed.is_none());
 		assert!(!sent.lock().iter().any(|r| matches!(
 			r,
 			Request::Input { .. } | Request::Key { .. } | Request::Paste { .. }
 		)));
+		if !asleep && kept.is_none() {
+			assert!(draft::open(&mut app, id));
+			assert_eq!(draft::state(&mut app)["node"], "ed", "the live composer's, {was:?}");
+		}
 	}
+}
+
+/// A prompt open in the editor while its host comes back, is lost again and
+/// then runs its program no more is one draft, not the text twice.
+#[test]
+fn a_prompt_open_through_two_losses_is_kept_once() {
+	use serde_json::json;
+
+	use crate::{
+		daemon::wire::{Reply, VERSION},
+		view::{Tern, draft},
+	};
+
+	const PROMPT: &str = "fix the login page";
+	let (s, host, id) = window(VERSION, composing(PROMPT, json!({})));
+	let mut app = Tern::new(s);
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	app.render();
+	app.session.lose_host(host);
+	app.render();
+	assert!(draft::open(&mut app, id));
+
+	let (client, _) = returns(&mut app.session, host, VERSION);
+	client.replay(Reply::Snapshot {
+		pane:       native(id),
+		cols:       40,
+		rows:       10,
+		exited:     None,
+		keep_open:  false,
+		screen:     Bytes::from(composing(PROMPT, json!({})).save()),
+		instance:   1,
+		restart_id: 0,
+	});
+	app.session.apply_daemon();
+	app.render();
+	app.session.lose_host(host);
+	app.render();
+	let (client, _) = returns(&mut app.session, host, VERSION);
+	client.replay(Reply::Panes { epoch: 8, panes: Vec::new() });
+	app.session.apply_daemon();
+	assert!(app.session.gone(id));
+	app.render();
+
+	assert!(draft::close(&mut app));
+	app.drain_deferred();
+	assert!(!draft::is_open(&app), "it does not open again by itself");
+	let pane = app.session.pane(id).expect("the pane");
+	assert_eq!(pane.unsent.as_deref(), Some(PROMPT));
 }
 
 /// A host too old to replace a program in one step may fail to start the new

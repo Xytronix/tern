@@ -3294,6 +3294,7 @@ impl Session {
 						daemon.unregister_cold_inbox(pane);
 						daemon.drop_hibernated_mirror(pane);
 					}
+					p.drop_repeated();
 				},
 				Update::Waking { pane, instance } => {
 					if let Some(p) = self.pane_mut(tag(pane)) {
@@ -3463,6 +3464,10 @@ impl Session {
 			// The next daemon counts screens from 1 again.
 			pane.instance = 0;
 			pane.said_gone = false;
+			// Lost again: that takes the place of what was said since.
+			if pane.term.is_none() && pane.keeps() {
+				pane.error = Some(error.to_owned());
+			}
 			// Its sleep went with the daemon that kept it; a reattach says
 			// again whether it sleeps.
 			if std::mem::take(&mut pane.hibernated) {
@@ -4364,6 +4369,7 @@ impl Session {
 		pane.term =
 			Some(hibernated_terminal(native(id), meta, &client, (*config).clone(), surfaces, &queue));
 		seed(pane);
+		pane.drop_repeated();
 	}
 
 	/// Builds the kept screen ([`Pane::kept`]) of pane `id`, asleep and out of
@@ -4521,8 +4527,8 @@ fn install_taken_terminal(
 		histories.retain(|(id, inst, _)| *id != pane.id || *inst == taken.instance);
 	}
 	daemon.unregister_cold_inbox(native(pane.id));
-	pane.resume_composed(&taken.term);
 	pane.install_mirror(taken.term);
+	pane.resume_composed();
 	pane.ended = None;
 	pane.frozen = None;
 	pane.retired = None;

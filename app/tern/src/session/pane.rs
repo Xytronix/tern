@@ -267,6 +267,9 @@ pub struct Pane {
 	pub(crate) unsent:        Option<String>,
 	/// Show the recovered draft when its pane next has focus.
 	pub(crate) show_unsent:   bool,
+	/// The prompt of a lost host's program that the recovered draft ends
+	/// with, also while the editor holds that draft ([`Self::drop_repeated`]).
+	pub(crate) repeats:       Option<String>,
 	/// The outstanding Find generation and its reply, if delivered.
 	pub(crate) cold_search:   Option<ColdSearch>,
 	/// The notes plugins set on its text, which its surface views draw.
@@ -665,6 +668,7 @@ impl Pane {
 	pub(crate) fn keep_composed(&mut self) {
 		if let Some(draft) = self.composed.take() {
 			self.recover_typed(&draft.text);
+			self.repeats = Some(draft.text);
 		}
 	}
 
@@ -675,20 +679,51 @@ impl Pane {
 		}
 	}
 
-	/// Settles what its lost program showed in its composer now that `term` is
-	/// the live screen: shown again there, no draft repeats it; with no chat
+	/// Settles what its lost program showed in its composer now that its live
+	/// screen is back: shown again there, no draft repeats it; with no chat
 	/// there any more, it is kept.
-	pub(super) fn resume_composed(&mut self, term: &Terminal) {
-		let surfaces = term.screen().surfaces();
-		if surfaces.active_inline().is_none() {
+	pub(super) fn resume_composed(&mut self) {
+		let chat = self
+			.term
+			.as_ref()
+			.is_some_and(|term| term.screen().surfaces().active_inline().is_some());
+		if chat {
+			self.composed = None;
+			self.drop_repeated();
+		} else {
 			self.keep_composed();
-			return;
 		}
-		self.composed = None;
-		if self.unsent.is_some() && self.unsent == surfaces.prompt().map(|draft| draft.text) {
+	}
+
+	/// Takes the prompt its composer shows, live or asleep, off the recovered
+	/// draft: all of it, or the end that [`Self::keep_composed`] put there. A
+	/// draft open in the editor comes here as it is closed.
+	pub(crate) fn drop_repeated(&mut self) {
+		let Some(unsent) = self.unsent.as_mut().filter(|text| !text.is_empty()) else {
+			return;
+		};
+		let Some(shown) = self
+			.term
+			.as_ref()
+			.and_then(|term| term.screen().surfaces().prompt())
+		else {
+			return;
+		};
+		// Kept without the line breaks around it ([`Self::recover_typed`]).
+		let prompt = shown.text.trim_matches('\n');
+		if unsent.trim_matches('\n') == prompt {
 			self.unsent = None;
 			self.show_unsent = false;
+		} else if self.repeats.as_ref() == Some(&shown.text)
+			&& let Some(older) = unsent
+				.strip_suffix(prompt)
+				.and_then(|text| text.strip_suffix('\n'))
+		{
+			unsent.truncate(older.len());
+		} else {
+			return;
 		}
+		self.repeats = None;
 	}
 
 	/// Goes on with the output its lost host left unparsed
@@ -1299,6 +1334,7 @@ impl Pane {
 			wake_input: None,
 			unsent: None,
 			show_unsent: false,
+			repeats: None,
 			cold_search: None,
 			notes: PaneNotes::default(),
 			git_annotations: git::annotations::Annotations::default(),
