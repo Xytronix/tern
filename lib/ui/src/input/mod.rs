@@ -154,7 +154,9 @@ use crate::{Document, ElementState, HostRequest, NodeId, gfx, paint::Hits};
 ///
 /// DOM `Range` boundary points inside text nodes: returned by
 /// [`Document::text_position_at`], measured by [`Document::caret_rect`] and
-/// [`Document::text_rects`], and the ends of a [`Selection`].
+/// [`Document::text_rects`], and the ends of a [`Selection`]. One beside an
+/// element that copies as text without drawing any ([`Document::atom_text`])
+/// has that element as its node, and offset 0 before it or 1 after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextPos {
 	/// The text node.
@@ -180,6 +182,7 @@ impl TextPos {
 				crate::NodeKind::Text(text) => text.is_char_boundary(self.offset),
 				crate::NodeKind::Element(_) => {
 					self.offset == 0
+						|| (self.offset == 1 && node.input.copy_text.is_some())
 						|| node
 							.input
 							.painted_text

@@ -13,6 +13,11 @@
 //! [`Document::set_copy_source`] copies the source of what is selected in
 //! it; one with [`Document::set_copy_marks`] copies its text between them.
 //!
+//! An element with copy text that draws no text (a typeset formula) can hold
+//! an end of the selection: a position before it has offset 0, one after it
+//! offset 1 ([`Document::atom_text`]). Pointers never place one there;
+//! selecting a whole element or paragraph does.
+//!
 //! An element painting its own text ([`Document::set_painted_text`], a
 //! terminal's cells) takes part as laid-out text does: positions inside it
 //! are its offsets at the element, it highlights what the selection covers
@@ -46,6 +51,26 @@ fn text_of(doc: &Document, node: NodeId) -> Option<&str> {
 /// The text element `node` paints itself ([`Document::set_painted_text`]).
 fn painted_text(doc: &Document, node: NodeId) -> Option<&Rc<dyn PaintedText>> {
 	doc.nodes.get(node)?.input.painted_text.as_ref()
+}
+
+/// See [`Document::atom_text`].
+fn atom_of(doc: &Document, node: NodeId) -> Option<&str> {
+	let copy = doc
+		.nodes
+		.get(node)?
+		.input
+		.copy_text
+		.as_deref()
+		.filter(|copy| !copy.is_empty())?;
+	(first_text(doc, node).is_none() && shown(doc, node) && selectable(doc, node)).then_some(copy)
+}
+
+/// The positions around all of `node`, a text node or an atom ([`atom_of`]).
+fn whole(doc: &Document, node: NodeId) -> Option<(TextPos, TextPos)> {
+	let end = text_of(doc, node)
+		.map(str::len)
+		.or_else(|| atom_of(doc, node).map(|_| 1))?;
+	Some((TextPos::new(doc, node, 0), TextPos::new(doc, node, end)))
 }
 
 /// Whether text inside `node` is selectable: the nearest non-`auto` computed
@@ -331,16 +356,24 @@ fn paragraph_to_viewport(
 
 /// See [`Document::caret_rect`].
 fn caret_rect(doc: &Document, at: TextPos) -> Option<gfx::Rect> {
-	if !at.is_current(doc) {
+	if !at.is_current(doc) || !doc.is_attached(at.node) {
 		return None;
 	}
-	text_of(doc, at.node)?;
-	if !doc.is_attached(at.node) {
-		return None;
+	let atom = text_of(doc, at.node).is_none();
+	if atom {
+		atom_of(doc, at.node)?;
 	}
-	let (holder, inline, span) = span_of(doc, at.node)?;
-	let offset = at.offset;
-	Some(paragraph_to_viewport(doc, holder, inline)(inline.paragraph.caret_rect(span, offset, 0.0)))
+	// An atom in a line is a span of it as text is, one character long.
+	if let Some((holder, inline, span)) = span_of(doc, at.node) {
+		let caret = inline.paragraph.caret_rect(span, at.offset, 0.0);
+		return Some(paragraph_to_viewport(doc, holder, inline)(caret));
+	}
+	// One laid out as a block (a display formula) has the caret at its side.
+	let r = atom.then(|| paint::client_rect(doc, at.node))?;
+	(!r.is_empty()).then(|| {
+		let x = if at.offset == 0 { r.x } else { r.right() };
+		gfx::Rect::new(x, r.y, 0.0, r.h)
+	})
 }
 
 /// One inline formatting context's share of a text range: its holder, the
@@ -351,8 +384,11 @@ type Share<'a> = (NodeId, &'a InlineLayout, (u32, usize), (u32, usize));
 /// document order: consecutive text in one paragraph is one share. None
 /// for a collapsed range or ends outside laid-out text.
 fn shares<'a>(doc: &'a Document, a: TextPos, b: TextPos, mut visit: impl FnMut(Share<'a>)) {
-	let live =
-		|p: TextPos| p.is_current(doc) && text_of(doc, p.node).is_some() && doc.is_attached(p.node);
+	let live = |p: TextPos| {
+		p.is_current(doc)
+			&& (text_of(doc, p.node).is_some() || atom_of(doc, p.node).is_some())
+			&& doc.is_attached(p.node)
+	};
 	if a == b || !live(a) || !live(b) {
 		return;
 	}
@@ -499,6 +535,55 @@ fn paragraph_range(doc: &Document, at: TextPos) -> (TextPos, TextPos) {
 		(Some(first), Some(last)) => (first, last),
 		_ => whole,
 	}
+}
+
+/// The positions around the first selectable text or atom ([`atom_of`]) in
+/// `node`'s subtree, or its last (`end`).
+fn piece_in(doc: &Document, node: NodeId, end: bool) -> Option<(TextPos, TextPos)> {
+	let mut stack: SmallVec<[NodeId; 32]> = SmallVec::new();
+	stack.push(node);
+	while let Some(n) = stack.pop() {
+		if let Some(piece) = whole(doc, n) {
+			if piece.0 != piece.1 && selectable(doc, n) {
+				return Some(piece);
+			}
+		} else if shown(doc, n) {
+			let children = doc.children(n).iter().copied();
+			if end {
+				stack.extend(children);
+			} else {
+				stack.extend(children.rev());
+			}
+		}
+	}
+	None
+}
+
+/// The start of the paragraph `at` is in, or its `end`: [`paragraph_range`]
+/// with the atomic boxes at its edges (a formula, a chip), and around the one
+/// `at` is in.
+fn paragraph_edge(doc: &Document, at: TextPos, end: bool) -> TextPos {
+	let (first, last) = if painted_text(doc, at.node).is_some() {
+		paragraph_range(doc, at)
+	} else {
+		// The spans of the holder and of inline elements are their edges: what
+		// is in them has spans of its own.
+		let mut pieces = line_of(doc, at.node)
+			.into_iter()
+			.flat_map(|(holder, inline)| inline.spans.iter().map(move |&n| (holder, n)))
+			.filter(|&(holder, n)| {
+				let node = doc.node(n);
+				node.is_text() || (n != holder && node.layout.has_box)
+			})
+			.filter_map(|(_, n)| piece_in(doc, n, end));
+		let edge = if end {
+			pieces.next_back()
+		} else {
+			pieces.next()
+		};
+		edge.or_else(|| whole(doc, at.node)).unwrap_or((at, at))
+	};
+	if end { last } else { first }
 }
 
 /// Primary press on selectable `target`: starts a selection (collapsed,
@@ -1069,8 +1154,8 @@ fn source_piece(doc: &Document, bounds: &Bounds, element: NodeId) -> Option<Stri
 /// What selected node `node` contributes to the copied text: the selected
 /// part of a shown text node, or the copy text
 /// ([`Document::set_copy_text`]) of a shown, selectable element the
-/// selection covers whole (the walk only visits elements after its start,
-/// a text node; one holding its end is covered in part).
+/// selection covers whole (one holding an end of it inside is covered in
+/// part; an end at the element itself stands before or after it).
 fn copied_piece<'a>(doc: &'a Document, bounds: &Bounds, node: NodeId) -> Option<Cow<'a, str>> {
 	let Some(text) = text_of(doc, node) else {
 		if let Some(painted) = painted_text(doc, node) {
@@ -1079,7 +1164,13 @@ fn copied_piece<'a>(doc: &'a Document, bounds: &Bounds, node: NodeId) -> Option<
 			return (shown(doc, node) && !text.is_empty()).then_some(Cow::Owned(text));
 		}
 		let copy = doc.node(node).input.copy_text.as_deref()?;
-		if !shown(doc, node) || !selectable(doc, node) || bounds.end_chain.contains(node) {
+		let starts = node != bounds.start.node || bounds.start.offset == 0;
+		let ends = if node == bounds.end.node {
+			bounds.end.offset > 0
+		} else {
+			!bounds.end_chain.contains(node)
+		};
+		if !starts || !ends || !shown(doc, node) || !selectable(doc, node) {
 			return None;
 		}
 		return Some(Cow::Borrowed(copy));
@@ -1379,7 +1470,7 @@ pub(super) fn text(doc: &Document, source: bool) -> String {
 		// Content laid out outside any inline formatting context (a block
 		// formula) is a line of its own.
 		let holder =
-			line_of(doc, node).map_or((node, None), |(holder, origin)| (holder, Some(origin)));
+			line_of(doc, node).map_or((node, None), |(owner, inline)| (owner, Some(inline.origin)));
 		let cell = cell_of(doc, node);
 		let row = one_line_of(doc, node);
 		let breaks = |from: Option<NodeId>| from.map_or("\n", |from| line_break(doc, from, node));
@@ -1438,11 +1529,11 @@ pub(super) fn text(doc: &Document, source: bool) -> String {
 	out
 }
 
-/// The inline formatting context whose line `node` sits on: its owner and
-/// origin. An atomic inline box (`inline-block`, such as inline code drawn
-/// as a chip) holds a context of its own but sits on its container's line,
-/// so its text copies onto that line rather than one of its own.
-fn line_of(doc: &Document, node: NodeId) -> Option<(NodeId, gfx::Vec2)> {
+/// The inline formatting context whose line `node` sits on, and its owner.
+/// An atomic inline box (`inline-block`, such as inline code drawn as a
+/// chip) holds a context of its own but sits on its container's line, so its
+/// text copies onto that line rather than one of its own.
+fn line_of(doc: &Document, node: NodeId) -> Option<(NodeId, &InlineLayout)> {
 	let (mut owner, mut inline) = inline_layout(doc, node)?;
 	while matches!(
 		doc.node(owner).style.computed.keyword(Property::Display),
@@ -1451,7 +1542,7 @@ fn line_of(doc: &Document, node: NodeId) -> Option<(NodeId, gfx::Vec2)> {
 	{
 		(owner, inline) = outer;
 	}
-	Some((owner, inline.origin))
+	Some((owner, inline))
 }
 
 /// The viewport rectangles the selection highlights (see
@@ -1510,29 +1601,30 @@ impl Document {
 		set_selection(self, Some(Selection { anchor, focus }));
 	}
 
-	/// Widens the document selection to the whole paragraphs its ends are in.
-	/// Does nothing without one.
+	/// Widens the document selection to the whole paragraphs its ends are in,
+	/// a formula at their edges ([`Self::atom_text`]) included. Does nothing
+	/// without one.
 	pub fn select_paragraphs(&mut self) {
 		if let Some((start, end)) = self.input.ordered
 			&& start.is_current(self)
 			&& end.is_current(self)
 		{
-			let anchor = paragraph_range(self, start).0;
-			let focus = paragraph_range(self, end).1;
+			let anchor = paragraph_edge(self, start, false);
+			let focus = paragraph_edge(self, end, true);
 			self.select_text(anchor, focus);
 		}
 	}
 
-	/// Selects all the selectable text under `node` (DOM
-	/// `getSelection().selectAllChildren()`). Does nothing when it has none.
+	/// Selects all the selectable text under `node` and what copies as text
+	/// there ([`Self::atom_text`]; DOM `getSelection().selectAllChildren()`).
+	/// Does nothing when it has none.
 	pub fn select_all_in(&mut self, node: NodeId) {
 		let mut ends: Option<(TextPos, TextPos)> = None;
 		let mut stack = vec![node];
 		while let Some(n) = stack.pop() {
-			if let Some(text) = text_of(self, n) {
-				if !text.is_empty() && selectable(self, n) {
-					let start = ends.map_or_else(|| TextPos::new(self, n, 0), |(start, _)| start);
-					ends = Some((start, TextPos::new(self, n, text.len())));
+			if let Some((first, last)) = whole(self, n) {
+				if first != last && selectable(self, n) {
+					ends = Some((ends.map_or(first, |(start, _)| start), last));
 				}
 				continue;
 			}
@@ -1548,6 +1640,14 @@ impl Document {
 	/// or its content again (`None`).
 	pub fn set_copy_text(&mut self, node: NodeId, text: Option<Box<str>>) {
 		self.node_mut(node).input.copy_text = text;
+	}
+
+	/// What element `node` copies as ([`Self::set_copy_text`]) when it stands
+	/// in a selection as one character does: it draws no text and can be
+	/// selected (a typeset formula). A [`TextPos`] at it has offset 0 before it
+	/// and 1 after it. `None` for any other node.
+	pub fn atom_text(&self, node: NodeId) -> Option<&str> {
+		atom_of(self, node)
 	}
 
 	/// Makes the text of element `node`, one text node, copy with `marks`
@@ -1605,8 +1705,9 @@ impl Document {
 	/// The caret at `at` as a zero-width viewport rect (CSS px, through
 	/// transforms and scrolling) spanning its line box: where an editor
 	/// draws the caret and reports it to the IME
-	/// ([`Document::set_edit_caret`]). `None` for a stale position, an offset
-	/// that is not a UTF-8 boundary or a node without laid-out text.
+	/// ([`Document::set_edit_caret`]). Beside a formula ([`Self::atom_text`])
+	/// laid out as a block it spans that box. `None` for a stale position, an
+	/// offset that is not a UTF-8 boundary or a node without laid-out text.
 	pub fn caret_rect(&self, at: TextPos) -> Option<gfx::Rect> {
 		caret_rect(self, at)
 	}

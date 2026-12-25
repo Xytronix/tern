@@ -297,15 +297,21 @@ pub(in crate::view) fn left(app: &mut Tern, id: u64) {
 	}
 }
 
-/// The text nodes under `root`, in order.
+/// The text nodes under `root` in order, and the formulas among them as the
+/// text they copy ([`Document::atom_text`]).
 fn texts(ui: &Document, root: NodeId) -> Vec<(NodeId, &str)> {
 	let mut out = Vec::new();
 	let mut stack = vec![root];
 	while let Some(n) = stack.pop() {
-		if let NodeKind::Text(text) = &ui.node(n).kind {
-			out.push((n, text.as_str()));
+		let text = match &ui.node(n).kind {
+			NodeKind::Text(text) => Some(text.as_str()),
+			NodeKind::Element(_) => ui.atom_text(n),
+		};
+		if let Some(text) = text {
+			out.push((n, text));
+		} else {
+			stack.extend(ui.children(n).iter().rev());
 		}
-		stack.extend(ui.children(n).iter().rev());
 	}
 	out
 }
@@ -317,7 +323,8 @@ fn drawn(ui: &Document, message: NodeId, ends: (TextPos, TextPos)) -> ((usize, u
 	for (n, text) in texts(ui, message) {
 		for (end, at) in [(ends.0, &mut a), (ends.1, &mut b)] {
 			if end.node == n {
-				*at = all.len() + end.offset;
+				let after = end.offset > 0 && ui.atom_text(n).is_some();
+				*at = all.len() + if after { text.len() } else { end.offset };
 			}
 		}
 		all.push_str(text);
@@ -371,6 +378,11 @@ fn same_text(
 	was: &str,
 ) -> Option<(TextPos, TextPos)> {
 	let end = start + was.len();
+	// Before or after a formula, which is one character to the selection.
+	let pos = |n: NodeId, byte: usize| {
+		let atom = ui.atom_text(n).is_some();
+		TextPos::new(ui, n, if atom { byte.min(1) } else { byte })
+	};
 	let mut left = was;
 	let mut at = 0;
 	let (mut from, mut to) = (None, None);
@@ -379,8 +391,8 @@ fn same_text(
 		if lo < text.len() && hi > 0 {
 			let hi = hi.min(text.len());
 			left = left.strip_prefix(text.get(lo..hi)?)?;
-			from.get_or_insert_with(|| TextPos::new(ui, n, lo));
-			to = Some(TextPos::new(ui, n, hi));
+			from.get_or_insert_with(|| pos(n, lo));
+			to = Some(pos(n, hi));
 		}
 		at += text.len();
 	}
@@ -490,7 +502,14 @@ fn place(app: &mut Tern, pane: u64, anchor: NodeId) {
 	else {
 		return;
 	};
-	let rects = input::selection_rects(&app.ui);
+	let mut rects = input::selection_rects(&app.ui);
+	// Only text is highlighted: a formula at an end is past those.
+	if let Some((a, b)) = ends(&app.ui) {
+		let beside = [a, b]
+			.into_iter()
+			.filter(|at| app.ui.atom_text(at.node).is_some());
+		rects.extend(beside.filter_map(|at| app.ui.caret_rect(at)));
+	}
 	let Some(lines) = rects.iter().copied().reduce(|a, b| a.union(&b)) else {
 		return;
 	};
@@ -728,6 +747,19 @@ fn quote_item(app: &mut Tern, pane: u64, page: NodeId) -> Option<NodeId> {
 	}))
 }
 
+/// What Find looks for: the first line selected in pane `pane`, as the node
+/// it is in has it. Markdown is searched by its source, which differs from
+/// the text drawn where the selection crosses markup.
+fn find_query(app: &Tern, pane: u64) -> Option<String> {
+	let term = terminal(app, pane)?;
+	let (_, parts) = app.stage.surfaces(pane)?.selection(&app.ui, term)?;
+	parts
+		.iter()
+		.flat_map(|part| part.text.lines())
+		.find(|line| !line.trim().is_empty())
+		.map(str::to_owned)
+}
+
 fn rest_items(app: &mut Tern, pane: u64, page: NodeId, message: NodeId) -> Vec<NodeId> {
 	let mut out = Vec::new();
 	if takes_aside(app, pane) {
@@ -758,11 +790,11 @@ fn rest_items(app: &mut Tern, pane: u64, page: NodeId, message: NodeId) -> Vec<N
 	if app.session.pane(pane).is_some_and(|p| p.ended.is_none()) {
 		let label = tr!("phone.term_actions.find");
 		out.push(term_select::item(app, page, &label, "ts-find", None, move |app| {
-			let text = super::read::selection(app, pane).unwrap_or_default();
+			let query = find_query(app, pane).unwrap_or_default();
 			end(app);
 			bring_out(app, pane);
 			super::find::open(app);
-			super::find::set_query(app, text.lines().next().unwrap_or_default());
+			super::find::set_query(app, &query);
 		}));
 	}
 	if term_select::SHARES {

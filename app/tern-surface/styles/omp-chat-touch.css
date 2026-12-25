@@ -76,12 +76,16 @@
 			-stencil-hold: var(--tp-hold-wide, 0.97);
 		}
 		/* a prompt is its bubble, as in Messages: the row beside it takes no touch, and the bubble
-		   alone (its text, without a card) presses in */
+		   alone (each node right in it, without a card) presses in; its text takes touch at any
+		   depth */
 		.sf-main [data-chat-part='prompt'] {
 			-stencil-hold: auto;
 			pointer-events: none;
-			> :is(.sf-card-body, .sf-section-body, .sf-msg-body, .sf-md, .md, .sf-text) {
+			> :is(.sf-card-body, .sf-section-body, .sf-msg-body, .sf, .md) {
 				-stencil-hold: var(--tp-hold-wide, 0.97);
+				pointer-events: auto;
+			}
+			:is(.sf-md, .sf-said) {
 				pointer-events: auto;
 			}
 			&.sf-text {

@@ -258,6 +258,14 @@ impl Chat {
 		self.tap_at(at);
 	}
 
+	/// Taps menu item `item`, turning the pages to it.
+	fn choose(&mut self, item: &str) {
+		while self.count(&format!(".ts-page:not([hidden]) {item}")) == 0 {
+			self.tap(".ts-page:not([hidden]) .ts-arrow.next");
+		}
+		self.tap(item);
+	}
+
 	fn selected(&mut self) -> String {
 		selection_text(&self.session.app().ui)
 	}
@@ -537,6 +545,63 @@ fn paragraph_and_message_widen_the_selection() {
 	assert!(!all.contains("Can you fix it"), "{all}");
 }
 
+/// Paragraph and Message take a formula their text ends with, Copy has it,
+/// and it stays selected while its paragraph streams on.
+#[test]
+fn paragraph_and_message_take_a_formula_at_the_end() {
+	let area = "The area is $\\pi r^2$";
+	let energy = "The energy is:\n\n$$E = mc^2$$";
+	let all = format!("{area}\n\n{energy}");
+	for (text, word, item, whole) in [
+		(all.as_str(), "area", ".ts-paragraph", area),
+		(all.as_str(), "energy", ".ts-message", all.as_str()),
+		(energy, "energy", ".ts-message", energy),
+	] {
+		let main = json!([{"id": "a", "k": "col", "p": {"chatPart": "reply"}, "c": [
+			{"id": "a.t", "k": "md", "p": {"text": text}},
+		]}]);
+		let mut chat = Chat::of("agent.session", &main);
+		let at = chat.word("a", word);
+		chat.hold(at);
+		chat.choose(item);
+		assert_eq!(chat.selected(), whole, "{item}");
+		chat.choose(".ts-copy");
+		assert_eq!(chat.copied().as_deref(), Some(whole), "{item}");
+	}
+
+	let main = json!([{"id": "a", "k": "col", "p": {"chatPart": "reply"}, "c": [
+		{"id": "a.t", "k": "md", "p": {"text": area, "stream": true}},
+	]}]);
+	let mut chat = Chat::of("agent.session", &main);
+	let at = chat.word("a", "area");
+	chat.hold(at);
+	chat.choose(".ts-message");
+	assert_eq!(chat.selected(), area);
+	chat.append("a.t", " for any circle", 2);
+	assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), (area, 1));
+}
+
+/// Find has the selected words as a match, marked where they are, where they
+/// cross Markdown markup too: a link, bold text, inline code.
+#[test]
+fn find_matches_a_selection_across_markup() {
+	let marked = json!([{"id": "a", "k": "col", "p": {"chatPart": "reply"}, "c": [
+		{"id": "a.t", "k": "md", "p": {"text": "Run **both** jobs, then `check` them."}},
+	]}]);
+	for (main, node, word) in [(None, "r2", "rules"), (Some(&marked), "a", "jobs")] {
+		let mut chat = main.map_or_else(|| Chat::at(2), |main| Chat::of("agent.session", main));
+		let at = chat.word(node, word);
+		chat.hold(at);
+		chat.choose(".ts-paragraph");
+		let selected = chat.selected();
+		assert!(selected.len() > word.len(), "{selected}");
+		chat.choose(".ts-find");
+		let find = &chat.run("state").expect("state")["find"];
+		assert!(find["hits"].as_u64() > Some(0), "{selected}: {find}");
+		assert!(chat.count(".sf-find-mark") > 0, "{selected}");
+	}
+}
+
 /// Text streaming in under the selection leaves it, a finished reply gains
 /// its copy, and a redrawn or removed one takes the menu along.
 #[test]
@@ -767,7 +832,8 @@ fn the_pages_follow_the_width_in_place() {
 	assert_eq!(chat.count(".sf-hold"), 1);
 }
 
-/// A message that is itself Markdown selects and copies as one holding some.
+/// A message that is itself Markdown, or holds some deep in a prompt without
+/// a card, selects and copies as one with it right inside.
 #[test]
 fn a_message_that_is_markdown_itself_selects_and_copies() {
 	let main = json!([
@@ -776,11 +842,18 @@ fn a_message_that_is_markdown_itself_selects_and_copies() {
 		{"id": "v", "k": "col", "p": {"chatPart": "prompt"}, "c": [
 			{"id": "v.t", "k": "md", "p": {"text": "Thanks again"}},
 		]},
+		{"id": "w", "k": "col", "p": {"chatPart": "prompt"}, "c": [
+			{"id": "w.r", "k": "row", "c": [
+				{"id": "w.i", "k": "avatar", "p": {"text": "Jo"}},
+				{"id": "w.t", "k": "md", "p": {"text": "One more"}},
+			]},
+		]},
 	]);
 	for (node, word, label, whole) in [
 		("u", "look", "Copy Message", "Please look"),
 		("a", "around", "Copy Response", "Looking around"),
 		("v", "again", "Copy Message", "Thanks again"),
+		("w", "more", "Copy Message", "One more"),
 	] {
 		let mut chat = Chat::of("agent.session", &main);
 		let at = chat.word(node, word);
@@ -1069,10 +1142,7 @@ fn quote_ask_aside_and_find_bring_a_peeked_chat_out() {
 		let (mut chat, pane) = Chat::peeked();
 		let at = chat.word("r2", "merge");
 		chat.hold(at);
-		while chat.count(&format!(".ts-page:not([hidden]) {item}")) == 0 {
-			chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
-		}
-		chat.tap(item);
+		chat.choose(item);
 		assert_eq!(phone_peek::peeked(chat.session.app()), None, "{item}");
 		assert_eq!(chat.focus(), pane, "{item}");
 		assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0), "{item}");

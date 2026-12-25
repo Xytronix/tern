@@ -4118,6 +4118,64 @@ fn a_copied_formula_is_its_source() {
 	assert_eq!(selection_text(&app.ui), "area $\\pi r^2$ here\n[formula]\ndone");
 }
 
+/// Selecting a whole element or paragraph takes the formulas at its ends,
+/// inline or a block of their own, with a handle beside them; and a paragraph
+/// the chips at its ends, from inside one too.
+#[test]
+fn selecting_the_whole_takes_the_formulas_at_its_ends() {
+	let mut app = app();
+	let sheet = ".block{ display:block } .chip{ display:inline-block }";
+	let errors = app.ui.add_sheet("math.css", sheet);
+	assert!(errors.is_empty(), "{errors:?}");
+	let formula = |app: &mut App, parent: NodeId, tex: &str| {
+		let svg = el(app, parent, Tag::Svg);
+		app.ui.set_copy_text(svg, Some(tex.into()));
+		app.ui.set_style(svg, "width:20px;height:10px");
+		svg
+	};
+	let body = app.ui.body();
+	let message = el(&mut app, body, Tag::Div);
+	let p = el(&mut app, message, Tag::P);
+	formula(&mut app, p, "$r$");
+	let text = app.ui.append_text(p, " gives the area ");
+	formula(&mut app, p, "$\\pi r^2$");
+	let display = el(&mut app, message, Tag::Div);
+	let block = formula(&mut app, display, "$$E = mc^2$$");
+	app.ui.add_class(block, "block");
+	app.ui.host.caps.selection_handles = crate::SelectionHandles::Lollipop;
+	app.ui.update(0.0);
+	super::handles::pressed(&mut app.ui, true);
+	app.ui
+		.select_text(TextPos::new(&app.ui, text, 1), TextPos::new(&app.ui, text, 6));
+	assert_eq!(selection_text(&app.ui), "gives");
+
+	let paragraph = "$r$ gives the area $\\pi r^2$";
+	for _ in 0..2 {
+		app.ui.select_paragraphs();
+		assert_eq!(selection_text(&app.ui), paragraph);
+		assert_eq!(super::handles::ends_shown(&app.ui), [true, true]);
+	}
+	let all = format!("{paragraph}\n$$E = mc^2$$");
+	app.ui.select_all_in(message);
+	assert_eq!(selection_text(&app.ui), all);
+	assert_eq!(super::handles::ends_shown(&app.ui), [true, true]);
+	app.ui.select_paragraphs();
+	assert_eq!(selection_text(&app.ui), all, "the block formula is a paragraph of its own");
+
+	let p = el(&mut app, body, Tag::P);
+	let text = app.ui.append_text(p, "see ");
+	let chip = el(&mut app, p, Tag::Code);
+	app.ui.add_class(chip, "chip");
+	let name = app.ui.append_text(chip, "main.rs");
+	app.ui.update(16.0);
+	for node in [text, name] {
+		app.ui
+			.select_text(TextPos::new(&app.ui, node, 0), TextPos::new(&app.ui, node, 2));
+		app.ui.select_paragraphs();
+		assert_eq!(selection_text(&app.ui), "see main.rs");
+	}
+}
+
 /// An element's marks copy around all of its text, wherever the selection
 /// ends, and on a side the selection runs out of; a part selected within it
 /// copies without them.
