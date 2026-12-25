@@ -244,6 +244,53 @@ impl Chat {
 		self.run("wait 900");
 	}
 
+	/// A chat of many screens with `word` of its last reply selected, panned
+	/// so far up that the reply is mounted only for the selection.
+	fn far_from_the_selection() -> Self {
+		let mut main: Vec<Value> = (0..60)
+			.map(|i| {
+				let text = format!("Step {i}\n\n```sh\necho {i}\n```\n\nIt went well.");
+				json!({"id": format!("r{i}"), "k": "col", "p": {"chatPart": "reply"}, "c": [
+					{"id": format!("r{i}.t"), "k": "md", "p": {"text": text}},
+				]})
+			})
+			.collect();
+		main.push(json!({"id": "z", "k": "col", "p": {"chatPart": "reply"}, "c": [
+			{"id": "z.t", "k": "md", "p": {"text": "All of it is merged", "stream": true}},
+		]}));
+		let mut chat = Self::of("agent.session", &Value::Array(main));
+		let at = chat.word("z", "merged");
+		chat.hold(at);
+		assert_eq!((chat.selected().as_str(), chat.pill()), ("merged", true));
+		for _ in 0..8 {
+			chat.pan(400.0);
+		}
+		assert_eq!((chat.selected().as_str(), chat.pill()), ("merged", false));
+		chat
+	}
+
+	/// Pans back down until the selection's menu shows.
+	fn back_to_the_selection(&mut self) {
+		for _ in 0..40 {
+			if self.pill() {
+				return;
+			}
+			self.run("touch down 1 200 600");
+			self.run("touch move 1 200 300 steps 6");
+			self.run("wait 200");
+			self.run("touch up 1 200 300");
+			self.run("wait 900");
+		}
+		panic!("the menu does not come back");
+	}
+
+	/// Whether the menu's pill is in sight.
+	fn pill(&mut self) -> bool {
+		let ui = &self.session.app().ui;
+		let pill = ui.query_all(".ts-pill").expect("selector");
+		pill.iter().any(|&n| ui.rect_now(n).raw().w > 0.0)
+	}
+
 	fn tap_at(&mut self, at: Vec2) {
 		self.run(&format!("touch tap 1 {} {}", at.x, at.y));
 		self.run("wait 500");
@@ -488,22 +535,17 @@ fn a_tap_with_the_menu_out_of_sight_acts_on_what_it_lands_on() {
 		let mut chat = Chat::at(2);
 		let at = chat.word("r2", "merge");
 		chat.hold(at);
-		let menu = |chat: &mut Chat| {
-			let ui = &chat.session.app().ui;
-			let pill = ui.query_all(".ts-pill").expect("selector");
-			pill.iter().any(|&n| ui.rect_now(n).raw().w > 0.0)
-		};
-		assert!(menu(&mut chat));
+		assert!(chat.pill());
 		let mut pans = 0;
-		while menu(&mut chat) {
+		while chat.pill() {
 			chat.pan(120.0);
 			pans += 1;
 			assert!(pans < 10, "the text leaves the view");
 		}
 		chat.pan(-120.0);
-		assert_eq!((chat.selected().as_str(), menu(&mut chat)), ("merge", true), "back in sight");
+		assert_eq!((chat.selected().as_str(), chat.pill()), ("merge", true), "back in sight");
 		chat.pan(120.0);
-		assert_eq!((chat.selected().as_str(), menu(&mut chat)), ("merge", false));
+		assert_eq!((chat.selected().as_str(), chat.pill()), ("merge", false));
 
 		// The composer, folded, opens from the bar over it.
 		let ui = &chat.session.app().ui;
@@ -517,6 +559,75 @@ fn a_tap_with_the_menu_out_of_sight_acts_on_what_it_lands_on() {
 			assert!(chat.copied().is_some(), "the button copies");
 		}
 	}
+}
+
+/// A pan started screens away from the selected text keeps it and its menu,
+/// also while its reply streams on, and so does a press that is canceled.
+#[test]
+fn a_press_screens_away_from_the_selection_keeps_it() {
+	let mut chat = Chat::far_from_the_selection();
+	chat.back_to_the_selection();
+	assert_eq!(chat.selected(), "merged");
+
+	let mut chat = Chat::far_from_the_selection();
+	chat.append("z.t", " and **released", 2);
+	assert_eq!(chat.selected(), "merged", "no finger is down");
+	// The rest arrives under the finger, before its press is a long one.
+	let path = chat.dir.path().join("paced.jsonl");
+	let line = |t: u32, s: u32, text: &str| {
+		let ops = json!([["text", "z.t", "append", text]]);
+		json!({"t": t, "dir": "out", "verb": "f", "body": {"sf": "s:1", "s": s, "ops": ops}})
+	};
+	let lines = [line(0, 3, "*"), line(150, 4, "* today")].map(|l| format!("{l}\n"));
+	std::fs::write(&path, lines.concat()).expect("write the pieces");
+	chat.run(&format!("surface-play \"{}\" paced", path.display()));
+	chat.run("touch down 1 200 300");
+	chat.run("wait 350");
+	let ui = &chat.session.app().ui;
+	let reply = ui.query_all("[data-id='z.t']").expect("selector")[0];
+	let text = ui.text_content(reply);
+	assert!(text.starts_with("All of it is merged and released"), "{text}");
+	assert_eq!(chat.count(".ts-menu"), 1, "the press is undecided");
+	chat.run("touch move 1 200 400 steps 6");
+	chat.run("wait 200");
+	chat.run("touch up 1 200 400");
+	chat.run("wait 900");
+	chat.append("z.t", ", all green", 5);
+	assert_eq!(chat.selected(), "merged");
+	chat.back_to_the_selection();
+	assert_eq!(chat.selected(), "merged");
+
+	let mut chat = Chat::far_from_the_selection();
+	chat.run("touch down 1 200 300");
+	chat.run("wait 100");
+	chat.run("touch cancel 1");
+	chat.run("wait 400");
+	chat.back_to_the_selection();
+	assert_eq!(chat.selected(), "merged");
+}
+
+/// A tap screens away from the selected text acts on what it lands on and
+/// lets go of the selection, whose reply is then unmounted.
+#[test]
+fn a_tap_screens_away_from_the_selection_acts_and_drops_it() {
+	let mut chat = Chat::far_from_the_selection();
+	assert_eq!(chat.count("[data-id='z.t']"), 1, "mounted for the selection");
+	let ui = &chat.session.app().ui;
+	let at = ui
+		.query_all(".code-copy")
+		.expect("selector")
+		.iter()
+		.map(|&n| (n, ui.rect_now(n).raw().center()))
+		.find(|&(n, at)| {
+			ui.hit_test(at.x, at.y)
+				.is_some_and(|hit| ui.inclusive_ancestors(hit).any(|el| el == n))
+		})
+		.expect("a code block in sight")
+		.1;
+	chat.tap_at(at);
+	assert!(chat.copied().is_some_and(|text| text.starts_with("echo ")));
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+	assert_eq!(chat.count("[data-id='z.t']"), 0, "nothing holds it any more");
 }
 
 /// Holding a word outside the messages (omp's question in the dock) while the

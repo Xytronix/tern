@@ -59,6 +59,10 @@ pub struct Over {
 	anchor:           NodeId,
 	/// The message.
 	held:             Held,
+	/// The transcript it is an item of, which keeps it mounted at any distance
+	/// while the menu is there: a press clears the selection until its lift or
+	/// pan decides, and a redraw leaves its ends stale until [`restore`].
+	pub(super) main:  Option<NodeId>,
 	/// The surface it is in.
 	surface:          SurfaceId,
 	/// Whether the pane's program had exited when `held` was read.
@@ -652,7 +656,13 @@ fn show(app: &mut Tern, pane: u64) {
 		rest:  rest_items(app, pane, page, held.el),
 	};
 	let pages = paginate(app, menu, pill, page, items);
+	let main = app.ui.closest(held.el, ".sf-main");
+	if let Some(main) = main {
+		let item = app.ui.item_index(main, held.el);
+		app.ui.pin_item(main, item);
+	}
 	let over = Over {
+		main,
 		layer,
 		anchor,
 		surface,

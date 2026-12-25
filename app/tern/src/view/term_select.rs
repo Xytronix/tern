@@ -135,6 +135,9 @@ pub fn state(app: &Tern) -> Value {
 /// Removes the menu.
 pub(super) fn close(app: &mut Tern) {
 	if let Some(menu) = app.phone_ui.term_select.menu.take() {
+		if let Some(main) = menu.chat.as_ref().and_then(|over| over.main) {
+			app.ui.pin_item(main, None);
+		}
 		let root = menu.chat.map_or(menu.root, |over| over.layer);
 		if app.ui.contains(root) {
 			app.ui.remove(root);
