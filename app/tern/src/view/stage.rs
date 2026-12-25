@@ -71,7 +71,7 @@
 //! output moved their window off everything it held while out of sight
 //! ([`tern_surface::View::returned`]). The phone client warms nothing up
 //! ([`cold`]): a chat first shown there opens on what is in view, at once
-//! ([`tern_surface::View::switch_chat`]).
+//! ([`tern_surface::View::open_cold`]).
 
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
@@ -771,6 +771,7 @@ impl PaneView {
 		if let Some(term) = pane.term.as_mut().or(pane.ended.as_mut()) {
 			super::surface::sync(ui, grid, &mut self.surfaces, term, me, cx);
 		}
+		self.surfaces.enter(cx);
 		self.surfaces.sync_notes(ui, &pane.notes);
 		self.bind_grid(ui, grid, pane.term.as_ref());
 		super::tmux::sync(
@@ -2765,6 +2766,7 @@ fn sync(app: &mut Tern, change: Change) {
 		}
 		retime_still(ui, view.root);
 		let Some(r) = rect else {
+			view.surfaces.leave();
 			let evict = if let Some(pane) = session.pane_mut(view.id) {
 				watch_chat_startup(ui, stage.root, pane);
 				// A turn that ends out of sight marks the tab, not the

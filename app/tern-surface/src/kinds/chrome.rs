@@ -305,9 +305,7 @@ fn toast(cx: &mut Cx<'_>, node: &Node, m: &Mounted) {
 			(act.to_owned(), label)
 		}),
 	};
-	let quiet = cx.surface.doc().from_snapshot(node)
-		|| cx.st.out_of_sight()
-		|| cx.st.settled_on_return(cx.doc().node_epoch(node));
+	let quiet = cx.surface.doc().from_snapshot(node) || cx.st.old_notice(cx.doc().node_epoch(node));
 	let t = cx.st.chrome.toasts.entry(node.id().to_owned()).or_default();
 	if t.shown.as_ref() == Some(&next) {
 		return;

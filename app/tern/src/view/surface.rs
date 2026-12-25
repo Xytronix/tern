@@ -192,6 +192,10 @@ pub struct Views {
 	notes_rev:     Option<u64>,
 	/// Whether the pane has the keys ([`Views::follow_keys`]).
 	keys:          Rc<Cell<Keys>>,
+	/// The pane drew in sight, its screen there yet or not ([`Views::enter`]),
+	/// and has not left since ([`Views::leave`]): a surface not mounted yet
+	/// came as the user watched.
+	in_sight:      bool,
 }
 
 /// Whether a pane has the keys ([`PaneCx::focused`]).
@@ -1183,11 +1187,9 @@ impl Views {
 				// A transcript the pane first shows fills in over frames; a
 				// page fills unseen at once ([`Page`]).
 				view.pace(!cover);
-				// The touch client warms no pane up ([`super::stage`]): a chat
-				// first shown there opens as one switched to does, its messages
-				// in view on this frame.
-				if cx.look.touch_client && !cover && surface.chat() {
-					view.switch_chat(ui, surface);
+				// The touch client warms no pane up ([`super::stage`]).
+				if cx.look.touch_client {
+					view.open_cold(ui, surface, cover, self.in_sight);
 				}
 				// The pane's notes reach it at the next [`Views::sync_notes`].
 				self.notes_rev = None;
@@ -1334,6 +1336,18 @@ impl Views {
 			}
 		}
 		changed
+	}
+
+	/// The pane drew with `cx`: in sight, what starts in it from now on
+	/// starts as the user watches.
+	pub(super) const fn enter(&mut self, cx: &Cx) {
+		self.in_sight |= cx.look.hidden.is_none();
+	}
+
+	/// The pane went out of sight: what starts in it until it shows again
+	/// started unseen.
+	pub(super) const fn leave(&mut self) {
+		self.in_sight = false;
 	}
 
 	/// Lets the grid go of the content's end where the user opened a fold
@@ -2112,6 +2126,7 @@ impl Views {
 		self.told = None;
 		self.checkout_told = None;
 		self.stepping = false;
+		self.leave();
 		self.fit_pending = true;
 		grid.set_cover(ui, Cover::Off);
 		grid.set_floor(None);
