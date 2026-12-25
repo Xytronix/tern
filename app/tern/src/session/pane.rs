@@ -638,8 +638,8 @@ impl Pane {
 	/// Its daemon's screen of lifecycle `instance` takes the place of the one
 	/// shown, `asleep` or live. Any step but falling asleep and waking counts
 	/// as a restart, which a window whose link was down hears of in no other
-	/// way; so does a sleep called off, which looks the same here though its
-	/// program goes on. The window may not have heard of a wake either: with a
+	/// way; a sleep called off keeps the instance while its program goes
+	/// on. The window may not have heard of a wake either: with a
 	/// surface, the surface's handle tells that from a restart
 	/// (`view::surface`); without one, it counts as a restart.
 	pub(super) fn enter_instance(&mut self, instance: u64, asleep: bool) {

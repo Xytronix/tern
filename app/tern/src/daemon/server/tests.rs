@@ -7115,6 +7115,7 @@ mod hibernation {
 		let (recipe, job) = daemon.sleep_candidate(7, false).unwrap();
 		daemon.put_to_sleep(7, false, recipe, job).unwrap();
 		let path = daemon.panes[&7].sleep.snapshot_path().unwrap().to_owned();
+		let before = daemon.panes[&7].instance;
 		for bytes in ["first", " second\r"] {
 			daemon
 				.request(1, Request::Input { pane: 7, bytes: Bytes::from_static(bytes.as_bytes()) });
@@ -7131,7 +7132,8 @@ mod hibernation {
 		assert!(
 			replies
 				.iter()
-				.any(|r| matches!(r, Reply::Snapshot { pane: 7, .. }))
+				.any(|r| matches!(r, Reply::Snapshot { pane: 7, instance, .. } if *instance == before)),
+			"the same program goes on: {replies:?}"
 		);
 		run_until(&mut daemon, &wakeup, &[], |_, _| {
 			std::fs::read(dir.path().join("received")).is_ok_and(|text| text == b"first second\n")
