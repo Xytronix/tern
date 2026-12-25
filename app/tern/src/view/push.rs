@@ -382,7 +382,6 @@ pub fn clicked(app: &mut Tern, id: &str) -> bool {
 
 /// Whether a click still waits for its grant to be known or its host to
 /// attach.
-#[cfg(any(not(hosts), test))]
 pub const fn click_waits(app: &Tern) -> bool {
 	app.push.click.is_some()
 }

@@ -37,10 +37,8 @@ pub struct Page {
 	/// and the page says so until a host is opened, once for the launch.
 	early: bool,
 	/// The page is still to open for that.
-	#[cfg(any(not(hosts), test))]
 	due:   bool,
 	/// The palette opened for that in a wide window, and still shows.
-	#[cfg(any(not(hosts), test))]
 	pick:  bool,
 }
 
@@ -346,10 +344,8 @@ fn status(state: &HostState, local: bool) -> (String, &'static str) {
 	(words.into_owned(), tone)
 }
 
-/// Whether a host was opened since the launch: one is in the window that has
-/// not failed, and is not there only for a tapped notification still to open
-/// its chat.
-#[cfg(any(not(hosts), test))]
+/// Whether a host was opened since the launch: one answered, and is not
+/// there only for a tapped notification still to open its chat.
 fn opened(app: &Tern) -> bool {
 	#[cfg(native)]
 	if super::push::click_waits(app) {
@@ -358,15 +354,26 @@ fn opened(app: &Tern) -> bool {
 	app.session
 		.hosts()
 		.iter()
-		.any(|h| !h.is_local() && !matches!(h.link.state, HostState::Failed(_)))
+		.any(|h| !h.is_local() && answered(&h.link.state))
+}
+
+/// Whether a host in `state` answered. One whose link drops for a while has.
+const fn answered(state: &HostState) -> bool {
+	matches!(state, HostState::Connected | HostState::Stalled | HostState::Reconnecting { .. })
 }
 
 /// The window launched; `ended_early`: without its hosts, as the launch
-/// before ended while it restored them ([`crate::restore_guard`]).
-#[cfg(any(not(hosts), test))]
+/// before ended while it restored them (`crate::restore_guard`).
 pub const fn launched(app: &mut Tern, ended_early: bool) {
 	app.phone_ui.bar.hosts.early = ended_early;
 	app.phone_ui.bar.hosts.due = ended_early;
+}
+
+/// Whether the launch restored nothing and no host was opened since: what
+/// needs a chat waits, and leaves the hosts to their user.
+#[cfg(native)]
+pub const fn restored_nothing(app: &Tern) -> bool {
+	app.phone_ui.bar.hosts.early
 }
 
 /// Makes way for the chat a tapped notification opens now, which the page,
@@ -374,21 +381,17 @@ pub const fn launched(app: &mut Tern, ended_early: bool) {
 /// still to start on the page does not.
 #[cfg(native)]
 pub fn make_way(app: &mut Tern) {
-	#[cfg(any(not(hosts), test))]
+	app.phone_ui.bar.hosts.due = false;
+	if std::mem::take(&mut app.phone_ui.bar.hosts.pick)
+		&& super::palette::scope(app) == super::palette::Scope::Hosts
 	{
-		app.phone_ui.bar.hosts.due = false;
-		if std::mem::take(&mut app.phone_ui.bar.hosts.pick)
-			&& super::palette::scope(app) == super::palette::Scope::Hosts
-		{
-			super::palette::close(app);
-		}
+		super::palette::close(app);
 	}
 	close(app);
 }
 
 /// Opens the page a launch that restored nothing starts on, and tells the
 /// launch's marker what the window holds (each frame).
-#[cfg(any(not(hosts), test))]
 pub fn watch_launch(app: &mut Tern) {
 	if std::mem::take(&mut app.phone_ui.bar.hosts.due) {
 		if super::phone::on(app) {
@@ -410,38 +413,59 @@ pub fn watch_launch(app: &mut Tern) {
 	if app.phone_ui.bar.hosts.early && opened(app) {
 		app.phone_ui.bar.hosts.early = false;
 		sync(app);
+		#[cfg(native)]
+		super::received::ask_waiting(app);
 	}
+	#[cfg(any(not(hosts), test))]
+	mark_launch(app);
+}
+
+/// Tells the launch's marker what the window holds of its remote hosts.
+#[cfg(any(not(hosts), test))]
+fn mark_launch(app: &mut Tern) {
 	let Some(guard) = &mut app.launch.guard else {
 		return;
 	};
-	let s = &app.session;
-	let held = s
-		.hosts()
-		.iter()
-		.any(|h| !h.is_local())
+	let remote = || app.session.hosts().iter().filter(|h| !h.is_local());
+	let held = remote()
+		.next()
+		.is_some()
 		.then(|| crate::restore_guard::Held {
-			hosts:   s
-				.hosts()
-				.iter()
-				.filter(|h| {
-					// One whose link drops for a while has answered too.
-					!h.is_local()
-						&& matches!(
-							h.link.state,
-							HostState::Connected | HostState::Stalled | HostState::Reconnecting { .. }
-						)
-				})
-				.count(),
-			screens: s
-				.panes
-				.iter()
-				.filter(|p| {
-					crate::session::hosts::host_of(p.id) != crate::session::hosts::LOCAL
-						&& p.term.is_some()
-				})
-				.count(),
+			hosts:   remote().filter(|h| answered(&h.link.state)).count(),
+			screens: remote()
+				.filter_map(|h| h.link.client())
+				.map(crate::daemon::client::Client::screens_taken)
+				.sum(),
 		});
 	if let Some(at) = guard.frame(held, app.ui.now) {
+		app.ui.wake_at(at);
+	}
+	hold_restores(app);
+}
+
+/// Has the session take what remote hosts send only while the launch's
+/// marker allows it. Before each poll, and whenever the marker changes.
+#[cfg(any(not(hosts), test))]
+pub fn hold_restores(app: &mut Tern) {
+	let shut = app
+		.launch
+		.guard
+		.as_ref()
+		.is_some_and(|guard| !guard.clear());
+	if app.session.hold_restores(shut) {
+		// A sleeping chat in view is rebuilt as it renders.
+		app.render_heard();
+	}
+}
+
+/// Puts the launch's marker up when something from a host waits for it,
+/// after each poll. The poll that follows takes it.
+#[cfg(any(not(hosts), test))]
+pub fn mark_waiting(app: &mut Tern) {
+	if app.session.restores_wait()
+		&& let Some(guard) = &mut app.launch.guard
+	{
+		let at = guard.arm(app.ui.now);
 		app.ui.wake_at(at);
 	}
 }
@@ -1014,13 +1038,30 @@ mod tests {
 	fn a_launch_after_an_early_end_starts_on_the_saved_hosts() {
 		use crate::{session::Session, settings};
 
+		// The saved hosts are read where the environment says, which other
+		// tests of this process read too: a process of its own does the rest.
+		const NAME: &str =
+			"view::phone_hosts::tests::a_launch_after_an_early_end_starts_on_the_saved_hosts";
+		const DIR: &str = "TERN_TEST_SAVED_HOSTS";
+		let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) else {
+			let dir = tempfile::tempdir().expect("a config directory");
+			std::fs::write(dir.path().join("hosts"), "me@devbox\n").expect("a hosts file");
+			let ran = std::process::Command::new(std::env::current_exe().expect("this test"))
+				.args(["--exact", NAME, "--nocapture"])
+				.env(DIR, dir.path())
+				.env(settings::CONFIG_DIR_ENV, dir.path())
+				.output()
+				.expect("the test runs");
+			let out = String::from_utf8_lossy(&ran.stdout);
+			assert!(
+				ran.status.success() && out.contains("1 passed"),
+				"{out}{}",
+				String::from_utf8_lossy(&ran.stderr)
+			);
+			return;
+		};
 		stencil_platform::set_app_identity(<Tern as stencil_window::App>::identity());
-		let dir = tempfile::tempdir().expect("a config directory");
-		// SAFETY: nextest runs each test in a process of its own; nothing
-		// else reads the environment here.
-		unsafe { std::env::set_var(settings::CONFIG_DIR_ENV, dir.path()) };
-		std::fs::write(dir.path().join("hosts"), "me@devbox\n").expect("a hosts file");
-		let session = Session::new(settings::Settings::default(), dir.path().to_path_buf(), false);
+		let session = Session::new(settings::Settings::default(), dir, false);
 		let mut app = Tern::new(session);
 		app.ui.set_viewport(390.0, 844.0, 3.0);
 		for script in [super::super::phone::Script::Phone(None), super::super::phone::Script::NoHost]
@@ -1040,6 +1081,14 @@ mod tests {
 		let host = app.session.stage_host("me@devbox").expect("the host opens");
 		watch_launch(&mut app);
 		sync(&mut app);
+		assert_eq!(shown(&app, ".hp-early"), 1, "it is still connecting");
+		app.session
+			.set_host_state(host, HostState::Failed(String::from("unreachable")));
+		watch_launch(&mut app);
+		sync(&mut app);
+		assert_eq!(shown(&app, ".hp-early"), 1, "it did not answer");
+		app.session.set_host_state(host, HostState::Connected);
+		watch_launch(&mut app);
 		assert_eq!(shown(&app, ".hp-early"), 0);
 		disconnect(&mut app, host);
 		assert!(is_open(&app));
@@ -1053,5 +1102,122 @@ mod tests {
 		make_way(&mut app);
 		watch_launch(&mut app);
 		assert!(!is_open(&app), "a tapped notification opens its chat instead");
+	}
+
+	/// The marker is on disk before a late screen is put into its pane, and
+	/// one that replaces a frozen screen counts as one more.
+	#[test]
+	#[cfg(native)]
+	fn a_late_screen_waits_for_the_marker_and_a_woken_one_counts() {
+		use bytes::Bytes;
+
+		use crate::{
+			daemon::{
+				client::{Client, Welcome},
+				identity::Identity,
+				wire::{self, Reply},
+			},
+			restore_guard::Guard,
+			session::{
+				Session,
+				hosts::{host_of, native},
+			},
+			settings::Settings,
+		};
+
+		const FILE: &str = "restoring";
+		let dir = tempfile::tempdir().expect("a state directory");
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let client = Client::replaying(wire::VERSION);
+		let host = app
+			.session
+			.attach_client("me@devbox", client.clone(), Welcome {
+				ids:      1,
+				layout:   None,
+				identity: Identity::local(),
+				conn:     1,
+				build:    None,
+				version:  wire::VERSION,
+				plugins:  None,
+				window:   None,
+			})
+			.expect("the host attaches");
+		let pane = app
+			.session
+			.panes
+			.iter()
+			.find(|p| host_of(p.id) == host)
+			.map(|p| p.id)
+			.expect("a pane on the host");
+		let mut guard = Guard::for_test(dir.path());
+		guard.phase(true);
+		app.launch.guard = Some(guard);
+		let marked = || dir.path().join(FILE).exists();
+		let written = |app: &Tern| app.launch.guard.as_ref().expect("a guard").written();
+		// A session wake, up to where the frame looks at the marker.
+		let news = |app: &mut Tern| {
+			hold_restores(app);
+			app.session.poll();
+			mark_waiting(app);
+		};
+		let frame = |app: &mut Tern, now: f64| {
+			app.ui.now = now;
+			watch_launch(app);
+			written(app);
+		};
+		let has_term = |app: &Tern| app.session.pane(pane).is_some_and(|p| p.term.is_some());
+
+		news(&mut app);
+		frame(&mut app, 0.0);
+		assert!(marked());
+		frame(&mut app, 10_000.0);
+		assert!(!marked(), "no screen came");
+		assert!(!has_term(&app));
+
+		// A frozen screen after that.
+		client.replay(Reply::Hibernated {
+			pane:             native(pane),
+			snapshot:         1,
+			title:            String::new(),
+			cwd:              String::new(),
+			cols:             20,
+			rows:             4,
+			omp_session_file: None,
+			keep_awake:       false,
+			header:           Bytes::new(),
+			tail_screen:      Bytes::from(stencil_term::Screen::new(20, 4).save()),
+			tail_chunks:      0,
+			loaded_chunks:    Vec::new(),
+			wake_error:       None,
+			instance:         0,
+			history_lines:    0,
+		});
+		app.ui.now = 20_000.0;
+		news(&mut app);
+		assert!(!has_term(&app), "the marker was not there yet");
+		written(&app);
+		assert!(marked());
+		news(&mut app);
+		assert!(has_term(&app));
+		frame(&mut app, 20_000.0);
+
+		// Its live screen takes its place just before the launch counts.
+		client.replay(Reply::Snapshot {
+			pane:       native(pane),
+			cols:       20,
+			rows:       4,
+			exited:     None,
+			keep_open:  false,
+			screen:     Bytes::from(stencil_term::Screen::new(20, 4).save()),
+			instance:   0,
+			restart_id: 0,
+		});
+		news(&mut app);
+		assert!(!app.session.pane(pane).expect("the pane").hibernated, "it woke");
+		frame(&mut app, 29_900.0);
+		frame(&mut app, 30_000.0);
+		assert!(marked(), "it came 0.1 s ago");
+		frame(&mut app, 39_900.0);
+		assert!(!marked());
 	}
 }

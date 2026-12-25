@@ -1576,7 +1576,9 @@ impl Doc for Tern {
 			wake: bus.waker(Capability::Session),
 			frames: 0,
 			#[cfg(any(not(hosts), test))]
-			guard: self.launch.guard.take(),
+			guard: self.launch.guard.take().inspect(|guard| {
+				guard.set_wake(bus.waker(Capability::Session));
+			}),
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			health_timer: false,
 			#[cfg(windows)]
@@ -1834,7 +1836,6 @@ impl Doc for Tern {
 		// the keyboard and the inbox even when no render took place.
 		palette::tick(self);
 		super::phone::follow(self);
-		#[cfg(any(not(hosts), test))]
 		super::phone_hosts::watch_launch(self);
 		super::sidebar::sync_width(self);
 		super::inbox::sync_sight(self);
@@ -2038,6 +2039,7 @@ impl HasSystem for Tern {
 				#[cfg(any(not(hosts), test))]
 				if let Some(guard) = &mut self.launch.guard {
 					guard.phase(*phase == stencil_platform::AppPhase::Active);
+					super::phone_hosts::hold_restores(self);
 				}
 				super::notices::phase(self, *phase);
 				return;
