@@ -175,11 +175,26 @@ fn a_chat_asleep_out_of_sight_keeps_its_text_when_its_host_is_lost() {
 	assert!(app.session.pane(pane).unwrap().term.is_none(), "out of sight, its terminal went");
 
 	loses(&mut app, &client, t);
+	let built = |app: &Tern| {
+		let pane = app.session.pane(pane).expect("the pane");
+		assert!(pane.keeps(), "its text stays");
+		pane.kept().is_some()
+	};
+	assert!(!built(&app), "nothing is built out of sight");
+	for at in [t + 2000.0, t + 20_000.0] {
+		app.session.focus(pane);
+		draws(&mut app, at);
+		assert!(built(&app));
+		let root = app.stage.pane_root(pane).expect("its view");
+		let said = app.ui.text_content(root);
+		assert!(said.contains("Answer 9 part 2 Needle"), "{said}");
+		app.session.focus(other);
+		draws(&mut app, at + 2000.0);
+		outlast(&mut app, at + 3000.0);
+		assert!(!built(&app), "it goes again out of sight");
+	}
 	app.session.focus(pane);
-	draws(&mut app, t + 2000.0);
-	let root = app.stage.pane_root(pane).expect("its view");
-	let said = app.ui.text_content(root);
-	assert!(said.contains("Answer 9 part 2 Needle"), "{said}");
+	draws(&mut app, t + 40_000.0);
 	let count = |selector: &str| app.ui.query_all(selector).expect("a selector").len();
 	assert_eq!(count(".tn-pane:not(.off) .tn-kept-bar"), 1);
 	assert_eq!(count(".tn-pane:not(.off) .tn-card"), 0, "no card over the text");
@@ -368,6 +383,16 @@ fn a_lost_hosts_bar_covers_none_of_its_text_on_a_phone() {
 			.set_host_state(host, crate::session::hosts::HostState::Failed(String::from(why)));
 		for i in 0..=60 {
 			frame_at(&mut app, f64::from(i) * 16.0);
+		}
+		assert!(app.ui.has_class(app.regions.panel, "lk-lost"), "the phone dims lost panes");
+		let shown = app.ui.query_all(".tn-kept-bar").expect("a selector")[0];
+		let text = app.stage.grid(&app.ui, id).expect("its grid").root();
+		for node in [shown, text] {
+			let mut node = Some(node);
+			while let Some(el) = node {
+				assert_eq!(app.ui.node(el).style().computed.number(Property::Opacity), Some(1.0));
+				node = app.ui.parent(el);
+			}
 		}
 
 		let one = |app: &Tern, selector: &str| {
@@ -799,4 +824,41 @@ fn a_prompt_typed_while_a_host_reconnects_outlives_the_host() {
 		assert!(draft::open(&mut app, pane));
 		assert_eq!(draft::state(&mut app)["text"], kept);
 	}
+}
+
+/// A prompt the program showed and one edited on while its host reconnects
+/// are one draft once the host is lost for good, not the text twice.
+#[test]
+fn a_shown_prompt_edited_while_a_host_reconnects_is_kept_once() {
+	use stencil_ui::InputEvent;
+
+	use super::super::draft;
+
+	let (mut app, client, pane) = on_desk(Settings::default());
+	let mut screen = chat_screen(1);
+	screen.feed(
+		b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\",\"send\"]}\x1b\\",
+	);
+	screen.feed(
+		b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":2,\"ops\":[[\"set\",\"ed\",{\"text\":\"fix the login\",\"cursor\":13}]]}\x1b\\",
+	);
+	let term = Terminal::remote(screen, Waiting, &stencil_term::Inbox::new());
+	app.session.pane_mut(pane).expect("the pane").term = Some(term);
+	app.render();
+	frame_at(&mut app, 8.33);
+	deliver(&mut app);
+	focus_grid(&mut app);
+	draws(&mut app, 100.0);
+	super::super::keys::publish(&mut app);
+	app.stage.lend_terms(&mut app.session);
+	app.ui.handle_input(InputEvent::Text(String::from(" page")));
+	app.stage.reclaim_terms(&mut app.session);
+	app.drain_deferred();
+	draws(&mut app, 2000.0);
+	loses(&mut app, &client, 4000.0);
+	assert_eq!(draft::state(&mut app)["text"], "fix the login page");
+	assert!(draft::close(&mut app));
+	let pane = app.session.pane(pane).expect("the pane");
+	assert_eq!(pane.unsent.as_deref(), Some("fix the login page"));
+	assert!(pane.composed.is_none());
 }

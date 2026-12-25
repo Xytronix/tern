@@ -2883,6 +2883,48 @@ impl Link for Told {
 	}
 }
 
+/// Lets a detached terminal parse all it was sent, as a window's polls do.
+fn settles(term: &mut Terminal) {
+	while term.draining() {
+		term.settle();
+		term.release();
+		std::thread::sleep(Duration::from_millis(1));
+	}
+}
+
+/// A terminal cut off with much output unparsed holds its owner up no longer
+/// than a pump does, reaches no program meanwhile, and shows all of it in
+/// the end.
+#[test]
+fn a_flooded_terminal_detaches_at_once_and_loses_no_output() {
+	for background in [false, true] {
+		let (tx, told) = flume::unbounded();
+		let inbox = Inbox::new();
+		let config = crate::Config { scrollback_lines: 100, ..crate::Config::default() };
+		let mut term = Terminal::remote(Screen::with_config(20, 4, config), Told(tx), &inbox);
+		let flood = b"a line of a build\r\n".repeat(1 << 20);
+		for part in flood.chunks(1 << 20) {
+			inbox.push(part);
+		}
+		inbox.push(b"the end");
+		if background {
+			term.parse_in_background(Wake::Noop);
+			term.release();
+		}
+		term.detach();
+		assert!(term.detached() && term.draining() && term.backlogged(), "most is to come");
+		told.drain().for_each(drop);
+		term.write(b"typed");
+		term.resize(30, 4);
+		assert_eq!(told.drain().count(), 0);
+		settles(&mut term);
+		let text = term.screen().scrollback_text();
+		assert!(text.ends_with("a line of a build\nthe end\n"), "{text}");
+		term.resize(30, 4);
+		assert_eq!(term.screen().cols(), 30, "it takes sizes again");
+	}
+}
+
 #[test]
 fn a_detached_terminal_keeps_its_text_and_place_and_sends_nothing() {
 	for background in [false, true] {
@@ -2900,6 +2942,7 @@ fn a_detached_terminal_keeps_its_text_and_place_and_sends_nothing() {
 		}
 		term.detach();
 		assert!(term.detached());
+		settles(&mut term);
 		let text = term.screen().scrollback_text();
 		assert!(text.starts_with("line 0\n") && text.contains("line 39"), "all of it came: {text}");
 		term.scroll(5);

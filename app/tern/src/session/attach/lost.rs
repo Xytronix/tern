@@ -349,3 +349,201 @@ fn a_kept_plugin_ui_reaches_its_plugin_only_once_live_again() {
 	click(&mut app);
 	assert_eq!(heard(&sent), (1, 1));
 }
+
+/// A window on `me@one`, reached at protocol level `level`, whose pane shows
+/// `screen`; its host and the pane.
+fn window(level: u32, screen: stencil_term::Screen) -> (Session, HostId, u64) {
+	let mut s = Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	s.set_wake(stencil_thread::Wake::Noop);
+	let (client, _) = crate::daemon::client::recording(level, None);
+	let host = s
+		.attach_client("me@one", client, welcomed(level, None))
+		.expect("attaches");
+	let id = s.focus_id().expect("its pane");
+	let term = stencil_term::Terminal::remote(
+		screen,
+		crate::session::tests::Played,
+		&stencil_term::Inbox::new(),
+	);
+	s.pane_mut(id).expect("the pane").term = Some(term);
+	(s, host, id)
+}
+
+fn welcomed(level: u32, layout: Option<String>) -> Welcome {
+	Welcome {
+		ids: 1,
+		layout,
+		identity: crate::daemon::identity::Identity::local(),
+		conn: 1,
+		build: None,
+		version: level,
+		plugins: None,
+		window: Some(String::new()),
+	}
+}
+
+/// Host `host` is reached again at `level`; its client and what is sent.
+fn returns(
+	s: &mut Session,
+	host: HostId,
+	level: u32,
+) -> (Client, std::sync::Arc<parking_lot::Mutex<Vec<crate::daemon::wire::Request>>>) {
+	let layout = serde_json::to_string(&s.structure(host)).expect("structure serializes");
+	let (client, sent) = crate::daemon::client::recording(level, None);
+	s.attach_host(host, client.clone(), welcomed(level, Some(layout)));
+	(client, sent)
+}
+
+/// A chat whose composer shows `text`, as its program drew it with `props`.
+fn composing(text: &str, props: serde_json::Value) -> stencil_term::Screen {
+	use serde_json::json;
+	use stencil_term::{Config, Screen, SurfaceEnv};
+
+	let mut screen = Screen::with_config(40, 10, Config { surfaces: true, ..Config::default() });
+	screen.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	let mut field = props;
+	field["text"] = json!(text);
+	let ops = json!([
+		["add", "main", "chat", null, {"id": "main", "k": "col", "c": [
+			{"id": "t", "k": "text", "p": {"text": "hello"}},
+		]}],
+		["add", "dock", "chat", null, {"id": "dock", "k": "col", "c": [
+			{"id": "composer", "k": "col", "p": {"composerPart": "composer"}, "c": [
+				{"id": "ed", "k": "editor", "p": field},
+			]},
+		]}],
+	]);
+	let open = json!({"id": "chat", "mode": "inline", "chat": true});
+	let frame = json!({"sf": "chat", "s": 1, "ops": ops});
+	screen.feed(format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	screen
+}
+
+/// A prompt its program had shown before the host was lost is kept as a
+/// draft once the host is back without that program; an empty composer and a
+/// secret field leave none.
+#[test]
+fn a_shown_prompt_outlives_its_gone_session() {
+	use serde_json::json;
+
+	use crate::{
+		daemon::wire::{Reply, VERSION},
+		view::Tern,
+	};
+
+	for (text, props, kept) in [
+		("fix the login page", json!({}), Some("fix the login page")),
+		("", json!({}), None),
+		("hunter2", json!({"secret": true}), None),
+	] {
+		let (s, host, id) = window(VERSION, composing(text, props));
+		let mut app = Tern::new(s);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		app.session.lose_host(host);
+		app.render();
+		let unsent = |app: &Tern| app.session.pane(id).expect("the pane").unsent.clone();
+		assert_eq!(unsent(&app), None, "its program may still run");
+		let (client, _) = returns(&mut app.session, host, VERSION);
+		client.replay(Reply::Panes { epoch: 8, panes: Vec::new() });
+		app.session.apply_daemon();
+		assert!(app.session.gone(id));
+		app.render();
+		assert_eq!(unsent(&app).as_deref(), kept);
+	}
+}
+
+/// A prompt whose program still runs as its host is back is that program's
+/// again: no draft repeats it, also when one was made of it meanwhile, and
+/// nothing is sent.
+#[test]
+fn a_shown_prompt_is_its_running_programs_again() {
+	use serde_json::json;
+
+	use crate::daemon::wire::{Reply, Request, VERSION};
+
+	for opened in [false, true] {
+		let shown = || composing("fix the login page", json!({}));
+		let (mut s, host, id) = window(VERSION, shown());
+		s.lose_host(host);
+		let pane = s.pane_mut(id).expect("the pane");
+		assert!(pane.composed.is_some(), "held until the host says");
+		if opened {
+			pane.keep_composed();
+			assert_eq!(pane.unsent.as_deref(), Some("fix the login page"));
+		}
+		let (client, sent) = returns(&mut s, host, VERSION);
+		client.replay(Reply::Snapshot {
+			pane:       native(id),
+			cols:       40,
+			rows:       10,
+			exited:     None,
+			keep_open:  false,
+			screen:     Bytes::from(shown().save()),
+			instance:   1,
+			restart_id: 0,
+		});
+		s.apply_daemon();
+		let pane = s.pane(id).expect("the pane");
+		assert!(pane.term.is_some() && pane.kept().is_none(), "live again");
+		assert!(pane.composed.is_none() && pane.unsent.is_none(), "opened: {opened}");
+		assert!(!sent.lock().iter().any(|r| matches!(
+			r,
+			Request::Input { .. } | Request::Key { .. } | Request::Paste { .. }
+		)));
+	}
+}
+
+/// A host too old to replace a program in one step may fail to start the new
+/// one: the text is back then, with why, and Restart is offered again.
+#[test]
+fn a_failed_restart_on_an_older_host_keeps_the_text() {
+	use crate::daemon::wire::{HIBERNATE_LEVEL, PULL_LEVEL, Reply};
+
+	for level in [PULL_LEVEL, HIBERNATE_LEVEL - 1] {
+		let mut screen = stencil_term::Screen::new(20, 4);
+		screen.feed(b"before");
+		let (mut s, host, id) = window(level, screen);
+		s.lose_host(host);
+		let (client, _) = returns(&mut s, host, level);
+		client.replay(Reply::Panes { epoch: 8, panes: Vec::new() });
+		s.apply_daemon();
+		for _ in 0..2 {
+			assert!(s.gone(id), "Restart is offered");
+			s.restart(id);
+			assert!(s.pane(id).is_some_and(|p| p.term.is_some()), "it starts");
+			client.replay(Reply::Failed {
+				pane:       native(id),
+				error:      String::from("no such shell"),
+				terminal:   false,
+				restart_id: 0,
+			});
+			s.apply_daemon();
+			let pane = s.pane(id).expect("the pane");
+			assert_eq!(pane.error.as_deref(), Some("no such shell"));
+			let kept = pane.kept().expect("its text is back");
+			assert_eq!(kept.screen().scrollback_text(), "before\n");
+		}
+	}
+}
+
+/// The bar over the focused pane says that its host is lost; only a loss out
+/// of sight has a toast.
+#[test]
+fn a_lost_host_has_a_toast_only_out_of_sight() {
+	use crate::daemon::wire::VERSION;
+
+	for in_sight in [true, false] {
+		let (mut s, host, _) = window(VERSION, stencil_term::Screen::new(20, 4));
+		if !in_sight {
+			let (client, _) = crate::daemon::client::recording(VERSION, None);
+			let other = s
+				.attach_client("me@two", client, welcomed(VERSION, None))
+				.expect("attaches");
+			s.switch_host(other);
+		}
+		s.out.toasts.clear();
+		s.lose_host(host);
+		assert_eq!(s.out.toasts.is_empty(), in_sight);
+	}
+}

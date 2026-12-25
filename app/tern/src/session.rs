@@ -2721,12 +2721,21 @@ impl Session {
 		let client = self.client_of(id);
 		let atomic = client.is_some_and(|client| client.hibernates());
 		let lost = client.is_none();
-		let Some(pane) = self
-			.pane_mut(id)
-			.filter(|p| p.body.is_program() && !(lost && p.kept().is_some()))
-		else {
+		if self
+			.pane(id)
+			.is_none_or(|p| !p.body.is_program() || (lost && p.keeps()))
+		{
+			return;
+		}
+		self.hydrate_lost_pane(id);
+		let Some(pane) = self.pane_mut(id) else {
 			return;
 		};
+		pane.keep_composed();
+		// Back when nothing starts in its place.
+		let kept = (!atomic)
+			.then(|| pane.ended.take_if(|t| t.detached()))
+			.flatten();
 		// An atomic replacement can fail without disturbing the old job.
 		// Keep the mirror and its unsent drafts until the new screen arrives.
 		if !atomic {
@@ -2735,6 +2744,13 @@ impl Session {
 		// Only the daemon knows whether an in-flight wake has committed.
 		let limits = self.tab_of(id).and_then(|at| self.tab_limits(at));
 		self.start_in(id, limits, true);
+		if let Some(pane) = self.pane_mut(id).filter(|_| kept.is_some()) {
+			if pane.term.is_some() {
+				pane.retired = kept;
+			} else {
+				pane.ended = kept;
+			}
+		}
 		self.touch();
 	}
 
@@ -2757,7 +2773,7 @@ impl Session {
 				return;
 			}
 		}
-		if self.pane(id).is_some_and(|p| p.kept().is_some()) {
+		if self.pane(id).is_some_and(Pane::keeps) {
 			return;
 		}
 		self.restart(id);
@@ -4479,11 +4495,10 @@ impl Session {
 	/// do screens and scrollback the last poll left for the next
 	/// (`Session::restore_screens`).
 	pub fn backlogged(&self) -> bool {
-		self
-			.panes
-			.iter()
-			.any(|p| p.term.as_ref().is_some_and(Terminal::backlogged))
-			|| self.mirrors_backlogged()
+		self.panes.iter().any(|p| {
+			let mut terms = p.term.iter().chain(&p.ended);
+			terms.any(Terminal::backlogged)
+		}) || self.mirrors_backlogged()
 			|| self.attached.restoring
 	}
 

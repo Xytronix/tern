@@ -185,8 +185,9 @@ impl View {
 
 	/// Takes the text the program, gone for good at `now`, never showed: the
 	/// drafts of [`View::set_offline`] and what was typed just before, a
-	/// line for each field. The editors then draw the program's text again.
-	pub fn take_unsent(&mut self, now: f64) -> Option<String> {
+	/// line for each field, and tells `drafted` the node of each. The editors
+	/// then draw the program's text again.
+	pub fn take_unsent(&mut self, now: f64, mut drafted: impl FnMut(&str)) -> Option<String> {
 		let mut st = self.st.borrow_mut();
 		let st = &mut *st;
 		if st.host.hibernated || !st.host.features.edit {
@@ -205,6 +206,7 @@ impl View {
 			if !kinds::editor::unsent(m) {
 				continue;
 			}
+			drafted(&id);
 			if let Some(text) = kinds::editor::take_unsent(m) {
 				match &mut all {
 					Some(all) => {

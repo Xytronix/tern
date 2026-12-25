@@ -531,20 +531,21 @@ impl Lease {
 }
 
 impl Lease {
-	/// Parses all of `inbox`, whose far end is gone, and keeps the screen
-	/// from here on: no worker touches it again.
-	pub(super) fn finish(&mut self, inbox: &Inbox) {
-		self.get();
+	/// Parses the rest of `inbox`, whose far end is gone, as a pump does: within
+	/// its budget here, or on the worker, never waiting for it. True once all of
+	/// it is in the screen, which no worker touches from then on.
+	pub(super) fn drain(&mut self, inbox: &Inbox) -> bool {
+		#[cfg(native)]
+		if !self.try_acquire() {
+			return false;
+		}
+		self.pump(inbox, None);
+		if self.exit_pending(inbox) {
+			return false;
+		}
 		#[cfg(native)]
 		self.end_job();
-		let state = self.get_mut();
-		loop {
-			state.take(inbox);
-			if !state.backlogged() {
-				break;
-			}
-			state.parse(PARSE_CHUNK, || false, None);
-		}
+		true
 	}
 
 	/// Takes the background job off the inbox. The in-flight slice can

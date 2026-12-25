@@ -215,6 +215,7 @@ fn has_draft(app: &Tern, pane: u64) -> bool {
 		return false;
 	};
 	p.unsent.is_some()
+		|| p.composed.is_some()
 		|| p
 			.term
 			.as_ref()
@@ -238,6 +239,9 @@ fn draft(app: &Tern, pane: u64) -> Option<tern_surface::Draft> {
 pub fn open(app: &mut Tern, pane: u64) -> bool {
 	if is_open(app) {
 		return false;
+	}
+	if let Some(owner) = app.session.pane_mut(pane) {
+		owner.keep_composed();
 	}
 	if let Some(owner) = app.session.pane_mut(pane)
 		&& let Some(text) = owner.unsent.as_mut()

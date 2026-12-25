@@ -1061,6 +1061,25 @@ impl Surfaces {
 			.or_else(|| self.hibernated())
 	}
 
+	/// The prompt in the composer of the main screen's session surface
+	/// ([`Surface::composer_draft`]), or of the one standing in for it;
+	/// `None` when it is empty or a secret.
+	#[must_use]
+	pub fn prompt(&self) -> Option<ComposerDraft> {
+		let surface = self
+			.stand_in()
+			.filter(|s| s.drawn)
+			.and_then(|s| self.get(s.screen))
+			.or_else(|| self.active_inline())?;
+		let draft = surface.composer_draft()?;
+		let secret = surface
+			.doc()
+			.get(&draft.node_id)
+			.and_then(|field| field.prop("secret"))
+			.and_then(Value::as_bool);
+		(secret != Some(true) && !draft.text.is_empty()).then_some(draft)
+	}
+
 	/// The handle of [`Surfaces::active_inline`].
 	#[must_use]
 	pub fn active_inline_id(&self) -> Option<SurfaceId> {

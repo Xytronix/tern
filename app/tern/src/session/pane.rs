@@ -189,6 +189,17 @@ pub struct Pane {
 	/// transcript it left without its live parts), or the last screen of one
 	/// whose host was lost, cut off from it ([`Pane::kept`]).
 	pub ended:                Option<Terminal>,
+	/// What the daemon of a lost host showed of this pane, asleep then: its
+	/// [`Self::kept`] screen is built from it as it comes into sight
+	/// ([`Session::hydrate_lost_pane`]) and goes again out of it.
+	pub(super) frozen:        Option<HibernatedMeta>,
+	/// The [`Self::kept`] screen a Restart took off, until the new program
+	/// writes something: back when it cannot start.
+	pub(super) retired:       Option<Terminal>,
+	/// The prompt a lost host's program showed in its composer. That program
+	/// shows it again if it still runs; else it is kept
+	/// ([`Self::keep_composed`]).
+	pub(crate) composed:      Option<stencil_term::ComposerDraft>,
 	/// What it shows.
 	pub body:                 Body,
 	/// The note attached to it (`note:<id>`, [`Session::pane_note`]):
@@ -369,6 +380,15 @@ impl WakeQueue {
 	pub(crate) fn pending(&self) -> bool {
 		let queue = self.0.read();
 		queue.restart.is_some() || !queue.items.is_empty()
+	}
+
+	/// Whether it holds the composer's text as edited asleep.
+	pub(super) fn drafts(&self) -> bool {
+		let queue = self.0.read();
+		queue
+			.items
+			.iter()
+			.any(|item| matches!(item, WakeInput::Draft { .. }))
 	}
 
 	pub(super) fn restarting(&self) -> bool {
@@ -624,6 +644,63 @@ impl Pane {
 		}
 	}
 
+	/// Takes from the [`Self::kept`] screen the prompt its program showed. The
+	/// wake input just recovered may hold it already.
+	pub(super) fn note_composed(&mut self) {
+		let Some(draft) = self.ended.as_mut().and_then(Terminal::take_composed) else {
+			return;
+		};
+		let queued = self.show_unsent
+			&& self
+				.unsent
+				.as_ref()
+				.is_some_and(|kept| kept.ends_with(&draft.text));
+		if !queued {
+			self.composed = Some(draft);
+		}
+	}
+
+	/// Keeps the prompt its lost program showed as an unsent draft: that
+	/// program is gone, or the user wants to edit it now.
+	pub(crate) fn keep_composed(&mut self) {
+		if let Some(draft) = self.composed.take() {
+			self.recover_typed(&draft.text);
+		}
+	}
+
+	/// [`Self::keep_composed`] once its host said that the program is gone.
+	pub(crate) fn keep_composed_if_gone(&mut self) {
+		if self.said_gone {
+			self.keep_composed();
+		}
+	}
+
+	/// Settles what its lost program showed in its composer now that `term` is
+	/// the live screen: shown again there, no draft repeats it; with no chat
+	/// there any more, it is kept.
+	pub(super) fn resume_composed(&mut self, term: &Terminal) {
+		let surfaces = term.screen().surfaces();
+		if surfaces.active_inline().is_none() {
+			self.keep_composed();
+			return;
+		}
+		self.composed = None;
+		if self.unsent.is_some() && self.unsent == surfaces.prompt().map(|draft| draft.text) {
+			self.unsent = None;
+			self.show_unsent = false;
+		}
+	}
+
+	/// Goes on with the output its lost host left unparsed
+	/// ([`Terminal::settle`]); true when that was the last of it.
+	pub(super) fn settle(&mut self) -> bool {
+		let settled = self.ended.as_mut().is_some_and(Terminal::settle);
+		if settled {
+			self.note_composed();
+		}
+		settled
+	}
+
 	/// Keeps `text`, typed for a program lost with its host, and shows it when
 	/// the pane next has focus. Typing its wake queue held too was kept just
 	/// before ([`Self::recover_wake_input`]), not shown yet.
@@ -687,6 +764,7 @@ impl Pane {
 		self.restart_id = None;
 		self.term = None;
 		self.ended = None;
+		self.frozen = None;
 		self.hibernated = false;
 		self.waking = false;
 		self.hibernate_meta = None;
@@ -1186,6 +1264,9 @@ impl Pane {
 			exited: None,
 			error: None,
 			said_gone: false,
+			frozen: None,
+			retired: None,
+			composed: None,
 			signals: PaneSignals {
 				alert:        None,
 				bells:        0,
@@ -1818,6 +1899,18 @@ impl Pane {
 	/// type into ([`Terminal::detach`]).
 	pub fn kept(&self) -> Option<&Terminal> {
 		self.ended.as_ref().filter(|t| t.detached())
+	}
+
+	/// Whether it holds a screen that is built again in sight: asleep, or as
+	/// its host was lost ([`Session::evict_hibernated_pane`]).
+	pub(crate) const fn lets_go(&self) -> bool {
+		(self.hibernated && self.term.is_some()) || (self.frozen.is_some() && self.ended.is_some())
+	}
+
+	/// Whether the text of its lost program stays: as its [`Self::kept`]
+	/// screen, or as what one is built from in sight.
+	pub(crate) fn keeps(&self) -> bool {
+		self.kept().is_some() || self.frozen.is_some()
 	}
 
 	/// The screen it shows to be scrolled, searched and copied: its program's

@@ -751,11 +751,21 @@ impl PaneView {
 	/// held behind them. Before its views sync: the fields go with the
 	/// program ([`Terminal::detach`]).
 	fn keep_typed(&mut self, ui: &mut Document, pane: &mut Pane) {
-		let mut typed = self.surfaces.take_unsent(ui.now).unwrap_or_default();
+		let composed = pane.composed.as_ref().map(|draft| draft.node_id.clone());
+		let mut edited = false;
+		let typed = self
+			.surfaces
+			.take_unsent(ui.now, |field| edited |= composed.as_deref() == Some(field));
+		// Edited since, the draft holds what the program showed too.
+		if edited {
+			pane.composed = None;
+		}
+		let mut typed = typed.unwrap_or_default();
 		if let Some(grid) = self.body.grid_mut(ui).filter(|g| g.holds()) {
 			typed.push_str(&grid.take_held());
 		}
 		pane.recover_typed(&typed);
+		pane.keep_composed_if_gone();
 	}
 
 	/// The live surface owns key dispatch and, while a sheet covers it,
@@ -1774,7 +1784,11 @@ fn let_go(app: &mut Tern) {
 		.iter_mut()
 		.filter_map(|view| view.lets_go.take_if(|at| now >= *at).map(|_| view.id))
 		// It may have woken since the last sync.
-		.filter(|&id| session.pane(id).is_some_and(|p| p.hibernated))
+		.filter(|&id| {
+			session
+				.pane(id)
+				.is_some_and(|p| p.hibernated || p.lets_go())
+		})
 		.collect();
 	if !due.is_empty() {
 		drop_views(app, &due);
@@ -2711,7 +2725,10 @@ fn sync(app: &mut Tern, change: Change) {
 		// A pane on its way out of sight (zooming in) shows until the
 		// motion ends.
 		let me = view.id;
-		if let Some(pane) = session.pane_mut(me).filter(|p| p.kept().is_some()) {
+		if let Some(pane) = session
+			.pane_mut(me)
+			.filter(|p| p.kept().is_some_and(|term| !term.draining()))
+		{
 			view.keep_typed(ui, pane);
 		}
 		let summoned = front == Some(me);
@@ -2784,7 +2801,7 @@ fn sync(app: &mut Tern, change: Change) {
 					super::surface::hide(&mut view.surfaces, term);
 				}
 				super::tmux::hide(&mut view.tmux, pane);
-				pane.hibernated && (pane.term.is_some() || !view.surfaces.is_empty())
+				pane.lets_go() || (pane.hibernated && !view.surfaces.is_empty())
 			} else {
 				false
 			};
@@ -2809,6 +2826,7 @@ fn sync(app: &mut Tern, change: Change) {
 		{
 			session.hydrate_hibernated_pane(me);
 		}
+		session.hydrate_lost_pane(me);
 		// A wake that failed says so once; the frozen transcript stays.
 		let wake_error = session.pane(me).and_then(|p| p.wake_error.as_deref());
 		if wake_error.is_some() != view.wake_told {

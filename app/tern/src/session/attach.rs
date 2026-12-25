@@ -2790,7 +2790,7 @@ impl Session {
 	/// screen ([`Pane::kept`]) no more: only [`Session::restart`] gives it
 	/// one, a new one. A daemon that pushes its screens never says.
 	pub fn gone(&self, id: u64) -> bool {
-		self.pane(id).is_some_and(|p| p.kept().is_some())
+		self.pane(id).is_some_and(Pane::keeps)
 			&& self.client_of(id).is_some_and(|client| {
 				client.level() >= crate::daemon::wire::PULL_LEVEL && !client.screen_due(native(id))
 			})
@@ -3021,6 +3021,11 @@ impl Session {
 						if !survived {
 							p.term = None;
 							p.ended.take_if(|t| !t.detached());
+							if let Some(kept) = p.retired.take() {
+								p.ended = Some(kept);
+								// Else it counts as started, and its Restart goes.
+								daemon.forget(pane);
+							}
 							p.error = Some(error.clone());
 						}
 						if p.plugin.is_some() {
@@ -3267,6 +3272,8 @@ impl Session {
 					}
 					meta.title.clone_into(&mut p.title);
 					p.ended = None;
+					p.frozen = None;
+					p.composed = None;
 					p.hibernate_meta = Some(meta);
 					if on_screen && current {
 						seed(p);
@@ -3400,9 +3407,16 @@ impl Session {
 			)
 		};
 		self.drop_terminals(host, &error);
+		// The bar over the focused pane's kept text says it already.
+		let said = self.window_shown
+			&& self
+				.focus_id()
+				.filter(|&id| host_of(id) == host)
+				.and_then(|id| self.pane(id))
+				.is_some_and(Pane::keeps);
 		// A remote host whose notices are off shows the loss only in its
 		// status.
-		if !local && !self.host_notices(&address) {
+		if !local && (said || !self.host_notices(&address)) {
 			self.touch();
 			return;
 		}
@@ -3444,12 +3458,6 @@ impl Session {
 			.histories
 			.retain(|(id, ..)| host_of(*id) != host);
 		self.attached.resyncs.retain(|id| host_of(*id) != host);
-		let surfaces = self.looks.surfaces;
-		let config = self
-			.hosts
-			.iter_mut()
-			.find(|h| h.id == host && host != LOCAL)
-			.map(|h| h.mirror_config(&self.looks.theme, self.looks.scrollback));
 		for pane in self.panes.iter_mut().filter(|p| host_of(p.id) == host) {
 			pane.cancel_restart();
 			// The next daemon counts screens from 1 again.
@@ -3467,11 +3475,14 @@ impl Session {
 					pane.error = Some(error.to_owned());
 					// Out of sight, what its daemon showed of it is all the
 					// window has of its text.
-					if let Some((meta, config)) = meta.filter(HibernatedMeta::shows).zip(config.as_ref())
-					{
+					if let Some(mut meta) = meta.filter(|meta| host != LOCAL && meta.shows()) {
+						// A draft edited asleep holds the prompt shown there too.
+						meta.rebuilt = pane
+							.wake_input
+							.as_ref()
+							.is_some_and(super::WakeQueue::drafts);
 						pane.recover_wake_input();
-						let screen = frozen_screen(native(pane.id), &meta, (**config).clone(), surfaces);
-						pane.ended = Some(stencil_term::Terminal::kept(screen));
+						pane.frozen = Some(meta);
 					}
 				}
 			}
@@ -3485,10 +3496,13 @@ impl Session {
 				} else {
 					// Nothing typed for the lost program is sent later.
 					pane.recover_wake_input();
-					pane.ended = pane.term.take();
-					if let Some(term) = &mut pane.ended {
+					let blank = pane.term.take();
+					// A program that wrote nothing yet replaced no text.
+					pane.ended = pane.retired.take().or(blank);
+					if let Some(term) = pane.ended.as_mut().filter(|t| !t.detached()) {
 						term.detach();
 					}
+					pane.note_composed();
 				}
 				pane.commands.running = None;
 				pane.error = Some(error.to_owned());
@@ -4255,7 +4269,7 @@ impl Session {
 	/// when the pane no longer exists or only shows the text kept of a lost
 	/// host's ([`Pane::kept`]), which nothing may reach later.
 	pub(crate) fn wake_with(&mut self, id: u64, input: super::WakeInput) -> bool {
-		let Some(pane) = self.pane_mut(id).filter(|p| p.kept().is_none()) else {
+		let Some(pane) = self.pane_mut(id).filter(|p| !p.keeps()) else {
 			return false;
 		};
 		pane.wake_queue().push(input);
@@ -4297,6 +4311,10 @@ impl Session {
 	/// mirror ([`Client::drop_hibernated_mirror`]); what its daemon showed of
 	/// it stays to rebuild it ([`Self::hydrate_hibernated_pane`]).
 	pub fn evict_hibernated_pane(&mut self, id: u64) {
+		if let Some(pane) = self.pane_mut(id).filter(|p| p.frozen.is_some()) {
+			pane.ended = None;
+			return;
+		}
 		let Some(client) = self.client_of(id).cloned() else {
 			return;
 		};
@@ -4346,6 +4364,38 @@ impl Session {
 		pane.term =
 			Some(hibernated_terminal(native(id), meta, &client, (*config).clone(), surfaces, &queue));
 		seed(pane);
+	}
+
+	/// Builds the kept screen ([`Pane::kept`]) of pane `id`, asleep and out of
+	/// sight when its host was lost, from what its daemon showed of it.
+	/// Nothing for a pane that has its screen or left none.
+	pub fn hydrate_lost_pane(&mut self, id: u64) {
+		let surfaces = self.looks.surfaces;
+		let Some(config) = self
+			.hosts
+			.iter_mut()
+			.find(|h| h.id == host_of(id))
+			.map(|h| h.mirror_config(&self.looks.theme, self.looks.scrollback))
+		else {
+			return;
+		};
+		let Some(pane) = self
+			.pane_mut(id)
+			.filter(|p| p.term.is_none() && p.ended.is_none())
+		else {
+			return;
+		};
+		let Some(meta) = &mut pane.frozen else {
+			return;
+		};
+		let first = !std::mem::replace(&mut meta.rebuilt, true);
+		let screen = frozen_screen(native(id), meta, (*config).clone(), surfaces);
+		pane.ended = Some(stencil_term::Terminal::kept(screen));
+		// Built again, its prompt was kept or shown already.
+		if first {
+			pane.note_composed();
+			pane.keep_composed_if_gone();
+		}
 	}
 
 	/// Tells sleeping pane `id`'s daemon the size the window gives it
@@ -4471,8 +4521,11 @@ fn install_taken_terminal(
 		histories.retain(|(id, inst, _)| *id != pane.id || *inst == taken.instance);
 	}
 	daemon.unregister_cold_inbox(native(pane.id));
+	pane.resume_composed(&taken.term);
 	pane.install_mirror(taken.term);
 	pane.ended = None;
+	pane.frozen = None;
+	pane.retired = None;
 	pane.error = None;
 	// Awake again; what was typed or clicked asleep stays for its
 	// live surface to replay.
