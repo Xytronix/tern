@@ -1384,6 +1384,7 @@ impl Document {
 		else {
 			return false;
 		};
+		self.input.committing = Some(node);
 		insert(self, node, &text, Group::Typing);
 		self.input.end_composition = true;
 		true
@@ -1393,12 +1394,20 @@ impl Document {
 	/// would, when what it was for no longer has the field, and has the
 	/// host's input method drop its own
 	/// ([`HostRequest::EndComposition`](crate::HostRequest::EndComposition)).
-	/// False without one.
+	/// One the input method just ended commits nothing any more, and an
+	/// `Input` handler that takes a commit back out of the field
+	/// ([`InputState::committing`](super::InputState::committing)) says so
+	/// here. False without one.
 	pub fn drop_composition(&mut self, node: NodeId) -> bool {
-		if self.node(node).input.field().preedit.is_none() {
+		if self.node(node).input.field().preedit.is_some() {
+			compose(self, node, String::new(), None);
+		} else if let Some((ended, dropped)) = &mut self.input.ended_composition
+			&& *ended == node
+		{
+			*dropped = true;
+		} else if self.input.committing != Some(node) {
 			return false;
 		}
-		compose(self, node, String::new(), None);
 		self.input.end_composition = true;
 		self.input.dropped_compositions += 1;
 		true

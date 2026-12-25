@@ -2247,17 +2247,27 @@ impl Composing {
 
 	/// The program writes `bytes`.
 	fn feed(&mut self, bytes: &[u8]) {
+		self.hear(bytes);
+		self.frame();
+	}
+
+	/// The program wrote `bytes`, which no frame shows yet.
+	fn hear(&mut self, bytes: &[u8]) {
 		let app = &mut self.app;
 		app.stage.reclaim_terms(&mut app.session);
 		let term = app.session.pane_mut(self.pane).unwrap().term.as_mut();
 		term.unwrap().screen_mut().feed(bytes);
-		self.frame();
+	}
+
+	/// An input event as the window hands it over, and no frame.
+	fn input(&mut self, event: InputEvent) {
+		self.app.stage.lend_terms(&mut self.app.session);
+		self.app.ui.handle_input(event);
 	}
 
 	/// The program sends surface `sf` its frame `s` of `ops`.
 	fn ops(&mut self, sf: &str, s: u32, ops: &serde_json::Value) {
-		let frame = serde_json::json!({"sf": sf, "s": s, "ops": ops});
-		self.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		self.feed(&surface_frame(sf, s, ops));
 	}
 
 	/// The program opens a subagent's chat over its own and focuses its
@@ -2313,6 +2323,114 @@ impl Composing {
 		ui.drain_host_requests(&mut requests);
 		assert!(requests.contains(&HostRequest::EndComposition), "{requests:?}");
 	}
+}
+
+/// Frame `s` of `ops` for surface `sf`.
+fn surface_frame(sf: &str, s: u32, ops: &serde_json::Value) -> Vec<u8> {
+	let frame = serde_json::json!({"sf": sf, "s": s, "ops": ops});
+	format!("\x1b_tsp;f;{frame}\x1b\\").into_bytes()
+}
+
+/// The frame that puts a question in [`chat_surface`]'s dock and focuses it.
+fn question() -> Vec<u8> {
+	let question = serde_json::json!({"id": "q", "k": "input", "p": {"text": "answer"}});
+	surface_frame(
+		"s1",
+		2,
+		&serde_json::json!([["add", "q", "dock", null, question], ["focus", "q"]]),
+	)
+}
+
+/// A screen that takes surfaces and shows none.
+fn cells() -> stencil_term::Screen {
+	stencil_term::Screen::with_config(80, 24, stencil_term::Config {
+		surfaces: true,
+		..stencil_term::Config::default()
+	})
+}
+
+/// Text composed at the cells ends there when the program opens a surface
+/// with a focused editor, though the grid's field keeps the keyboard.
+#[test]
+fn a_composition_at_the_cells_ends_when_an_editor_opens() {
+	let mut t = Composing::new();
+	let _rx = t.wake(cells());
+	t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
+	t.frame();
+	let preedit = t.app.ui.node(t.input).input().preedit();
+	assert_eq!(preedit.map(|p| p.text.as_str()), Some("かな"), "the cells keep it");
+	t.app.ui.drain_host_requests(&mut Vec::new());
+	let before = t.app.ui.input().dropped_compositions();
+	t.feed(&chat_surface(1));
+	t.assert_dropped();
+	assert_eq!(t.app.ui.input().dropped_compositions(), before + 1, "UIKit hears of it");
+}
+
+/// How a host commits a composition ([`Composing::input`]).
+#[derive(Clone, Copy, Debug)]
+enum Commit {
+	/// It ends the composition, then sends the text.
+	Ended,
+	/// The same, the program's change drawn between the two.
+	Drawn,
+	/// The text alone.
+	Text,
+}
+
+/// The input method commits after the program moved the keys and before a
+/// frame shows it: the text reaches neither field. Without a move it goes to
+/// the program at once, and so does text typed after one.
+#[test]
+fn a_commit_before_the_next_frame_never_reaches_another_field() {
+	let screens: [(fn() -> stencil_term::Screen, _); 2] =
+		[(|| chat_screen(1), question()), (cells, chat_surface(1))];
+	for (screen, change) in screens {
+		for how in [Commit::Ended, Commit::Drawn, Commit::Text] {
+			for moves in [true, false] {
+				let mut t = Composing::new();
+				let rx = t.wake(screen());
+				t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
+				t.frame();
+				t.app.ui.drain_host_requests(&mut Vec::new());
+				rx.drain().for_each(drop);
+
+				let change: &[u8] = if moves { &change } else { b"" };
+				if !matches!(how, Commit::Drawn) {
+					t.hear(change);
+				}
+				if !matches!(how, Commit::Text) {
+					t.input(InputEvent::Preedit { text: String::new(), cursor: None });
+				}
+				if matches!(how, Commit::Drawn) {
+					t.hear(change);
+					t.app.render();
+				}
+				t.input(InputEvent::Text("かな".into()));
+				let received = |rx: &flume::Receiver<Vec<u8>>| {
+					String::from_utf8(rx.drain().flatten().collect()).unwrap()
+				};
+				let got = received(&rx);
+				assert_eq!(got.matches("かな").count(), usize::from(!moves), "{how:?}: {got:?}");
+				if moves {
+					t.frame();
+					t.assert_dropped();
+					assert!(!received(&rx).contains("かな"), "{how:?}: nor later");
+				}
+				t.input(InputEvent::Text("x".into()));
+				assert!(received(&rx).contains('x'), "{how:?}: what is typed next goes on");
+			}
+		}
+	}
+}
+
+/// Text typed at once, with nothing composed, goes to what has the keys.
+#[test]
+fn typing_before_the_next_frame_follows_the_focus() {
+	let mut t = Composing::new();
+	let rx = t.wake(chat_screen(1));
+	t.hear(&question());
+	t.input(InputEvent::Text("x".into()));
+	assert!(rx.drain().flatten().any(|b| b == b'x'));
 }
 
 /// A program that moves its focus from the composer to a question while an

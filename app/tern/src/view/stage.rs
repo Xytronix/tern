@@ -766,7 +766,7 @@ impl PaneView {
 		grid.set_touch(ui, style.touch);
 		grid.set_font(ui, style.font);
 		if std::mem::take(&mut pane.replaced) {
-			self.surfaces.replaced(ui, grid);
+			super::surface::Views::replaced(ui, grid);
 		}
 		// An exited program's transcript draws once more, its surfaces closed.
 		if let Some(term) = pane.term.as_mut().or(pane.ended.as_mut()) {

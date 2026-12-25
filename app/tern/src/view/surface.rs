@@ -195,24 +195,27 @@ pub struct Views {
 	notes_rev:     Option<u64>,
 	/// Whether the pane has the keys ([`Views::follow_keys`]).
 	keys:          Rc<Cell<Keys>>,
-	/// What the grid's field typed into as of the last sync. Kept here, not
-	/// in the view: a surface that closes takes its view along, while a
-	/// composition goes on in the grid's field.
-	typing:        Option<Typing>,
 }
 
-/// An editor the grid's field types into ([`Views::typing`]).
-struct Typing {
+/// What a grid's field types into as of the last [`Views::sync`]: an editor
+/// of a surface, or the program at its cells (`None`). State of the grid's
+/// root: a surface that closes takes its view along, while a composition
+/// goes on in the grid's field.
+struct Typing(Option<Field>);
+
+/// A surface's field with the program's focus ([`Typing`]).
+struct Field {
 	key:    SurfaceId,
 	/// The surface's wire id.
 	sf:     String,
 	/// The surface slept: its program, once awake, has it back under the same
 	/// wire id but a later handle.
 	asleep: bool,
-	editor: String,
+	/// The field's node id.
+	id:     String,
 }
 
-impl Typing {
+impl Field {
 	/// Whether `surface` is the one typed into. The wire id alone does not say
 	/// so: the pane's next program may open the same one (omp's first is
 	/// always `s:1`). A pane that wakes goes on counting handles where it
@@ -224,6 +227,85 @@ impl Typing {
 				Ordering::Equal => !self.asleep || surface.is_hibernated(),
 				Ordering::Greater => self.asleep,
 			}
+	}
+}
+
+impl Typing {
+	/// What `surfaces` give the keys to now.
+	fn of(surfaces: &stencil_term::Surfaces) -> Self {
+		Self(editing_id(surfaces).and_then(|key| {
+			let surface = surfaces.get(key)?;
+			Some(Field {
+				key,
+				sf: surface.id().to_owned(),
+				asleep: surface.is_hibernated(),
+				id: focused_field(surface)?.to_owned(),
+			})
+		}))
+	}
+
+	/// Takes the field's surface as `surfaces` have it, awake again say, once
+	/// it has the field back.
+	fn follow(&mut self, surfaces: &stencil_term::Surfaces) {
+		if let Some(field) = &mut self.0
+			&& let Some(surface) = editing_id(surfaces).and_then(|key| surfaces.get(key))
+			&& surface.doc().focus().is_some()
+		{
+			field.key = surface.key();
+			field.asleep = surface.is_hibernated();
+		}
+	}
+
+	/// Whether `surfaces` still give the keys to it.
+	fn stays(&self, surfaces: &stencil_term::Surfaces) -> bool {
+		let surface = editing_id(surfaces).and_then(|key| surfaces.get(key));
+		match (&self.0, surface) {
+			(None, surface) => surface.and_then(focused_field).is_none(),
+			(Some(field), Some(surface)) if field.is_in(surface) => {
+				let doc = surface.doc();
+				match doc.focus() {
+					Some(id) => id == field.id,
+					// A long chat wakes over several frames, its composer last.
+					None => {
+						field.key != surface.key()
+							&& (doc.get("dock")).is_none_or(|dock| dock.children().is_empty())
+					},
+				}
+			},
+			_ => false,
+		}
+	}
+}
+
+/// The text field of `surface` with the program's focus.
+fn focused_field(surface: &stencil_term::Surface) -> Option<&str> {
+	use stencil_term::Kind;
+	let doc = surface.doc();
+	let id = doc.focus()?;
+	matches!(doc.get(id)?.kind(), Kind::Editor | Kind::Input | Kind::Otp).then_some(id)
+}
+
+/// The document's capture listener for `Input`, which drops a composition
+/// committed after the program moved the keys from what it was typed into.
+///
+/// The views may not have drawn the move yet ([`Views::sync`] drops one still
+/// under way there). Text typed at once passes.
+pub fn commit_event(doc: &mut Document, ev: &mut stencil_ui::Event) {
+	let input = ev.target;
+	if doc.input().committing() != Some(input) {
+		return;
+	}
+	let Some(grid) = super::input_grid(doc, input) else {
+		return;
+	};
+	let moved = grid.with(doc, |_, doc, term| {
+		term
+			.zip(doc.state::<Typing>(grid.root()))
+			.is_some_and(|(term, typing)| !typing.stays(term.screen().surfaces()))
+	});
+	if moved == Some(true) {
+		doc.set_input_value(input, "");
+		doc.drop_composition(input);
 	}
 }
 
@@ -1318,42 +1400,19 @@ impl Views {
 		});
 		// The IME composition in the grid's field draws in the edited view's
 		// focused editor, at the caret the field sits at ([`Self::place_caret`]).
-		// One the program moved the keys away from, or whose surface closed,
-		// ends there, as on a blur: it must not commit into the field that has
-		// them now.
-		let editing = self
-			.mounted
-			.iter()
-			.find(|m| Some(m.key) == edited)
-			.and_then(|m| Some((&m.view, surfaces.get(m.key)?)));
-		let stays = match (&mut self.typing, editing) {
-			(Some(typing), Some((view, surface))) if typing.is_in(surface) => {
-				if view.focuses(&typing.editor) {
-					typing.key = surface.key();
-					typing.asleep = surface.is_hibernated();
-					true
-				} else {
-					// A long chat wakes over several frames, its composer last.
-					let doc = surface.doc();
-					typing.key != surface.key()
-						&& doc.focus().is_none()
-						&& (doc.get("dock")).is_none_or(|dock| dock.children().is_empty())
+		// One the program moved the keys away from, from its cells to an
+		// editor too, or whose surface closed, ends there, as on a blur: it must
+		// not commit into the field that has them now.
+		let (root, input) = (grid.root(), grid.input());
+		match ui.state_mut::<Typing>(root) {
+			Some(typing) if typing.stays(surfaces) => typing.follow(surfaces),
+			typing => {
+				let moved = typing.is_some();
+				ui.set_state(root, Typing::of(surfaces));
+				if moved {
+					ui.drop_composition(input);
 				}
 			},
-			_ => false,
-		};
-		if !stays {
-			let now = editing.and_then(|(view, surface)| {
-				Some(Typing {
-					editor: view.focused_editor()?,
-					key:    surface.key(),
-					sf:     surface.id().to_owned(),
-					asleep: surface.is_hibernated(),
-				})
-			});
-			if std::mem::replace(&mut self.typing, now).is_some() {
-				ui.drop_composition(grid.input());
-			}
 		}
 		let preedit = grid.composition(ui).cloned();
 		for m in &mut self.mounted {
@@ -2637,8 +2696,8 @@ impl Views {
 	/// The pane's program was replaced: a composition for the old one, in its
 	/// surface or at the cells, ends, though the new one may open a surface of
 	/// the same handle and id.
-	pub fn replaced(&mut self, ui: &mut Document, grid: &Grid) {
-		self.typing = None;
+	pub fn replaced(ui: &mut Document, grid: &Grid) {
+		ui.take_state::<Typing>(grid.root());
 		ui.drop_composition(grid.input());
 	}
 
