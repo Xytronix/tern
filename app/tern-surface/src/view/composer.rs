@@ -308,10 +308,12 @@ pub(super) fn glide_bar(cx: &mut Cx<'_>) {
 /// Whether the dock's composer folds to its one row: the pane lost the keys
 /// ([`unfocused_fold`]), or the program folds it itself
 /// (`folded`: its keys are elsewhere in its document, such as on omp's
-/// question above the composer).
+/// question above the composer). On a phone, only one that has a row to fold
+/// to ([`composer_phone::has_row`]).
 pub(super) fn composer_folds(env: &Env<'_>, st: &State, doc: &Document) -> bool {
-	unfocused_fold(env, st, doc)
-		|| composer_node(st, doc).is_some_and(|n| Props(n.props()).bool("folded").unwrap_or(false))
+	(unfocused_fold(env, st, doc)
+		|| composer_node(st, doc).is_some_and(|n| Props(n.props()).bool("folded").unwrap_or(false)))
+		&& (!env.phone || composer_phone::has_row(st, doc))
 }
 
 /// Whether the dock's composer folds for the pane having lost the keys
@@ -653,11 +655,17 @@ pub(super) fn composer_hold(st: &mut State, ui: &stencil_ui::Document, ev: &mut 
 
 /// Keeps + as a `button.sf-deco.sf-attach` leading the dock's composer bar
 /// (after the program's mark) while the host can attach to the prompt
-/// ([`Env::attach`]), and always on a phone, where it lists the bar's other
-/// items too ([`View::composer_menu`]): a tap asks the host what to attach
+/// ([`Env::attach`]), on a phone while it has anything to list ([`lists`]),
+/// the bar's other items among it: a tap asks the host what to attach
 /// ([`Output::Attach`]). Nowhere without a bar. True when the DOM changed.
 pub(super) fn sync_attach(cx: &mut Cx<'_>) -> bool {
-	let host = bar_el(cx).filter(|_| cx.env.attach || cx.env.phone);
+	let host = bar_el(cx).filter(|_| {
+		if cx.env.phone {
+			lists(cx)
+		} else {
+			cx.env.attach
+		}
+	});
 	let old = cx
 		.st
 		.composer
@@ -714,7 +722,8 @@ pub(super) fn sync_attach(cx: &mut Cx<'_>) -> bool {
 	!placed
 }
 
-/// Fits the composer's rim, context line and Spine's paper to the mode chip.
+/// Fits the composer's rim, context line and Spine's paper to the mode chip,
+/// `.sf-budded` on the composer while one is drawn.
 /// Read the drawn row so an exiting chip keeps its room until it disappears.
 /// A props pass can replace the column's inline style without moving the chip:
 /// let the style setter compare against the value actually on the column.
@@ -727,9 +736,10 @@ pub(super) fn fit_bud(cx: &mut Cx<'_>) {
 				.is_some_and(|r| r == role)
 		})
 	};
-	let bud = composer(cx).and_then(|col| {
-		let row = child(col, "omp.composer.line")?;
-		let chip = ui.node(child(row, "omp.composer.mode")?);
+	let col = composer(cx);
+	let chip = col.and_then(|col| child(child(col, "omp.composer.line")?, "omp.composer.mode"));
+	let bud = col.zip(chip).and_then(|(col, chip)| {
+		let chip = ui.node(chip);
 		let style = &chip.style().computed;
 		if !chip.layout().has_box || !style.is(Property::Position, Keyword::Absolute) {
 			return None;
@@ -745,6 +755,9 @@ pub(super) fn fit_bud(cx: &mut Cx<'_>) {
 	}
 	if let Some((el, width)) = bud {
 		cx.ui.style(el).var("--sf-bud-w", Length::Px(width));
+	}
+	if let Some(col) = col {
+		cx.ui.toggle_class(col, "sf-budded", chip.is_some());
 	}
 }
 

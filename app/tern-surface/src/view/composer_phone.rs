@@ -6,21 +6,27 @@
 //! needs: how full the context is as a ring in the model chip
 //! (`span.sf-deco.sf-ctx`), Send grayed while there is nothing to send
 //! (`.sf-blank` on the bar), and Send in Stop's place once there is, while a
-//! turn runs (`button.sf-deco.sf-send`, `.sf-steers` on the bar).
+//! turn runs (`button.sf-deco.sf-send`, `.sf-steers` on the bar). Without a +
+//! ([`sync_attach`]) the bar is `.sf-no-attach`: its text leads the row.
 //!
-//! The bar's other items have no room beside a thumb's buttons: the sheet
-//! hides them (omp-phone.css) and + lists them ([`View::composer_menu`]).
+//! The bar's facts, modes, level and spending have no room beside a thumb's
+//! buttons: the sheet hides them (omp-phone.css) and + lists them
+//! ([`View::composer_menu`]).
 
 use super::*;
 
-/// The composer's buttons, whose press is neither a paste ([`composer_hold`])
-/// nor a wish to type: a folded composer stays folded under it.
+/// The composer's buttons (its ways back and the links of omp's viewing
+/// header among them), whose press is neither a paste ([`composer_hold`]) nor
+/// a wish to type: a folded composer stays folded under it.
 pub const COMPOSER_BUTTONS: &str = concat!(
 	".sf-attach,.sf-send,",
 	"[data-role='omp.composer.send'],",
 	"[data-role='omp.composer.stop'],",
 	"[data-role='omp.composer.skip'],",
-	"[data-role='omp.composer.dictation']",
+	"[data-role='omp.composer.dictation'],",
+	"[data-composer-part='exit'],",
+	"[data-composer-part='crumb'],",
+	"[data-role='omp.composer.focus'] .sf-act"
 );
 
 /// What the view adds to a phone's composer row, while drawn.
@@ -30,6 +36,15 @@ pub struct PhoneRow {
 	ring: Option<NodeId>,
 	/// Send in Stop's place.
 	send: Option<NodeId>,
+	/// The program's Send (its node id) while there is nothing to send.
+	mute: Option<String>,
+}
+
+impl PhoneRow {
+	/// Whether a click on node `id` does nothing: Send with nothing to send.
+	pub(super) fn mutes(&self, id: &str) -> bool {
+		self.mute.as_deref() == Some(id)
+	}
 }
 
 /// One of the composer bar's items, as a row of the + menu.
@@ -81,9 +96,22 @@ pub struct Without {
 	pub pull:  bool,
 }
 
+/// What the host's + sheet adds on a phone ([`Env::offers`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offers {
+	/// Pictures and files to attach.
+	pub attach: bool,
+	/// The folder.
+	pub place:  bool,
+	/// The checkout.
+	pub git:    bool,
+}
+
 /// The session's thinking level and the levels it can take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffortRow {
+	/// The node that has it.
+	pub node:   String,
 	/// What it is.
 	pub label:  String,
 	/// The level it is at.
@@ -94,16 +122,53 @@ pub struct EffortRow {
 	pub step:   Option<ComposerAct>,
 }
 
-/// `node`'s click action.
+/// `node`'s click action, as a click on it runs it: a `button` that is
+/// disabled or busy has none.
 fn click(node: &Node) -> Option<ComposerAct> {
-	let act = Props(node.props()).obj("actions")?.str("click")?;
-	Some(ComposerAct { node: node.id().to_owned(), act: act.to_owned() })
+	let act = if node.kind() == Kind::Button {
+		kinds::button::sends(node)?
+	} else {
+		Props(node.props()).obj("actions")?.str("click")?.to_owned()
+	};
+	Some(ComposerAct { node: node.id().to_owned(), act })
+}
+
+/// Whether the program shows `node` itself (`hidden` unset), whatever the
+/// phone's sheet leaves out of the row.
+fn shown(node: &Node) -> bool {
+	!Props(node.props()).flag("hidden")
+}
+
+/// Whether the program shows `node` and everything around it.
+fn reachable(doc: &Document, node: &Node) -> bool {
+	std::iter::successors(Some(node), |n| doc.get(n.parent()?)).all(shown)
+}
+
+/// The marks of `meter` that act, each with its action.
+fn acting_marks(meter: &Node) -> impl Iterator<Item = (Props<'_>, &str)> {
+	Props(meter.props()).arr("marks").iter().filter_map(|mark| {
+		let mark = Props(mark.as_object()?);
+		Some((mark, mark.str("act")?))
+	})
+}
+
+/// Whether a phone's composer has a row to fold to: its bar. One without (a
+/// read-only view of a subagent: a header with the way back) stays open. A
+/// question in the composer's place folds as its own sheet has it.
+pub(super) fn has_row(st: &State, doc: &Document) -> bool {
+	composer_bar(st, doc).is_some()
+		|| composer_node(st, doc).is_some_and(|col| {
+			part::asks(col)
+				|| col
+					.role()
+					.is_some_and(|role| role.starts_with("omp.editor.ask"))
+		})
 }
 
 /// The dock composer's context meter.
 fn context<'d>(doc: &'d Document, col: &'d Node) -> Option<&'d Node> {
 	doc.children(col)
-		.find(|n| n.role() == Some("omp.composer.context"))
+		.find(|n| n.role() == Some("omp.composer.context") && shown(n))
 }
 
 /// Whether composer `col` holds nothing to send: its editor shows blank text
@@ -117,21 +182,21 @@ fn blank(cx: &Cx<'_>, col: &Node) -> bool {
 			cx.st.editing.composing.as_deref() == Some(id) || !kinds::editor::is_blank(cx.ui, m)
 		});
 	let attached = find(doc, col, |n| part::composer(n) == Some("attachments"))
-		.is_some_and(|n| !Props(n.props()).flag("hidden") && doc.children(n).next().is_some());
+		.is_some_and(|n| shown(n) && doc.children(n).next().is_some());
 	!text && !attached
 }
 
-/// The program's Send in composer bar `bar`, as drawn.
-fn program_send(cx: &Cx<'_>, bar: &Node) -> Option<NodeId> {
+/// The program's Send in composer bar `bar`: its node id and as drawn.
+fn program_send<'d>(cx: &Cx<'d>, bar: &'d Node) -> Option<(&'d str, NodeId)> {
 	let send = cx
 		.doc()
 		.children(bar)
 		.find(|n| n.role() == Some("omp.composer.send"))?;
-	Some(cx.st.nodes.get(send.id())?.el)
+	Some((send.id(), cx.st.nodes.get(send.id())?.el))
 }
 
 /// Keeps a phone's composer row (see the module docs); true when the DOM
-/// changed. Runs once the editor drew what was typed.
+/// changed. Runs once the editor drew what was typed, after [`sync_attach`].
 pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 	let before = cx.ui.generation();
 	let doc = cx.doc();
@@ -148,9 +213,10 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 			cx.ui.remove(el);
 		}
 		if let Some((_, bar, el)) = found {
-			cx.ui.remove_class(el, "sf-blank");
-			cx.ui.remove_class(el, "sf-steers");
-			if let Some(send) = program_send(cx, bar) {
+			for class in ["sf-blank", "sf-steers", "sf-no-attach"] {
+				cx.ui.remove_class(el, class);
+			}
+			if let Some((_, send)) = program_send(cx, bar) {
 				cx.ui.remove_attr(send, "aria-disabled");
 			}
 		}
@@ -159,9 +225,16 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 	let child = |role: &str| doc.children(bar).find(|n| n.role() == Some(role));
 	let blank = blank(cx, col);
 	cx.ui.toggle_class(el, "sf-blank", blank);
-	if let Some(send) = program_send(cx, bar) {
+	let plus = cx.st.composer.attach.is_some();
+	cx.ui.toggle_class(el, "sf-no-attach", !plus);
+	let send = program_send(cx, bar);
+	if let Some((_, el)) = send {
 		cx.ui
-			.set_attr(send, "aria-disabled", if blank { "true" } else { "false" });
+			.set_attr(el, "aria-disabled", if blank { "true" } else { "false" });
+	}
+	let mute = send.map(|(id, _)| id).filter(|_| blank);
+	if row.mute.as_deref() != mute {
+		row.mute = mute.map(str::to_owned);
 	}
 	// The microphone the program records with is its own machine's: a mic to
 	// tap shows only where that is this one. One recording already can be
@@ -173,10 +246,14 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 		cx.ui
 			.toggle_class(mic, "sf-elsewhere", idle && !cx.env.run_code);
 	}
-	let takes = part::steers(col)
-		&& find(doc, col, |n| n.kind() == Kind::Editor)
-			.is_some_and(|n| Props(n.props()).flag("sendable"));
-	let steers = !blank && takes && child("omp.composer.stop").is_some();
+	// A program that shows its own Send beside Stop needs no other; one that
+	// takes no tap is a hint the sheet hides.
+	let own_send = child("omp.composer.send").is_some_and(shown)
+		&& send.is_some_and(|(_, el)| !cx.ui.has_class(el, "sf-phone-hint"));
+	let steers = !blank
+		&& !own_send
+		&& child("omp.composer.stop").is_some_and(shown)
+		&& part::takes_submit(doc, col);
 	cx.ui.toggle_class(el, "sf-steers", steers);
 	sync_send(cx, &mut row, el, steers);
 	let chip = doc
@@ -246,9 +323,14 @@ fn sync_ring(cx: &mut Cx<'_>, row: &mut PhoneRow, chip: Option<&Node>, meter: Op
 		cx.ui.set_attr(el, "role", "img");
 		el
 	});
-	let first = cx.ui.children(host).first().copied();
-	if first != Some(el) {
+	// The sheet's `order` keeps it leading: a text that fits its name draws
+	// its runs before any child it does not know.
+	if cx.ui.parent(el) != Some(host) {
+		let first = cx.ui.children(host).first().copied();
 		cx.ui.insert_before(host, el, first);
+		if let Some(m) = chip.and_then(|n| cx.st.nodes.get_mut(n.id())) {
+			m.decor = Some(el);
+		}
 	}
 	let p = Props(meter.props());
 	let value = p.num("value");
@@ -266,18 +348,21 @@ fn sync_ring(cx: &mut Cx<'_>, row: &mut PhoneRow, chip: Option<&Node>, meter: Op
 }
 
 /// `node` as a row of the + menu: what it says, its icon and its click;
-/// `None` for one that says nothing.
+/// `None` for one that says nothing or that the program hides.
 fn row_of(doc: &Document, node: &Node) -> Option<ComposerRow> {
+	if !shown(node) {
+		return None;
+	}
 	let p = Props(node.props());
 	let title = p.str("title").unwrap_or_default();
-	let text = copy_text(doc, node).replace('\n', " ");
+	let text = tree_text(doc, node, shown).replace('\n', " ");
 	let label = match text.trim() {
 		"" => title.lines().next()?,
 		text => text,
 	};
 	let icon = p.str("icon").or_else(|| {
 		doc.children(node)
-			.find(|n| n.kind() == Kind::Icon)
+			.find(|n| n.kind() == Kind::Icon && shown(n))
 			.and_then(|n| Props(n.props()).str("name"))
 	});
 	Some(ComposerRow {
@@ -289,13 +374,66 @@ fn row_of(doc: &Document, node: &Node) -> Option<ComposerRow> {
 	})
 }
 
+/// The rows of the bar's extras `node`: one for each fact in it, or one for
+/// all of it when it holds none or is what a tap acts on.
+fn extras_rows(doc: &Document, node: &Node) -> Vec<ComposerRow> {
+	let rows: Vec<_> = doc.children(node).filter_map(|n| row_of(doc, n)).collect();
+	let whole = click(node).is_some() && rows.iter().all(|row| row.act.is_none());
+	if rows.is_empty() || whole {
+		return row_of(doc, node).into_iter().collect();
+	}
+	rows
+}
+
+/// The bar's rate `node`: its number beside what it is, or what it says when
+/// it has no number.
+fn rate_row(doc: &Document, node: &Node) -> Option<ComposerRow> {
+	let p = Props(node.props());
+	let title = p
+		.str("title")
+		.and_then(|t| t.lines().next())
+		.unwrap_or_default();
+	let mut row = match p.num("value") {
+		Some(rate) => {
+			let rate = format!("{rate:.0} {}", p.str("unit").unwrap_or_default());
+			let rate = rate.trim_end().to_owned();
+			let (label, value) = if title.is_empty() {
+				(rate, String::new())
+			} else {
+				(title.to_owned(), rate)
+			};
+			ComposerRow { label, value, title: String::new(), icon: None, act: click(node) }
+		},
+		None => row_of(doc, node)?,
+	};
+	row.icon = row.icon.or(Some(Icon::Gauge));
+	Some(row)
+}
+
+/// Whether + has anything to list on a phone, of the host's ([`Env::offers`],
+/// [`Env::tags`]) or the bar's own ([`View::composer_menu`]).
+pub(super) fn lists(cx: &Cx<'_>) -> bool {
+	let (env, doc) = (cx.env, cx.doc());
+	let bar = composer_bar(cx.st, doc);
+	env.offers.attach
+		|| !env.tags.profile.is_empty()
+		|| (env.offers.place && takes_chip(bar, "place"))
+		|| (env.offers.git && takes_chip(bar, "git"))
+		|| (env.tags.pull.is_some() && takes_chip(bar, "pull"))
+		|| View::menu(cx.st, doc)
+			.is_some_and(|m| m.git.is_some() || m.effort.is_some() || !m.rows.is_empty())
+}
+
 impl View {
 	/// What + lists of the dock's composer on a phone: what its one row has
 	/// no room for. `None` while there is no composer.
 	pub fn composer_menu(&self, surface: &Surface) -> Option<ComposerMenu> {
-		let st = self.st.borrow();
-		let doc = surface.doc();
-		let col = composer_node(&st, doc)?;
+		Self::menu(&self.st.borrow(), surface.doc())
+	}
+
+	/// [`View::composer_menu`] of `doc`.
+	fn menu(st: &State, doc: &Document) -> Option<ComposerMenu> {
+		let col = composer_node(st, doc)?;
 		let mut menu = ComposerMenu {
 			title: st
 				.composer
@@ -321,11 +459,8 @@ impl View {
 			});
 			// A mark that acts: the compaction waiting for the next send,
 			// which its tap cancels.
-			for mark in p.arr("marks") {
-				let Some(mark) = mark.as_object().map(Props) else {
-					continue;
-				};
-				let (Some(act), Some(title)) = (mark.str("act"), mark.str("title")) else {
+			for (mark, act) in acting_marks(meter) {
+				let Some(title) = mark.str("title") else {
 					continue;
 				};
 				menu.rows.push(ComposerRow {
@@ -337,7 +472,7 @@ impl View {
 				});
 			}
 		}
-		let Some(bar) = composer_bar(&st, doc) else {
+		let Some(bar) = composer_bar(st, doc) else {
 			return Some(menu);
 		};
 		menu.without = Without {
@@ -345,10 +480,11 @@ impl View {
 			git:   !takes_chip(Some(bar), "git"),
 			pull:  !takes_chip(Some(bar), "pull"),
 		};
-		for node in doc.children(bar) {
+		menu.effort = effort_row(st, doc);
+		for node in doc.children(bar).filter(|n| shown(bar) && shown(n)) {
 			match part::composer(node) {
 				Some("extras") => {
-					for row in doc.children(node).filter_map(|n| row_of(doc, n)) {
+					for row in extras_rows(doc, node) {
 						if row.act.as_ref().is_some_and(|a| a.act == "status.git") {
 							menu.git = Some(row);
 						} else {
@@ -356,17 +492,14 @@ impl View {
 						}
 					}
 				},
-				Some("rate") => {
-					let p = Props(node.props());
-					if let Some(rate) = p.num("value") {
-						menu.rows.push(ComposerRow {
-							label: p.str("title").unwrap_or_default().to_owned(),
-							value: format!("{rate:.0} {}", p.str("unit").unwrap_or_default()),
-							title: String::new(),
-							icon:  Some(Icon::Gauge),
-							act:   click(node),
-						});
-					}
+				Some("rate") => menu.rows.extend(rate_row(doc, node)),
+				// The level's own row says what this one holds ([`effort_row`]).
+				Some("effort") if menu.effort.as_ref().is_some_and(|e| e.node == node.id()) => {},
+				Some("effort") => {
+					menu.rows.extend(
+						row_of(doc, node)
+							.map(|row| ComposerRow { icon: row.icon.or(Some(Icon::Brain)), ..row }),
+					);
 				},
 				Some("usage") => {
 					if let Some(mut row) = row_of(doc, node) {
@@ -388,16 +521,29 @@ impl View {
 				_ => {},
 			}
 		}
-		menu.effort = effort_row(&st, doc);
 		Some(menu)
 	}
 
 	/// Runs `act`, a row's of [`View::composer_menu`], on the next sync, as a
-	/// click on the item does.
-	pub fn run_composer_row(&mut self, act: &ComposerAct) {
+	/// click on the item does. False, and nothing runs, once the program has
+	/// taken the item away, hidden it, made it inert or withdrawn the action
+	/// since it was listed.
+	pub fn run_composer_row(&mut self, surface: &Surface, act: &ComposerAct) -> bool {
+		let doc = surface.doc();
 		let mut st = self.st.borrow_mut();
+		let offered = doc.get(&act.node).is_some_and(|node| {
+			reachable(doc, node)
+				&& (click(node).as_ref() == Some(act)
+					|| acting_marks(node).any(|(_, mark)| mark == act.act)
+					|| effort_row(&st, doc)
+						.is_some_and(|effort| effort.levels.iter().any(|(_, level)| level == act)))
+		});
+		if !offered {
+			return false;
+		}
 		queue_act(&mut st, &act.node, None, &act.act, Modifiers::default());
 		st.dirty = true;
+		true
 	}
 }
 
@@ -405,7 +551,8 @@ impl View {
 /// (`thinking.cycle`) takes one by name too, another just steps.
 fn effort_row(st: &State, doc: &Document) -> Option<EffortRow> {
 	let session = kinds::effort::session(st, doc)?;
-	let step = click(doc.get(&session.node)?);
+	let node = doc.get(&session.node).filter(|n| reachable(doc, n))?;
+	let step = click(node);
 	let named = step.as_ref().is_some_and(|s| s.act == "thinking.cycle");
 	let levels = kinds::effort::LEVELS
 		.iter()
@@ -417,6 +564,7 @@ fn effort_row(st: &State, doc: &Document) -> Option<EffortRow> {
 		})
 		.collect();
 	Some(EffortRow {
+		node: session.node,
 		label: tr!("effort.thinking_effort").into_owned(),
 		level: session.level,
 		levels,

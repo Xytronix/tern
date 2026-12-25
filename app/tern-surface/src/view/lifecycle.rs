@@ -464,9 +464,14 @@ impl View {
 			}
 		}
 		// A phone has one composer, the Reader's floating box, under every
-		// style's transcript.
+		// style's transcript and in a surface no chat style draws: its row
+		// ([`sync_phone`]) is only whole with that sheet.
 		let skin = st.look.skin.map(Chat::class);
-		let dock = st.look.skin.map(|chat| chat.dock(env.phone).class());
+		let dock = st
+			.look
+			.skin
+			.or_else(|| (env.phone && composer_node(st, surface.doc()).is_some()).then_some(env.chat))
+			.map(|chat| chat.dock(env.phone).class());
 		for ((&el, old), new) in st
 			.regions
 			.iter()

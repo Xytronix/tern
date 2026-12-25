@@ -25,6 +25,7 @@ mod irc;
 mod lens_rows_phone;
 mod links;
 mod live_phone;
+mod logo_slots;
 mod mention_phone;
 mod menu;
 mod menubar;

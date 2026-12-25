@@ -23,9 +23,9 @@
 //! client, whose browser lays the keyboard over the page, has none. While the
 //! focused pane is a chat, `#panel`
 //! carries `.ph-chat`, and while the user types into a pane `.ph-typing`
-//! ([`sync`]): the phone shell floats a chat's folded composer as a pill over
-//! the home indicator and spreads it to the window's edges over the keyboard
-//! (`phone.css`).
+//! ([`sync`]): the phone shell floats a chat's composer over the home
+//! indicator, one row until then, and grows it with the draft over the
+//! keyboard (`phone-layout.css`).
 //!
 //! A mouse or trackpad pointer (an iPad's) and every desktop keep the
 //! desktop's rules: a press focuses what it lands on, panes take focus back.

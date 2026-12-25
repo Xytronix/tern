@@ -179,7 +179,9 @@ pub(crate) use self::{
 pub use self::{
 	acts::{click_selected, run_action, run_item_action},
 	composer::FOLD_MS,
-	composer_phone::{COMPOSER_BUTTONS, ComposerAct, ComposerMenu, ComposerRow, EffortRow, Without},
+	composer_phone::{
+		COMPOSER_BUTTONS, ComposerAct, ComposerMenu, ComposerRow, EffortRow, Offers, Without,
+	},
 	editing::{Attachment, AttachmentKind, Draft, LocalDraft, commit_composition},
 	isolate::isolating,
 	queries::DoubleLeft,
@@ -544,6 +546,9 @@ pub struct Env<'a> {
 	/// that reads pastes, as omp does): the dock's composer bar leads with
 	/// a + button ([`sync_attach`], [`Output::Attach`]).
 	pub attach:            bool,
+	/// What the host's + sheet adds on a phone, for a + button only where the
+	/// sheet lists something.
+	pub offers:            Offers,
 	/// The host edits the composer's draft in an editor of its own
 	/// ([`View::draft`]; Tern's, ⌃G): once the draft runs past a line, the
 	/// composer's top right shows an expand button ([`sync_expand`],
@@ -1552,6 +1557,11 @@ pub struct Mounted {
 	/// walk projects them onto whichever child comes first after each
 	/// placement ([`lead`]).
 	pub(crate) lead:        Vec<NodeId>,
+	/// A decoration its owner put ahead of the kind's own content in `el`: a
+	/// kind that fits that content to the element leaves the decoration its
+	/// room. Counts only while it is a child of `el`, so removing the element
+	/// is enough to let go of it.
+	pub(crate) decor:       Option<NodeId>,
 	/// Kind-specific state.
 	pub state:              Option<Box<dyn Any>>,
 }
@@ -2350,6 +2360,8 @@ struct Drawn {
 	/// [`Env::draft_editor`], [`Env::settings_window`] and the viewer's
 	/// agents tray preference.
 	flags:   [bool; 11],
+	/// [`Env::offers`].
+	offers:  Offers,
 	/// [`Env::caption`]'s title, glyph and turn.
 	caption: String,
 	glyph:   String,
@@ -2383,6 +2395,7 @@ impl Drawn {
 		self.doc == surface.doc().epoch()
 			&& self.output == is_output(surface)
 			&& self.flags == Self::flags(env)
+			&& self.offers == env.offers
 			&& self.caption == env.caption.title
 			&& self.glyph == env.caption.glyph
 			&& self.turn == env.caption.state
@@ -2396,6 +2409,7 @@ impl Drawn {
 			doc:     surface.doc().epoch(),
 			output:  false,
 			flags:   [false; 11],
+			offers:  Offers::default(),
 			caption: String::new(),
 			glyph:   String::new(),
 			turn:    None,
@@ -2405,6 +2419,7 @@ impl Drawn {
 		d.doc = surface.doc().epoch();
 		d.output = is_output(surface);
 		d.flags = Self::flags(env);
+		d.offers = env.offers;
 		if d.caption != env.caption.title {
 			env.caption.title.clone_into(&mut d.caption);
 		}
@@ -2489,6 +2504,8 @@ struct Filling {
 	hidden:    bool,
 	/// A reveal of the previous window must not fade a replacement.
 	fade:      Option<AnimId>,
+	/// The last frame that began a mount with blocks showing in the region.
+	held:      Option<u64>,
 	/// The frame ([`stencil_ui::Document::frame_count`]) [`Self::left`]
 	/// counts for: by the clock, a stopped timeline would never start
 	/// another. Blocks mounted in it wait for its update to measure them.

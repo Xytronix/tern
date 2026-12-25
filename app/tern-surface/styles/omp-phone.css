@@ -566,12 +566,16 @@
 				height: 18px;
 			}
 		}
-		/* ---------- the composer (view/composer_phone.rs): one box, its buttons 40px, in every chat
-		   style. Nobody typing (folded): +, who a message goes to, the microphone, Send, in one row.
+		/* ---------- the composer (view/composer_phone.rs): one box, its buttons 40px in
+		   44px targets, in every chat style. Nobody typing (folded): +, who a message goes to, the
+		   microphone, Send, in one row.
 		   Typing: the draft on top, and the model beside +. What else omp's bar holds is behind +; how
 		   full the context is, the ring in the model's button. omp's question in its place (above) is
 		   no composer: it keeps its opaque face */
-		.sf-chat-reader .sf-col[data-role^='omp.editor']:where(:not([data-role^='omp.editor.ask'])) {
+		.sf-chat-reader
+			.sf-col[data-composer-part='composer']:where(
+				:not([data-role^='omp.editor.ask'], [data-ask])
+			) {
 			--ph-btn: 40px;
 			gap: 0;
 			padding: 7px;
@@ -588,13 +592,42 @@
 			> .sf-meter[data-role='omp.composer.context'] {
 				display: none;
 			}
-			> :is([data-role='omp.composer.line'], .sf-editor) {
+			> :is([data-composer-part='fold-row'], .sf-editor) {
 				margin: 8px 11px 10px;
+			}
+			/* the box is the field: its editor is no well inside it, in a row or on its own */
+			.sf-editor {
+				padding: 0;
+				border-radius: 0;
+				background: none;
+				box-shadow: none;
+			}
+			/* nor are its rows narrowed or inset past the box's own padding, as a plain column's in the
+			   dock are (omp-chat-reader.css) */
+			> :is(.sf-editor, .sf-row[data-composer-part]) {
+				align-self: stretch;
+				width: auto;
+				max-width: none;
+			}
+			> :is(
+				.sf-editor,
+				.sf-row[data-composer-part='bar'],
+				.sf-row[data-composer-part]:not([data-role])
+			) {
+				padding-inline: 0;
 			}
 			> :is([data-role='omp.composer.focus'], [data-role='omp.composer.to']) {
 				margin: 4px 11px 0;
 			}
-			> [data-role='omp.composer.chips'] {
+			/* alone (a read-only view of a subagent), the header is the box's one row: no draft to
+			   set off */
+			> [data-role='omp.composer.focus']:only-child {
+				height: var(--ph-btn);
+				margin: 0 5px 0 11px;
+				padding-bottom: 0;
+				box-shadow: none;
+			}
+			> [data-composer-part='attachments'] {
 				margin: 5px 5px 0;
 			}
 		}
@@ -603,10 +636,7 @@
 			box-shadow: inset 0 0 0 1px var(--accent-ring);
 		}
 		/* under a mode's bud the outline runs round both (omp-composer.css), in place of the ring */
-		.sf-chat-reader:not(.sf-folded)
-			.sf-col[data-role^='omp.editor']:has(
-				> [data-role='omp.composer.line'] > [data-role='omp.composer.mode']
-			) {
+		.sf-chat-reader:not(.sf-folded) .sf-col[data-composer-part='composer'].sf-budded {
 			--bud-at: 28px;
 			box-shadow: none;
 			&::after {
@@ -618,19 +648,23 @@
 			}
 		}
 		.sf-chat-reader.sf-folded
-			.sf-col[data-role^='omp.editor']
-			> :is(
-				[data-role='omp.composer.line'],
-				[data-role='omp.composer.focus'],
-				[data-role='omp.composer.to'],
-				[data-role='omp.composer.chips'],
-				.sf-editor
-			) {
+			.sf-col[data-composer-part='composer']
+			> :is([data-composer-part='fold-row'], [data-composer-part='attachments'], .sf-editor) {
+			min-height: 0;
+			overflow: hidden;
+			opacity: 0;
+			pointer-events: none;
 			margin-top: 0;
 			margin-bottom: 0;
 		}
-		.sf-chat-reader .sf-row[data-role='omp.composer.bar'],
-		.sf-chat-reader.sf-folded .sf-row[data-role='omp.composer.bar'] {
+		/* the draft's addressee is no row the view folds shut (composer.rs `composer_rows`) */
+		.sf-chat-reader.sf-folded
+			.sf-col[data-composer-part='composer']
+			> [data-role='omp.composer.to'] {
+			display: none;
+		}
+		.sf-chat-reader .sf-row[data-composer-part='bar'],
+		.sf-chat-reader.sf-folded .sf-row[data-composer-part='bar'] {
 			gap: 4px;
 			min-height: var(--ph-btn);
 			margin: 0;
@@ -638,13 +672,18 @@
 				-stencil-vibrancy: none;
 			}
 			> :is(
-				[data-role='omp.composer.effort'],
+				[data-composer-part='effort'],
 				[data-role='omp.composer.mode'],
-				[data-role='omp.composer.rate'],
-				[data-role='omp.composer.extras'],
-				[data-role='omp.composer.usage'],
+				[data-composer-part='rate'],
+				[data-composer-part='extras'],
+				[data-composer-part='usage'],
 				.sf-elsewhere
 			) {
+				display: none;
+			}
+			/* a growing gap (an empty row, a spacer) spreads a desktop's bar; here the caption takes the
+			   room between the buttons */
+			> :is(.sf-row:empty, .sf-col:empty, .sf-spacer) {
 				display: none;
 			}
 			/* the row's buttons, open and folded; a Send the program takes no tap on (omp's while it
@@ -682,6 +721,12 @@
 				&:active {
 					scale: 0.94;
 				}
+				/* a finger's target, 44px round the 40px disc */
+				&::after {
+					content: '';
+					position: absolute;
+					inset: -2px;
+				}
 			}
 			> .sf-attach:active,
 			> [data-role='omp.composer.dictation']:active {
@@ -693,8 +738,10 @@
 				background: var(--t1);
 				color: rgb(from var(--bg-2) r g b/1);
 			}
-			/* their labels are their names alone (omp-chat-reader.css) */
+			/* their labels are their names alone (omp-chat-reader.css); unclipped, for the target
+			   round the disc */
 			> :is([data-role='omp.composer.stop'], [data-role='omp.composer.skip']) {
+				overflow: visible;
 				color: transparent;
 			}
 			> [data-role='omp.composer.stop']::before {
@@ -711,11 +758,13 @@
 					scale: 1.25;
 				}
 			}
-			/* nothing to send: a tap there is one on the box */
+			/* nothing to send: Send takes the tap and does nothing (`PhoneRow::mutes`) */
 			&.sf-blank > [data-role='omp.composer.send'] {
 				background: var(--fill-2);
 				color: var(--t3);
-				pointer-events: none;
+				&:active {
+					scale: none;
+				}
 			}
 			/* something to send while a turn runs: Send takes Stop's place */
 			&.sf-steers > [data-role='omp.composer.stop'] {
@@ -753,8 +802,8 @@
 					background: var(--fill-2);
 				}
 			}
-			/* the model: a 34px pill in a 40px target, led by the context's ring */
-			> [data-role='omp.composer.model'] {
+			/* the model: a 34px pill in a 44px target, led by the context's ring */
+			> [data-composer-part='model'] {
 				order: 1;
 				position: relative;
 				flex: 0 1 auto;
@@ -769,20 +818,29 @@
 				&::after {
 					content: '';
 					position: absolute;
-					inset: -3px 0;
+					inset: -5px 0;
 				}
-				> :is(.sf-model-icon, .sf-effort) {
+				> .sf-effort {
 					display: none;
+				}
+				/* a model that is a mere text lays its ring out as a row's does */
+				&:where(.sf-text) {
+					display: inline-flex;
+					align-items: center;
 				}
 			}
 		}
-		.sf-chat-reader.sf-folded
-			.sf-row[data-role='omp.composer.bar']
-			> [data-role='omp.composer.model'] {
+		.sf-chat-reader.sf-folded .sf-row[data-composer-part='bar'] > [data-composer-part='model'] {
+			display: none;
+		}
+		/* Settings › Context line: on, the ring stands in for the model's own icon; off, no ring */
+		&:not(.tn-no-context) .sf-model-icon,
+		&.tn-no-context .sf-ctx {
 			display: none;
 		}
 		.sf-ctx {
 			--sf-ctx-ink: var(--accent);
+			order: -1;
 			flex: none;
 			width: 14px;
 			height: 14px;
@@ -823,9 +881,13 @@
 				display: none;
 			}
 		}
+		/* no + leads the row: the text starts where the draft does */
+		.sf-chat-reader .sf-row[data-composer-part='bar'].sf-no-attach > .sf-caption {
+			padding-left: 11px;
+		}
 		/* the HUD's chips: 44px to a finger, drawn where they were (their padding taken back by a
-		   negative margin) */
-		.sf-region.sf-dock .sf-row:not([data-role='omp.composer.bar']) > .sf-text.sf-act.nowrap {
+		   negative margin); the composer's bar sizes its own */
+		.sf-region.sf-dock .sf-row:not([data-composer-part='bar']) > .sf-text.sf-act.nowrap {
 			display: inline-flex;
 			align-items: center;
 			justify-content: center;

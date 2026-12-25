@@ -524,6 +524,20 @@ pub struct PaneCx<'a> {
 	/// Pictures and files can be attached to its program's prompt
 	/// ([`tern_surface::Env::attach`], [`attaches`]).
 	pub attach:   bool,
+	/// What the + of its composer adds on a phone ([`offers`]).
+	pub offers:   tern_surface::view::Offers,
+}
+
+/// What the + of pane `id`'s composer adds on a phone to what the program puts
+/// in its bar ([`super::phone_composer`]).
+pub fn offers(session: &crate::session::Session, id: u64) -> tern_surface::view::Offers {
+	session
+		.pane(id)
+		.map_or_default(|p| tern_surface::view::Offers {
+			attach: attaches(p),
+			place:  !p.is_carly() && !p.dir.path.as_os_str().is_empty(),
+			git:    session.git_of(id).is_some(),
+		})
 }
 
 /// Whether pictures and files can be attached to `pane`'s program's prompt:
@@ -872,18 +886,19 @@ fn wakes(event: &Value) -> bool {
 }
 
 /// Whether `event` of surface `key` presses its prompt composer's Send, or
-/// submits the composer itself (a phone's Send while a turn runs).
+/// submits the composer itself (a phone's Send while a turn runs), which has
+/// to take it still ([`stencil_term::surface::part::sends`]).
 fn sends(surfaces: &stencil_term::Surfaces, key: SurfaceId, event: &Value) -> bool {
 	event.get("ev").and_then(Value::as_str) == Some("action")
 		&& event
 			.get("id")
 			.and_then(Value::as_str)
-			.and_then(|id| surfaces.get(key)?.doc().get(id))
-			.is_some_and(|node| {
-				node.role() == Some("omp.composer.send")
-					|| stencil_term::surface::part::composer(node) == Some("composer")
-						&& event.get("act").and_then(Value::as_str) == Some("submit")
+			.and_then(|id| {
+				let doc = surfaces.get(key)?.doc();
+				let act = event.get("act")?.as_str()?;
+				Some(stencil_term::surface::part::sends(doc, doc.get(id)?, act))
 			})
+			.unwrap_or(false)
 }
 
 /// The ask of a media output of surface `key` of pane `pane`
@@ -1049,6 +1064,7 @@ fn env<'a>(
 		images: Some(window.images.resolver(pane.id, pane.dir.clone(), None)),
 		images_version: window.images.revision(),
 		attach: cx.touch_client && pane.attach,
+		offers: pane.offers,
 		// The draft editor stands over the tab as a glimpse does: the
 		// phone, which has no glimpses, keeps the composer's own.
 		draft_editor: !cx.phone,
@@ -2008,6 +2024,22 @@ impl Views {
 		let surfaces = term.screen().surfaces();
 		let surface = surfaces.get(editing_id(surfaces)?)?;
 		self.editing(term)?.composer_menu(surface)
+	}
+
+	/// Runs `act`, a row's of [`Views::composer_menu`]
+	/// ([`View::run_composer_row`]); false when its item no longer offers it.
+	pub fn run_composer_row(
+		&mut self,
+		term: &Terminal,
+		act: &tern_surface::view::ComposerAct,
+	) -> bool {
+		let surfaces = term.screen().surfaces();
+		let Some(surface) = editing_id(surfaces).and_then(|id| surfaces.get(id)) else {
+			return false;
+		};
+		self
+			.editing_mut(term)
+			.is_some_and(|view| view.run_composer_row(surface, act))
 	}
 
 	/// [`Views::editing`], to edit through.
