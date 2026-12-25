@@ -235,6 +235,15 @@ impl Chat {
 		self.run("wait 400");
 	}
 
+	/// A finger drags the transcript `by` px down and lets go at rest.
+	fn pan(&mut self, by: f32) {
+		self.run("touch down 1 200 300");
+		self.run(&format!("touch move 1 200 {} steps 6", 300.0 + by));
+		self.run("wait 200");
+		self.run(&format!("touch up 1 200 {}", 300.0 + by));
+		self.run("wait 900");
+	}
+
 	fn tap_at(&mut self, at: Vec2) {
 		self.run(&format!("touch tap 1 {} {}", at.x, at.y));
 		self.run("wait 500");
@@ -440,11 +449,7 @@ fn a_tap_beside_the_menu_only_drops_the_selection_and_a_pan_keeps_it() {
 	let mut chat = Chat::at(2);
 	let at = chat.word("r2", "merge");
 	chat.hold(at);
-	chat.run("touch down 1 200 300");
-	chat.run("touch move 1 200 330");
-	chat.run("touch move 1 200 360");
-	chat.run("touch up 1 200 360");
-	chat.run("wait 900");
+	chat.pan(60.0);
 	assert_ne!(chat.word("r2", "merge"), at, "it panned");
 	assert_eq!(chat.selected(), "merge", "a pan keeps it");
 	assert_eq!(chat.count(".ts-menu"), 1);
@@ -472,6 +477,89 @@ fn a_pan_back_to_where_it_started_keeps_the_selection() {
 	chat.run("wait 900");
 	assert_eq!(chat.selected(), "merge");
 	assert_eq!(chat.count(".ts-menu"), 1);
+}
+
+/// With the selected text panned out of sight no menu shows, so a tap acts on
+/// what it lands on; until then more pans keep the selection and bring its
+/// menu back.
+#[test]
+fn a_tap_with_the_menu_out_of_sight_acts_on_what_it_lands_on() {
+	for target in ["[data-id='r2'] .code-copy", ".sf-editor"] {
+		let mut chat = Chat::at(2);
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		let menu = |chat: &mut Chat| {
+			let ui = &chat.session.app().ui;
+			let pill = ui.query_all(".ts-pill").expect("selector");
+			pill.iter().any(|&n| ui.rect_now(n).raw().w > 0.0)
+		};
+		assert!(menu(&mut chat));
+		let mut pans = 0;
+		while menu(&mut chat) {
+			chat.pan(120.0);
+			pans += 1;
+			assert!(pans < 10, "the text leaves the view");
+		}
+		chat.pan(-120.0);
+		assert_eq!((chat.selected().as_str(), menu(&mut chat)), ("merge", true), "back in sight");
+		chat.pan(120.0);
+		assert_eq!((chat.selected().as_str(), menu(&mut chat)), ("merge", false));
+
+		// The composer, folded, opens from the bar over it.
+		let ui = &chat.session.app().ui;
+		let node = ui.query_all(target).expect("selector")[0];
+		let at = ui.rect_now(node).raw().center();
+		chat.tap_at(at);
+		assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0), "{target}");
+		if target == ".sf-editor" {
+			assert_eq!(chat.count("#panel.ph-typing"), 1, "the composer takes the keys");
+		} else {
+			assert!(chat.copied().is_some(), "the button copies");
+		}
+	}
+}
+
+/// Holding a word outside the messages (omp's question in the dock) while the
+/// menu shows ends the menu, and that word stays selected once the finger
+/// lifts, also when it moved on first.
+#[test]
+fn a_hold_on_the_question_in_the_dock_ends_the_menu_and_selects_there() {
+	for moves in [false, true] {
+		let mut chat = Chat::at(2);
+		chat.frame(
+			&json!([["add", "q", "dock", null, {"id": "q", "k": "col", "p": {"role": "omp.editor.ask"}, "c": [
+				{"id": "q.t", "k": "md", "p": {
+					"role": "omp.ask.question", "text": "Which database should sessions use?",
+				}},
+			]}]]),
+			3,
+		);
+		chat.run("wait 900");
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("merge", 1));
+
+		let at = chat.word("q.t", "database");
+		chat.run(&format!("touch down 1 {} {}", at.x, at.y));
+		chat.run("wait 650");
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("database", 0));
+		let to = if moves {
+			chat.word("q.t", "sessions")
+		} else {
+			at
+		};
+		if moves {
+			chat.run(&format!("touch move 1 {} {} steps 6", to.x, to.y));
+		}
+		chat.run(&format!("touch up 1 {} {}", to.x, to.y));
+		chat.run("wait 400");
+		let held = if moves {
+			"database should sessions"
+		} else {
+			"database"
+		};
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), (held, 0));
+	}
 }
 
 /// A hold that moves first scrolls, selecting nothing.
@@ -902,6 +990,37 @@ fn a_message_that_is_markdown_itself_selects_and_copies() {
 		chat.tap(".ts-whole");
 		assert_eq!(chat.copied().as_deref(), Some(whole));
 	}
+}
+
+/// ⋯ opens the message's own menu also from a word in a code block of a
+/// message that is itself Markdown; holding the block beside its text still
+/// opens the block's.
+#[test]
+fn more_opens_the_message_menu_from_a_code_block_of_a_markdown_message() {
+	let main = json!([{"id": "a", "k": "md", "p": {
+		"text": "Run this:\n\n```sh\nls\n```",
+		"chatPart": "reply",
+		"actions": {"hold": [{"id": "retry-turn", "label": "Retry turn"}]},
+	}}]);
+	let rows = |chat: &mut Chat| {
+		let ui = &chat.session.app().ui;
+		ui.query_all(".sf-hold-row .sf-hold-label")
+			.expect("selector")
+			.iter()
+			.map(|&n| ui.text_content(n))
+			.collect::<Vec<_>>()
+	};
+	let mut chat = Chat::of("agent.session", &main);
+	let at = chat.word("a", "ls");
+	chat.hold(at);
+	assert_eq!(chat.selected(), "ls");
+	chat.tap(".ts-more");
+	assert_eq!(rows(&mut chat), ["Retry turn", "Select text…"]);
+
+	let mut chat = Chat::of("agent.session", &main);
+	let at = chat.word("a", "ls");
+	chat.hold(Vec2::new(300.0, at.y));
+	assert_eq!(rows(&mut chat), ["Copy code", "Open full screen"]);
 }
 
 /// Increase Contrast takes the glass off the menu, as off all that floats.

@@ -58,11 +58,14 @@ use crate::{
 /// Room kept between the menu's card and the pane's edges (px).
 const MARGIN: f32 = 12.0;
 
-/// A long press waiting for the document: the ids of the nodes under the
-/// finger, innermost first, and the element it landed on.
+/// A long press waiting for the document.
 pub struct Press {
-	ids: Vec<String>,
-	el:  NodeId,
+	/// The ids of the nodes under the finger, innermost first.
+	pub ids:     Vec<String>,
+	/// The element it landed on.
+	pub el:      NodeId,
+	/// Whether it asks for the message in `ids`, not a code block `el` is in.
+	pub message: bool,
 }
 
 /// The open menu.
@@ -134,13 +137,13 @@ fn press(st: &mut State, ui: &UiDocument, ev: &mut Event) {
 		return;
 	}
 	ev.stop();
-	ask(st, ids, ev.target);
+	ask(st, Press { ids, el: ev.target, message: false });
 }
 
-/// Has the next [`sync`] open the menu for the innermost of nodes `ids` that
-/// has one, `el` being where it was held.
-pub fn ask(st: &mut State, ids: Vec<String>, el: NodeId) {
-	st.chrome.press = Some(Press { ids, el });
+/// Has the next [`sync`] open the menu for the innermost node of `press` that
+/// has one.
+pub fn ask(st: &mut State, press: Press) {
+	st.chrome.press = Some(press);
 	st.dirty = true;
 }
 
@@ -248,7 +251,8 @@ fn menu(cx: &Cx<'_>, doc: &Document, press: &Press) -> Option<Menu> {
 		let Some(node) = doc.get(id) else {
 			continue;
 		};
-		if node.kind() == Kind::Md
+		if !press.message
+			&& node.kind() == Kind::Md
 			&& let Some(m) = cx.st.nodes.get(id)
 			&& let Some(CodeAt { lang, code, run }) = code_at(cx.ui, press.el, m.el)
 		{

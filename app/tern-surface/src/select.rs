@@ -14,7 +14,7 @@ use stencil_ui::{Document as UiDocument, NodeId, TextPos};
 
 use crate::{
 	Haptic,
-	hold::{self, CodeAt},
+	hold::{self, CodeAt, Press},
 	kinds,
 	notes::{self, Of, Selected},
 	page::{self, Content},
@@ -137,7 +137,7 @@ impl View {
 	/// the block `at` is in.
 	pub fn hold_message(&mut self, held: &Held, at: NodeId) {
 		let mut st = self.st.borrow_mut();
-		hold::ask(&mut st, vec![held.id.clone()], at);
+		hold::ask(&mut st, Press { ids: vec![held.id.clone()], el: at, message: true });
 	}
 
 	/// Shows code block `code` ([`code`]) full screen.

@@ -11,11 +11,13 @@
 //! ([`paginate`]); Copy, Copy Response and ⋯, which opens the hold menu a
 //! press beside the text does, stay.
 //!
-//! The first tap beside the menu only drops the selection ([`press`]); a pan
-//! keeps it, and so does a reply redrawn as it streams in ([`restore`]), also
-//! under a dragged handle, which puts only the pill away until it is let go.
-//! It goes with its text: changed, removed or in another pane. Another
-//! width lays the pages out again.
+//! The first tap beside the menu only drops the selection ([`press`]); with
+//! the menu scrolled out of sight it also acts on what it lands on. A pan
+//! keeps the selection, and so does a reply redrawn as it streams in
+//! ([`restore`]), also under a dragged handle, which puts only the pill away
+//! until it is let go. It goes with its text: changed, removed or in another
+//! pane. Selecting other text ends the menu and leaves that text selected
+//! ([`elsewhere`]). Another width lays the pages out again.
 //!
 //! A chat in a tmux pane drawn over its tmux client ([`super::tmux`]) has the
 //! menu too: "pane" here is a pane's id or such a mirror's, whose host pane
@@ -83,10 +85,16 @@ struct Span {
 	source: Vec<Selected>,
 }
 
-/// A finger's press beside the menu while it shows, where it landed: lifted
-/// there, it drops the selection.
+/// A finger's press beside the menu while it shows: lifted where it landed,
+/// it drops the selection.
 #[derive(Clone, Copy, Debug)]
-struct Outside(Vec2);
+struct Outside {
+	/// Where it landed.
+	at:     Vec2,
+	/// The selection's ends when it was out of sight: the press went on to
+	/// what it landed on, which cleared it, and a pan selects it again.
+	unseen: Option<(TextPos, TextPos)>,
+}
 
 /// The pane whose grid this state is on ([`listen`]).
 #[derive(Clone, Copy, Debug)]
@@ -106,22 +114,27 @@ pub(in crate::view) fn install(app: &mut Tern) {
 	app.ui.on_capture(body, EventKind::PointerUp, lift);
 	app.ui
 		.on_capture(body, EventKind::PointerCancel, |doc, _: &mut Event| {
-			let body = doc.body();
-			doc.take_state::<Outside>(body);
+			panned(doc);
 		});
+	app.ui
+		.receive_action::<TouchText>(body, |doc, _, what| elsewhere(doc, *what));
 }
 
-/// The chat selection's layer, on the body while its menu shows and nobody
-/// let go of the selection.
+/// The chat selection's [`Over::layer`] and [`Over::anchor`], on the body
+/// while its menu shows and nobody let go of the selection.
 #[derive(Clone, Copy, Debug)]
-struct Shown(NodeId);
+struct Shown {
+	layer:  NodeId,
+	anchor: NodeId,
+}
 
 /// A press while the menu shows. A finger beside it neither moves the keys
-/// nor clicks what it lands on, and drops the selection only as it lifts,
-/// so a pan keeps it; a hold on no text opens the hold menu in its place.
+/// nor clicks what it lands on, unless the menu is out of sight, and drops
+/// the selection only as it lifts, so a pan keeps it; a hold on no text opens
+/// the hold menu in its place.
 fn press(doc: &mut Document, ev: &mut Event) {
 	let body = doc.body();
-	let Some(&Shown(layer)) = doc.state::<Shown>(body) else {
+	let Some(&Shown { layer, anchor }) = doc.state::<Shown>(body) else {
 		return;
 	};
 	if !doc.contains(layer) || doc.inclusive_ancestors(ev.target).any(|n| n == layer) {
@@ -131,9 +144,14 @@ fn press(doc: &mut Document, ev: &mut Event) {
 		doc.take_state::<Outside>(body);
 		drop_selection(doc);
 	} else if doc.direct(ev.pointer) && ev.button == PointerButton::Primary {
-		doc.preserve_press_focus();
-		doc.deny_click();
-		doc.set_state(body, Outside(Vec2::new(ev.x, ev.y)));
+		let at = Vec2::new(ev.x, ev.y);
+		if !doc.has_class(anchor, "gone") {
+			doc.preserve_press_focus();
+			doc.deny_click();
+			doc.set_state(body, Outside { at, unseen: None });
+		} else if let Some(s) = doc.input().selection() {
+			doc.set_state(body, Outside { at, unseen: Some((s.anchor, s.focus)) });
+		}
 	} else {
 		doc.take_state::<Shown>(body);
 	}
@@ -143,10 +161,18 @@ fn press(doc: &mut Document, ev: &mut Event) {
 /// it comes back.
 fn stray(doc: &mut Document, ev: &mut Event) {
 	let body = doc.body();
-	if let Some(&Outside(at)) = doc.state::<Outside>(body)
+	if let Some(&Outside { at, .. }) = doc.state::<Outside>(body)
 		&& Vec2::new(ev.x, ev.y).distance(at) > doc.host_config().tuning.touch_slop
 	{
-		doc.take_state::<Outside>(body);
+		panned(doc);
+	}
+}
+
+/// The finger [`press`] noted is no tap: the selection stays.
+fn panned(doc: &mut Document) {
+	let body = doc.body();
+	if let Some(Outside { unseen: Some((anchor, focus)), .. }) = doc.take_state::<Outside>(body) {
+		doc.select_text(anchor, focus);
 	}
 }
 
@@ -166,6 +192,17 @@ fn drop_selection(doc: &mut Document) {
 	let body = doc.body();
 	doc.take_state::<Shown>(body);
 	doc.clear_selection();
+}
+
+/// A finger did `what` to text no chat menu is for: selecting it lets go of
+/// the chat's, and the finger's lift leaves it selected.
+fn elsewhere(doc: &mut Document, what: TouchText) -> bool {
+	if what == TouchText::Selected {
+		let body = doc.body();
+		doc.take_state::<Outside>(body);
+		doc.take_state::<Shown>(body);
+	}
+	false
 }
 
 /// A finger did `what` to the text selection starting in pane grid `root`.
@@ -253,9 +290,10 @@ fn over(app: &Tern) -> Option<&Over> {
 	app.phone_ui.term_select.menu()?.chat.as_ref()
 }
 
-/// Whether the menu shows over a chat message.
+/// Whether the menu shows over a chat message and nobody let go of its
+/// selection.
 pub(in crate::view) fn shown(app: &Tern) -> bool {
-	over(app).is_some()
+	over(app).is_some() && app.ui.state::<Shown>(app.ui.body()).is_some()
 }
 
 /// The ends of the document's selection while its text stands.
@@ -430,6 +468,19 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 		return;
 	};
 	let (anchor, seen, room) = (over.anchor, over.seen, over.room);
+	let now = ends(&app.ui);
+	if let Some((at, _)) = now
+		&& !app
+			.ui
+			.inclusive_ancestors(at.node)
+			.any(|n| n == over.held.el)
+	{
+		// Other text was selected, which stays.
+		term_select::close(app);
+		let body = app.ui.body();
+		app.ui.take_state::<Shown>(body);
+		return;
+	}
 	let there = super::phone::on(app)
 		&& (app.session.focus_id() == Some(host(app, pane)) || peeked(app, pane))
 		&& app.ui.contains(over.layer)
@@ -440,12 +491,18 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 		end(app);
 		return;
 	}
-	if let Some(now) = ends(&app.ui) {
+	if let Some(now) = now {
 		saw(app, now);
 	} else {
+		let body = app.ui.body();
+		let pressed = app.ui.state::<Outside>(body);
+		if pressed.is_some_and(|outside| outside.unseen.is_some()) {
+			// The finger's lift or pan decides.
+			return;
+		}
 		// Cleared while its text stands, something else took its place (the
 		// composer's own selection, a copy); a redraw leaves an end stale.
-		let redrawn = app.ui.state::<Shown>(app.ui.body()).is_some()
+		let redrawn = app.ui.state::<Shown>(body).is_some()
 			&& !(seen.0.is_current(&app.ui) && seen.1.is_current(&app.ui));
 		let Some(now) = redrawn.then(|| restore(app)).flatten() else {
 			end(app);
@@ -608,7 +665,7 @@ fn show(app: &mut Tern, pane: u64) {
 	};
 	place(app, pane, anchor);
 	let body = app.ui.body();
-	app.ui.set_state(body, Shown(layer));
+	app.ui.set_state(body, Shown { layer, anchor });
 	app.phone_ui
 		.term_select
 		.set(Menu { pane, root: menu, pages, page: 1, chat: Some(over) });
