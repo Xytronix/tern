@@ -531,7 +531,7 @@ fn a_finger_scrolls_a_sheets_long_title_or_note_and_drags_the_sheet_by_a_short_o
 	] {
 		let mut pane = call(Tree::Grouped);
 		let text = vec!["a line of the question"; lines].join("\n");
-		let sheet = if part.ends_with(".t") {
+		let sheet = if part == ".pk-title .t" {
 			list("md", &text, "Both")
 		} else {
 			speakers(&text)
