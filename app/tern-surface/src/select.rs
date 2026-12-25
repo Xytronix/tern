@@ -231,8 +231,7 @@ fn working(doc: &Document) -> bool {
 /// Whether `node` is a `text` saying what message `message` says.
 ///
 /// That is the message itself, or one right in its body without a role (one
-/// with a role labels it, as omp's "Interrupted" does). `omp-chat-touch.css`
-/// lets a finger select the same ones.
+/// with a role labels it, as omp's "Interrupted" does).
 pub fn says(message: &Node, node: &Node) -> bool {
 	if node.kind() != Kind::Text || node.id() == message.id() {
 		return node.kind() == Kind::Text;
@@ -243,6 +242,17 @@ pub fn says(message: &Node, node: &Node) -> bool {
 		&& !["head", "end"]
 			.iter()
 			.any(|slot| p.str(slot) == Some(node.id()))
+}
+
+/// Whether `node` is a `text` saying what the prompt or reply it is, or is
+/// right in, says ([`says`]): `.sf-said`, which a finger can select
+/// (`omp-chat-touch.css`).
+pub fn said(doc: &Document, node: &Node) -> bool {
+	let says = |message: &Node| {
+		matches!(part::chat(message), Some(Chat::Prompt | Chat::Reply)) && says(message, node)
+	};
+	node.kind() == Kind::Text
+		&& (says(node) || node.parent().and_then(|id| doc.get(id)).is_some_and(says))
 }
 
 /// The text of message `node`, itself Markdown or `text` or holding some,

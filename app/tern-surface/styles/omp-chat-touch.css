@@ -7,12 +7,16 @@
 		/* a long press on a word of a message selects it, inside that message, under the host's edit
 		   menu (Tern's chat_select.rs); anywhere else in a chat's transcript (a chat-styled `main`,
 		   view.rs `Chat::class`: its thoughts, tool cards and command blocks, the room around the
-		   text) it opens the hold menu. A message's text is its Markdown and the `text` nodes right in
-		   it (select.rs `says`; one with a role labels it). Other programs' views (plugin blocks,
-		   lenses) select as in the wider layout. */
+		   text) it opens the hold menu. A message's text is its Markdown and its `.sf-said` texts
+		   (select.rs `said`). Other programs' views (plugin blocks, lenses) select as in the wider
+		   layout. */
+		.sf-main:where(.sf-chat-reader, .sf-chat-spine, .sf-chat-console) .sf-said {
+			user-select: text;
+			-webkit-user-select: text;
+		}
 		.sf-main:where(.sf-chat-reader, .sf-chat-spine, .sf-chat-console),
 		.sf-main:where(.sf-chat-reader, .sf-chat-spine, .sf-chat-console)
-			:where(:not(:is(:is([data-chat-part='prompt'], [data-chat-part='reply']) .sf-md, .sf-md:is([data-chat-part='prompt'], [data-chat-part='reply']), .sf-text:is([data-chat-part='prompt'], [data-chat-part='reply']), :is([data-chat-part='prompt'], [data-chat-part='reply']) > .sf-text:not([data-role]), :is([data-chat-part='prompt'], [data-chat-part='reply']) > :is(.sf-card-body, .sf-section-body, .sf-msg-body) > .sf-text:not([data-role])), :is(:is([data-chat-part='prompt'], [data-chat-part='reply']) .sf-md, .sf-md:is([data-chat-part='prompt'], [data-chat-part='reply']), .sf-text:is([data-chat-part='prompt'], [data-chat-part='reply']), :is([data-chat-part='prompt'], [data-chat-part='reply']) > .sf-text:not([data-role]), :is([data-chat-part='prompt'], [data-chat-part='reply']) > :is(.sf-card-body, .sf-section-body, .sf-msg-body) > .sf-text:not([data-role])) *)),
+			:where(:not(:is([data-chat-part='prompt'], [data-chat-part='reply']) :is(.sf-md, .sf-md *), .sf-md:is([data-chat-part='prompt'], [data-chat-part='reply']), .sf-said, .sf-said *)),
 		.sf-main:where(.sf-chat-reader, .sf-chat-spine, .sf-chat-console)
 			:is([data-chat-part='thought'], .sf-tool, .sf-block)
 			:where(*),
@@ -24,13 +28,6 @@
 			:is([data-chat-part='prompt'], [data-chat-part='reply']) {
 			user-select: contain;
 			-webkit-user-select: contain;
-		}
-		.sf-main:where(.sf-chat-reader, .sf-chat-spine, .sf-chat-console)
-			:is([data-chat-part='prompt'], [data-chat-part='reply'])
-			> :is(.sf-card-body, .sf-section-body, .sf-msg-body)
-			> .sf-text:not([data-role]) {
-			user-select: text;
-			-webkit-user-select: text;
 		}
 		/* the drag handles are the highlight's color made opaque: the accent, which stands out from
 		   it where the grid's own selection tint is a pale opaque one */
