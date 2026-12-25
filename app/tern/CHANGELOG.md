@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### Remote
+
+- Disconnecting from a host also forgot it; it now stays saved until you forget it, and reconnects at launch while Reconnect to remote hosts is on
+
 ## 1.0.4
 
 ### Added

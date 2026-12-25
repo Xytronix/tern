@@ -973,14 +973,15 @@ fn host_rtt(app: &Tern, id: HostId) -> Option<u128> {
 	app.session.pane_rtt(pane.id).map(|d| d.as_millis())
 }
 
-/// Disconnects from host `id` and says so; a cloud machine's host asks
-/// first, since disconnecting releases the machine ([`super::cloud`]).
+/// Disconnects from host `id` and says so; it stays saved, to connect to
+/// again or to forget ([`forget_saved`]). A cloud machine's host asks first,
+/// since disconnecting releases the machine ([`super::cloud`]).
 pub fn disconnect(app: &mut Tern, id: HostId) {
-	let Some(name) = app
+	let Some((name, address)) = app
 		.session
 		.host(id)
 		.filter(|h| !h.is_local())
-		.map(|h| h.name.clone())
+		.map(|h| (h.name.clone(), h.address().to_owned()))
 	else {
 		return;
 	};
@@ -990,11 +991,25 @@ pub fn disconnect(app: &mut Tern, id: HostId) {
 		return;
 	}
 	#[cfg(native)]
-	app.session.disconnect_host(id);
+	app.session.detach_host(id);
+	// The host switcher stays open and lists it among the saved ones now.
+	if !app.session.is_ephemeral() {
+		app.hosts.saved = unconnected(app);
+	}
+	// A host is saved once it first connected: one that never did is gone.
+	let saved = app
+		.hosts
+		.saved
+		.iter()
+		.any(|h| h.spec.to_string() == address);
 	stencil_kit::toast(
 		&mut app.ui,
 		&tr!("stage.hosts.disconnected_from", name = AsRef::<str>::as_ref(&name)),
-		&tr!("stage.hosts.its_sessions_keep_running_there"),
+		&if saved {
+			tr!("phone.hosts.its_sessions_keep_running_there_settings_hosts_can")
+		} else {
+			tr!("stage.hosts.its_sessions_keep_running_there")
+		},
 	);
 	app.render();
 }
