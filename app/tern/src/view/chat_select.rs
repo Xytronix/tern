@@ -16,9 +16,9 @@
 //! keeps the selection, and so does a reply redrawn as it streams in
 //! ([`restore`]), also under a dragged handle, which puts only the pill away
 //! until it is let go. It goes with its text: changed, removed, in another
-//! pane or its chat hidden (under a subagent's, a page). Selecting other text
-//! ends the menu and leaves that text selected ([`elsewhere`]). Another width
-//! lays the pages out again.
+//! pane or its chat hidden or covered (by a subagent's, a page, a sheet, the
+//! drawer: [`covered`]). Selecting other text ends the menu and leaves that
+//! text selected ([`elsewhere`]). Another width lays the pages out again.
 //!
 //! A chat in a tmux pane drawn over its tmux client ([`super::tmux`]) has the
 //! menu too: "pane" here is a pane's id or such a mirror's, whose host pane
@@ -29,7 +29,7 @@
 //! ([`bring_out`]), and closing the sheet ends the selection ([`left`]).
 
 use stencil_i18n::tr;
-use stencil_math::Vec2;
+use stencil_math::{Rect, Vec2};
 use stencil_term::SurfaceId;
 use stencil_ui::{
 	Document, Event, EventKind, InlineStyle, Modifiers, NodeId, NodeKind, PointerButton, TextPos,
@@ -133,10 +133,11 @@ struct Shown {
 	anchor: NodeId,
 }
 
-/// A press while the menu shows. A finger beside it neither moves the keys
-/// nor clicks what it lands on, unless the menu is out of sight, and drops
-/// the selection only as it lifts, so a pan keeps it; a hold on no text opens
-/// the hold menu in its place.
+/// A press while the menu shows. A finger beside it on the chat neither moves
+/// the keys nor clicks what it lands on, unless the menu is out of sight; one
+/// on anything else (a toast, a banner, a bar) does. Either drops the
+/// selection only as it lifts, so a pan keeps it; a hold on no text opens the
+/// hold menu in its place.
 fn press(doc: &mut Document, ev: &mut Event) {
 	let body = doc.body();
 	let Some(&Shown { layer, anchor }) = doc.state::<Shown>(body) else {
@@ -149,7 +150,13 @@ fn press(doc: &mut Document, ev: &mut Event) {
 		drop_selection(doc);
 	} else if doc.direct(ev.pointer) && ev.button == PointerButton::Primary {
 		let at = Vec2::new(ev.x, ev.y);
-		if !doc.has_class(anchor, "gone") {
+		// On the chat itself: in its pane's grid, and in no layer over it.
+		let layer_of = |n| doc.inclusive_ancestors(n).find(|&n| doc.layer_root(n));
+		let on_chat = doc
+			.parent(layer)
+			.is_some_and(|grid| doc.inclusive_ancestors(ev.target).any(|n| n == grid))
+			&& layer_of(ev.target) == layer_of(layer);
+		if on_chat && !doc.has_class(anchor, "gone") {
 			doc.preserve_press_focus();
 			doc.deny_click();
 			doc.set_state(body, Outside { at, unseen: None });
@@ -494,7 +501,14 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 		// nor in a tmux pane whose client scrolled back or was resized.
 		&& over
 			.main
-			.is_some_and(|main| app.ui.contains(main) && app.ui.visible(main));
+			.is_some_and(|main| {
+				app.ui.contains(main)
+					&& app.ui.visible(main)
+					&& !view(app, pane).is_some_and(|view| {
+						let area = view.intersect(&app.ui.rect_now(main).raw());
+						covered(&app.ui, main, over.layer, area)
+					})
+			});
 	if !there {
 		end(app);
 		return;
@@ -539,6 +553,42 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 	place(app, pane, anchor);
 }
 
+/// Whether something is over all of `area` (window px) of transcript `main`:
+/// of the points tried there none is the transcript's, whatever covers it (a
+/// sheet or its scrim, the drawer's). The menu's own `layer` covers nothing.
+fn covered(ui: &Document, main: NodeId, layer: NodeId, area: Rect) -> bool {
+	if area.is_empty() {
+		return false;
+	}
+	let mut over = false;
+	for y in [0.5, 0.1, 0.9, 0.3, 0.7] {
+		for x in [0.5, 0.2, 0.8] {
+			let Some(hit) = ui.hit_test(area.x + area.w * x, area.y + area.h * y) else {
+				continue;
+			};
+			if ui.inclusive_ancestors(hit).any(|n| n == main) {
+				return false;
+			}
+			over |= !ui.inclusive_ancestors(hit).any(|n| n == layer)
+				&& !ui.ancestors(main).any(|n| n == hit);
+		}
+	}
+	over
+}
+
+/// The part of pane `pane`'s grid in the window and above the composer, which
+/// covers the end of the view.
+fn view(app: &Tern, pane: u64) -> Option<Rect> {
+	let grid = app.stage.grid(&app.ui, pane)?;
+	let ui = &app.ui;
+	let mut view = ui.rect_now(grid.root()).raw();
+	let dock = ui.rect_now(grid.dock()).raw();
+	if dock.h > 0.0 {
+		view.h = view.h.min(dock.y - view.y);
+	}
+	Some(view.intersect(&Rect::from_origin_size(Vec2::ZERO, ui.viewport)))
+}
+
 /// Whether the message under the menu copies whole another way than it
 /// offers: a turn that ends brings its copy; the program's own goes with it.
 fn copies_anew(app: &mut Tern, pane: u64) -> bool {
@@ -579,6 +629,14 @@ fn place(app: &mut Tern, pane: u64, anchor: NodeId) {
 		app.ui.add_class(anchor, "gone");
 		return;
 	};
+	// Under a layer over part of the chat (a toast) no menu shows either.
+	let main = ends(&app.ui)
+		.and_then(|(at, _)| app.ui.parent(at.node))
+		.and_then(|el| app.ui.closest(el, ".sf-main"));
+	let hidden = main
+		.zip(app.ui.parent(anchor))
+		.zip(view(app, pane))
+		.is_some_and(|((main, layer), view)| covered(&app.ui, main, layer, view.intersect(&lines)));
 	let ui = &mut app.ui;
 	let view = ui.rect_now(root).raw();
 	let dock = ui.rect_now(dock).raw();
@@ -589,7 +647,7 @@ fn place(app: &mut Tern, pane: u64, anchor: NodeId) {
 		view.bottom()
 	};
 	let (mut top, bottom) = (lines.y.max(view.y), lines.bottom().min(floor));
-	let out = top >= bottom;
+	let out = hidden || top >= bottom;
 	ui.toggle_class(anchor, "gone", out);
 	if out {
 		return;

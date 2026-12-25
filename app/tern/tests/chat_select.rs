@@ -17,7 +17,7 @@ use stencil_ui::{
 use tern::{
 	daemon::wire::{TmuxOverlay, TmuxView},
 	session::tmux::{Mirror, Tmux},
-	view::{Tern, phone_peek},
+	view::{Tern, phone, phone_peek, phone_switch},
 };
 
 /// The mirror of the tmux pane [`Chat::in_tmux`] draws.
@@ -60,6 +60,15 @@ impl Chat {
 	fn at(frame: u32) -> Self {
 		let mut chat = Self::new();
 		chat.play(&format!("until s:1#{frame}"));
+		chat
+	}
+
+	/// The recorded chat with a word of its reply selected and the menu up.
+	fn with_a_word_selected() -> Self {
+		let mut chat = Self::at(2);
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("merge", 1));
 		chat
 	}
 
@@ -1379,6 +1388,85 @@ fn what_covers_the_chat_ends_its_selection() {
 	std::fs::write(&path, "\x1b[?1049hvim").expect("write the program's output");
 	chat.run(&format!("feed \"{}\"", path.display()));
 	chat.run("wait 700");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// A sheet the program opens over its own chat ends the selection and its
+/// menu, and the first tap presses the button on it.
+#[test]
+fn a_sheet_of_the_program_ends_the_selection_under_it() {
+	for role in ["omp.overlay.planReview", "omp.overlay.usage"] {
+		let mut chat = Chat::with_a_word_selected();
+		chat.frame(
+			&json!([["add", "ov", "layer", null, {"id": "ov", "k": "overlay",
+				"p": {"title": "Plan", "modal": true, "role": role},
+				"c": [{"id": "go", "k": "button", "p": {"text": "Go", "actions": {"click": "went"}}}],
+			}]]),
+			3,
+		);
+		chat.run("wait 900");
+		assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0), "{role}");
+		chat.tap("[data-id='go']");
+		assert!(chat.sent("went"), "{role}");
+	}
+}
+
+/// So does one of Tern's own.
+#[test]
+fn a_sheet_of_the_phone_ends_the_selection_under_it() {
+	let mut chat = Chat::with_a_word_selected();
+	phone_switch::open(chat.session.app());
+	chat.run("wait 900");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// The drawer ends the selection and its menu, opened by the app or swiped in
+/// from the edge, and the first tap presses the tab in it.
+#[test]
+fn the_drawer_ends_the_selection_under_it() {
+	for swiped in [false, true] {
+		let mut chat = Chat::with_a_word_selected();
+		if swiped {
+			chat.run("touch down 1 6 300");
+			chat.run("touch move 1 260 300 steps 8");
+			chat.run("touch up 1 260 300");
+		} else {
+			phone::open(chat.session.app());
+		}
+		chat.run("wait 900");
+		assert_eq!(chat.count("#tn-drawer.tn-dw"), 1, "the drawer is open");
+		assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0), "{swiped}");
+		chat.tap(".dw-tab.on");
+		assert_eq!(chat.count("#tn-drawer.tn-dw"), 0, "the tab is pressed");
+	}
+}
+
+/// A toast covers little of the chat: the selection and its menu stay, and a
+/// tap on the toast's button presses it.
+#[test]
+fn a_toast_leaves_the_selection_and_takes_its_taps() {
+	let mut chat = Chat::with_a_word_selected();
+	chat.frame(
+		&json!([["add", "n", "layer", null, {"id": "n", "k": "toast",
+			"p": {"text": "Moved", "action": "undo", "ttl": 60000},
+		}]]),
+		3,
+	);
+	chat.run("wait 400");
+	assert_eq!(chat.count(".toast-act"), 1);
+	assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("merge", 1));
+	chat.tap(".toast-act");
+	assert!(chat.sent("undo"));
+}
+
+/// A tap outside the chat, on the bar over it, does what it does without a
+/// selection, and lets go of it.
+#[test]
+fn a_tap_on_the_bar_acts_and_drops_the_selection() {
+	let mut chat = Chat::with_a_word_selected();
+	chat.tap(".ph-menu");
+	chat.run("wait 600");
+	assert_eq!(chat.count("#tn-drawer.tn-dw"), 1, "the drawer is open");
 	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
 }
 
