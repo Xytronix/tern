@@ -1200,6 +1200,131 @@ fn a_draft_sent_to_a_busy_program_goes_exactly_once() {
 	}
 }
 
+/// A word an input method commits is the composer's at once, though no frame
+/// passes since the composition: the keyboard reads it back with the commit,
+/// where any other text restarts Android's.
+#[test]
+fn a_committed_word_is_read_back_before_the_next_frame() {
+	let mut chat = Composing::new();
+	for (word, read) in [("hello", "hello"), (" world", "hello world")] {
+		chat.input(InputEvent::Preedit { text: word.to_owned(), cursor: None });
+		chat.play(2);
+		let before = read.strip_suffix(word).unwrap();
+		assert_eq!(chat.reads().as_deref(), Some(before), "held while it composes");
+		chat.input(InputEvent::Preedit { text: String::new(), cursor: None });
+		chat.input(InputEvent::Text(word.to_owned()));
+		assert_eq!(chat.reads().as_deref(), Some(read));
+		chat.play(2);
+		assert_eq!(chat.reads().as_deref(), Some(read));
+	}
+}
+
+/// A word composed since a message was on its way still draws, and sends
+/// whole, when the message is taken before Return commits the word.
+#[test]
+fn a_word_composed_across_a_message_taken_is_sent_whole() {
+	let mut chat = Composing::new();
+	let enter = || InputEvent::KeyDown {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		repeat:   false,
+		physical: Default::default(),
+	};
+	chat.input(InputEvent::Text("one".to_owned()));
+	chat.input(enter());
+	assert_eq!(chat.drawn(), ("one".to_owned(), true));
+	chat.input(InputEvent::Preedit { text: "two".to_owned(), cursor: None });
+	chat.play(2);
+	chat.show(2, "one");
+	chat.show(3, "");
+	assert_eq!(chat.drawn(), ("two".to_owned(), false), "the message is taken");
+	assert_eq!(chat.reads(), None, "held while it composes");
+	chat.input(InputEvent::Text("two".to_owned()));
+	assert_eq!(chat.reads().as_deref(), Some("two"));
+	chat.input(enter());
+	chat.play(5);
+	assert_eq!(chat.drawn(), ("two".to_owned(), true));
+	chat.show(4, "two");
+	chat.show(5, "");
+	assert_eq!(chat.drawn(), (String::new(), false));
+	let bytes: Vec<u8> = chat.written.drain().flatten().collect();
+	let written = String::from_utf8(bytes).unwrap();
+	for message in ["one\r", "two\r"] {
+		assert_eq!(written.matches(message).count(), 1, "{message:?} in {written:?}");
+	}
+}
+
+/// An omp chat whose empty composer an input method types into.
+struct Composing {
+	app:     Tern,
+	pane:    u64,
+	now:     f64,
+	/// What went to omp.
+	written: flume::Receiver<Vec<u8>>,
+}
+
+impl Composing {
+	fn new() -> Self {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let pane = app.session.focus_id().unwrap();
+		let mut screen = chat_screen(1);
+		screen.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\",\"send\"]}\x1b\\");
+		let (term, written) = capture_terminal(screen);
+		app.session.pane_mut(pane).unwrap().term = Some(term);
+		let mut chat = Self { app, pane, now: 0.0, written };
+		chat.play(5);
+		chat
+	}
+
+	/// Draws `frames` frames 100 ms apart.
+	fn play(&mut self, frames: usize) {
+		for _ in 0..frames {
+			self.now += 100.0;
+			self.app.stage.reclaim_terms(&mut self.app.session);
+			deliver(&mut self.app);
+			self.app.render();
+			frame_at(&mut self.app, self.now);
+		}
+	}
+
+	/// `event` as the window hands it over, with no frame after it.
+	fn input(&mut self, event: InputEvent) {
+		self.app.stage.lend_terms(&mut self.app.session);
+		self.app.ui.handle_input(event);
+		self.app.stage.reclaim_terms(&mut self.app.session);
+		deliver(&mut self.app);
+	}
+
+	/// The program shows `text` in its composer with its frame `s`.
+	fn show(&mut self, s: u32, text: &str) {
+		let frame = serde_json::json!({"sf": "s1", "s": s, "ops": [
+			["set", "ed", {"text": text, "cursor": text.len()}],
+		]});
+		let term = self.app.session.pane_mut(self.pane).unwrap().term.as_mut();
+		term
+			.unwrap()
+			.screen_mut()
+			.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		self.play(2);
+	}
+
+	/// The composer's text as the host's text system reads it.
+	fn reads(&self) -> Option<String> {
+		let ui = &self.app.ui;
+		let input = self.app.stage.grid(ui, self.pane)?.input();
+		ui.host_text(input).map(|host| host.text.clone())
+	}
+
+	/// The composer as drawn, and whether it marks a message as sent.
+	fn drawn(&self) -> (String, bool) {
+		let ui = &self.app.ui;
+		let ed = ui.query_all(".sf-editor").unwrap()[0];
+		let text = ui.query_all(".sf-editor .sf-ed-text").unwrap()[0];
+		(ui.text_content(text), ui.has_class(ed, "sent"))
+	}
+}
+
 /// A phone keyboard correcting a word typed after a key of unknown effect
 /// reaches the program as ⌫ and typed text behind it, never as
 /// an `edit` event and never as the word a second time.

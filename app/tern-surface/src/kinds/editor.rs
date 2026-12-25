@@ -1027,7 +1027,7 @@ impl Ed {
 	/// The text the host's text system may read and the selection in it
 	/// (bytes), `None` while native editing steps aside from it.
 	fn host_read(&self, now: f64) -> Option<(String, (usize, usize))> {
-		if self.aside() || self.secret.is_some() || !self.ahead.kept.is_empty() {
+		if !self.readable() {
 			return None;
 		}
 		let (text, cursor) = self.state(now)?;
@@ -1044,6 +1044,12 @@ impl Ed {
 		self
 			.state(now)
 			.map(|(text, cursor)| Echo { text: text.to_owned(), cursor })
+	}
+
+	/// Whether the host's text system may read the text: not a secret, nor
+	/// while typing is kept for the program or native editing steps aside.
+	const fn readable(&self) -> bool {
+		!self.aside() && self.secret.is_none() && self.ahead.kept.is_empty()
 	}
 
 	/// Whether native editing steps aside: the program edits modally or
@@ -1093,22 +1099,23 @@ impl Ed {
 		self.predict.mark_typed();
 	}
 
-	fn clear_prediction(&mut self) {
+	fn clear_prediction(&mut self, now: f64) {
 		if self.predict.has_splices() {
 			self.sel = None;
 		}
-		self.predict.clear();
+		self.predict.clear(now);
 	}
 
 	/// Drops the messages sent and the typing expected that are over.
 	fn expire_prediction(&mut self, now: f64) {
 		while let Some(out) = &mut self.outgoing {
 			if now < out.ends(self.predict.newest().is_some()) {
+				self.predict.settle(now);
 				return;
 			}
-			if !out.advance() {
-				let taken = out.taken();
-				self.end_outgoing(taken);
+			if !out.advance(now) {
+				let taken = out.taken(now);
+				self.end_outgoing(taken, now);
 			}
 		}
 		if self.predict.expired(now) && self.predict.has_splices() {
@@ -1117,17 +1124,17 @@ impl Ed {
 		self.predict.expire(now);
 	}
 
-	/// No message is on its way any more. What was typed since stays expected
-	/// when the program took them (`taken`), else where it went is unknown,
-	/// and so is what follows until the program read the Return.
-	fn end_outgoing(&mut self, taken: bool) {
+	/// No message is on its way any more at `now`. What was typed since stays
+	/// expected when the program took them (`taken`), else where it went is
+	/// unknown, and so is what follows until the program read every Return.
+	fn end_outgoing(&mut self, taken: bool, now: f64) {
 		let Some(out) = self.outgoing.take() else {
 			return;
 		};
 		if taken {
 			self.predict.restart();
-		} else if !out.read() || self.predict.newest().is_some() {
-			self.predict.lose(self.predict.unshown());
+		} else if !out.all_read(now) || self.predict.newest().is_some() {
+			self.predict.lose(self.predict.unshown(), out.read());
 		}
 	}
 
@@ -1589,8 +1596,8 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	// A secret's drawing is not its text, and keys go to the field the
 	// program focuses: input sent to this one went elsewhere.
 	if ed.masked() || !focused {
-		ed.end_outgoing(false);
-		ed.clear_prediction();
+		ed.end_outgoing(false, ui.now);
+		ed.clear_prediction(ui.now);
 	} else if ed.outgoing.is_none() {
 		ed.predict.reconcile(text, cursor, ui.now);
 	}
@@ -2062,7 +2069,7 @@ pub fn edit(
 		Plan::Undo => {
 			ed.sel = None;
 			if local {
-				ed.predict.clear();
+				ed.predict.clear(now);
 			} else {
 				ed.expect_unknown();
 			}
@@ -2102,19 +2109,20 @@ pub fn go_offline(m: &mut Mounted, now: f64) -> bool {
 	{
 		return false;
 	}
-	drafted(m)
+	drafted(m, now)
 }
 
 /// Native editing just applied an edit to editor `m` here ([`edit`] with
-/// `local`), as its program's link is lost or what was typed meanwhile has
-/// yet to reach it: the text and caret it now expects are the draft, sent
-/// again from scratch ([`resend`]). False when it expects nothing new.
-pub fn drafted(m: &mut Mounted) -> bool {
+/// `local`) at `now`, as its program's link is lost or what was typed
+/// meanwhile has yet to reach it: the text and caret it now expects are the
+/// draft, sent again from scratch ([`resend`]). False when it expects nothing
+/// new.
+pub fn drafted(m: &mut Mounted, now: f64) -> bool {
 	let ed = m.state::<Ed>();
 	let Some(draft) = ed.predict.newest().cloned() else {
 		return false;
 	};
-	ed.predict.clear();
+	ed.predict.clear(now);
 	ed.unsent = Some(Unsent { draft, over: None });
 	true
 }
@@ -2163,7 +2171,7 @@ pub fn resend(m: &mut Mounted, id: &str, program: &str, now: f64) -> Option<Valu
 		if now - at > EXPECT_MS {
 			// That edit may still land.
 			ed.unsent = None;
-			ed.predict.lose(false);
+			ed.predict.lose(false, None);
 		}
 		return None;
 	}
@@ -2230,10 +2238,10 @@ pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 			ed.outgoing = Some(Outgoing::add(before, at, &mut ed.predict, now));
 		},
 		Sent::Submit => ed.predict.follow(false),
-		_ if ed.unsent.is_some() || ed.masked() => ed.clear_prediction(),
+		_ if ed.unsent.is_some() || ed.masked() => ed.clear_prediction(now),
 		_ if ed.outgoing.is_some() => {
 			ed.predict
-				.lose(matches!(sent, Sent::Text(_) | Sent::Backspace));
+				.lose(matches!(sent, Sent::Text(_) | Sent::Backspace), None);
 		},
 		_ => ed.expect_unknown(),
 	}
@@ -2257,7 +2265,7 @@ pub fn forget(ui: &mut Document, m: &mut Mounted) -> bool {
 	}
 	let ed = m.state::<Ed>();
 	ed.outgoing = None;
-	ed.clear_prediction();
+	ed.clear_prediction(ui.now);
 	ed.predict.forget();
 	redraw_ahead(ui, m)
 }
@@ -2269,9 +2277,17 @@ pub fn stop_sending(ui: &mut Document, m: &mut Mounted) -> bool {
 	if !sending(m) {
 		return false;
 	}
-	m.state::<Ed>().end_outgoing(false);
+	m.state::<Ed>().end_outgoing(false, ui.now);
 	redraw_ahead(ui, m);
 	true
+}
+
+/// The link to editor `m`'s program is back: what it held goes out only now
+/// ([`editing::Predict::reconnected`]).
+pub fn reconnected(m: &mut Mounted) {
+	if m.get::<Ed>().is_some() {
+		m.state::<Ed>().predict.reconnected();
+	}
 }
 
 /// Frame `seq` of editor `m`'s program drew at `now`: the wait of what the
@@ -2388,6 +2404,13 @@ pub fn select(
 	}
 	ed.reselect(ui, el);
 	Some(out)
+}
+
+/// Whether the host's text system may read editor `m`'s text ([`host_text`]),
+/// whatever an open composition holds it at.
+pub fn readable(ui: &Document, m: &Mounted) -> bool {
+	m.get::<Ed>()
+		.is_some_and(|ed| ed.readable() && ed.state(ui.now).is_some())
 }
 
 /// Editor `m`'s text as the host's text system reads it

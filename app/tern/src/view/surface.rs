@@ -1095,6 +1095,10 @@ impl Views {
 		let waiting = stand_in.filter(|s| !s.drawn).map(|s| s.screen);
 		let stand_in = stand_in.filter(|s| s.drawn);
 		let switching = stand_in != self.stand_in;
+		// Before the views draw the program's new text: what the host's text
+		// system reads holds still from a composition's start.
+		let preedit = grid.composition(ui).cloned();
+		self.compose(ui, term, preedit.as_ref());
 		grid.set_underlap(cx.look.chat.underlap());
 		grid.set_docking(cx.look.chat.docking());
 		let mut changed = false;
@@ -1261,7 +1265,6 @@ impl Views {
 					_ => false,
 				}
 		});
-		let edited = editing_id(surfaces);
 		let dock = inline
 			.map(|s| (s.key(), s.doc().epoch(), ui.structure_generation(), live_inline.is_some()));
 		ui.memo::<Grid, _>(grid.dock(), dock, |ui, _| {
@@ -1283,13 +1286,9 @@ impl Views {
 		ui.memo::<part::Chat, _>(grid.dock(), work, |ui, _| {
 			grid.set_live(ui, inline.is_some_and(|s| !s.is_hibernated() && working(s)));
 		});
-		// The IME composition in the grid's field draws in the edited view's
-		// focused editor, at the caret the field sits at ([`Self::place_caret`]).
+		// The views may have focused another editor, or ended the composition.
 		let preedit = grid.composition(ui).cloned();
-		for m in &mut self.mounted {
-			m.view
-				.compose(ui, preedit.as_ref().filter(|_| Some(m.key) == edited));
-		}
+		self.compose(ui, term, preedit.as_ref());
 		self.hold_folds(ui, grid);
 		// Another chat shows in the pane (a subagent's in place of the
 		// session's, or the session's back): it opens at its end.
@@ -1960,6 +1959,22 @@ impl Views {
 			}
 		}
 		text
+	}
+
+	/// Draws `preedit`, the IME composition in the grid's field, in the edited
+	/// view's focused editor, at the caret the field sits at
+	/// ([`Self::place_caret`]), and none in any other ([`View::compose`]).
+	pub fn compose(
+		&mut self,
+		ui: &mut Document,
+		term: &Terminal,
+		preedit: Option<&stencil_ui::input::Preedit>,
+	) {
+		let edited = editing_id(term.screen().surfaces());
+		for m in &mut self.mounted {
+			m.view
+				.compose(ui, preedit.filter(|_| Some(m.key) == edited));
+		}
 	}
 
 	/// [`Views::live`], to edit through.

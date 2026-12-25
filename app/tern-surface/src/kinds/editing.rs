@@ -396,8 +396,9 @@ const SENT_MS: f64 = 60_000.0;
 /// program does.
 const SENT_CAP_MS: f64 = 300_000.0;
 
-/// How long a sent message stays drawn (document ms) once the frames prove
-/// that the program read its Return.
+/// How long after the frames prove that the program read some input it counts
+/// as read (document ms): a sent message stays drawn and what a key of
+/// unknown effect did stays in doubt until then.
 ///
 /// Another window on the same program returns credits too, so its frames may
 /// run ahead of the input on a slow link.
@@ -593,6 +594,8 @@ struct Doubt {
 	last:  Option<(Echo, bool)>,
 	/// The newest frame drawn when the latest input went out.
 	after: Option<u64>,
+	/// When the program's frames proved that it read all of that.
+	read:  Option<f64>,
 	/// Whether typing followed that input: where it went is unknown.
 	typed: bool,
 	/// Whether the program had shown all input before that one: what it shows
@@ -606,6 +609,12 @@ fn proves(frame: Option<u64>, after: Option<u64>) -> bool {
 	frame
 		.zip(after)
 		.is_some_and(|(frame, after)| frame >= after + READ_FRAMES)
+}
+
+/// Whether input the frames proved read at `read` counts as read at `now`
+/// ([`TAKEN_MS`]).
+fn surely(read: Option<f64>, now: f64) -> bool {
+	read.is_some_and(|at| now >= at + TAKEN_MS)
 }
 
 impl Predict {
@@ -664,6 +673,7 @@ impl Predict {
 		if let Some(doubt) = &mut self.doubt {
 			doubt.last = None;
 			doubt.after = self.frame;
+			doubt.read = None;
 			doubt.typed |= typed;
 		}
 	}
@@ -685,16 +695,31 @@ impl Predict {
 		let alone = self.queue.is_empty() && self.doubt.as_ref().is_none_or(|d| d.alone && !d.typed);
 		self.queue.clear();
 		self.restart();
-		self.doubt = Some(Doubt { last, after: self.frame, typed: false, alone });
+		self.doubt = Some(Doubt { last, after: self.frame, read: None, typed: false, alone });
 	}
 
 	/// Input went out that nothing expected can follow, `typed` when text the
 	/// program has yet to show is part of it: drops what was expected and
-	/// doubts what follows until the frames prove it read.
-	pub(super) fn lose(&mut self, typed: bool) {
+	/// doubts what follows until the frames prove it read. They did at `read`,
+	/// unless more input followed that this waits for.
+	pub(super) fn lose(&mut self, typed: bool, read: Option<f64>) {
+		let read = read.filter(|_| !self.waits());
 		self.queue.clear();
 		self.restart();
-		self.doubt = Some(Doubt { last: None, after: self.frame, typed, alone: false });
+		self.doubt = Some(Doubt { last: None, after: self.frame, read, typed, alone: false });
+	}
+
+	/// The link to the program is back: input it held goes out only now, and
+	/// the frames may have gone on meanwhile, so the proof and the wait for
+	/// it start over at the next frame.
+	pub(super) const fn reconnected(&mut self) {
+		self.frame = None;
+		self.after = None;
+		self.drew = None;
+		if let Some(doubt) = &mut self.doubt {
+			doubt.after = None;
+			doubt.read = None;
+		}
 	}
 
 	/// Drops everything, doubt too: no program answers any more.
@@ -755,11 +780,11 @@ impl Predict {
 		self.after = since(self.after);
 		if let Some(doubt) = &mut self.doubt {
 			doubt.after = since(doubt.after);
+			if proves(self.frame, doubt.after) {
+				doubt.read.get_or_insert(now);
+			}
 		}
-		// Typing since builds on what the program showed before that input.
-		if self.queue.is_empty() {
-			self.settle();
-		}
+		self.settle(now);
 		if self.waits() && self.drew.is_none() {
 			self.drew = Some(now);
 		}
@@ -777,29 +802,35 @@ impl Predict {
 			return None;
 		}
 		let cap = *self.since.get_or_insert(now) + SENT_CAP_MS;
+		let read = self
+			.doubt
+			.as_ref()
+			.filter(|_| self.queue.is_empty())
+			.and_then(|doubt| doubt.read);
 		self
 			.drew
 			.into_iter()
 			.flat_map(|at| [at + EXPECT_MS, at + SENT_MS])
+			.chain(read.map(|at| at + TAKEN_MS))
 			.chain([cap])
-			.find(|&at| at >= now)
+			.filter(|&at| at >= now)
+			.min_by(f64::total_cmp)
 			.map(|at| at - now)
 	}
 
-	/// Drops every expectation: the program's state no longer leads to them.
-	pub fn clear(&mut self) {
+	/// Drops every expectation at `now`: the program's state no longer leads
+	/// to them.
+	pub fn clear(&mut self, now: f64) {
 		self.queue.clear();
-		self.settle();
+		self.settle(now);
 	}
 
-	/// Ends the doubt once the frames prove the input read.
-	fn settle(&mut self) {
-		if self
-			.doubt
-			.as_ref()
-			.is_some_and(|doubt| proves(self.frame, doubt.after))
-		{
-			self.doubt = None;
+	/// Ends the doubt once the input counts as read at `now` ([`TAKEN_MS`]).
+	/// Not under typing since, which builds on what the program showed before
+	/// that input.
+	pub(super) fn settle(&mut self, now: f64) {
+		if self.queue.is_empty() {
+			self.doubt.take_if(|doubt| surely(doubt.read, now));
 		}
 	}
 
@@ -816,11 +847,19 @@ impl Predict {
 				|| self.since.is_some_and(|at| now - at > SENT_CAP_MS))
 	}
 
-	/// Drops the expectations and the doubt once [`Predict::expired`].
+	/// Drops the expectations and the doubt once [`Predict::expired`], and the
+	/// doubt once the input counts as read: input the frames only just proved
+	/// read stays in doubt until then.
 	pub fn expire(&mut self, now: f64) {
 		if self.expired(now) {
-			self.forget();
-		} else if self.waits() {
+			self.queue.clear();
+			self
+				.doubt
+				.take_if(|doubt| doubt.read.is_none() || surely(doubt.read, now));
+			return;
+		}
+		self.settle(now);
+		if self.waits() {
 			self.since.get_or_insert(now);
 		}
 	}
@@ -844,7 +883,7 @@ impl Predict {
 			if self.doubt.as_ref().is_some_and(|doubt| doubt.alone) {
 				self.doubt = None;
 			}
-			self.clear();
+			self.clear(now);
 		} else if let Some(i) = self.queue.iter().position(|e| e.next.is(text, cursor)) {
 			self.base = self
 				.queue
@@ -855,7 +894,7 @@ impl Predict {
 			// It read part of the input: the wait for the rest starts over.
 			self.restart();
 		} else if !self.base.is(text, cursor) {
-			self.clear();
+			self.clear(now);
 		}
 	}
 }
@@ -899,7 +938,7 @@ impl Outgoing {
 		};
 		let mut messages = before.map_or_default(|o| o.messages);
 		messages.push_back(Message { text: sent.text, steps, after: typed.frame, read: None });
-		typed.clear();
+		typed.clear(now);
 		Self { messages, since: now, drew: None }
 	}
 
@@ -956,25 +995,37 @@ impl Outgoing {
 			)
 	}
 
-	/// It is over for the oldest message ([`Outgoing::ends`]): whether the
-	/// program took that one and newer ones are still on their way.
-	pub fn advance(&mut self) -> bool {
-		let next = self.read() && self.messages.len() > 1 && self.messages[0].steps[0].is_empty();
+	/// It is over at `now` for the oldest message ([`Outgoing::ends`]):
+	/// whether the program took that one and newer ones are still on their way.
+	pub fn advance(&mut self, now: f64) -> bool {
+		let next = self.messages.len() > 1 && self.took_oldest(now);
 		if next {
 			self.messages.pop_front();
 		}
 		next
 	}
 
-	/// Whether the frames proved that the program read the oldest message.
-	pub fn read(&self) -> bool {
-		self.messages[0].read.is_some()
+	/// Whether the program took the oldest message by `now`: it read it and
+	/// shows no text.
+	fn took_oldest(&self, now: f64) -> bool {
+		surely(self.messages[0].read, now) && self.messages[0].steps[0].is_empty()
 	}
 
-	/// Whether the program took what was sent, now that it is over
+	/// When the frames proved that the program read the newest message, and so
+	/// all of them.
+	pub fn read(&self) -> Option<f64> {
+		self.messages.back().and_then(|message| message.read)
+	}
+
+	/// Whether the program read all of them by `now`.
+	pub fn all_read(&self, now: f64) -> bool {
+		surely(self.read(), now)
+	}
+
+	/// Whether the program took what was sent, now that it is over at `now`
 	/// ([`Outgoing::ends`]): it read the only message and shows no text.
-	pub fn taken(&self) -> bool {
-		self.read() && self.messages.len() == 1 && self.messages[0].steps[0].is_empty()
+	pub fn taken(&self, now: f64) -> bool {
+		self.messages.len() == 1 && self.took_oldest(now)
 	}
 }
 
@@ -1291,7 +1342,36 @@ mod tests {
 		p.heard(1.0, 2 + READ_FRAMES);
 		assert!(p.doubtful());
 		p.heard(1.0, 3 + READ_FRAMES);
+		p.expire(TAKEN_MS);
+		assert!(p.doubtful(), "another window's credits let frames run ahead of the key");
+		assert_eq!(p.wait(TAKEN_MS), Some(1.0), "no frame may follow");
+		p.expire(1.0 + TAKEN_MS);
 		assert!(!p.doubtful());
+		// Slow frames prove it only once the wait is over: the same grace.
+		let mut p = doubted();
+		p.heard(1.0, 4);
+		let late = 1.0 + 2.0 * EXPECT_MS;
+		p.heard(late, 3 + READ_FRAMES);
+		p.expire(late);
+		assert!(p.doubtful());
+		assert_eq!(p.wait(late), Some(TAKEN_MS));
+		p.expire(late + TAKEN_MS);
+		assert!(!p.doubtful());
+		// More input after the proof has yet to be read itself.
+		let mut p = doubted();
+		p.heard(1.0, 3 + READ_FRAMES);
+		p.follow(false);
+		p.expire(1.0 + TAKEN_MS);
+		assert!(p.doubtful());
+		// Held through a lost link, the key goes out once that is back: the
+		// frames drawn meanwhile prove nothing.
+		let mut p = doubted();
+		p.reconnected();
+		for (seq, read) in [(60, false), (59 + READ_FRAMES, false), (60 + READ_FRAMES, true)] {
+			p.heard(1.0, seq);
+			p.expire(1.0 + TAKEN_MS);
+			assert_eq!(!p.doubtful(), read, "frame {seq}");
+		}
 		// An edit builds on the one before it. What is typed meanwhile draws,
 		// but no edit builds on it.
 		let mut p = doubted();
@@ -1357,7 +1437,7 @@ mod tests {
 		let mut read = message("");
 		read.heard(10.0, 1 + READ_FRAMES);
 		assert_eq!(read.ends(false), 10.0 + TAKEN_MS);
-		assert!(read.taken());
+		assert!(!read.taken(TAKEN_MS) && read.taken(10.0 + TAKEN_MS));
 	}
 
 	#[test]

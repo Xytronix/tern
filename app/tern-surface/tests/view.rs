@@ -7393,10 +7393,23 @@ fn no_edit_builds_on_typing_before_an_unknown_key() {
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("x"));
 	assert!(edits(&mut pane, &word).is_empty(), "the key goes itself");
 
-	// Its frames tell that it read the key.
+	// Its frames tell that it read the key, a moment later: another window
+	// on it may let them run ahead of the key.
 	let mut pane = busy_composer("one");
 	pane.view.sent(&mut pane.app.ui, EditSent::Other);
 	draw_on(&mut pane, 6);
+	let select = EditOp::Command(EditCommand::SelectAll);
+	pane.view.edit(&mut pane.app.ui, select).expect("selected");
+	let edited = pane
+		.view
+		.edit(&mut pane.app.ui, EditOp::Insert("X"))
+		.expect("replaced");
+	assert_eq!(edited.event.expect("an edit")["text"], "", "it may drop the edit");
+	assert_eq!(edited.keys.expect("a key").text, "X", "but not what is typed");
+	let mut pane = busy_composer("one");
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	draw_on(&mut pane, 6);
+	pass(&mut pane, 1100.0);
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("!"));
 	assert_eq!(edits(&mut pane, &all), [(0, 4, 4)]);
 }
@@ -8058,6 +8071,29 @@ fn a_click_behind_a_lost_link_moves_no_caret_typing_would_miss() {
 		let drawn = if doubt { "abc|" } else { "|abc" };
 		assert_eq!(typing_drawn(&pane), drawn, "doubt: {doubt}");
 	}
+}
+
+/// A key of unknown effect the lost link held goes out once that is back: the
+/// frames the program drew meanwhile, skipped here, do not prove it read, so
+/// what is typed over a selection goes as a key, not in an edit it may drop.
+#[test]
+fn frames_drawn_while_the_link_was_lost_prove_no_held_key_read() {
+	let mut pane = busy_composer("one");
+	draw_on(&mut pane, 1);
+	pane.view.set_offline(true, pane.now);
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.sync();
+	pane.view.set_offline(false, pane.now);
+	pane.seq += 60;
+	draw_on(&mut pane, 1);
+	pass(&mut pane, 1100.0);
+	let select = EditOp::Command(EditCommand::SelectAll);
+	pane.view.edit(&mut pane.app.ui, select).expect("selected");
+	let edited = pane
+		.view
+		.edit(&mut pane.app.ui, EditOp::Insert("X"))
+		.expect("replaced");
+	assert_eq!(edited.keys.expect("a key").text, "X");
 }
 
 /// A message that ends before the program read its Return leaves that on its

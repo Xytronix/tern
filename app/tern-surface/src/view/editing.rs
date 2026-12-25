@@ -122,7 +122,7 @@ impl View {
 		let drafting = !st.host.hibernated && kinds::editor::drafting(m, st.host.offline);
 		let mut edited = kinds::editor::edit(ui, m, &id, op, st.host.hibernated || drafting)?;
 		if drafting {
-			kinds::editor::drafted(m);
+			kinds::editor::drafted(m, ui.now);
 			edited.event = None;
 			edited.keys = None;
 			st.editing.redraw.push(id.clone());
@@ -153,13 +153,12 @@ impl View {
 		}
 		st.host.offline = offline;
 		// The program shows where it stands now that the link is back.
-		if !offline {
-			let State { nodes, editing, .. } = &mut *st;
-			if let Some(id) = &editing.focus
-				&& nodes.get(id).is_some_and(kinds::editor::sending)
-			{
-				editing.settle = true;
-			}
+		if !offline
+			&& let Some(id) = &st.editing.focus
+			&& let Some(m) = st.nodes.get_mut(id)
+		{
+			kinds::editor::reconnected(m);
+			st.editing.settle |= kinds::editor::sending(m);
 		}
 		// A hibernated surface's editors edit locally anyway, their draft
 		// handed to the program it wakes ([`View::local_draft`]); a program
@@ -197,6 +196,17 @@ impl View {
 	/// step aside until it took it, or it is over.
 	pub fn sending(&self) -> bool {
 		focused_editor(&self.st.borrow()).is_some_and(kinds::editor::sending)
+	}
+
+	/// Whether the host's text system may read the focused editor's text
+	/// ([`View::host_text`]). That may still give none under a composition
+	/// begun while a message was on its way, as it holds still until the
+	/// composition ends.
+	pub fn readable(&self, ui: &stencil_ui::Document) -> bool {
+		let st = self.st.borrow();
+		st.host.native_edit
+			&& replayable(ui, &st)
+			&& focused_editor(&st).is_some_and(|m| ui.contains(m.el) && kinds::editor::readable(ui, m))
 	}
 
 	/// Another pane shows: the message on its way stops drawing
@@ -244,7 +254,7 @@ impl View {
 		// Typing while the draft waits for the link: it edits the draft.
 		if !st.host.hibernated && st.host.features.edit && kinds::editor::drafting(m, st.host.offline)
 		{
-			kinds::editor::drafted(m);
+			kinds::editor::drafted(m, ui.now);
 			st.editing.redraw.push(id.clone());
 			st.editing.waiting = true;
 			st.dirty = true;
