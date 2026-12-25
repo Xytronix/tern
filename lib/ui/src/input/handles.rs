@@ -30,11 +30,7 @@ use super::{
 	host_text::{self, FieldLine},
 	select,
 };
-use crate::{
-	Document, NodeId, SelectionHandles,
-	css::{Keyword, Property},
-	gfx, paint,
-};
+use crate::{Document, NodeId, SelectionHandles, css::Property, gfx, paint};
 
 /// The smallest side of a handle's touch target, CSS px (Apple's and
 /// Material's minimum).
@@ -228,23 +224,24 @@ pub(super) fn ends_shown(doc: &Document) -> [bool; 2] {
 	ends(doc, Owner::Text).map(|end| end.is_some())
 }
 
-/// Whether text `node` shows at viewport point `aim`: inside every box that
-/// clips it (a scroll container it scrolled out of), and not under chrome over
-/// the nearest one (a bar, a docked composer). An accessory of the selection
-/// (`data-preserve-focus`) hides nothing.
+/// Whether text `node` shows at viewport point `aim`: inside what every box
+/// clips it to (a scroll container it scrolled out of), and not under chrome
+/// over the nearest one it stands in (a bar, a docked composer). An accessory
+/// of the selection (`data-preserve-focus`) hides nothing.
 fn in_sight(doc: &Document, node: NodeId, aim: gfx::Vec2) -> bool {
-	let clips = |n: &NodeId| {
-		[Property::OverflowX, Property::OverflowY]
-			.into_iter()
-			.any(|p| !matches!(doc.node(*n).style.computed.keyword(p), None | Some(Keyword::Visible)))
-	};
 	let mut nearest = None;
-	for clip in doc.ancestors(node).filter(clips) {
-		let r = doc.rect_now(clip).raw();
-		if !inside(r, aim) {
+	for clip in doc.ancestors(node) {
+		let Some(shows) = paint::overflow_clip(doc, clip) else {
+			continue;
+		};
+		// The clip is snapped to device pixels, the caret is not.
+		if !paint::to_local(doc, clip, aim.x, aim.y).is_some_and(|p| inside(shows.outset(0.5), p)) {
 			return false;
 		}
-		nearest.get_or_insert((clip, r));
+		if nearest.is_none() {
+			let r = doc.rect_now(clip).raw();
+			nearest = inside(r, aim).then_some((clip, r));
+		}
 	}
 	let Some((clip, r)) = nearest else {
 		return true;

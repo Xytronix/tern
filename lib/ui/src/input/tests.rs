@@ -6009,6 +6009,40 @@ fn a_handle_scrolled_out_of_its_container_is_gone() {
 	assert_eq!(shown(&app), [false, false]);
 }
 
+/// Text overflowing a box that clips only the other axis is painted, and
+/// keeps its handles; an end past the clipped edge has none.
+#[test]
+fn a_handle_shows_where_a_box_clips_only_the_other_axis() {
+	let mut app = app();
+	let errors = app.ui.add_sheet(
+		"select.css",
+		"html,body,p{ margin:0 } p{ white-space:nowrap } .tail{ height:100px } .box{ width:300px; \
+		 height:2px; overflow-x:clip; overflow-y:visible } .moved{ transform:translate(40px, 30px) \
+		 } .narrow{ width:10px }",
+	);
+	assert!(errors.is_empty(), "{errors:?}");
+	let body = app.ui.body();
+	let clip = el(&mut app, body, Tag::Div);
+	app.ui.add_class(clip, "box");
+	let p = el(&mut app, clip, Tag::P);
+	let text = app.ui.append_text(p, "hello brave new world");
+	let tail = el(&mut app, body, Tag::Div);
+	app.ui.add_class(tail, "tail");
+	app.ui.host.caps.selection_handles = crate::SelectionHandles::Lollipop;
+	app.ui.update(0.0);
+	app.ui
+		.select_text(super::TextPos::new(&app.ui, text, 0), super::TextPos::new(&app.ui, text, 5));
+	super::handles::pressed(&mut app.ui, true);
+	let shown = |app: &App| super::handles::ends_shown(&app.ui);
+	assert_eq!(shown(&app), [true, true], "below the box");
+	app.ui.add_class(clip, "moved");
+	app.ui.update(16.0);
+	assert_eq!(shown(&app), [true, true], "below the moved box");
+	app.ui.add_class(clip, "narrow");
+	app.ui.update(32.0);
+	assert_eq!(shown(&app), [true, false], "past its side");
+}
+
 /// Text redrawn under a dragged handle clears the selection; selected again,
 /// the drag goes on moving the same end, from the other one.
 #[test]
