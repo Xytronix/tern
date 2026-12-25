@@ -974,15 +974,17 @@
 						}
 					}
 				}
-				/* End call: one fixed red, not the theme's danger fill, because ending a call must stand
-				   out in every theme */
+				/* End call: one fixed red under white text (4.9:1), not the theme's danger fill, because
+				   ending a call must stand out in every theme */
 				&.danger {
+					--end-call: #d52e43;
+					--end-call-press: color-mix(in oklab, var(--end-call), black 20%);
 					order: 5;
 					flex: 2 0 auto;
 					color: #fff;
-					background: var(--end-call-fill);
+					background: var(--end-call);
 					&:active {
-						background: var(--end-call-fill-press);
+						background: var(--end-call-press);
 					}
 				}
 			}

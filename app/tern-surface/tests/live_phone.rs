@@ -429,6 +429,41 @@ fn a_sheets_note_shows_whole_under_done_at_any_sheet_and_text_size() {
 }
 
 #[test]
+fn a_question_as_a_sheets_title_shows_whole_and_a_long_one_leaves_its_answers_in_reach() {
+	let question = "Your agent is asking to speak to a tool's manager.";
+	for (size, width, font) in ["md", "lg"]
+		.into_iter()
+		.flat_map(|s| [(s, 393.0, 13.0), (s, 320.0, 13.0), (s, 393.0, 20.0), (s, 320.0, 20.0)])
+	{
+		for (title, long) in [(question.to_owned(), false), (question.repeat(20), true)] {
+			let said = format!("{size}, {width}, {font}, long: {long}");
+			let mut pane = call(Tree::Grouped);
+			pane.app.ui.set_viewport(width, 568.0, 1.0);
+			pane.ui_font = font;
+			let note = if long { title.as_str() } else { "Both" };
+			send(&mut pane, json!([list(size, &title, note)]));
+			let ui = &mut pane.app.ui;
+			let [title, sub, done, sheet, answers] =
+				[".pk-title .t", ".pk-title .sub", ".pk-esc", ".pk-sheet", ".pk-list"]
+					.map(|s| ui.query_all(s).expect("selector")[0]);
+			let cut = ui.max_scroll(title);
+			assert!(cut.x < 1.0 && (cut.y >= 1.0) == long, "{said}: cut by {cut:?}");
+			let [title, sub, done, sheet, answers] =
+				[title, sub, done, sheet, answers].map(|el| ui.rect(el).raw());
+			// An ellipsis leaves nothing to scroll, and one line.
+			assert!(title.h >= 40.0, "{said}: one line, {title:?}");
+			assert!(title.right() <= done.x && title.bottom() <= sub.y, "{said}: {title:?} {sub:?}");
+			assert!(done.w >= 44.0 && done.h >= 44.0, "{said}: {done:?}");
+			assert!(
+				answers.h >= 88.0 && answers.bottom() < sheet.bottom() + 1.0,
+				"{said}: {answers:?}"
+			);
+			assert!(size == "lg" || sheet.h <= 568.0 * 0.88 + 1.0, "{said}: {sheet:?}");
+		}
+	}
+}
+
+#[test]
 fn a_sheets_title_is_level_with_done_and_clear_of_the_note() {
 	for size in ["md", "lg"] {
 		let mut pane = call(Tree::Grouped);
@@ -487,22 +522,33 @@ fn a_sheets_title_is_centered_and_ends_before_done_in_every_language() {
 }
 
 #[test]
-fn a_finger_scrolls_a_sheets_long_note_and_drags_the_sheet_by_a_short_one() {
-	for (lines, long) in [(1, false), (40, true)] {
+fn a_finger_scrolls_a_sheets_long_title_or_note_and_drags_the_sheet_by_a_short_one() {
+	for (part, lines, long) in [
+		(".pk-title .sub", 1, false),
+		(".pk-title .sub", 40, true),
+		(".pk-title .t", 1, false),
+		(".pk-title .t", 40, true),
+	] {
 		let mut pane = call(Tree::Grouped);
-		send(&mut pane, json!([speakers(&vec!["a line of the question"; lines].join("\n"))]));
-		let [sheet, note] =
-			[".pk-sheet", ".pk-title .sub"].map(|s| pane.app.ui.query_all(s).expect("selector")[0]);
-		let (at, top) = (pane.middle(note), pane.app.ui.rect(sheet).raw().y);
+		let text = vec!["a line of the question"; lines].join("\n");
+		let sheet = if part.ends_with(".t") {
+			list("md", &text, "Both")
+		} else {
+			speakers(&text)
+		};
+		send(&mut pane, json!([sheet]));
+		let [sheet, text] =
+			[".pk-sheet", part].map(|s| pane.app.ui.query_all(s).expect("selector")[0]);
+		let (at, top) = (pane.middle(text), pane.app.ui.rect(sheet).raw().y);
 		pane.touch_down(at);
-		// Up through a long note, and down to pull a sheet away.
+		// Up through a long text, and down to pull a sheet away.
 		let step = if long { -20.0 } else { 20.0 };
 		for n in 1..=3_u8 {
 			pane.drag_to(at + stencil_math::Vec2::new(0.0, step * f32::from(n)));
 			pane.pass(16.0);
 		}
-		let scrolled = pane.app.ui.node(note).scroll[1] > 0.0;
+		let scrolled = pane.app.ui.node(text).scroll[1] > 0.0;
 		let dragged = (pane.app.ui.rect(sheet).raw().y - top).abs() > 1.0;
-		assert_eq!((scrolled, dragged), (long, !long), "{lines} lines");
+		assert_eq!((scrolled, dragged), (long, !long), "{part}, {lines} lines");
 	}
 }

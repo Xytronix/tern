@@ -175,7 +175,6 @@ role tokens. Pick the role by what you paint, never by mixing the base yourself:
 | `--fill-3` | Hovered control, idle selection, active chip (10%). | 10% | derived | stable |
 | `--fill-4` | Pressed control or row (15%). | 15% | derived | stable |
 | `--plate-light`, `--plate-dark` | The solid ground under a transparent picture drawn for a light or a dark page, where the theme's would hide it (an SVG chart in a chat or a Markdown image, the image viewer's stage). | `#fff` / `#000` in both appearances | not set | stable |
-| `--end-call-fill`, `--end-call-fill-press` | The End call button under white text, and that button pressed: one red in every theme, so ending a call always stands out. | `#d52e43` / 20% black mixed in, in both appearances | not set | stable |
 | `--row-cur`, `--row-press` | The current row of a list and that row pressed. | `--fill-3` / `--fill-4` | derived | stable |
 | `--sel-bg`, `--sel-shadow` | A selected item's plate and its shadow (segmented controls, pickers). | — | derived | stable |
 | `--row-focus` | Keyboard-focus ring of a row (box-shadow). | accent 50% | derived | stable |

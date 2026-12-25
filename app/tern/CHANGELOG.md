@@ -20,7 +20,12 @@ versions (`src/changelog.rs`).
 - **One composer box in chats**: it grows as you type, + holds files, the branch and session facts, and Send returns while the agent works once you type
 - Chats on a phone hide the microphone button, which recorded on the computer instead of the phone
 - **Larger `/live` call panel on a phone**: tap the microphone to mute, pick the speaker beside it, and End call is bright red in every theme
-- The note under the title of a phone sheet without a search shows in full, wrapped, instead of being cut off or left out
+
+### Fixed
+
+#### iOS & Android
+
+- The question or note at the top of a phone sheet was cut off, and large sheets left the note out
 
 ## 1.0.3
 
