@@ -20,6 +20,10 @@
 //! A chat in a tmux pane drawn over its tmux client ([`super::tmux`]) has the
 //! menu too: "pane" here is a pane's id or such a mirror's, whose host pane
 //! has the keys.
+//!
+//! So has a chat the peek sheet shows ([`super::phone_peek`]), without the
+//! keys. What types or searches brings it out of the sheet first
+//! ([`bring_out`]), and closing the sheet ends the selection ([`left`]).
 
 use stencil_i18n::tr;
 use stencil_math::Vec2;
@@ -267,6 +271,32 @@ fn end(app: &mut Tern) {
 	drop_selection(&mut app.ui);
 }
 
+/// The pane showing `pane`: itself, or a tmux pane mirror's host.
+fn host(app: &Tern, pane: u64) -> u64 {
+	app.session.mirror_host(pane).unwrap_or(pane)
+}
+
+/// Whether the peek sheet shows pane `pane`.
+fn peeked(app: &Tern, pane: u64) -> bool {
+	super::phone_peek::peeked(app) == Some(host(app, pane))
+}
+
+/// Shows pane `pane` in place of the chat it is peeked from, for what needs
+/// the keys there.
+fn bring_out(app: &mut Tern, pane: u64) {
+	if peeked(app, pane) {
+		super::phone_peek::switch(app);
+	}
+}
+
+/// The peek sheet closed on pane `id`: the selection in it ends.
+pub(in crate::view) fn left(app: &mut Tern, id: u64) {
+	let menu = app.phone_ui.term_select.menu();
+	if menu.is_some_and(|m| m.chat.is_some() && host(app, m.pane) == id) {
+		end(app);
+	}
+}
+
 /// The text nodes under `root`, in order.
 fn texts(ui: &Document, root: NodeId) -> Vec<(NodeId, &str)> {
 	let mut out = Vec::new();
@@ -388,9 +418,8 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 		return;
 	};
 	let (anchor, seen, room) = (over.anchor, over.seen, over.room);
-	let keys = app.session.mirror_host(pane).unwrap_or(pane);
 	let there = super::phone::on(app)
-		&& app.session.focus_id() == Some(keys)
+		&& (app.session.focus_id() == Some(host(app, pane)) || peeked(app, pane))
 		&& app.ui.contains(over.layer)
 		// Its tmux client scrolled back or resized: the overlay is out of sight.
 		&& app.ui.closest(over.layer, ".tn-tmux-ov.off").is_none()
@@ -692,6 +721,7 @@ fn quote_item(app: &mut Tern, pane: u64, page: NodeId) -> Option<NodeId> {
 		let quoted = super::composer::reply_quote(app, pane);
 		end(app);
 		if let Some(quoted) = quoted {
+			bring_out(app, pane);
 			super::composer::reply(app, pane, &quoted);
 			type_in(app);
 		}
@@ -705,6 +735,7 @@ fn rest_items(app: &mut Tern, pane: u64, page: NodeId, message: NodeId) -> Vec<N
 		out.push(term_select::item(app, page, &label, "ts-aside", None, move |app| {
 			let text = super::read::selection(app, pane).unwrap_or_default();
 			end(app);
+			bring_out(app, pane);
 			ask_aside(app, pane, &text);
 		}));
 	}
@@ -729,6 +760,7 @@ fn rest_items(app: &mut Tern, pane: u64, page: NodeId, message: NodeId) -> Vec<N
 		out.push(term_select::item(app, page, &label, "ts-find", None, move |app| {
 			let text = super::read::selection(app, pane).unwrap_or_default();
 			end(app);
+			bring_out(app, pane);
 			super::find::open(app);
 			super::find::set_query(app, text.lines().next().unwrap_or_default());
 		}));

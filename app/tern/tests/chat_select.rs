@@ -17,7 +17,7 @@ use stencil_ui::{
 use tern::{
 	daemon::wire::{TmuxOverlay, TmuxView},
 	session::tmux::{Mirror, Tmux},
-	view::Tern,
+	view::{Tern, phone_peek},
 };
 
 /// The mirror of the tmux pane [`Chat::in_tmux`] draws.
@@ -122,6 +122,34 @@ impl Chat {
 		app.render();
 		chat.run("wait 700");
 		(chat, sent)
+	}
+
+	/// The recorded chat up to its second frame in the peek sheet, over the
+	/// pane split off it, which keeps the focus; and the chat's pane.
+	fn peeked() -> (Self, u64) {
+		let mut chat = Self::at(2);
+		let pane = chat.focus();
+		chat.run("split right");
+		chat.run("wait 700");
+		phone_peek::open(chat.session.app());
+		chat.run("wait 900");
+		assert_eq!(phone_peek::peeked(chat.session.app()), Some(pane));
+		assert_ne!(chat.focus(), pane);
+		(chat, pane)
+	}
+
+	fn focus(&mut self) -> u64 {
+		self.session.app().session.focus_id().expect("a pane")
+	}
+
+	/// Clicks `selector` with no press before it, which would drop the
+	/// selection first.
+	fn click(&mut self, selector: &str) {
+		let app = self.session.app();
+		let node = app.ui.query_all(selector).expect("selector")[0];
+		app.ui.click(node);
+		self.run("wait 50");
+		self.run("wait 700");
 	}
 
 	fn new() -> Self {
@@ -965,6 +993,98 @@ fn turning_the_phone_ends_the_selection() {
 	chat.run("size 844 390 3");
 	chat.run("wait 700");
 	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// A chat in the peek sheet is on screen without the focus: its selection
+/// and menu stay, a handle extends it, and its copies leave the sheet open.
+#[test]
+fn a_peeked_chat_keeps_its_selection_and_menu() {
+	let (mut chat, pane) = Chat::peeked();
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	chat.session.app().render();
+	chat.run("wait 700");
+	assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("merge", 1));
+	assert_ne!(chat.focus(), pane, "the keys stay with the chat peeked from");
+
+	let grip = chat.grip(false);
+	let to = chat.word("r2", "things");
+	chat.run(&format!("touch down 1 {} {}", grip.x, grip.y));
+	chat.run(&format!("touch move 1 {} {} steps 6", to.x, to.y));
+	chat.run("wait 50");
+	chat.run(&format!("touch up 1 {} {}", to.x, to.y));
+	chat.run("wait 400");
+	let held = chat.selected();
+	assert!(held.len() > "merge".len() && held.ends_with("merge"), "{held}");
+	assert_eq!(chat.count(".ts-menu"), 1);
+	chat.tap(".ts-copy");
+	assert_eq!(chat.copied(), Some(held));
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+
+	chat.hold(at);
+	chat.tap(".ts-more");
+	assert_eq!(chat.count(".sf-hold"), 1);
+	assert_eq!(phone_peek::peeked(chat.session.app()), Some(pane));
+}
+
+/// The selection in a peeked chat goes with the sheet, also when Switch shows
+/// that chat in its place, and when another pane is peeked at.
+#[test]
+fn closing_or_turning_the_peek_ends_its_selection() {
+	for (close, stays) in [(".ps-done", false), (".pe-switch", true)] {
+		let (mut chat, pane) = Chat::peeked();
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		assert_eq!(chat.count(".ts-menu"), 1);
+		chat.click(close);
+		assert_eq!(phone_peek::peeked(chat.session.app()), None, "{close}");
+		assert_eq!(chat.focus() == pane, stays, "{close}");
+		assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0), "{close}");
+	}
+
+	let mut chat = Chat::at(2);
+	let pane = chat.focus();
+	chat.run("split right");
+	chat.run("split right");
+	chat.run("wait 700");
+	phone_peek::open(chat.session.app());
+	chat.run("wait 900");
+	if phone_peek::peeked(chat.session.app()) != Some(pane) {
+		chat.click(".pe-tab:not(.on)");
+	}
+	assert_eq!(phone_peek::peeked(chat.session.app()), Some(pane));
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	assert_eq!(chat.count(".ts-menu"), 1);
+	chat.click(".pe-tab:not(.on)");
+	assert_ne!(phone_peek::peeked(chat.session.app()), Some(pane));
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// What types or searches acts on the peeked chat, out of the sheet, not on
+/// the chat it was peeked from.
+#[test]
+fn quote_ask_aside_and_find_bring_a_peeked_chat_out() {
+	for item in [".ts-quote", ".ts-aside", ".ts-find"] {
+		let (mut chat, pane) = Chat::peeked();
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		while chat.count(&format!(".ts-page:not([hidden]) {item}")) == 0 {
+			chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+		}
+		chat.tap(item);
+		assert_eq!(phone_peek::peeked(chat.session.app()), None, "{item}");
+		assert_eq!(chat.focus(), pane, "{item}");
+		assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0), "{item}");
+		let edited = chat
+			.events()
+			.iter()
+			.any(|e| e["text"] == "/btw > merge\n\n");
+		assert_eq!(edited, item == ".ts-aside", "{item}");
+		let find = &chat.run("state").expect("state")["find"];
+		assert_eq!(find["query"] == "merge", item == ".ts-find", "{item}: {find}");
+		assert_eq!(find["hits"].as_u64() > Some(0), item == ".ts-find", "{item}: {find}");
+	}
 }
 
 /// A chat in a tmux pane, drawn over its tmux client, has the same menu, and
