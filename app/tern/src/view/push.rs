@@ -380,10 +380,16 @@ pub fn clicked(app: &mut Tern, id: &str) -> bool {
 	true
 }
 
-/// Whether a click still waits for its grant to be known or its host to
-/// attach.
-pub const fn click_waits(app: &Tern) -> bool {
-	app.push.click.is_some()
+/// The host in the window that a click waits for to open its chat.
+pub fn click_host(app: &Tern) -> Option<HostId> {
+	let Target::Pane(address, _) = target(app) else {
+		return None;
+	};
+	app.session
+		.hosts()
+		.iter()
+		.find(|h| h.address() == address)
+		.map(|h| h.id)
 }
 
 /// Opens host `host`'s session on its pane `pane` (its daemon's number,
@@ -1167,6 +1173,46 @@ mod tests {
 		assert!(clicked(&mut app, &id));
 		assert!(!phone_hosts::is_open(&app));
 		assert_eq!(app.session.focus_id(), Some(pane));
+	}
+
+	/// A tapped notification whose host has yet to answer holds back only that
+	/// host: another one the user opens ends the reason, and the pictures
+	/// shared meanwhile ask for a chat.
+	#[test]
+	fn a_pushed_click_that_waits_leaves_the_other_hosts_to_be_opened() {
+		use super::super::{phone_hosts, phone_sheet, received};
+
+		let mut app = phone();
+		let reasons = |app: &Tern| app.ui.query_all(".hp-early").unwrap().len();
+		phone_hosts::launched(&mut app, true);
+		received::received(&mut app, &[std::path::PathBuf::from("/tmp/one.png")]);
+		let clicked_host = app.session.stage_host("me@buildbox").expect("a host");
+		let address = app
+			.session
+			.host(clicked_host)
+			.expect("staged")
+			.address()
+			.to_owned();
+		app.push.held = Some(vec![(String::from("g1"), address)]);
+		assert!(clicked(&mut app, "g1.pane-7"));
+		phone_hosts::watch_launch(&mut app);
+		assert_eq!(reasons(&app), 1);
+
+		// Its own host answers: the click is still to open the chat there.
+		app.session
+			.set_host_state(clicked_host, HostState::Connected);
+		phone_hosts::watch_launch(&mut app);
+		assert_eq!(reasons(&app), 1);
+		assert!(!phone_sheet::is_open(&app));
+
+		app.session
+			.set_host_state(clicked_host, HostState::Connecting);
+		let other = app.session.stage_host("me@devbox").expect("a host");
+		app.session.set_host_state(other, HostState::Connected);
+		phone_hosts::watch_launch(&mut app);
+		assert!(app.push.click.is_some(), "the click still waits");
+		assert_eq!(reasons(&app), 0);
+		assert!(phone_sheet::is_open(&app), "the pictures ask for a chat");
 	}
 
 	/// In a wide window the hosts show in the palette, which makes way too.

@@ -40,6 +40,9 @@ pub struct Page {
 	due:   bool,
 	/// The palette opened for that in a wide window, and still shows.
 	pick:  bool,
+	/// The computers being paired with, until each was reached or not.
+	#[cfg(native)]
+	pairs: Vec<HostId>,
 }
 
 /// The page's inputs, including changes to an offer under the same address.
@@ -344,17 +347,17 @@ fn status(state: &HostState, local: bool) -> (String, &'static str) {
 	(words.into_owned(), tone)
 }
 
-/// Whether a host was opened since the launch: one answered, and is not
-/// there only for a tapped notification still to open its chat.
+/// Whether a host was opened since the launch: one answered, other than the
+/// one a tapped notification is still to open its chat on.
 fn opened(app: &Tern) -> bool {
 	#[cfg(native)]
-	if super::push::click_waits(app) {
-		return false;
-	}
+	let clicked = super::push::click_host(app);
+	#[cfg(wasm)]
+	let clicked: Option<HostId> = None;
 	app.session
 		.hosts()
 		.iter()
-		.any(|h| !h.is_local() && answered(&h.link.state))
+		.any(|h| !h.is_local() && Some(h.id) != clicked && answered(&h.link.state))
 }
 
 /// Whether a host in `state` answered. One whose link drops for a while has.
@@ -376,9 +379,12 @@ pub const fn restored_nothing(app: &Tern) -> bool {
 	app.phone_ui.bar.hosts.early
 }
 
-/// Makes way for the chat a tapped notification opens now, which the page,
-/// or the palette the launch opened in its place, would cover; a launch
-/// still to start on the page does not.
+/// Makes way for what the window shows now.
+///
+/// That is the chat a tapped notification opens or shared pictures go to, or
+/// a paired computer's sessions: the page, or the palette the launch opened
+/// in its place, would cover it. A launch still to start on the page does
+/// not.
 #[cfg(native)]
 pub fn make_way(app: &mut Tern) {
 	app.phone_ui.bar.hosts.due = false;
@@ -390,10 +396,46 @@ pub fn make_way(app: &mut Tern) {
 	close(app);
 }
 
+/// Host `id` is being paired with: once it is reached, its sessions show.
+#[cfg(native)]
+pub fn pairing(app: &mut Tern, id: HostId) {
+	app.phone_ui.bar.hosts.pairs.push(id);
+}
+
+/// Whether a computer is being paired with. Makes way for the sessions of
+/// one just reached.
+#[cfg(native)]
+fn watch_pairing(app: &mut Tern) -> bool {
+	let session = &app.session;
+	let mut reached = false;
+	app.phone_ui
+		.bar
+		.hosts
+		.pairs
+		.retain(|&id| match session.host(id).map(|h| &h.link.state) {
+			Some(HostState::Connecting | HostState::Resuming) => true,
+			state => {
+				reached |= state.is_some_and(answered);
+				false
+			},
+		});
+	if reached {
+		make_way(app);
+	}
+	!app.phone_ui.bar.hosts.pairs.is_empty()
+}
+
 /// Opens the page a launch that restored nothing starts on, and tells the
 /// launch's marker what the window holds (each frame).
+///
+/// The page waits until no pairing is under way, and nothing opens over the
+/// question whether to pair.
 pub fn watch_launch(app: &mut Tern) {
-	if std::mem::take(&mut app.phone_ui.bar.hosts.due) {
+	#[cfg(native)]
+	let (pairs, asks) = (watch_pairing(app), super::pair::asks(app));
+	#[cfg(wasm)]
+	let (pairs, asks) = (false, false);
+	if !pairs && !asks && std::mem::take(&mut app.phone_ui.bar.hosts.due) {
 		if super::phone::on(app) {
 			open(app);
 		} else {
@@ -410,8 +452,9 @@ pub fn watch_launch(app: &mut Tern) {
 	if app.phone_ui.bar.hosts.pick && !super::palette::is_open(app) {
 		app.phone_ui.bar.hosts.pick = false;
 	}
-	if app.phone_ui.bar.hosts.early && opened(app) {
+	if !asks && app.phone_ui.bar.hosts.early && opened(app) {
 		app.phone_ui.bar.hosts.early = false;
+		app.phone_ui.bar.hosts.due = false;
 		sync(app);
 		#[cfg(native)]
 		super::received::ask_waiting(app);
