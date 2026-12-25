@@ -6157,6 +6157,50 @@ fn a_handle_shows_where_a_box_clips_only_the_other_axis() {
 	assert_eq!(shown(&app), [true, false], "past its side");
 }
 
+/// Handles stand where the text is painted: a window's top layer reaches past
+/// the clipping box it was opened in, a layer scoped to a box ends at that
+/// box, and a fixed box that is no layer at the clipping one.
+#[test]
+fn handles_follow_a_top_layer_out_of_the_box_that_opened_it() {
+	use crate::top_layer::{InputTrap, LayerTier};
+	for (layer, shows) in [("window", true), ("wide", true), ("narrow", false), ("none", false)] {
+		let mut app = app();
+		let errors = app.ui.add_sheet(
+			"select.css",
+			"html,body,p{ margin:0 } .pane{ width:100px; height:100px } .wide{ width:400px } .box{ \
+			 width:100px; height:50px; overflow:hidden } .card{ position:fixed; left:150px; \
+			 top:10px; width:200px }",
+		);
+		assert!(errors.is_empty(), "{errors:?}");
+		let body = app.ui.body();
+		let pane = el(&mut app, body, Tag::Div);
+		app.ui.add_class(pane, "pane");
+		app.ui.toggle_class(pane, "wide", layer == "wide");
+		let clip = el(&mut app, pane, Tag::Div);
+		app.ui.add_class(clip, "box");
+		let card = el(&mut app, clip, Tag::Div);
+		app.ui.add_class(card, "card");
+		let p = el(&mut app, card, Tag::P);
+		let text = app.ui.append_text(p, "hello brave new world");
+		match layer {
+			"window" => app
+				.ui
+				.show_top_layer(card, LayerTier::Popover, InputTrap::None),
+			"none" => {},
+			_ => app.ui.show_scoped_layer(card, pane, LayerTier::Popover),
+		}
+		app.ui.host.caps.selection_handles = crate::SelectionHandles::Lollipop;
+		app.ui.update(0.0);
+		let [from, to] = [0, 5].map(|at| super::TextPos::new(&app.ui, text, at));
+		app.ui.select_text(from, to);
+		super::handles::pressed(&mut app.ui, true);
+		let at = app.ui.text_rects(from, to)[0].center();
+		let hit = app.ui.hit_test(at.x, at.y);
+		assert_eq!(hit == Some(p), shows, "{layer}: painted");
+		assert_eq!(super::handles::ends_shown(&app.ui), [shows; 2], "{layer}");
+	}
+}
+
 /// Text redrawn under a dragged handle clears the selection; selected again,
 /// the drag goes on moving the same end, from the other one.
 #[test]

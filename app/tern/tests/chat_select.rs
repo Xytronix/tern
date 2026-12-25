@@ -192,6 +192,24 @@ impl Chat {
 		self.run("wait 100");
 	}
 
+	/// The program opens a screen surface holding a button, over the chat:
+	/// `inline` in its place, as a subagent's chat, else as a page.
+	fn screen(&mut self, inline: bool) {
+		let path = self.dir.path().join("screen.jsonl");
+		let line =
+			|verb: &str, body: Value| json!({"t": 0, "dir": "out", "verb": verb, "body": body});
+		let open = json!({"id": "s:2", "mode": "screen", "inline": inline, "role": "agent.session"});
+		let frame = json!({"sf": "s:2", "s": 1, "ops": [
+			["add", "main", "s:2", null, {"id": "main", "k": "col", "c": [
+				{"id": "go", "k": "button", "p": {"text": "Go", "actions": {"click": "went"}}},
+			]}],
+		]});
+		let lines = [line("o", open), line("f", frame)].map(|l| format!("{l}\n"));
+		std::fs::write(&path, lines.concat()).expect("write the screen");
+		self.run(&format!("surface-play \"{}\"", path.display()));
+		self.run("wait 700");
+	}
+
 	/// Where the finger takes the handle at the selection's end, else its
 	/// start.
 	fn grip(&mut self, end: bool) -> Vec2 {
@@ -1334,6 +1352,45 @@ fn turning_the_phone_ends_the_selection() {
 	chat.hold(at);
 	chat.run("size 844 390 3");
 	chat.run("wait 700");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// A subagent's chat in place of the held one, a page over it and a
+/// full-screen program end the selection and its menu; the next tap acts on
+/// what shows.
+#[test]
+fn what_covers_the_chat_ends_its_selection() {
+	for inline in [true, false] {
+		let mut chat = Chat::at(2);
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("merge", 1));
+		chat.screen(inline);
+		assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0), "{inline}");
+		chat.tap("[data-id='go']");
+		assert!(chat.sent("went"), "{inline}");
+	}
+
+	let mut chat = Chat::at(2);
+	let at = chat.word("r2", "merge");
+	chat.hold(at);
+	assert_eq!(chat.count(".ts-menu"), 1);
+	let path = chat.dir.path().join("alt");
+	std::fs::write(&path, "\x1b[?1049hvim").expect("write the program's output");
+	chat.run(&format!("feed \"{}\"", path.display()));
+	chat.run("wait 700");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+}
+
+/// A finger still down as the chat is covered selects nothing in it again.
+#[test]
+fn a_pan_after_the_chat_was_covered_leaves_it_unselected() {
+	let mut chat = Chat::far_from_the_selection();
+	chat.run("touch down 1 200 300");
+	chat.screen(true);
+	chat.run("touch move 1 200 500 steps 6");
+	chat.run("touch up 1 200 500");
+	chat.run("wait 400");
 	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
 }
 

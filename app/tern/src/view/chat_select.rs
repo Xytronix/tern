@@ -15,9 +15,10 @@
 //! the menu scrolled out of sight it also acts on what it lands on. A pan
 //! keeps the selection, and so does a reply redrawn as it streams in
 //! ([`restore`]), also under a dragged handle, which puts only the pill away
-//! until it is let go. It goes with its text: changed, removed or in another
-//! pane. Selecting other text ends the menu and leaves that text selected
-//! ([`elsewhere`]). Another width lays the pages out again.
+//! until it is let go. It goes with its text: changed, removed, in another
+//! pane or its chat hidden (under a subagent's, a page). Selecting other text
+//! ends the menu and leaves that text selected ([`elsewhere`]). Another width
+//! lays the pages out again.
 //!
 //! A chat in a tmux pane drawn over its tmux client ([`super::tmux`]) has the
 //! menu too: "pane" here is a pane's id or such a mirror's, whose host pane
@@ -145,7 +146,6 @@ fn press(doc: &mut Document, ev: &mut Event) {
 		return;
 	}
 	if ev.button == PointerButton::Secondary {
-		doc.take_state::<Outside>(body);
 		drop_selection(doc);
 	} else if doc.direct(ev.pointer) && ev.button == PointerButton::Primary {
 		let at = Vec2::new(ev.x, ev.y);
@@ -191,9 +191,10 @@ fn lift(doc: &mut Document, ev: &mut Event) {
 	}
 }
 
-/// The user let go of the selection.
+/// The selection ends, whatever a finger still down does.
 fn drop_selection(doc: &mut Document) {
 	let body = doc.body();
+	doc.take_state::<Outside>(body);
 	doc.take_state::<Shown>(body);
 	doc.clear_selection();
 }
@@ -488,9 +489,12 @@ pub(in crate::view) fn follow(app: &mut Tern) {
 	let there = super::phone::on(app)
 		&& (app.session.focus_id() == Some(host(app, pane)) || peeked(app, pane))
 		&& app.ui.contains(over.layer)
-		// Its tmux client scrolled back or resized: the overlay is out of sight.
-		&& app.ui.closest(over.layer, ".tn-tmux-ov.off").is_none()
-		&& app.ui.contains(over.held.el);
+		&& app.ui.contains(over.held.el)
+		// Not under a chat standing in for it, a page or a full-screen program,
+		// nor in a tmux pane whose client scrolled back or was resized.
+		&& over
+			.main
+			.is_some_and(|main| app.ui.contains(main) && app.ui.visible(main));
 	if !there {
 		end(app);
 		return;
@@ -572,6 +576,7 @@ fn place(app: &mut Tern, pane: u64, anchor: NodeId) {
 		rects.extend(beside.filter_map(|at| app.ui.caret_rect(at)));
 	}
 	let Some(lines) = rects.iter().copied().reduce(|a, b| a.union(&b)) else {
+		app.ui.add_class(anchor, "gone");
 		return;
 	};
 	let ui = &mut app.ui;

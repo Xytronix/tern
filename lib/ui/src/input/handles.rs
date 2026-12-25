@@ -225,13 +225,17 @@ pub(super) fn ends_shown(doc: &Document) -> [bool; 2] {
 }
 
 /// Whether text `node` shows at viewport point `aim`: inside what every box
-/// clips it to (a scroll container it scrolled out of), and not under chrome
+/// it paints in clips it to (a scroll container it scrolled out of; a top
+/// layer leaves the boxes it was opened from), and not under chrome
 /// over the nearest one it stands in (a bar, a docked composer). An accessory
 /// of the selection (`data-preserve-focus`) hides nothing.
 fn in_sight(doc: &Document, node: NodeId, aim: gfx::Vec2) -> bool {
 	let mut nearest = None;
-	for clip in doc.ancestors(node) {
-		let Some(shows) = paint::overflow_clip(doc, clip) else {
+	let mut inner = node;
+	for clip in doc.paint_ancestors(node).skip(1) {
+		let layers = doc.layer_root(inner);
+		inner = clip;
+		let Some(shows) = paint::overflow_clip(doc, clip, layers) else {
 			continue;
 		};
 		// The clip is snapped to device pixels, the caret is not.
