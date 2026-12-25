@@ -858,6 +858,15 @@ fn ordered(doc: &Document, a: TextPos, b: TextPos) -> (TextPos, TextPos) {
 
 /// Visits nodes in tree order from `from` through `to` (inclusive).
 fn walk(doc: &Document, from: NodeId, to: NodeId, mut visit: impl FnMut(NodeId)) {
+	walk_pruned(doc, from, to, |node| {
+		visit(node);
+		true
+	});
+}
+
+/// [`walk`], leaving out the subtrees of the nodes `visit` returns `false`
+/// for; it ends at one holding `to`.
+fn walk_pruned(doc: &Document, from: NodeId, to: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
 	let mut stack: SmallVec<[(NodeId, usize); 32]> = SmallVec::new();
 	let mut child = from;
 	while let Some(parent) = doc.node(child).parent {
@@ -872,11 +881,11 @@ fn walk(doc: &Document, from: NodeId, to: NodeId, mut visit: impl FnMut(NodeId))
 	stack.reverse();
 	let mut node = from;
 	loop {
-		visit(node);
-		if node == to {
+		let enter = visit(node);
+		if node == to || (!enter && within(doc, node, to)) {
 			return;
 		}
-		if let Some(&first) = doc.children(node).first() {
+		if enter && let Some(&first) = doc.children(node).first() {
 			stack.push((node, 0));
 			node = first;
 			continue;
@@ -1019,6 +1028,18 @@ impl Bounds {
 		(self.start, self.end)
 	}
 
+	/// Where copying starts its walk: the start's outermost undisplayed
+	/// ancestor that does not hold the end too, else the start itself. A
+	/// selection wholly inside something undisplayed (a tab out of sight)
+	/// copies as if it were displayed.
+	fn shown_start(&self, doc: &Document) -> NodeId {
+		self
+			.start_chain
+			.iter()
+			.find(|&n| undisplayed(doc, n) && !self.end_chain.contains(n))
+			.unwrap_or(self.start.node)
+	}
+
 	/// Orders `node` against the chosen endpoint without allocating a chain or
 	/// scanning siblings after the divergence level's table is built.
 	fn order(&self, doc: &Document, node: NodeId, end: Which) -> Placement {
@@ -1122,6 +1143,11 @@ impl Bounds {
 		self.order(doc, root, Which::End) == Placement::After
 			|| self.order(doc, root, Which::Start) == Placement::Before
 	}
+}
+
+/// Whether `node` is an element that is `display: none`.
+fn undisplayed(doc: &Document, node: NodeId) -> bool {
+	!doc.node(node).is_text() && !shown(doc, node)
 }
 
 /// Whether `node` is not `display: none`.
@@ -1380,7 +1406,8 @@ pub(super) fn text(doc: &Document, source: bool) -> String {
 	// next DOM piece with it.
 	let mut after: Option<(NodeId, bool)> = None;
 	let any_copied = doc.virtuals.values().any(|v| v.copied());
-	walk(doc, bounds.start.node, bounds.end.node, |node| {
+	walk_pruned(doc, bounds.shown_start(doc), bounds.end.node, |node| {
+		let hidden = undisplayed(doc, node);
 		// Leave the copied containers this node is not inside: emit the
 		// covered items they still owe after the last one the walk visited.
 		if !copies.is_empty() {
@@ -1397,7 +1424,7 @@ pub(super) fn text(doc: &Document, source: bool) -> String {
 		// Enter the copied containers this node lies in, so items they hold
 		// that the walk never reaches still copy.
 		if any_copied {
-			for c in doc.inclusive_ancestors(node) {
+			for c in doc.inclusive_ancestors(node).skip(usize::from(hidden)) {
 				if copies.iter().any(|&(cc, ..)| cc == c) {
 					continue;
 				}
@@ -1439,28 +1466,34 @@ pub(super) fn text(doc: &Document, source: bool) -> String {
 		}
 		if let Some(element) = replaced {
 			if doc.ancestors(node).any(|a| a == element) {
-				return;
+				return !hidden;
 			}
 			replaced = None;
 		}
 		let region = if !source {
 			None
 		} else if std::mem::take(&mut first) {
-			bounds.start_chain.iter().find(|&n| copies_source(doc, n))
+			bounds
+				.start_chain
+				.iter()
+				.take_while(|&n| !hidden || n != node)
+				.find(|&n| copies_source(doc, n))
 		} else {
-			Some(node).filter(|&n| copies_source(doc, n))
+			Some(node).filter(|&n| !hidden && copies_source(doc, n))
 		};
 		let source = region.and_then(|r| Some((r, source_piece(doc, &bounds, r)?)));
 		let (node, piece) = if let Some((region, source)) = source {
 			replaced = Some(region);
 			(region, Cow::Owned(source))
+		} else if hidden {
+			return false;
 		} else if crossed_row(doc, &bounds, node) {
 			// Its line starts here, so a row without text of its own (a
 			// blank diff line) still copies as a line.
 			(node, Cow::Borrowed(""))
 		} else {
 			let Some(piece) = copied_piece(doc, &bounds, node) else {
-				return;
+				return true;
 			};
 			if !doc.node(node).is_text() {
 				replaced = Some(node);
@@ -1522,6 +1555,7 @@ pub(super) fn text(doc: &Document, source: bool) -> String {
 		last = Some(node);
 		after_marker = in_marker(doc, node);
 		out.push_str(&piece);
+		!hidden
 	});
 	for (c, covered, next) in copies {
 		append_stored(doc, c, next..covered.end, last, &mut out, &mut after);
@@ -1615,9 +1649,9 @@ impl Document {
 		}
 	}
 
-	/// Selects all the selectable text under `node` and what copies as text
-	/// there ([`Self::atom_text`]; DOM `getSelection().selectAllChildren()`).
-	/// Does nothing when it has none.
+	/// Selects all the displayed selectable text under `node` and what copies
+	/// as text there ([`Self::atom_text`]; DOM
+	/// `getSelection().selectAllChildren()`). Does nothing when it has none.
 	pub fn select_all_in(&mut self, node: NodeId) {
 		let mut ends: Option<(TextPos, TextPos)> = None;
 		let mut stack = vec![node];
@@ -1628,7 +1662,9 @@ impl Document {
 				}
 				continue;
 			}
-			stack.extend(self.children(n).iter().rev());
+			if shown(self, n) {
+				stack.extend(self.children(n).iter().rev());
+			}
 		}
 		if let Some((anchor, focus)) = ends {
 			self.select_text(anchor, focus);

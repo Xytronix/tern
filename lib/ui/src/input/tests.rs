@@ -4176,6 +4176,62 @@ fn selecting_the_whole_takes_the_formulas_at_its_ends() {
 	}
 }
 
+/// Selecting a whole element starts and ends at displayed text, with a
+/// handle at both ends, whatever a closed fold holds before or after it.
+#[test]
+fn selecting_the_whole_leaves_out_undisplayed_ends() {
+	let mut app = app();
+	let body = app.ui.body();
+	let message = el(&mut app, body, Tag::Div);
+	for (text, folded) in [("before", true), ("one", false), ("two", false), ("after", true)] {
+		let block = el(&mut app, message, Tag::Div);
+		if folded {
+			app.ui.set_style(block, "display:none");
+		}
+		let p = el(&mut app, block, Tag::P);
+		app.ui.append_text(p, text);
+	}
+	app.ui.host.caps.selection_handles = crate::SelectionHandles::Lollipop;
+	app.ui.update(0.0);
+	super::handles::pressed(&mut app.ui, true);
+	app.ui.select_all_in(message);
+	assert_eq!(selection_text(&app.ui), "one\ntwo");
+	assert_eq!(super::handles::ends_shown(&app.ui), [true, true]);
+}
+
+/// A selection copies nothing of what is not displayed inside it, at any
+/// depth and at its ends too; one wholly in something hidden (a tab out of
+/// sight) still copies.
+#[test]
+fn undisplayed_text_inside_a_selection_is_not_copied() {
+	let mut app = app();
+	let body = app.ui.body();
+	let pane = el(&mut app, body, Tag::Div);
+	let mut blocks = Vec::new();
+	let mut texts = Vec::new();
+	for text in ["one", "two", "three"] {
+		let block = el(&mut app, pane, Tag::Div);
+		let inner = el(&mut app, block, Tag::Div);
+		let p = el(&mut app, inner, Tag::P);
+		app.ui.append_text(p, text);
+		blocks.push(block);
+		texts.push(p);
+	}
+	let after = el(&mut app, body, Tag::P);
+	app.ui.append_text(after, "outside");
+	app.ui.update(0.0);
+	select_between(&mut app, texts[0], texts[2]);
+	for (hidden, copied) in [(0, "two\nthree"), (1, "one\nthree"), (2, "one\ntwo")] {
+		app.ui.set_style(blocks[hidden], "display:none");
+		app.ui.update(0.0);
+		assert_eq!(selection_text(&app.ui), copied);
+		app.ui.set_style(blocks[hidden], "");
+	}
+	app.ui.set_style(pane, "display:none");
+	app.ui.update(0.0);
+	assert_eq!(selection_text(&app.ui), "one\ntwo\nthree");
+}
+
 /// An element's marks copy around all of its text, wherever the selection
 /// ends, and on a side the selection runs out of; a part selected within it
 /// copies without them.

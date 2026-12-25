@@ -581,6 +581,45 @@ fn paragraph_and_message_take_a_formula_at_the_end() {
 	assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), (area, 1));
 }
 
+/// Message ends at the last displayed text, with both handles in place, when
+/// a reply ends in a closed fold; what is folded is not copied.
+#[test]
+fn message_leaves_a_closed_fold_at_the_end_out() {
+	let text = "All tests pass.\n\n<details><summary>Log</summary><p>42 passed</p></details>";
+	let main = json!([{"id": "a", "k": "col", "p": {"chatPart": "reply"}, "c": [
+		{"id": "a.t", "k": "md", "p": {"text": text}},
+	]}]);
+	let mut chat = Chat::of("agent.session", &main);
+	let at = chat.word("a", "tests");
+	chat.hold(at);
+	chat.choose(".ts-message");
+	let ui = &chat.session.app().ui;
+	let s = ui.input().selection().expect("selected");
+	assert_eq!([s.anchor, s.focus].map(|end| ui.caret_rect(end).is_some()), [true, true]);
+	chat.choose(".ts-copy");
+	assert_eq!(chat.copied().as_deref(), Some("All tests pass.\n\nLog"));
+}
+
+/// Message, then Copy takes each displayed line of a diff once, not its
+/// hidden side-by-side rows too.
+#[test]
+fn message_copies_each_displayed_diff_line_once() {
+	let text =
+		"Before it.\n\n```diff a.rs\n@@ -1,2 +1,2 @@\n a();\n-old();\n+new();\n```\n\nAfter it.";
+	let main = json!([{"id": "a", "k": "col", "p": {"chatPart": "reply"}, "c": [
+		{"id": "a.t", "k": "md", "p": {"text": text}},
+	]}]);
+	let mut chat = Chat::of("agent.session", &main);
+	let at = chat.word("a", "Before");
+	chat.hold(at);
+	chat.choose(".ts-message");
+	chat.choose(".ts-copy");
+	let copied = chat.copied().expect("copied");
+	for line in ["Before it.", "a();", "old();", "new();", "After it."] {
+		assert_eq!(copied.lines().filter(|l| *l == line).count(), 1, "{line} in {copied:?}");
+	}
+}
+
 /// Find has the selected words as a match, marked where they are, where they
 /// cross Markdown markup too: a link, bold text, inline code.
 #[test]
