@@ -57,7 +57,8 @@ A paired computer reaches the phone while Tern is closed there:
   are doing, one per computer, and **Allow** and **Deny** when one asks for
   approval. On an iPhone (iOS 17.2 or later) it is also in the Dynamic
   Island; on Android it is an ongoing notification, a Live Update on
-  Android 16.
+  Android 16. Once it shows, it alerts when an agent waits for you and,
+  with **Turn finished** on, when one fails; a finished turn only updates it.
 
 **Settings › Agents › Notifications** on the phone chooses what it gets:
 **Needs attention** (on), **Turn finished** (off) and **Live Activity**

@@ -554,12 +554,15 @@
 //!
 //! One alert per event: while a grant's surface is posted to, a pane that
 //! starts waiting (held back while somebody watches, as its notification
-//! is) or, for grants with `turns`, a turn that finished or
-//! failed alerts with the surface's next state, and no notification is
-//! pushed for it. A wait is delivered at high priority, as an `end` is;
-//! every other state is silent and may wait. When that state does not reach
-//! the phone (no surface, refused, the gateway out of reach for half a
-//! minute), the notification the grant asks for goes after all.
+//! is) or, for grants with `turns`, a turn that finished or failed is told
+//! with the surface's next state, and no notification is pushed for it.
+//! That state alerts only while the pane still waits or stands failed: a
+//! finished turn updates the surface in silence, and so does what follows a
+//! wait answered before its post was confirmed. A `start` always alerts. A
+//! wait is delivered at high priority, as an `end` is; every other state may
+//! wait. When a state that tells of a wait or a turn's end, alerting or not,
+//! does not reach the phone (no surface, refused, the gateway out of reach
+//! for half a minute), the notification the grant asks for goes after all.
 //!
 //! A structured approval a pane waits on travels in the sealed text as an
 //! `ask`: an unguessable id the daemon mints for every new question, good

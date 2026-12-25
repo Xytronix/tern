@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### iOS & Android
+
+- The Live Activity alerted each time an agent finished its turn
+
 ## 1.0.4
 
 ### Added

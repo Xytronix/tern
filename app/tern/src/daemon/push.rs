@@ -40,6 +40,7 @@ pub(super) use self::{
 };
 use crate::{
 	activity,
+	attention::AttentionState,
 	sealed::{self, SealError},
 };
 
@@ -66,6 +67,15 @@ impl Kind {
 			Self::Failed => "failed",
 			Self::Clear => "clear",
 		}
+	}
+
+	/// Whether something is left for the user to do about it, its pane being
+	/// in `state` now: a live surface alerts for these alone.
+	pub(super) const fn needs_user(self, state: AttentionState) -> bool {
+		matches!(
+			(self, state),
+			(Self::NeedsYou, AttentionState::Waiting) | (Self::Failed, AttentionState::Failed)
+		)
 	}
 
 	/// How urgently the push service delivers it: a pane waiting on its

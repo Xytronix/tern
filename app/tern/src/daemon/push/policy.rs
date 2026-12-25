@@ -19,7 +19,8 @@
 //!   that take turns are pushed ([`Kind::Finished`], [`Kind::Failed`]).
 //! - One alert per event: a grant whose live surface tells its phone what the
 //!   agents do hears of a wait or a turn's end there, with the surface's next
-//!   state, and is pushed no notification for it ([`Decision::announced`]). The
+//!   state, and is pushed no notification for it ([`Decision::announced`]); a
+//!   finished turn shows there without an alert ([`Kind::needs_user`]). The
 //!   notification goes after all when that state cannot be posted
 //!   ([`falls_back`]).
 //!
@@ -185,9 +186,10 @@ pub(in crate::daemon) struct Decision {
 	/// nothing any more: the pane moved on, so its next turn is told anew.
 	pub(in crate::daemon) forgotten: Vec<(String, u64)>,
 	/// What the grants' live surfaces announce instead of a notification,
-	/// in order and not numbered: each grant's surface alerts with its next
-	/// state, and the caller makes the push after all ([`falls_back`]) when
-	/// that state does not reach the phone.
+	/// in order and not numbered: each grant's surface tells it with its
+	/// next state, which alerts only while the call needs the user
+	/// ([`Kind::needs_user`]), and the caller makes the push after all
+	/// ([`falls_back`]) when that state does not reach the phone.
 	pub(in crate::daemon) announced: Vec<Push>,
 	/// When to look again though no pane changed: the earliest held-back
 	/// push, or when the host's user who holds them back may be gone

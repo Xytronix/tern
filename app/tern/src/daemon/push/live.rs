@@ -35,6 +35,8 @@ use std::{
 
 use stencil_encoding::base64::{Engine as _, URL_SAFE_NO_PAD};
 
+#[cfg(doc)]
+use super::Kind;
 use super::send::End;
 use crate::{
 	activity::{Ask, Phase, Shown},
@@ -63,8 +65,8 @@ pub(in crate::daemon) const SOON: Duration = Duration::from_secs(1);
 /// before the host stops expecting it.
 const TRIES: u8 = 4;
 
-/// How long a post that calls for the user is worth delivering: past it a
-/// notification tells what it would have.
+/// How long a post that starts a surface or carries a call is worth
+/// delivering: past it a notification tells what it would have.
 const ALERT_LIFE: Duration = Duration::from_secs(30);
 
 /// How many seconds a Lock Screen may answer an approval after it was
@@ -104,9 +106,12 @@ pub(in crate::daemon) struct Post {
 	pub(in crate::daemon) event:     Event,
 	/// The state it gives it.
 	pub(in crate::daemon) shown:     Shown,
-	/// It lights the screen: it tells of a wait or a turn's end, or starts
-	/// a surface.
+	/// It lights the screen: it tells of a wait or a failure, or starts a
+	/// surface.
 	pub(in crate::daemon) alert:     bool,
+	/// An update that carries a call left to the surface, alerting or not: a
+	/// notification tells it when this does not arrive.
+	pub(in crate::daemon) call:      bool,
 	/// How many seconds the state stays once the surface ended.
 	pub(in crate::daemon) dismiss_s: u32,
 }
@@ -120,13 +125,14 @@ impl Post {
 
 	/// How long it is worth delivering: as long as the gateway lets the
 	/// push services keep it (a state ten minutes old must raise nothing,
-	/// a late end still has to clean up), a call for the user only while
-	/// a notification would not have told it sooner.
+	/// a late end still has to clean up), a call left to the surface only
+	/// while a notification would not have told it sooner.
 	pub(in crate::daemon) const fn life(&self) -> Duration {
 		match self.event {
 			Event::End => Duration::from_hours(1),
-			Event::Start | Event::Update if self.alert => ALERT_LIFE,
-			Event::Start | Event::Update => Duration::from_mins(10),
+			Event::Start => ALERT_LIFE,
+			Event::Update if self.call => ALERT_LIFE,
+			Event::Update => Duration::from_mins(10),
 		}
 	}
 }
@@ -169,8 +175,12 @@ pub(in crate::daemon) struct Seen<'a> {
 	/// The policy leaves a call to the surface at this look: its state is
 	/// posted whether it changed or not.
 	pub(in crate::daemon) announced: bool,
-	/// A call left to it earlier is not known to have reached the phone.
+	/// A call left to it at this look or earlier is not known to have
+	/// reached the phone: its next state carries it.
 	pub(in crate::daemon) owed:      bool,
+	/// Such a call needs the user now ([`Kind::needs_user`]): its next
+	/// state alerts.
+	pub(in crate::daemon) alert:     bool,
 	/// When it looks.
 	pub(in crate::daemon) now:       Instant,
 }
@@ -270,7 +280,7 @@ impl Surface {
 		matches!(self.stand, Stand::Running | Stand::Awaiting { .. })
 	}
 
-	/// Whether a call for the user is left to it (its next state alerts)
+	/// Whether a call for the user is left to it (told by its next state)
 	/// rather than pushed as a notification, the phone's app being in
 	/// front (`front`) or not. A start held back for the host's user
 	/// carries the call once they are gone.
@@ -350,13 +360,14 @@ impl Surface {
 		*self = Self { ended: self.ended, ..Self::new(false) };
 	}
 
-	/// The post giving it `shown`, alerting or not.
-	fn update(&mut self, shown: &Shown, alert: bool, now: Instant) -> Post {
+	/// The post giving it `shown`, alerting (`alert`) or not, with a call
+	/// left to it (`call`) or none.
+	fn update(&mut self, shown: &Shown, alert: bool, call: bool, now: Instant) -> Post {
 		self.stand = Stand::Running;
 		self.posted = Some(shown.clone());
 		self.posted_at = Some(now);
 		self.telemetry_due = None;
-		Post { event: Event::Update, shown: shown.clone(), alert, dismiss_s: 0 }
+		Post { event: Event::Update, shown: shown.clone(), alert, call, dismiss_s: 0 }
 	}
 
 	/// The post starting one on a phone that runs none, showing `shown`.
@@ -365,13 +376,19 @@ impl Surface {
 		self.posted = Some(shown.clone());
 		self.posted_at = Some(now);
 		self.telemetry_due = None;
-		Post { event: Event::Start, shown: shown.clone(), alert: true, dismiss_s: 0 }
+		Post {
+			event:     Event::Start,
+			shown:     shown.clone(),
+			alert:     true,
+			call:      false,
+			dismiss_s: 0,
+		}
 	}
 
 	/// The post ending it with `shown`, which stays `dismiss_s` seconds.
 	fn end(&mut self, shown: Shown, dismiss_s: u32) -> Post {
 		*self = Self { ended: true, ..Self::new(false) };
-		Post { event: Event::End, shown, alert: false, dismiss_s }
+		Post { event: Event::End, shown, alert: false, call: false, dismiss_s }
 	}
 
 	/// What to post for what `seen` shows, if anything.
@@ -393,7 +410,7 @@ impl Surface {
 		self.withheld &= seen.here;
 		self.here = seen.here;
 		let changed = self.immediate_changed(seen.shown) || resumed;
-		let alert = seen.announced || seen.owed;
+		let (alert, call) = (seen.alert, seen.owed);
 		match (self.stand, seen.shown) {
 			(Stand::Stopped, _) => None,
 			(Stand::Idle | Stand::Off, shown) => {
@@ -421,11 +438,11 @@ impl Surface {
 				Some(if anew {
 					self.start(shown, seen.now)
 				} else {
-					self.update(shown, alert, seen.now)
+					self.update(shown, alert, call, seen.now)
 				})
 			},
 			(Stand::Awaiting { at, .. }, Some(shown)) => (changed || seen.announced || at <= seen.now)
-				.then(|| self.update(shown, alert, seen.now)),
+				.then(|| self.update(shown, alert, call, seen.now)),
 			(Stand::Awaiting { .. }, None) => {
 				self.rest();
 				None
@@ -437,11 +454,11 @@ impl Surface {
 				if over && !seen.announced {
 					Some(self.end(shown.clone(), DISMISS_S))
 				} else if changed || seen.announced {
-					Some(self.update(shown, alert, seen.now))
+					Some(self.update(shown, alert, call, seen.now))
 				} else if self.telemetry_changed(Some(shown)) {
 					let due = self.posted_at.map_or(seen.now, |t| t + TELEMETRY_EVERY);
 					if seen.now >= due {
-						Some(self.update(shown, false, seen.now))
+						Some(self.update(shown, false, call, seen.now))
 					} else {
 						self.telemetry_due = Some(due);
 						None
@@ -678,7 +695,16 @@ mod tests {
 	/// What a look at `now` sees of `shown`, the phone away, nothing
 	/// announced.
 	fn seen(shown: Option<&Shown>, now: Instant) -> Seen<'_> {
-		Seen { shown, front: false, attached: false, here: false, announced: false, owed: false, now }
+		Seen {
+			shown,
+			front: false,
+			attached: false,
+			here: false,
+			announced: false,
+			owed: false,
+			alert: false,
+			now,
+		}
 	}
 
 	/// A surface whose last update of `shown` the gateway took.
@@ -705,6 +731,7 @@ mod tests {
 			event:     Event::Update,
 			shown:     works.clone(),
 			alert:     false,
+			call:      false,
 			dismiss_s: 0,
 		};
 		assert_eq!(post, update);
@@ -734,19 +761,23 @@ mod tests {
 		let mut surface = running(&waits, now);
 		assert_eq!(surface.look(&seen(Some(&waits), now)), None);
 		// The wait held back while somebody looked is told now.
-		let announced = Seen { announced: true, ..seen(Some(&waits), now) };
+		let announced = Seen { announced: true, owed: true, alert: true, ..seen(Some(&waits), now) };
 		let post = surface.look(&announced).expect("a post");
 		assert!(post.alert && post.urgent(), "a wait wakes the phone");
 		// One not known to have arrived keeps alerting with the next state.
 		let more = shown(1, 1, 5);
-		let owed = Seen { owed: true, ..seen(Some(&more), now) };
+		let owed = Seen { owed: true, alert: true, ..seen(Some(&more), now) };
 		assert_eq!(surface.look(&owed).map(told), Some((Event::Update, true)));
 		assert_eq!(surface.look(&owed), None, "but posts nothing by itself");
-		// A turn's end alerts without hurry.
-		let done = shown(0, 0, 9);
-		let turn = Seen { announced: true, ..seen(Some(&done), now) };
+		// A failure alerts without hurry.
+		let failed = Shown { phase: Phase::Failed, ..shown(0, 0, 9) };
+		let turn = Seen { announced: true, owed: true, alert: true, ..seen(Some(&failed), now) };
 		let post = surface.look(&turn).expect("a post");
 		assert!(post.alert && !post.urgent());
+		// A finished turn is shown and nothing more.
+		let done = shown(0, 0, 12);
+		let turn = Seen { announced: true, owed: true, ..seen(Some(&done), now) };
+		assert_eq!(surface.look(&turn).map(told), Some((Event::Update, false)));
 	}
 
 	#[test]
@@ -757,7 +788,7 @@ mod tests {
 		assert_eq!(surface.look(&seen(Some(&done), now)), None);
 		assert!(!surface.runs());
 		let announced = Seen { announced: true, ..seen(Some(&done), now) };
-		assert_eq!(surface.look(&announced).map(told), Some((Event::Update, true)));
+		assert_eq!(surface.look(&announced).map(told), Some((Event::Update, false)));
 		assert!(surface.runs());
 	}
 
@@ -773,8 +804,13 @@ mod tests {
 		let post = surface
 			.look(&seen(Some(&done), start + IDLE_END))
 			.expect("the end");
-		let end =
-			Post { event: Event::End, shown: done.clone(), alert: false, dismiss_s: 240 };
+		let end = Post {
+			event:     Event::End,
+			shown:     done.clone(),
+			alert:     false,
+			call:      false,
+			dismiss_s: 240,
+		};
 		assert_eq!(post, end);
 		assert!(post.urgent(), "an end cleans up at once");
 		assert!(!surface.runs());
@@ -889,6 +925,7 @@ mod tests {
 			event:     Event::End,
 			shown:     works,
 			alert:     false,
+			call:      false,
 			dismiss_s: 0,
 		});
 		assert_eq!(surface.look(&seen(None, now)), None);
