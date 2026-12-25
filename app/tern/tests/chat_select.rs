@@ -271,6 +271,30 @@ impl Chat {
 		self.run("wait 900");
 	}
 
+	/// Where a finger lands on the chat's grid but on nothing its program drew:
+	/// in the `padding` left of the transcript, in the room `under` a short one,
+	/// or beside what the `composer` draws.
+	fn bare(&mut self, place: &str) -> Vec2 {
+		let ui = &self.session.app().ui;
+		let main = ui.query_all(".sf-main").expect("selector")[0];
+		let block = ui.closest(main, ".tv-block").expect("a block");
+		let grid = ui.closest(block, ".tv").expect("a grid");
+		let (text, view) = (ui.rect_now(block).raw(), ui.rect_now(grid).raw());
+		let at = match place {
+			"padding" => {
+				assert!(text.x - view.x > 4.0, "{text:?} in {view:?}");
+				// Under the edge that opens the drawer, which lets presses through.
+				return Vec2::new(view.x.midpoint(text.x), 300.0);
+			},
+			"under" => Vec2::new(200.0, text.bottom() + 100.0),
+			_ => Vec2::new(24.0, text.bottom() + 40.0),
+		};
+		let hit = ui.hit_test(at.x, at.y).expect("a hit");
+		assert_eq!(ui.closest(hit, ".tv"), Some(grid), "{place}: {at:?}");
+		assert_eq!(ui.closest(hit, ".tv-block,.tv-dock,.tv-layer"), None, "{place}: {at:?}");
+		at
+	}
+
 	/// A chat of many screens with `word` of its last reply selected, panned
 	/// so far up that the reply is mounted only for the selection.
 	fn far_from_the_selection() -> Self {
@@ -532,6 +556,81 @@ fn a_tap_beside_the_menu_only_drops_the_selection_and_a_pan_keeps_it() {
 	assert_eq!(chat.copied(), None, "the tap presses nothing");
 	chat.tap("[data-id='r2'] .code-copy");
 	assert!(chat.copied().is_some(), "the next one does");
+}
+
+/// A press on the chat's grid beside what the program drew there, such as in
+/// its padding or under a short chat, is one on the chat too: a pan from there
+/// keeps the selection, and a tap drops it as it lifts, the keys staying where
+/// they are.
+#[test]
+fn a_press_beside_the_transcript_is_one_beside_the_menu() {
+	let short = json!([{"id": "r2", "k": "col", "p": {"chatPart": "reply"}, "c": [
+		{"id": "r2.t", "k": "md", "p": {"text": "Ready to merge"}},
+	]}]);
+	for place in ["padding", "under", "composer"] {
+		let mut chat = match place {
+			"padding" => Chat::at(2),
+			"under" => Chat::of("agent.session", &short),
+			_ => Chat::in_tmux().0,
+		};
+		let word = chat.word("r2", "merge");
+		chat.hold(word);
+		let keys = chat.session.app().ui.focused();
+		let kept = (String::from("merge"), true);
+		assert_eq!((chat.selected(), chat.pill()), kept, "{place}");
+
+		let at = chat.bare(place);
+		chat.run(&format!("touch down 1 {} {}", at.x, at.y));
+		chat.run("wait 100");
+		assert_eq!((chat.selected(), chat.pill()), kept, "{place}: the finger is down");
+		chat.run(&format!("touch move 1 {} {} steps 6", at.x, at.y + 60.0));
+		chat.run("wait 200");
+		chat.run(&format!("touch up 1 {} {}", at.x, at.y + 60.0));
+		chat.run("wait 900");
+		if place != "under" {
+			assert_ne!(chat.word("r2", "merge"), word, "{place}: it panned");
+		}
+		assert_eq!((chat.selected(), chat.pill()), kept, "{place}: after the pan");
+		assert_eq!(chat.session.app().ui.focused(), keys, "{place}: a pan moves no keys");
+
+		chat.tap_at(at);
+		assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0), "{place}");
+		assert_eq!(chat.session.app().ui.focused(), keys, "{place}: a tap moves no keys");
+		assert_eq!(chat.count("#panel.ph-typing"), 0, "{place}: the keyboard stays down");
+	}
+}
+
+/// Copy on select copies the word a hold selected, once: neither a pan that
+/// keeps it nor a tap on its menu after a press was taken away copies it again,
+/// over what was copied since, also once the program exited.
+#[test]
+fn copy_on_select_copies_a_kept_selection_once() {
+	for exited in [false, true] {
+		let mut chat = Chat::at(2);
+		chat.session.app().session.settings.copy_on_select = true;
+		if exited {
+			chat.exit();
+		}
+		let at = chat.word("r2", "merge");
+		chat.hold(at);
+		assert_eq!(chat.copied().as_deref(), Some("merge"), "{exited}: the hold selected it");
+
+		// The next input takes that copy to the clipboard.
+		chat.pan(60.0);
+		assert_eq!((chat.selected().as_str(), chat.count(".ts-menu")), ("merge", 1));
+		assert_eq!(chat.copied(), None, "{exited}: a pan selects nothing");
+
+		chat.run("touch down 1 200 300");
+		chat.run("touch cancel 1");
+		chat.run("wait 400");
+		chat.tap(".ts-page:not([hidden]) .ts-arrow.next");
+		assert_eq!(chat.selected(), "merge");
+		assert_eq!(chat.copied(), None, "{exited}: nor does the menu's arrow");
+
+		let at = chat.word("r2", "count");
+		chat.hold(at);
+		assert_eq!(chat.copied().as_deref(), Some("count"), "{exited}: another hold does");
+	}
 }
 
 /// The way back does not make a pan a tap.
