@@ -263,6 +263,11 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 			grid.focus(ui);
 			if let Some(term) = term {
 				pressed = grid_press(ui, grid, term, ev, plain);
+			} else if secondary(ev) {
+				// No program runs: the host's menu still opens, as from a
+				// finger's long press.
+				pressed =
+					Pressed::Menu { selected: false, link: None, selection_url: None };
 			}
 		}
 	});

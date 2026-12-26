@@ -740,7 +740,7 @@ fn open_pane_menu(
 			items.push(copy_item(&stencil_i18n::tr!("core.menus.copy_as_markdown"), source));
 		}
 	}
-	if let Some(command) = command.filter(|_| running && !chat) {
+	if let Some(command) = command.filter(|_| shell && !chat) {
 		items.push(
 			MenuItem::new(Command::CopyCommandAndOutput.label())
 				.lead(Command::CopyCommandAndOutput.icon())
@@ -2243,7 +2243,9 @@ mod tests {
 	/// A screen on which a shell ran `runs`, each a line and its output, and
 	/// takes input.
 	fn ran(runs: &[(&str, &str)]) -> stencil_term::Screen {
-		let mut screen = stencil_term::Screen::new(80, 24);
+		let config =
+			stencil_term::Config { fold_long_output: true, ..stencil_term::Config::default() };
+		let mut screen = stencil_term::Screen::with_config(80, 24, config);
 		screen
 			.set_surface_env(stencil_term::SurfaceEnv { keep_commands: true, ..screen.surface_env() });
 		let prompt = "\x1b_npp;s;{\"status\":0}\x1b\\\x1b]133;A\x07  \x1b]133;B\x07";
@@ -2449,20 +2451,95 @@ mod tests {
 		}
 	}
 
-	/// The blocks of a shell that ended stay drawn, but nothing copies from
-	/// them: neither the palette nor a long press's menu offers it.
-	#[test]
+	/// Ends `pane`'s shell, keeping its screen as the session does.
 	#[cfg(native)]
-	fn an_ended_shell_offers_no_copy_of_a_command_and_its_output() {
-		let (mut app, pane, blocks) = shell(true, ran(&THREE));
-		assert!(super::Command::CopyCommandAndOutput.available(&app), "while it runs");
+	fn end(app: &mut Tern, pane: u64) {
 		let p = app.session.pane_mut(pane).expect("the pane");
 		p.ended = p.term.take();
+		redraw(app);
+	}
+
+	#[cfg(native)]
+	fn redraw(app: &mut Tern) {
 		app.render();
-		stencil_window::update(&mut app, 1200.0);
+		stencil_window::update(app, 1200.0);
 		app.stage.reclaim_terms(&mut app.session);
-		assert!(!super::Command::CopyCommandAndOutput.available(&app), "the palette");
-		press_menu(&mut app, blocks[1].x + 40.0, blocks[1].y + 4.0, true);
+	}
+
+	/// What Copy command, Copy output and Copy command and output copy from
+	/// the palette; `None` for one it doesn't offer.
+	#[cfg(native)]
+	fn copied_from_palette(app: &mut Tern) -> [Option<String>; 3] {
+		use super::Command::{CopyCommand, CopyCommandAndOutput, CopyCommandOutput};
+
+		[CopyCommand, CopyCommandOutput, CopyCommandAndOutput].map(|command| {
+			app.ui.copy("nothing copied".to_owned());
+			command.available(app).then(|| {
+				command.run(app);
+				app.ui.copied().expect("a clipboard").to_owned()
+			})
+		})
+	}
+
+	/// A shell that ended still shows its commands, and the palette copies them
+	/// as it did while it ran, folded lines included.
+	#[test]
+	#[cfg(native)]
+	fn the_palette_copies_an_ended_shells_commands() {
+		let some = |texts: [&str; 3]| texts.map(|text| Some(text.to_owned()));
+		let (mut app, pane, _) = shell(false, ran(&THREE));
+		end(&mut app, pane);
+		assert_eq!(copied_from_palette(&mut app), some(["three", "third\n", "three\nthird\n"]));
+
+		let lines: Vec<_> = (1..=60).map(|i| i.to_string()).collect();
+		let mut folded = ran(&[("one", &lines.join("\r\n"))]);
+		let row = -(folded.history_len() as i64);
+		let fold = folded.toggle_command_fold(row);
+		assert_eq!(fold, Some(stencil_term::OutputFold::Folded));
+		let (mut app, pane, _) = shell(false, folded);
+		end(&mut app, pane);
+		let all = lines.join("\n") + "\n";
+		assert_eq!(copied_from_palette(&mut app), some(["one", &all, &format!("one\n{all}")]));
+	}
+
+	/// So does the menu of a right-click or a long press, the command under it.
+	#[test]
+	#[cfg(native)]
+	fn an_ended_shells_menu_copies_the_command_under_the_press() {
+		for tablet in [false, true] {
+			let (mut app, pane, blocks) = shell(tablet, ran(&THREE));
+			end(&mut app, pane);
+			press_menu(&mut app, blocks[1].x + 40.0, blocks[1].y + 4.0, tablet);
+			let copied = copied_from_menu(&mut app);
+			assert_eq!(copied.as_deref(), Some("two\nsecond\n"), "tablet: {tablet}");
+		}
+
+		let (mut app, pane, blocks) = shell(false, ran(&THREE));
+		press_menu(&mut app, blocks[1].x + 40.0, blocks[1].y + 4.0, false);
+		end(&mut app, pane);
+		let copied = copied_from_menu(&mut app);
+		assert_eq!(copied.as_deref(), Some("two\nsecond\n"), "it ended under the menu");
+	}
+
+	/// An ended shell offers only what it has to copy: no output of a command
+	/// that printed none, and nothing once its screen is gone, though its
+	/// blocks may still be drawn.
+	#[test]
+	#[cfg(native)]
+	fn an_ended_shell_offers_no_copy_of_what_it_lacks() {
+		let mut exits = ran(&THREE[..1]);
+		exits.feed(b"exit\r\n\x1b]133;C;cmdline=exit\x07");
+		let (mut app, pane, _) = shell(false, exits);
+		end(&mut app, pane);
+		let line = Some("exit".to_owned());
+		assert_eq!(copied_from_palette(&mut app), [line.clone(), None, line], "no output");
+
+		let (mut app, pane, blocks) = shell(false, ran(&THREE));
+		end(&mut app, pane);
+		app.session.pane_mut(pane).expect("the pane").ended = None;
+		redraw(&mut app);
+		assert_eq!(copied_from_palette(&mut app), [None, None, None], "the palette");
+		press_menu(&mut app, blocks[1].x + 40.0, blocks[1].y + 4.0, false);
 		assert_eq!(copied_from_menu(&mut app), None, "the menu");
 	}
 

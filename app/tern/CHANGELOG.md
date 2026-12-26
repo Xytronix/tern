@@ -17,6 +17,10 @@ versions (`src/changelog.rs`).
 
 - **Copy command and output** in a shell's right-click menu and the command palette, with Command blocks on (Settings › Terminal)
 
+### Fixed
+
+- In a shell that had exited, the command palette's Copy command and Copy output did nothing, and a right-click opened no menu
+
 ## 1.0.4
 
 ### Added
