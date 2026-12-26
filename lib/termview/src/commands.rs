@@ -16,8 +16,10 @@
 //! DOM: `.tv-grid > div.tv-cmds > div.tv-cmd(.first)(.bare)(.gone) >
 //! div.tv-cmd-bar > span.tv-cmd-meta(.failed) + button.tv-cmd-btn × 3`.
 
+use std::sync::Arc;
+
 use stencil_icons::{Icon, IconHandle};
-use stencil_term::{CommandBlock, OutputFold, Screen};
+use stencil_term::{CommandBlock, OutputFold, PromptBar, Screen};
 use stencil_ui::{Document, EventKind, NodeId, Tag, css::Property as P};
 
 use crate::{Grid, Length, Terminal, gfx, inline::duration, lend, px};
@@ -29,6 +31,9 @@ pub enum CommandPart {
 	Line,
 	/// The whole text it printed, folded lines included.
 	Output,
+	/// The command line, then on the next line its [`CommandPart::Output`];
+	/// the line alone when it printed nothing.
+	Both,
 }
 
 /// What a block's button does.
@@ -38,6 +43,9 @@ enum Action {
 	CopyCommand,
 	/// Copies the output's whole text, folded lines included.
 	CopyOutput,
+	/// Copies the command line and, under it, what
+	/// [`Action::CopyOutput`] copies.
+	CopyBoth,
 	/// Folds the output, or unfolds it.
 	Fold,
 }
@@ -105,27 +113,29 @@ impl Bar {
 /// One block's elements, shown or kept for reuse.
 struct Block {
 	/// `.tv-cmd`.
-	el:     NodeId,
+	el:      NodeId,
 	/// `.tv-cmd-meta`.
-	meta:   NodeId,
+	meta:    NodeId,
 	/// The Copy command button.
-	line:   NodeId,
+	line:    NodeId,
 	/// The Copy output button.
-	output: NodeId,
+	output:  NodeId,
 	/// The Fold button.
-	fold:   NodeId,
+	fold:    NodeId,
 	/// The Fold button's icon.
-	icon:   IconHandle,
+	icon:    IconHandle,
 	/// The absolute line of the prompt it stands for, `None` while hidden:
 	/// a block keeps its elements, and the pointer over them, as it scrolls.
-	prompt: Option<u64>,
+	prompt:  Option<u64>,
+	/// The command to copy with its output, if its line is known.
+	command: Option<Arc<PromptBar>>,
 	/// Where it was last placed.
-	place:  Option<Place>,
+	place:   Option<Place>,
 	/// The toolbar as last shown.
-	bar:    Bar,
+	bar:     Bar,
 	/// Nothing to divide it from shows (`.first`): it is the content's first
 	/// or starts above the view.
-	first:  bool,
+	first:   bool,
 }
 
 impl Block {
@@ -178,6 +188,7 @@ impl Block {
 			fold,
 			icon,
 			prompt: None,
+			command: None,
 			place: None,
 			bar: Bar::default(),
 			first: false,
@@ -247,13 +258,15 @@ fn name(ui: &mut Document, el: NodeId, label: &str) {
 /// A block a draw wants.
 struct Want {
 	/// The absolute line of its prompt.
-	prompt: u64,
+	prompt:  u64,
 	/// Where it goes.
-	place:  Place,
+	place:   Place,
+	/// [`Block::command`].
+	command: Option<Arc<PromptBar>>,
 	/// What its toolbar shows.
-	bar:    Bar,
+	bar:     Bar,
 	/// No divider shows above it.
-	first:  bool,
+	first:   bool,
 }
 
 /// The newest prompt above a view, kept between draws: a long output is
@@ -361,6 +374,7 @@ impl Commands {
 				});
 			let block = &mut self.blocks[i];
 			block.prompt = Some(want.prompt);
+			block.command = want.command;
 			block.show(ui, want.place, want.bar, want.first);
 		}
 	}
@@ -405,15 +419,17 @@ pub fn sync(grid: &mut Grid, ui: &mut Document, screen: &Screen) {
 			if let Some(above) = wants.last_mut() {
 				above.place.height = px(from) - above.place.top;
 			}
+			let bar = Bar::of(screen.command_at(row));
 			wants.push(Want {
 				prompt: screen.abs_row_at_range(row),
-				place:  Place {
+				command: screen.command_bar(row).filter(|_| bar.line).cloned(),
+				place: Place {
 					top:    px(from),
 					height: px(layout.total() - scroll).min(clip) - px(from),
 					row:    px((layout.y(row) - scroll - from).max(0.0)),
 				},
-				bar:    Bar::of(screen.command_at(row)),
-				first:  at < 0.0 || row == layout.first || (screen.cleared() && row == 0),
+				bar,
+				first: at < 0.0 || row == layout.first || (screen.cleared() && row == 0),
 			});
 		}
 		// The next prompt coming up takes the toolbar out of the view.
@@ -463,9 +479,27 @@ impl Grid {
 	/// Whether [`Grid::copy_command`] has `part` of a command to copy.
 	pub fn has_command(&self, part: CommandPart) -> bool {
 		self.command_block().is_some_and(|block| match part {
-			CommandPart::Line => block.bar.line,
+			CommandPart::Line | CommandPart::Both => block.bar.line,
 			CommandPart::Output => block.bar.output,
 		})
+	}
+
+	/// The command whose block is drawn at viewport `y`
+	/// ([`Screen::command_bar`]). `None` where there is none, or its command
+	/// line isn't known.
+	pub fn command_under(&self, ui: &Document, y: f32) -> Option<Arc<PromptBar>> {
+		let commands = self.commands.as_ref()?;
+		let y = (y - ui.rect_now(commands.host).raw().y) / self.zoom(ui);
+		commands
+			.blocks
+			.iter()
+			.find(|block| {
+				block
+					.place
+					.is_some_and(|place| (place.top..place.top + place.height).contains(&y))
+			})?
+			.command
+			.clone()
 	}
 
 	/// Copies `part` of the command its block's toolbar would: the last one
@@ -482,11 +516,26 @@ impl Grid {
 		let action = match part {
 			CommandPart::Line => Action::CopyCommand,
 			CommandPart::Output => Action::CopyOutput,
+			CommandPart::Both => Action::CopyBoth,
 		};
 		self
 			.command_block()
 			.and_then(|block| block.prompt)
 			.is_some_and(|prompt| self.command_action(ui, term, prompt, action))
+	}
+
+	/// Copies the line and output of `command` ([`Grid::command_under`]),
+	/// wherever it is by now; false when it is gone.
+	pub fn copy_command_of(
+		&mut self,
+		ui: &mut Document,
+		term: &mut Terminal,
+		command: &Arc<PromptBar>,
+	) -> bool {
+		term
+			.screen()
+			.prompt_of(command)
+			.is_some_and(|prompt| self.command_action(ui, term, prompt, Action::CopyBoth))
 	}
 
 	/// Folds or unfolds the output of the command [`Grid::copy_command`]
@@ -517,6 +566,10 @@ impl Grid {
 		let text = match action {
 			Action::CopyCommand => command.line.map(str::to_owned),
 			Action::CopyOutput => screen.command_text(row),
+			Action::CopyBoth => command.line.map(|line| match screen.command_text(row) {
+				Some(output) => format!("{line}\n{output}"),
+				None => line.to_owned(),
+			}),
 			Action::Fold => {
 				let folded = term.screen_mut().toggle_command_fold(row).is_some();
 				if folded {
@@ -534,8 +587,8 @@ impl Grid {
 	}
 
 	/// Flashes what `action` copied of the command at `prompt`, its prompt
-	/// and output starting on range rows `rows`: the prompt's rows or the
-	/// output's, or the view's edge they are past.
+	/// and output starting on range rows `rows`: the prompt's rows, the
+	/// output's or both, or the view's edge they are past.
 	fn flash_command(
 		&mut self,
 		ui: &mut Document,
@@ -558,6 +611,7 @@ impl Grid {
 		let y = |row| px((view.layout.y(row) - view.scroll).clamp(0.0, view.view_h));
 		let (from, to) = match action {
 			Action::CopyCommand => (y(row), y(output)),
+			Action::CopyBoth => (y(row), place.top + place.height),
 			_ => (y(output), place.top + place.height),
 		};
 		let from = from.min(px(view.view_h) - 1.0);

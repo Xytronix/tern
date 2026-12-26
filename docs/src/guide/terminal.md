@@ -31,10 +31,12 @@ In the same section:
   Point at one for how it ended, how long it took, **Copy command**, **Copy
   output** and, for output longer than the screen, **Fold**. With its
   prompt scrolled away, they stay at the top of the view. The command
-  palette's **Copy command**, **Copy output** and **Fold or unfold long
-  output** take the last command in view, or the one at the top while
-  scrolled back. The status, duration and Copy command need Native prompt
-  on, and Copy command a command run since Command blocks was turned on.
+  palette's **Copy command**, **Copy output**, **Copy command and output**
+  and **Fold or unfold long output** take the last command in view, or the
+  one at the top while scrolled back; a right-click offers **Copy command and
+  output** for the command under it. The status, duration and copying the
+  command need Native prompt on, and copying it a command run since Command
+  blocks was turned on.
   Lens blocks keep their own toolbar.
 - **Fold output longer than**: a command's long output folds to its first
   and last lines once it finishes. **Fold or unfold long output** toggles

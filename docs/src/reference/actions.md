@@ -161,6 +161,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `open_scrollback` | Open scrollback in editor | | Ctrl+Shift+H | |
 | `copy_command` | Copy command | | | With Settings › Terminal › Command blocks on: the last command in view, or the one at the view's top while scrolled back |
 | `copy_command_output` | Copy output | | | The whole output of the command `copy_command` takes |
+| `copy_command_and_output` | Copy command and output | | | The line `copy_command` takes and, under it, what `copy_command_output` copies; from a right-click's menu, those of the command under it |
 | `toggle_output_fold` | Fold or unfold long output | | | With Command blocks on, the output of the command `copy_command` takes if it can fold, else the long command output nearest the view; clicking its `▸ N more lines` marker does the same |
 | `clear` | Clear screen and scrollback | ⇧⌘K | Ctrl+Shift+K | |
 | `record_pane` | Record pane | | | Records the focused terminal's output (its pane menu too; signed in to Stencil); on a recorded pane it reads Stop recording, which uploads the clip to live.omp.sh and copies its link |

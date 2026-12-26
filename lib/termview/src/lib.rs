@@ -199,7 +199,7 @@ mod track;
 mod typing;
 mod wheel;
 
-use std::{cell::RefCell, collections::VecDeque, fmt, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, fmt, rc::Rc, sync::Arc};
 
 use stencil_icons::{Icon, IconHandle};
 use stencil_kit::{
@@ -212,7 +212,7 @@ use stencil_kit::{
 use stencil_math::{Size, Vec2};
 use stencil_term::{
 	CellSize, CellUrl, CursorShape, Key as TermKey, MarkerClick, Mods, MouseAction, MouseButton,
-	MouseEvent, SelectionMode, SurfaceId, Terminal,
+	MouseEvent, PromptBar, SelectionMode, SurfaceId, Terminal,
 	prompt_bar::{BarLook, BarState},
 };
 use stencil_ui::{
@@ -708,6 +708,9 @@ pub struct GridMenu {
 	/// ([`stencil_term::Screen::selection_url`]): offered like
 	/// [`GridMenu::link`] when the press is not on a link.
 	pub selection_url: Option<String>,
+	/// The shell command whose block the press landed in, for a host to set
+	/// ([`Grid::command_under`]).
+	pub command:       Option<Arc<PromptBar>>,
 }
 
 /// The link `node` is part of in surface content.

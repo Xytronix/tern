@@ -2223,6 +2223,69 @@ fn command_blocks_divide_the_commands_and_copy_the_one_pressed() {
 	assert!(shown(&mut doc, "").is_empty(), "off");
 }
 
+/// A command copies with what Copy output gives on the lines after it, or
+/// alone when there is no output. Copy output gives the output only.
+#[test]
+fn a_command_copies_with_its_output_under_it() {
+	<stencil_effects::Effects as stencil_ui::Plugin>::register();
+	<stencil_kit::Kit as stencil_ui::Plugin>::register();
+	// What a command block copies: the output, and both.
+	let copied = |run: &str| {
+		let mut doc = Document::new();
+		doc.add_compiled(&SHEET);
+		doc.set_viewport(800.0, 408.0, 1.0);
+		let body = doc.body();
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen
+			.set_surface_env(stencil_term::SurfaceEnv { keep_commands: true, ..screen.surface_env() });
+		let prompt = "\x1b_npp;s;{\"status\":0}\x1b\\\x1b]133;A\x07  \x1b]133;B\x07";
+		screen.feed(format!("{prompt}{}", run.replace("PROMPT", prompt)).as_bytes());
+		let term =
+			Rc::new(RefCell::new(Terminal::remote(screen, Silent, &stencil_term::Inbox::new())));
+		let handle = GridHandle::mount(&mut doc, body, term);
+		doc.set_style(handle.root(), "width:800px;height:408px");
+		handle.with_grid(&mut doc, |grid, doc| {
+			grid.set_options(doc, Options { command_blocks: true, ..Options::default() });
+			grid.adopt_cell(doc, Cell(Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 }));
+		});
+		for _ in 0..2 {
+			handle.with(&mut doc, |grid, doc, term| grid.draw(doc, term.expect("a terminal")));
+			doc.update(0.0);
+		}
+		let mut copy = |part| {
+			let done = handle.with(&mut doc, |grid, doc, term| {
+				let offered = grid.has_command(part);
+				let done = grid.copy_command(doc, term.expect("a terminal"), part);
+				assert_eq!(offered, done, "offered as it copies: {part:?}");
+				done
+			});
+			done
+				.expect("mounted")
+				.then(|| doc.copied().expect("copied").to_owned())
+		};
+		(copy(CommandPart::Output), copy(CommandPart::Both))
+	};
+	let some = |output: &str, both: &str| (Some(output.to_owned()), Some(both.to_owned()));
+	let only = |both: &str| (None, Some(both.to_owned()));
+
+	let ended = "\x1b]133;D;0\x07PROMPT";
+	let ls = "ls\r\n\x1b]133;C;cmdline=ls\x07";
+	assert_eq!(copied(&format!("{ls}a\r\nb\r\n{ended}")), some("a\nb\n", "ls\na\nb\n"));
+	assert_eq!(copied(&format!("{ls}{ended}")), only("ls"), "no output");
+	let typed = "for i in 1\r\ndo echo $i\r\ndone\r\n";
+	let url = "for%20i%20in%201%0Ado%20echo%20%24i%0Adone";
+	let lines = format!("{typed}\x1b]133;C;cmdline_url={url}\x07");
+	assert_eq!(
+		copied(&format!("{lines}1\r\n{ended}")),
+		some("1\n", "for i in 1\ndo echo $i\ndone\n1\n"),
+		"as typed"
+	);
+	assert_eq!(copied(ls), only("ls"), "running, nothing printed yet");
+	assert_eq!(copied(&format!("{ls}a\r\n")), some("a\n", "ls\na\n"), "running");
+	let unknown = format!("ls\r\n\x1b]133;C\x07a\r\n{ended}");
+	assert_eq!(copied(&unknown), (Some("a\n".to_owned()), None), "no command line");
+}
+
 /// A command whose prompt scrolled above the view keeps its toolbar at the
 /// view's top, and a host's copy and fold commands act on the command a
 /// reader is at: the last one at the live end, the one at the view's top

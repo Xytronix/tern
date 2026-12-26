@@ -9,10 +9,11 @@
 //! preset's, else Tern's default (a ⌘ chord on Apple keyboards, kitty's
 //! Ctrl+Shift one on PCs).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use stencil_i18n::Locale;
 use stencil_macros::keymap;
+use stencil_term::PromptBar;
 use stencil_termview::CommandPart;
 use stencil_ui::Shortcut;
 use tern_icons::Icon;
@@ -502,6 +503,9 @@ pub enum Command {
 	/// Copy what the focused pane's command block in view printed.
 	#[key(label = "core.commands.copy_command_output", icon = Icon::Copy)]
 	CopyCommandOutput,
+	/// Copy that command line and, under it, what it printed, if anything.
+	#[key(label = "core.commands.copy_command_and_output", icon = Icon::Copy)]
+	CopyCommandAndOutput,
 	/// Fold or unfold the output of the focused pane's command block in
 	/// view, else the long output nearest its view.
 	#[key(
@@ -1933,6 +1937,12 @@ impl Command {
 			// The focused pane shows a command block with that to copy.
 			Self::CopyCommand => has_command(app, CommandPart::Line),
 			Self::CopyCommandOutput => has_command(app, CommandPart::Output),
+			// Not once its shell ended: the blocks stay drawn, with nothing to
+			// copy from.
+			Self::CopyCommandAndOutput => {
+				has_command(app, CommandPart::Both)
+					&& app.session.focused().is_some_and(|p| p.term.is_some())
+			},
 			// The draft editor is open, or the focused pane's composer holds
 			// a draft.
 			Self::EditDraft => super::draft::available(app),
@@ -2427,6 +2437,13 @@ impl Command {
 			},
 			Self::CopyCommandOutput => {
 				copy_command(app, CommandPart::Output);
+				return;
+			},
+			Self::CopyCommandAndOutput => {
+				match app.menus.pressed_command() {
+					Some((id, command)) => copy_command_of(app, id, &command),
+					None => copy_command(app, CommandPart::Both),
+				}
 				return;
 			},
 			Self::FoldOutput => {
@@ -3210,6 +3227,22 @@ fn copy_command(app: &mut Tern, part: CommandPart) {
 		handle.with_term(ui, Some(term), |grid, ui, term| {
 			if let Some(term) = term {
 				grid.copy_command(ui, term, part);
+			}
+		});
+	}
+}
+
+/// Copies the line and output of pane `id`'s `command`
+/// ([`stencil_termview::GridMenu::command`]).
+fn copy_command_of(app: &mut Tern, id: u64, command: &Arc<PromptBar>) {
+	let Some(handle) = app.stage.grid_handle(id) else {
+		return;
+	};
+	let Tern { ui, session, .. } = app;
+	if let Some(term) = session.pane_mut(id).and_then(|p| p.term.as_mut()) {
+		handle.with_term(ui, Some(term), |grid, ui, term| {
+			if let Some(term) = term {
+				grid.copy_command_of(ui, term, command);
 			}
 		});
 	}

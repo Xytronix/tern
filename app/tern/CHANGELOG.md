@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- **Copy command and output** in a shell's right-click menu and the command palette, with Command blocks on (Settings › Terminal)
+
 ## 1.0.4
 
 ### Added

@@ -14,6 +14,7 @@ use std::{
 	borrow::Cow,
 	num::{NonZeroU16, NonZeroU32},
 	rc::Rc,
+	sync::Arc,
 };
 
 use stencil_kit::{
@@ -21,6 +22,7 @@ use stencil_kit::{
 	place_at,
 };
 use stencil_math::Vec2;
+use stencil_term::PromptBar;
 use stencil_termview::GridMenu;
 use stencil_ui::{
 	Document, Event, EventKind, Key, Modifiers, NodeId,
@@ -69,6 +71,8 @@ pub struct Menus {
 	opener:  Option<NodeId>,
 	/// The open tab menu's limit sliders' values.
 	draft:   Option<Draft>,
+	/// [`Menus::pressed_command`].
+	command: Option<(u64, Arc<PromptBar>)>,
 }
 
 /// What a tab menu's limit sliders ([`limit_rows`]) moved to, applied when
@@ -165,6 +169,22 @@ impl Menus {
 	pub fn root(&self) -> Option<NodeId> {
 		self.open.map(|m| m.root).or(self.rename)
 	}
+
+	/// The pane and command [`Command::CopyCommandAndOutput`] copies instead
+	/// of the one in view, while a pane menu's row runs it
+	/// ([`copy_pressed`]).
+	pub(super) fn pressed_command(&self) -> Option<(u64, Arc<PromptBar>)> {
+		self.command.clone()
+	}
+}
+
+/// Runs [`Command::CopyCommandAndOutput`] on pane `id`'s `command`, the one
+/// its menu was opened on, also where a plugin's override runs the built-in
+/// itself.
+fn copy_pressed(app: &mut Tern, id: u64, command: Arc<PromptBar>) {
+	app.menus.command = Some((id, command));
+	Command::CopyCommandAndOutput.run(app);
+	app.menus.command = None;
 }
 
 /// Opens `items` as a context menu with the top-left corner at viewport
@@ -701,7 +721,8 @@ fn open_pane_menu(
 			.surfaces(id)
 			.and_then(|views| views.markdown_at(&app.ui, Vec2::new(p.x, p.y)))
 	});
-	let GridMenu { selected, link, hyperlink, selection_url, .. } = press.unwrap_or_default();
+	let GridMenu { selected, link, hyperlink, selection_url, command, .. } =
+		press.unwrap_or_default();
 	let copy_target = block.as_ref().filter(|_| !selected).map(|block| block.root);
 	// The link under the press, else the one the selection is.
 	let link = link
@@ -718,6 +739,16 @@ fn open_pane_menu(
 		if source != stencil_ui::input::selection_text(&app.ui) {
 			items.push(copy_item(&stencil_i18n::tr!("core.menus.copy_as_markdown"), source));
 		}
+	}
+	if let Some(command) = command.filter(|_| running && !chat) {
+		items.push(
+			MenuItem::new(Command::CopyCommandAndOutput.label())
+				.lead(Command::CopyCommandAndOutput.icon())
+				.on_click(move |doc: &mut Document| {
+					let command = command.clone();
+					super::defer(doc, move |app| copy_pressed(app, id, command));
+				}),
+		);
 	}
 	// A program's docked composer (omp's, an ACP chat's) takes the selection
 	// as a quote to reply under.
@@ -2207,6 +2238,232 @@ mod tests {
 		click(&mut app, PointerButton::Secondary, 1);
 		assert!(super::is_open(&app));
 		assert!(!app.ui.has_class(root, "copy-target"));
+	}
+
+	/// A screen on which a shell ran `runs`, each a line and its output, and
+	/// takes input.
+	fn ran(runs: &[(&str, &str)]) -> stencil_term::Screen {
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen
+			.set_surface_env(stencil_term::SurfaceEnv { keep_commands: true, ..screen.surface_env() });
+		let prompt = "\x1b_npp;s;{\"status\":0}\x1b\\\x1b]133;A\x07  \x1b]133;B\x07";
+		for (line, output) in runs {
+			screen.feed(
+				format!("{prompt}{line}\r\n\x1b]133;C;cmdline={line}\x07{output}\r\n\x1b]133;D;0\x07")
+					.as_bytes(),
+			);
+		}
+		screen.feed(prompt.as_bytes());
+		screen
+	}
+
+	const THREE: [(&str, &str); 3] = [("one", "first"), ("two", "second"), ("three", "third")];
+
+	/// A shell showing `screen` with Command blocks on, on a desktop or a
+	/// tablet: the app, the pane and its blocks' rects, the prompt taking
+	/// input last.
+	fn shell(tablet: bool, screen: stencil_term::Screen) -> (Tern, u64, Vec<stencil_ui::gfx::Rect>) {
+		let settings = Settings { command_blocks: true, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1180.0, 820.0, 1.0);
+		if tablet {
+			phone::Script::Phone(None)
+				.run(&mut app)
+				.expect("the touch client");
+			assert!(phone::client(&app) && !phone::on(&app), "a tablet");
+		}
+		let pane = app.session.focus_id().expect("a pane");
+		let inbox = stencil_term::Inbox::new();
+		app.session.pane_mut(pane).expect("the pane").term =
+			Some(stencil_term::Terminal::remote(screen, crate::session::tests::Played, &inbox));
+		app.render();
+		for now in [0.0, 500.0, 1000.0] {
+			stencil_window::update(&mut app, now);
+		}
+		app.stage.reclaim_terms(&mut app.session);
+		let mut blocks: Vec<_> = app
+			.ui
+			.query_all(".tv-cmd:not(.gone)")
+			.expect("selector")
+			.into_iter()
+			.map(|block| app.ui.rect(block).raw())
+			.collect();
+		blocks.sort_by(|a, b| a.y.total_cmp(&b.y));
+		(app, pane, blocks)
+	}
+
+	/// A right-click at (`x`, `y`), or a finger's long press there.
+	fn press_menu(app: &mut Tern, x: f32, y: f32, finger: bool) {
+		let pointer = if finger {
+			Pointer { kind: PointerType::Touch, id: 1, ..Pointer::MOUSE }
+		} else {
+			Pointer::MOUSE
+		};
+		let (button, mods) = (PointerButton::Secondary, Modifiers::default());
+		app.stage.lend_terms(&mut app.session);
+		app.ui
+			.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		app.ui
+			.handle_input(InputEvent::PointerUp { x, y, button, pointer, mods });
+		app.stage.reclaim_terms(&mut app.session);
+		app.drain_deferred();
+	}
+
+	/// What the open menu's Copy command and output copies; `None` without
+	/// that row.
+	fn copied_from_menu(app: &mut Tern) -> Option<String> {
+		app.ui.update(2000.0);
+		let rows = app.ui.query_all(".pop .mi").expect("selector");
+		assert!(!rows.is_empty(), "the menu shows");
+		let row = rows
+			.into_iter()
+			.find(|&row| app.ui.text_content(row).contains("Copy command and output"))?;
+		app.ui.click(row);
+		app.drain_deferred();
+		Some(app.ui.copied().unwrap_or("nothing copied").to_owned())
+	}
+
+	/// The menu of a right-click or a long press copies the command under it
+	/// with its output, not the last one in view, and has no such row off a
+	/// command.
+	#[test]
+	fn a_shell_menu_copies_the_command_under_the_press_with_its_output() {
+		for tablet in [false, true] {
+			let copied = |nth: usize| {
+				let (mut app, _, blocks) = shell(tablet, ran(&THREE));
+				assert_eq!(blocks.len(), 4);
+				let at = blocks[nth];
+				// Right of the text, which a long press would select.
+				press_menu(&mut app, at.x + 400.0, at.y + 4.0, tablet);
+				copied_from_menu(&mut app)
+			};
+			assert_eq!(copied(0).as_deref(), Some("one\nfirst\n"), "tablet: {tablet}");
+			assert_eq!(copied(1).as_deref(), Some("two\nsecond\n"), "tablet: {tablet}");
+			assert_eq!(copied(3), None, "the prompt taking input, tablet: {tablet}");
+		}
+	}
+
+	/// The menu copies the command it was opened on or nothing, whatever
+	/// happens to the screen under it: its lines take other numbers, which
+	/// another command had, and the same line may have run before with other
+	/// output.
+	#[test]
+	fn an_open_shell_menu_keeps_to_the_command_it_was_opened_on() {
+		// The last command, once `change` is done to the screen under the menu.
+		let copied = |screen, change: &dyn Fn(&mut stencil_term::Screen)| {
+			let (mut app, pane, blocks) = shell(false, screen);
+			let at = blocks[blocks.len() - 2];
+			press_menu(&mut app, at.x + 40.0, at.y + 4.0, false);
+			let term = app.session.pane_mut(pane).and_then(|p| p.term.as_mut());
+			change(term.expect("the shell").screen_mut());
+			copied_from_menu(&mut app).expect("the row")
+		};
+		let long = format!("{0}\r\n{0}", "x".repeat(75));
+		let narrow = |screen: &mut stencil_term::Screen| {
+			assert_eq!(screen.history_len(), 0, "an empty scrollback");
+			screen.resize(40, 40);
+			assert_eq!(screen.history_len(), 0, "still empty");
+		};
+		let named = ran(&[("one", &long), ("two", "second"), ("three", "third")]);
+		assert_eq!(copied(named, &narrow), "three\nthird\n", "narrower");
+		let same = ran(&[("one", &long), ("make", "second"), ("make", "third")]);
+		assert_eq!(copied(same, &narrow), "make\nthird\n", "the same line twice, narrower");
+
+		let runs: Vec<_> = (1..=20)
+			.map(|i| (format!("run{i}"), i.to_string()))
+			.collect();
+		let runs: Vec<_> = runs.iter().map(|(a, b)| (&**a, &**b)).collect();
+		let all = ran(&runs);
+		let history = all.save_history();
+		let tail = stencil_term::Screen::restore(&all.save(), stencil_term::Config::default());
+		let older = |screen: &mut stencil_term::Screen| {
+			assert_eq!(screen.history_len(), 0, "the scrollback is still to come");
+			screen.restore_history(&history).expect("a scrollback");
+			assert!(screen.history_len() > 0, "it came");
+		};
+		assert_eq!(copied(tail.expect("a snapshot"), &older), "run20\n20\n", "older lines");
+
+		let scrolled = |screen: &mut stencil_term::Screen| screen.feed("\r\n".repeat(300).as_bytes());
+		assert_eq!(copied(ran(&THREE), &scrolled), "three\nthird\n", "in the scrollback");
+		let both = |screen: &mut stencil_term::Screen| {
+			scrolled(screen);
+			screen.resize(40, 24);
+		};
+		// Rewrapping the scrollback draws its bars anew.
+		assert_eq!(copied(ran(&THREE), &both), "nothing copied", "there, then narrower");
+		let reset = |screen: &mut stencil_term::Screen| screen.feed(b"\x1bc");
+		assert_eq!(copied(ran(&THREE), &reset), "nothing copied", "gone");
+	}
+
+	/// A plugin's override of the command runs from the menu's row too, before
+	/// the built-in or in its place. The built-in still copies the command
+	/// under the press when the override runs it itself.
+	#[test]
+	#[cfg(native)]
+	fn a_shell_menus_copy_runs_the_commands_override() {
+		let copied = |rest: &str| {
+			let (mut app, _, blocks) = shell(false, ran(&THREE));
+			let dir = tempfile::tempdir().expect("tmp");
+			let entry = format!(
+				r#"
+				local tern = require("tern")
+				tern.override("copy_command_and_output", function(cx)
+					cx:toast("info", "override ran")
+					{rest}
+				end)
+				"#
+			);
+			crate::plugins::load_entry(&mut app, dir.path(), "probe", &entry);
+			press_menu(&mut app, blocks[0].x + 40.0, blocks[0].y + 4.0, false);
+			let copied = copied_from_menu(&mut app).expect("the row");
+			let toasts = app.ui.query_all(".toast").expect("selector");
+			let ran = toasts
+				.into_iter()
+				.filter(|&toast| app.ui.text_content(toast).contains("override ran"))
+				.count();
+			assert_eq!(ran, 1, "{rest}");
+			copied
+		};
+		assert_eq!(copied("return true"), "nothing copied", "in its place");
+		assert_eq!(copied("return false"), "one\nfirst\n", "before it");
+		let itself = r#"cx:command("copy_command_and_output") return true"#;
+		assert_eq!(copied(itself), "one\nfirst\n", "not the last command in view");
+	}
+
+	/// On a tablet, the selection's edit menu floats over other commands'
+	/// rows: the menu its ⋯ opens is about the selection, not a command.
+	#[test]
+	#[cfg(native)]
+	fn a_tablet_selections_menu_copies_no_command_it_floats_over() {
+		for nth in [0, 2] {
+			let (mut app, _, blocks) = shell(true, ran(&THREE));
+			// The output's row, the block's last, on its first word.
+			let at = blocks[nth];
+			press_menu(&mut app, at.x + 20.0, at.y + at.h - 6.0, true);
+			app.ui.update(1500.0);
+			let more = app.ui.query_all(".ts-more").expect("selector");
+			app.ui.click(*more.first().expect("the edit menu shows"));
+			app.drain_deferred();
+			assert_eq!(copied_from_menu(&mut app), None);
+		}
+	}
+
+	/// The blocks of a shell that ended stay drawn, but nothing copies from
+	/// them: neither the palette nor a long press's menu offers it.
+	#[test]
+	#[cfg(native)]
+	fn an_ended_shell_offers_no_copy_of_a_command_and_its_output() {
+		let (mut app, pane, blocks) = shell(true, ran(&THREE));
+		assert!(super::Command::CopyCommandAndOutput.available(&app), "while it runs");
+		let p = app.session.pane_mut(pane).expect("the pane");
+		p.ended = p.term.take();
+		app.render();
+		stencil_window::update(&mut app, 1200.0);
+		app.stage.reclaim_terms(&mut app.session);
+		assert!(!super::Command::CopyCommandAndOutput.available(&app), "the palette");
+		press_menu(&mut app, blocks[1].x + 40.0, blocks[1].y + 4.0, true);
+		assert_eq!(copied_from_menu(&mut app), None, "the menu");
 	}
 
 	/// The phone client with its pane's field holding the keys, typing

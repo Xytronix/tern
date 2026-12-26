@@ -989,6 +989,7 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 			| Command::OpenScrollback
 			| Command::CopyCommand
 			| Command::CopyCommandOutput
+			| Command::CopyCommandAndOutput
 			| Command::FoldOutput
 			| Command::Clear
 			| Command::Restart,

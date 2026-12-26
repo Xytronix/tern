@@ -283,7 +283,15 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 			let link = link.map(|l| l.url);
 			doc.emit(
 				root,
-				TermAction::Menu(GridMenu { x, y, selected, link, hyperlink, selection_url }),
+				TermAction::Menu(GridMenu {
+					x,
+					y,
+					selected,
+					link,
+					hyperlink,
+					selection_url,
+					command: None,
+				}),
 			);
 		},
 		Pressed::Url(link) => open_link(doc, root, &link, ev.mods),

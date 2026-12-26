@@ -1337,6 +1337,7 @@ const fn topic(command: Command) -> usize {
 		| Command::OpenScrollback
 		| Command::CopyCommand
 		| Command::CopyCommandOutput
+		| Command::CopyCommandAndOutput
 		| Command::FoldOutput
 		| Command::Clear
 		| Command::GotoDirectory

@@ -1626,7 +1626,15 @@ fn handle_term_action(app: &mut Tern, id: u64, action: TermAction) {
 
 /// A tmux pane mirror's overlay grid opens its host pane's menu.
 fn grid_menu(app: &mut Tern, id: u64, mut menu: GridMenu) {
-	let id = app.session.mirror_host(id).unwrap_or(id);
+	let host = app.session.mirror_host(id);
+	if host.is_none() {
+		// A mirror's commands aren't its host pane's.
+		menu.command = app
+			.stage
+			.grid(&app.ui, id)
+			.and_then(|grid| grid.command_under(&app.ui, menu.y));
+	}
+	let id = host.unwrap_or(id);
 	if term_blocks::sha_menu(app, id, menu.x, menu.y) {
 		return;
 	}
