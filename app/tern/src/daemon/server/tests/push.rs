@@ -223,21 +223,21 @@ pub(in crate::daemon::server) fn outcome(daemon: &mut Daemon, wakeup: &Wakeup) {
 /// Applies the notes other threads send `daemon`, up to and with the one
 /// that the gateway took the end of its phone's live surface.
 fn end_taken(daemon: &mut Daemon, wakeup: &Wakeup) {
-	surface_taken(daemon, wakeup, Event::End);
+	surface_answered(daemon, wakeup, Event::End, End::Sent);
 }
 
 /// Applies the notes other threads send `daemon`, up to and with the one
-/// that the gateway took an `event` of its phone's live surface.
-fn surface_taken(daemon: &mut Daemon, wakeup: &Wakeup, event: Event) {
+/// that an `event` of its phone's live surface ended with `end`.
+fn surface_answered(daemon: &mut Daemon, wakeup: &Wakeup, event: Event, end: End) {
 	loop {
 		let note = wakeup.rx.recv_timeout(WAIT).expect("the sender's note");
-		let taken = matches!(
+		let answered = matches!(
 			note,
-			Note::Push(Outcome { told: Told::Surface { event: told, .. }, end: End::Sent, .. })
-				if told == event
+			Note::Push(Outcome { told: Told::Surface { event: told, .. }, end: ended, .. })
+				if told == event && ended == end
 		);
 		daemon.note(note);
-		if taken {
+		if answered {
 			return;
 		}
 	}
@@ -713,9 +713,95 @@ fn a_finished_turn_waiting_for_a_failure_is_pushed_though_work_begins_anew() {
 		written(&mut daemon, 7, WORKING);
 		daemon.push_due(now);
 		drop(go);
-		surface_taken(&mut daemon, &wakeup, Event::Update);
+		surface_answered(&mut daemon, &wakeup, Event::Update, End::Sent);
 		assert_eq!(heard_before_a_wait(&mut daemon, &posts), expected, "{status}");
 	}
+}
+
+/// Pane 7's turn fails, its state's post still unanswered, and the next one
+/// finishes and is cleared: the finished turn waits for that answer.
+fn finished_behind_a_failure(daemon: &mut Daemon, posts: &Receiver<(String, serde_json::Value)>) {
+	written(daemon, 7, FAILED);
+	daemon.push_due(Instant::now());
+	assert_eq!(heard_as(&next_post(posts)), "alert");
+	written(daemon, 7, &[WORKING, DONE, CLEAR].concat());
+	daemon.push_due(Instant::now());
+}
+
+/// The next post `posts` brings that the phone hears, as [`heard_as`] says.
+fn next_heard(posts: &Receiver<(String, serde_json::Value)>) -> String {
+	loop {
+		let post = next_post(posts);
+		if heard_as(&post) != "silent" {
+			return heard_as(&post).to_owned();
+		}
+	}
+}
+
+#[test]
+fn a_finished_turn_waiting_for_a_failure_gives_way_to_its_panes_next_wait_or_failure() {
+	let mut heard = Vec::new();
+	for (case, next) in [("wait", BLOCKED), ("failure", FAILED)] {
+		for status in [202, 413] {
+			let (url, posts, go) = held_gateway(vec![status]);
+			let (wakeup, mut daemon, _given, _phone) = live(&url);
+			finished_behind_a_failure(&mut daemon, &posts);
+			written(&mut daemon, 7, next);
+			daemon.push_due(Instant::now());
+			drop(go);
+			surface_answered(&mut daemon, &wakeup, Event::Update, End::Sent);
+			assert_eq!(next_heard(&posts), "alert", "{case}, {status}");
+			heard.push((case, status, heard_before_a_wait(&mut daemon, &posts)));
+		}
+	}
+	// Nothing after the alert for what the pane does now.
+	heard.retain(|(.., after)| !after.is_empty());
+	assert_eq!(heard, []);
+}
+
+#[test]
+fn a_failure_no_state_told_is_pushed_before_the_wait_that_took_a_finished_turns_place() {
+	let (url, posts, go) = held_gateway(vec![413; 2]);
+	let (wakeup, mut daemon, _given, _phone) = live(&url);
+	finished_behind_a_failure(&mut daemon, &posts);
+	written(&mut daemon, 7, BLOCKED);
+	daemon.push_due(Instant::now());
+	drop(go);
+	assert_eq!(next_heard(&posts), "alert");
+	for _ in 0..2 {
+		surface_answered(&mut daemon, &wakeup, Event::Update, End::Refused(413));
+	}
+	assert_eq!([(); 2].map(|()| next_heard(&posts)), ["failed", "needs-you"]);
+}
+
+#[test]
+fn a_finished_turn_waiting_for_a_failure_gives_way_to_its_panes_next_finished_turn() {
+	// A state shows the next one in silence, or it waits for the failure too.
+	let mut wrong = Vec::new();
+	for (next, status, expected) in [
+		(&[WORKING, DONE][..], 202, &[][..]),
+		(&[WORKING, DONE], 413, &["alert"]),
+		(&[WORKING, DONE, CLEAR], 202, &["finished"]),
+		(&[WORKING, DONE, CLEAR], 413, &["failed", "finished"]),
+	] {
+		let (url, posts, go) = held_gateway(vec![status]);
+		let (wakeup, mut daemon, _given, _phone) = live(&url);
+		finished_behind_a_failure(&mut daemon, &posts);
+		written(&mut daemon, 7, &next.concat());
+		daemon.push_due(Instant::now());
+		drop(go);
+		let event = if next.contains(&CLEAR) {
+			Event::End
+		} else {
+			Event::Update
+		};
+		surface_answered(&mut daemon, &wakeup, event, End::Sent);
+		let told = heard_before_a_wait(&mut daemon, &posts);
+		if told != expected {
+			wrong.push((status, next.len(), told));
+		}
+	}
+	assert_eq!(wrong, []);
 }
 
 #[test]

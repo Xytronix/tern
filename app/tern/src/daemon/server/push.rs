@@ -531,12 +531,9 @@ impl Daemon {
 			if let Some(live) = self.push.surfaces.get_mut(&call.grant) {
 				announced.push(call.grant.clone());
 				// A pane's newer call stands for its older one, but for a failure
-				// yet to be told, which outlasts what the pane does next, and a
-				// finished turn held for one, which no state shows.
-				live.owed.retain(|Owed { push, held, .. }| {
-					push.pane != call.pane
-						|| (push.kind == Kind::Failed && call.kind != Kind::Failed)
-						|| (push.kind == Kind::Finished && *held)
+				// yet to be told, which outlasts what the pane does next.
+				live.owed.retain(|Owed { push, .. }| {
+					push.pane != call.pane || (push.kind == Kind::Failed && call.kind != Kind::Failed)
 				});
 				live
 					.owed
