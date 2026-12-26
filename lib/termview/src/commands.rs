@@ -36,7 +36,8 @@ pub enum CommandPart {
 	Both,
 }
 
-/// What a block's button does.
+/// What a block's button or a host's command ([`Grid::copy_command`],
+/// [`Grid::copy_command_of`], [`Grid::toggle_fold`]) does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
 	/// Copies the command line.
