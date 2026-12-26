@@ -4,10 +4,21 @@
 //! languages whose button labels are wider than a whole row. A tablet's pages,
 //! which have the width, keep their touch sizes.
 
+use std::process::Command;
+
 use stencil_harness::{Session, Viewport};
 use stencil_image::{Format, Limits, decode};
-use stencil_ui::{css::Property, gfx};
-use tern::view::{Tern, prefs::Page};
+use stencil_ui::{Document, NodeId, css::Property, gfx};
+use stencil_window::{App as _, Doc};
+use tern::{
+	daemon::remote,
+	session,
+	settings::{self, Settings},
+	view::{
+		Tern,
+		prefs::{self, Page},
+	},
+};
 
 /// What a page shows in a row besides a setting's label and hint.
 const CONTROLS: &str = ".pf-rows :is(button, input, textarea, .btn, .sel-btn, .pf-seg, .pf-step, \
@@ -433,8 +444,64 @@ fn a_hosts_hidden_buttons_leave_no_blank_line() {
 	}
 }
 
+/// The buttons of host row `row` in document order: icons, then the one labeled
+/// button, which ends where the row does.
+fn buttons_to_the_labeled(ui: &Document, row: NodeId, at: &str) -> Vec<NodeId> {
+	let mut buttons = ui.query_all(".tn-ph-acts button").expect("selector");
+	buttons.retain(|&n| ui.closest(n, ".tn-ph") == Some(row));
+	let labeled = buttons.iter().position(|&n| ui.has_class(n, "btn"));
+	assert_eq!(labeled, Some(buttons.len() - 1), "{at}: the labeled button is the row's last");
+	let end = ui.rect_now(buttons[buttons.len() - 1]).raw().right();
+	let padding = ui
+		.node(row)
+		.style()
+		.computed
+		.px(Property::PaddingRight, 0.0);
+	let room = ui.rect_now(row).raw().right() - padding;
+	assert!((end - room).abs() < 0.5, "{at}: the labeled button ends at {end}, its row at {room}");
+	buttons
+}
+
+/// A saved host's Connect ends its row as the live hosts' labeled buttons do.
+#[test]
+fn a_saved_hosts_connect_ends_its_row() {
+	// Saved hosts are read from the process's configuration directory: a child
+	// has its own.
+	const CHILD: &str = "TERN_TEST_SAVED_HOST_ROW";
+	if std::env::var_os(CHILD).is_none() {
+		let dir = tempfile::tempdir().expect("a configuration directory");
+		let status = Command::new(std::env::current_exe().expect("the test binary"))
+			.args(["--exact", "settings_width::a_saved_hosts_connect_ends_its_row", "--nocapture"])
+			.env(CHILD, "1")
+			.env(settings::CONFIG_DIR_ENV, dir.path())
+			.status()
+			.expect("run in isolation");
+		assert!(status.success(), "the child exited with {status}");
+		return;
+	}
+	let dir = tempfile::tempdir().expect("a session directory");
+	stencil_platform::set_app_identity(Tern::identity());
+	remote::add_host(&"me@studio".parse().expect("a host")).expect("save the host");
+	let settings = Settings { reconnect_hosts: false, ..Settings::default() };
+	let mut app = Tern::new(session::Session::new(settings, dir.path().to_path_buf(), false));
+	for width in [1280.0, 440.0] {
+		app.ui.set_viewport(width, 800.0, 1.0);
+		prefs::open(&mut app, Some(Page::Hosts));
+		for now in [100.0, 200.0] {
+			Doc::tick(&mut app, now + f64::from(width));
+			stencil_window::update(&mut app, now + f64::from(width));
+		}
+		let rows = app
+			.ui
+			.query_all(".tn-ph.off:has(.icon-btn)")
+			.expect("selector");
+		assert_eq!(rows.len(), 1, "{width}px: the saved host");
+		buttons_to_the_labeled(&app.ui, rows[0], &format!("{width}px"));
+	}
+}
+
 /// Tab from the first button of each remote host's row meets the rest from left
-/// to right, line by line.
+/// to right, line by line, up to the labeled one at the row's end.
 fn assert_tab_order(session: &mut Session<Tern>, at: &str) {
 	let rows = {
 		let ui = &session.app().ui;
@@ -442,8 +509,7 @@ fn assert_tab_order(session: &mut Session<Tern>, at: &str) {
 	};
 	for row in rows {
 		let ui = &mut session.app().ui;
-		let mut buttons = ui.query_all(".tn-ph-acts button").expect("selector");
-		buttons.retain(|&n| ui.closest(n, ".tn-ph") == Some(row));
+		let buttons = buttons_to_the_labeled(ui, row, at);
 		ui.focus(buttons[0]);
 		let mut last = ui.rect_now(buttons[0]).raw();
 		for _ in 1..buttons.len() {

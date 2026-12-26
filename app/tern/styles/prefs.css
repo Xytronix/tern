@@ -211,8 +211,8 @@
 		}
 		/* a host's icon buttons stay beside its name, which wraps where it is longer than the room they leave. Labeled
 		   ones take them along below it where they would leave too little to read the name and status: there
-		   (`.below`, view/prefs/hosts.rs) the icons show without a hover, on one line: the label's, or the next where
-		   they do not fit after it */
+		   (`.below`, view/prefs/hosts.rs) the icons show without a hover, on one line: the label's, or the one above
+		   where they do not fit before it */
 		.tn-ph {
 			flex-wrap: wrap;
 		}

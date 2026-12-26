@@ -223,6 +223,13 @@ fn host(
 	};
 	doc.set_text(sub, &line);
 	doc.set_attr(sub, "title", line);
+	// A browser tab has no remote hosts: its one host is the page's.
+	#[cfg(native)]
+	if !local {
+		let icons = icon_group(doc, acts);
+		toggles(doc, prefs, model, icons, address, name);
+		remote_actions(doc, icons, row.id, name);
+	}
 	#[cfg(desktop)]
 	if let Some(upgrade) = upgrade {
 		let id = row.id;
@@ -245,13 +252,9 @@ fn host(
 				on:click={move |doc: &mut Document, _| crate::view::defer(doc, move |app| crate::view::hosts::update::start(app, id))}><i:download/>{stencil_i18n::tr!("prefs.hosts.update")}</button>
 		);
 	}
-	// A browser tab has no remote hosts: its one host is the page's.
 	#[cfg(native)]
 	if !local {
 		attention(doc, ph, acts, row.id, state);
-		let icons = icon_group(doc, acts);
-		toggles(doc, prefs, model, icons, address, name);
-		remote_actions(doc, icons, row.id, name);
 	}
 }
 
@@ -432,8 +435,9 @@ fn attention(doc: &mut Document, ph: NodeId, acts: NodeId, id: HostId, state: &H
 	}
 }
 
-/// The icon buttons' group in a host row's `acts`, after its labeled button:
-/// they share a line, beside it or below it, in the order Tab goes.
+/// The icon buttons' group in a host row's `acts`, before its labeled button,
+/// which ends the row: they share a line, beside it or above it, in the order
+/// Tab goes.
 #[cfg(native)]
 fn icon_group(doc: &mut Document, acts: NodeId) -> NodeId {
 	let icons = doc.create(Tag::Div);
@@ -516,15 +520,6 @@ fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: No
 		);
 		let (gone, gone_name) = (spec.clone(), name.clone());
 		let target = spec;
-		let to = address.clone();
-		let conn_btn = doc.create(Tag::Button);
-		doc.append(acts, conn_btn);
-		ui!(patch doc, conn_btn =>
-			<button class="btn sm" on:click={move |doc: &mut Document, _| {
-				let address = to.clone();
-				crate::view::defer(doc, move |app| crate::view::hosts::connect_saved(app, &address));
-			}}><i:server/>{stencil_i18n::tr!("prefs.hosts.connect")}</button>
-		);
 		let icons = icon_group(doc, acts);
 		toggles(doc, prefs, model, icons, &address, &name);
 		let rename_btn = doc.create(Tag::Button);
@@ -546,6 +541,15 @@ fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: No
 					let (gone, gone_name) = (gone.clone(), gone_name.clone());
 					crate::view::defer(doc, move |app| crate::view::hosts::forget_saved(app, &gone, &gone_name));
 				}}><i:trash/></button>
+		);
+		let to = address.clone();
+		let conn_btn = doc.create(Tag::Button);
+		doc.append(acts, conn_btn);
+		ui!(patch doc, conn_btn =>
+			<button class="btn sm" on:click={move |doc: &mut Document, _| {
+				let address = to.clone();
+				crate::view::defer(doc, move |app| crate::view::hosts::connect_saved(app, &address));
+			}}><i:server/>{stencil_i18n::tr!("prefs.hosts.connect")}</button>
 		);
 	}
 }
