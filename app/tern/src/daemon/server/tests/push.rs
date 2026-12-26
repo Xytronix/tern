@@ -223,11 +223,18 @@ pub(in crate::daemon::server) fn outcome(daemon: &mut Daemon, wakeup: &Wakeup) {
 /// Applies the notes other threads send `daemon`, up to and with the one
 /// that the gateway took the end of its phone's live surface.
 fn end_taken(daemon: &mut Daemon, wakeup: &Wakeup) {
+	surface_taken(daemon, wakeup, Event::End);
+}
+
+/// Applies the notes other threads send `daemon`, up to and with the one
+/// that the gateway took an `event` of its phone's live surface.
+fn surface_taken(daemon: &mut Daemon, wakeup: &Wakeup, event: Event) {
 	loop {
 		let note = wakeup.rx.recv_timeout(WAIT).expect("the sender's note");
 		let taken = matches!(
 			note,
-			Note::Push(Outcome { told: Told::Surface { event: Event::End, .. }, end: End::Sent, .. })
+			Note::Push(Outcome { told: Told::Surface { event: told, .. }, end: End::Sent, .. })
+				if told == event
 		);
 		daemon.note(note);
 		if taken {
@@ -618,4 +625,130 @@ fn a_finished_turn_its_surface_cannot_show_within_half_a_minute_is_pushed_at_onc
 	let (path, body) = next_post(&posts);
 	assert_eq!((path.as_str(), body["kind"].as_str()), ("notify", Some("finished")));
 	outcome(&mut daemon, &wakeup);
+}
+
+/// What the phone hears up to pane 8's next wait, but for silent states.
+fn heard_before_a_wait(
+	daemon: &mut Daemon,
+	posts: &Receiver<(String, serde_json::Value)>,
+) -> Vec<String> {
+	fed_pane(daemon, 8, "");
+	written(daemon, 8, BLOCKED);
+	daemon.push_due(Instant::now());
+	let mut told = Vec::new();
+	loop {
+		let post = next_post(posts);
+		if post.0 == "activity" && post.1["priority"] == "high" && surface_post(&post.1).1 {
+			return told;
+		}
+		if heard_as(&post) != "silent" {
+			told.push(heard_as(&post).to_owned());
+		}
+	}
+}
+
+#[test]
+fn a_failure_waiting_for_room_is_pushed_before_the_finished_turn_that_ends_its_surface() {
+	let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+	let (wakeup, mut daemon, _given, _phone) = live(&url);
+	let now = Instant::now();
+	// The gateway's burst of twenty states.
+	for state in [WORKING, DONE].into_iter().cycle().take(20) {
+		written(&mut daemon, 7, state);
+		daemon.push_due(now);
+		assert_eq!(heard_as(&next_post(&posts)), "silent");
+		outcome(&mut daemon, &wakeup);
+	}
+	// The next has room just before this one's half a minute is over.
+	let now = Instant::now();
+	written(&mut daemon, 7, FAILED);
+	daemon.push_due(now);
+	written(&mut daemon, 7, &[WORKING, DONE, CLEAR].concat());
+	daemon.push_due(now);
+	outcome(&mut daemon, &wakeup);
+	assert_eq!(heard_as(&next_post(&posts)), "failed");
+	assert_eq!(heard_as(&next_post(&posts)), "finished");
+}
+
+#[test]
+fn a_finished_turn_no_surface_shows_is_pushed_after_the_failure_still_to_be_answered() {
+	for (status, expected) in
+		[(202, &["finished"][..]), (413, &["failed", "finished"]), (500, &["failed", "finished"])]
+	{
+		// The look with the finished turn ends the surface, or posts nothing
+		// as an earlier one ended it.
+		for ended in [false, true] {
+			let (url, posts, go) = held_gateway(vec![status]);
+			let (wakeup, mut daemon, _given, _phone) = live(&url);
+			let now = Instant::now();
+			written(&mut daemon, 7, FAILED);
+			daemon.push_due(now);
+			assert_eq!(heard_as(&next_post(&posts)), "alert");
+			if ended {
+				written(&mut daemon, 7, CLEAR);
+				daemon.push_due(now);
+			}
+			written(&mut daemon, 7, &[WORKING, DONE, CLEAR].concat());
+			daemon.push_due(now);
+			drop(go);
+			end_taken(&mut daemon, &wakeup);
+			let told = heard_before_a_wait(&mut daemon, &posts);
+			assert_eq!(told, expected, "{status}, ended before: {ended}");
+		}
+	}
+}
+
+#[test]
+fn a_finished_turn_waiting_for_a_failure_is_pushed_though_work_begins_anew() {
+	for (status, expected) in [(202, &["finished"][..]), (413, &["alert", "finished"])] {
+		let (url, posts, go) = held_gateway(vec![status]);
+		let (wakeup, mut daemon, _given, _phone) = live(&url);
+		let now = Instant::now();
+		written(&mut daemon, 7, FAILED);
+		daemon.push_due(now);
+		assert_eq!(heard_as(&next_post(&posts)), "alert");
+		written(&mut daemon, 7, &[WORKING, DONE, CLEAR].concat());
+		daemon.push_due(now);
+		// The loop has yet to hear what became of the failure and the end.
+		written(&mut daemon, 7, WORKING);
+		daemon.push_due(now);
+		drop(go);
+		surface_taken(&mut daemon, &wakeup, Event::Update);
+		assert_eq!(heard_before_a_wait(&mut daemon, &posts), expected, "{status}");
+	}
+}
+
+#[test]
+fn a_finished_turn_waiting_for_a_failure_is_pushed_when_its_phone_gives_up_its_surface() {
+	let (url, posts, go) = held_gateway(vec![202]);
+	let (_wakeup, mut daemon, given, _phone) = live(&url);
+	let now = Instant::now();
+	written(&mut daemon, 7, FAILED);
+	daemon.push_due(now);
+	assert_eq!(heard_as(&next_post(&posts)), "alert");
+	written(&mut daemon, 7, &[WORKING, DONE, CLEAR].concat());
+	daemon.push_due(now);
+	let given = PushGrant { activity: false, ..given };
+	daemon.note(Note::Request(2, Request::PushGrant { id: 2, grant: given }));
+	drop(go);
+	let mut told = [(); 2].map(|()| heard_as(&next_post(&posts)).to_owned());
+	told.sort_unstable();
+	assert_eq!(told, ["finished", "silent"]);
+}
+
+#[test]
+fn a_finished_turn_that_ends_its_surface_waits_for_no_answer_without_a_failure_before_it() {
+	let (url, posts, go) = held_gateway(vec![202]);
+	let (_wakeup, mut daemon, _given, _phone) = live(&url);
+	let now = Instant::now();
+	written(&mut daemon, 7, WORKING);
+	daemon.push_due(now);
+	assert_eq!(heard_as(&next_post(&posts)), "silent");
+	written(&mut daemon, 7, &[DONE, CLEAR].concat());
+	daemon.push_due(now);
+	// The loop hears no answer: the end and the notification go by themselves.
+	drop(go);
+	let mut told = [(); 2].map(|()| heard_as(&next_post(&posts)).to_owned());
+	told.sort_unstable();
+	assert_eq!(told, ["finished", "silent"]);
 }

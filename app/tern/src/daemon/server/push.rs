@@ -69,6 +69,10 @@ struct Owed {
 	/// The number of the first state posted with it, and when the
 	/// notification goes instead; `None` before one was.
 	posted: Option<(u64, Instant)>,
+	/// The look that found it posted no state to carry it, and none does
+	/// later: its notification goes once its pane's calls before it are told
+	/// ([`Live::due`]).
+	held:   bool,
 }
 
 impl Live {
@@ -77,6 +81,21 @@ impl Live {
 	const fn new(runs: bool, conn: Option<u64>) -> Self {
 		Self { surface: Surface::new(runs), owed: Vec::new(), asked: Vec::new(), conn, front: false }
 	}
+
+	/// Takes the held calls with no call of their pane left before them: their
+	/// notifications are due.
+	fn due(&mut self) -> Vec<Owed> {
+		let mut before = Vec::new();
+		self
+			.owed
+			.extract_if(.., |owed| {
+				if !owed.held {
+					before.push(owed.push.pane);
+				}
+				owed.held && !before.contains(&owed.push.pane)
+			})
+			.collect()
+	}
 }
 
 /// What `owed` has a surface's next state carry at `now`, `panes` standing as
@@ -84,7 +103,8 @@ impl Live {
 fn call(owed: &[Owed], panes: &BTreeMap<u64, Pane>, now: Instant) -> Call {
 	owed
 		.iter()
-		.map(|Owed { push, posted }| {
+		.filter(|owed| !owed.held)
+		.map(|Owed { push, posted, .. }| {
 			let state = panes
 				.get(&push.pane)
 				.map_or(AttentionState::Idle, |p| p.attention.calling());
@@ -286,6 +306,10 @@ impl Daemon {
 				let seq = given.next_shown(unix_ms());
 				self.push.store.posted(grant, seq, unix_now());
 			}
+		} else if !replaced && let Some(live) = earlier {
+			// No answer is heard any more that its held calls could go after.
+			let held = live.owed.into_iter().filter(|owed| owed.held).collect();
+			self.fall_back(grant, held, unix_now(), Instant::now());
 		}
 		self.asks_kept();
 		self.push.stale = true;
@@ -507,11 +531,16 @@ impl Daemon {
 			if let Some(live) = self.push.surfaces.get_mut(&call.grant) {
 				announced.push(call.grant.clone());
 				// A pane's newer call stands for its older one, but for a failure
-				// yet to be told, which outlasts what the pane does next.
-				live.owed.retain(|Owed { push, .. }| {
-					push.pane != call.pane || (push.kind == Kind::Failed && call.kind != Kind::Failed)
+				// yet to be told, which outlasts what the pane does next, and a
+				// finished turn held for one, which no state shows.
+				live.owed.retain(|Owed { push, held, .. }| {
+					push.pane != call.pane
+						|| (push.kind == Kind::Failed && call.kind != Kind::Failed)
+						|| (push.kind == Kind::Finished && *held)
 				});
-				live.owed.push(Owed { push: call, posted: None });
+				live
+					.owed
+					.push(Owed { push: call, posted: None, held: false });
 			}
 		}
 		self.surfaces_due(&announced, matches!(watch, Watch::Here { .. }), at, now);
@@ -656,19 +685,15 @@ impl Daemon {
 			let post = live.surface.look(&seen);
 			// The calls left to it at this look go with the state it posts, and
 			// an end carries none.
-			let carried = post.as_ref().is_some_and(|post| post.event != Event::End);
-			let untold = if carried {
-				Vec::new()
-			} else {
-				live
-					.owed
-					.extract_if(.., |owed| owed.posted.is_none())
-					.collect()
-			};
+			if post.as_ref().is_none_or(|post| post.event == Event::End) {
+				for owed in &mut live.owed {
+					owed.held |= owed.posted.is_none();
+				}
+			}
 			if let Some(post) = post {
 				self.post_surface(&grant, &post, at, now);
 			}
-			self.fall_back(&grant, untold, at, now);
+			self.held_due(&grant, at, now);
 			self.surface_settled(&grant);
 		}
 	}
@@ -688,7 +713,7 @@ impl Daemon {
 				self.push.sender.post(message);
 				self.push.store.posted(grant, seq, at);
 				if let Some(live) = self.push.surfaces.get_mut(grant) {
-					for owed in &mut live.owed {
+					for owed in live.owed.iter_mut().filter(|owed| !owed.held) {
 						owed.posted.get_or_insert((seq, now + ALERT_LIFE));
 					}
 					// What its phone may answer: the questions still open
@@ -755,6 +780,13 @@ impl Daemon {
 		}
 	}
 
+	/// Pushes the calls held for grant `grant` that wait for no other any more
+	/// ([`Live::due`]) as notifications at `now` (`at` in Unix seconds).
+	fn held_due(&mut self, grant: &str, at: u64, now: Instant) {
+		let due = self.push.surfaces.get_mut(grant).map_or_default(Live::due);
+		self.fall_back(grant, due, at, now);
+	}
+
 	/// Milliseconds from `now` until the next look is due though no pane
 	/// changes ([`Daemon::push_due`]): a push held back while somebody
 	/// watched, a live surface's state to post again, its end or the start
@@ -819,7 +851,8 @@ impl Daemon {
 	/// answer to its newest post says. The calls a post it took carried are
 	/// told, and an end carries none; the others wait for a newer post's
 	/// answer, are pushed as notifications instead, or are carried by the push
-	/// that starts a surface on a phone that runs none.
+	/// that starts a surface on a phone that runs none. The calls held for one
+	/// that is told go after it.
 	fn surface_answered(&mut self, grant: &str, event: Event, seq: u64, end: End) {
 		let now = Instant::now();
 		let at = unix_now();
@@ -852,6 +885,7 @@ impl Daemon {
 				}
 			},
 		}
+		self.held_due(grant, at, now);
 		self.surface_settled(grant);
 		self.push.store.flush();
 	}
