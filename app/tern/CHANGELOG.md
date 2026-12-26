@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Web links in terminals, and file paths in chats, took in the Chinese or Japanese punctuation and words after them
+
 ## 1.0.4
 
 ### Added

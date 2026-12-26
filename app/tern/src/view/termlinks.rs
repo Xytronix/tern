@@ -1481,6 +1481,33 @@ mod tests {
 		assert!(visible(&exists).is_empty());
 	}
 
+	/// A web address a Chinese mark ends links on its own cells; the cells
+	/// after it are read as a path as any others, with the text before them.
+	#[test]
+	fn a_url_ended_by_a_mark_leaves_the_rest_to_the_path() {
+		let mut screen = Screen::new(40, 1);
+		screen.feed("localhost:3000/x；src/main.rs".as_bytes());
+		let url = "http://localhost:3000/x";
+		let whole = Path::new("/project/localhost:3000/x；src/main.rs");
+		let (host, cwd) = (3, Path::new("/project"));
+		let (mut row, mut written, mut marks) = (Row::default(), String::new(), Vec::new());
+		// Desktop: the URL wins on its cells, a path is looked up after it.
+		assert_eq!(screen.url_at(0, 15).map(|u| u.url).as_deref(), Some(url));
+		assert_eq!(screen.url_at(0, 18), None);
+		row.read(&screen, 0, 1);
+		let mut target = Target::default();
+		let exists = pathlink::Exists::default();
+		let i = row.index(18).expect("a character");
+		target.locate(&row, i, host, cwd, cwd, &mut written, &exists);
+		assert_eq!(target.path, whole);
+		// The phone: the URL's mark comes first, so a tap on it opens the URL.
+		scan(&mut marks, &mut row, &mut written, &screen, host, Some(cwd), cwd);
+		assert!(matches!(&marks[0].link, Link::Url { url: found, .. } if found == url));
+		assert_eq!((marks[0].start, marks[0].end), (0, 16));
+		assert!(matches!(&marks[1].link, Link::Path { file, .. } if file.path == whole));
+		assert_eq!(marks.len(), 2);
+	}
+
 	#[test]
 	fn unquoted_spaced_path_is_one_desktop_target_and_phone_mark() {
 		let path = "/project/My Docs/notes.txt";

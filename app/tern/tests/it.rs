@@ -3,6 +3,7 @@
 //! runs each test in a process of its own.
 
 mod checkout;
+mod cjk_links;
 #[cfg(unix)]
 mod json_script;
 

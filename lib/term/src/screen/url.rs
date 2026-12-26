@@ -8,7 +8,10 @@
 //! mail clients' hard-wrapped URLs stay clickable — and the line breaks are
 //! not part of the returned text. Trailing punctuation that cannot be part of
 //! a URL is trimmed (`http://moo.com.` gives `http://moo.com`), and a URL
-//! wrapped in brackets stops at the matching closing one.
+//! wrapped in brackets stops at the matching closing one. Chinese and Japanese
+//! sentence marks and brackets end a URL wherever they stand ([`ends_link`]),
+//! as those scripts put no space after them. A `file://` URL keeps them: a
+//! file's name may hold one.
 //!
 //! Beyond kitty, two shapes written without a scheme are URLs too, opened as
 //! `http://`: a `www.` host at a word start (as chat markdown links it) and
@@ -29,6 +32,9 @@ const MAX_WRAPPED_ROWS: usize = 20;
 
 /// The scheme a URL written without one opens with.
 const BARE_SCHEME: &str = "http://";
+
+/// What a URL starts with that keeps the marks of [`ends_link`].
+const FILE_SCHEME: &str = "file://";
 
 /// What a URL written without a scheme starts with, at a word start: a
 /// `www.` host, or a local host and the `:` of its port.
@@ -56,12 +62,31 @@ struct Row<'a> {
 	cols:    usize,
 	/// Whether the row's text continues on the next one.
 	wrapped: bool,
+	/// Whether a URL here keeps the marks that otherwise end one
+	/// ([`ends_link`]).
+	marks:   bool,
 }
 
 impl Row<'_> {
-	/// The character at `col`; an erased cell past the stored ones.
+	/// The character at `col`; an erased cell past the stored ones, a blank
+	/// for a mark that ends a URL.
 	fn ch(&self, col: usize) -> char {
+		let ch = self.stored(col);
+		if !self.marks && ends_link(ch) {
+			' '
+		} else {
+			ch
+		}
+	}
+
+	/// The character stored at `col`.
+	fn stored(&self, col: usize) -> char {
 		self.cells.get(col).map_or_default(|cell| cell.ch())
+	}
+
+	/// Whether `col` holds a mark that ends a URL.
+	fn is_end(&self, col: usize) -> bool {
+		!self.marks && ends_link(self.stored(col))
 	}
 
 	/// Whether `col` is the second column of a wide character.
@@ -193,8 +218,9 @@ impl Screen {
 	/// The URL the selection is, when its text is exactly one: whitespace
 	/// around it and the trailing punctuation a detected URL loses aside, a
 	/// configured scheme, `://` and URL characters, or a URL written without
-	/// a scheme (given `http://`). Rows count as one URL only where the
-	/// terminal wrapped them; a rectangle selection is never one.
+	/// a scheme (given `http://`). The marks of [`ends_link`] inside it stay:
+	/// the selection tells where the URL ends. Rows count as one URL only
+	/// where the terminal wrapped them; a rectangle selection is never one.
 	#[must_use]
 	pub fn selection_url(&self) -> Option<String> {
 		let selection = self.selection.range().filter(|s| !s.rectangle)?;
@@ -277,7 +303,12 @@ impl Screen {
 			return None;
 		}
 		let line = self.line_at_range(y)?;
-		Some(Row { cells: line.cells(), cols: self.cols, wrapped: line.wrapped })
+		Some(Row { cells: line.cells(), cols: self.cols, wrapped: line.wrapped, marks: false })
+	}
+
+	/// The row below `row`, range row `y`, for the same URL.
+	fn row_below(&self, row: &Row<'_>, y: i64) -> Option<Row<'_>> {
+		Some(Row { marks: row.marks, ..self.row(y + 1)? })
 	}
 
 	/// Whether `ch` may not appear in a URL (`url_excluded_characters`).
@@ -342,13 +373,17 @@ impl Screen {
 
 	/// The URL containing the cell at (`y`, `x`), scanned row by row.
 	fn detect_url(&self, y: i64, x: usize) -> Option<UrlSpan> {
-		let row = self.row(y)?;
-		let start = self.url_start_at(&row, x);
+		let mut row = Row { marks: true, ..self.row(y)? };
+		let mut start = self.url_start_at(&row, x);
+		if !Self::row_has_text_at(&row, start, FILE_SCHEME) {
+			row.marks = false;
+			start = self.url_start_at(&row, x);
+		}
 		if start >= row.cols {
 			return None;
 		}
 		let next_starts = self
-			.row(y + 1)
+			.row_below(&row, y)
 			.is_some_and(|next| self.row_starts_with_url_chars(&next, true));
 		let sentinel = Self::url_sentinel(&row, start);
 		let last_hostname = Self::last_hostname_char_pos(&row, start);
@@ -445,8 +480,9 @@ impl Screen {
 			.map(|prefix| prefix.chars().count())
 			.max()
 			.unwrap_or(0);
-		// First a "://" just after the cursor, then one anywhere before it.
-		let ahead = self.find_colon_slash(row, x + max_prefix_len + 3, x.saturating_sub(2));
+		// First a "://" just after the cursor, then one anywhere before it. A
+		// short URL's end may lie between the cursor and where this starts.
+		let ahead = self.find_colon_slash(row, x + max_prefix_len + 3, x.saturating_sub(2), true);
 		if ahead != 0
 			&& self.has_url_beyond_colon_slash(row, ahead)
 			&& let Some(start) = self.url_prefix_at(row, ahead)
@@ -454,7 +490,7 @@ impl Screen {
 		{
 			return start;
 		}
-		let colon = self.find_colon_slash(row, x, 0);
+		let colon = self.find_colon_slash(row, x, 0, false);
 		if colon == 0
 			|| row.cols < colon + MIN_URL_LEN + 3
 			|| !self.has_url_beyond_colon_slash(row, colon)
@@ -465,8 +501,9 @@ impl Screen {
 	}
 
 	/// The column of the `:` of the `://` at or before `x`, or 0 when there is
-	/// none; every character walked over must be a hostname character.
-	fn find_colon_slash(&self, row: &Row<'_>, x: usize, limit: usize) -> usize {
+	/// none; every character walked over must be a hostname character, or with
+	/// `past_ends` a mark that ends a URL.
+	fn find_colon_slash(&self, row: &Row<'_>, x: usize, limit: usize, past_ends: bool) -> usize {
 		#[derive(Clone, Copy, PartialEq, Eq)]
 		enum State {
 			Any,
@@ -475,6 +512,9 @@ impl Screen {
 		}
 		let limit = limit.max(2);
 		let mut pos = x.min(row.cols.saturating_sub(1));
+		if past_ends && row.is_spacer(pos) && row.is_end(row.prev(pos + 1)) {
+			pos = row.prev(pos + 1);
+		}
 		if pos < limit {
 			return 0;
 		}
@@ -487,7 +527,7 @@ impl Screen {
 			State::Any
 		};
 		loop {
-			if !self.hostname_char(row.ch(pos)) {
+			if !(self.hostname_char(row.ch(pos)) || past_ends && row.is_end(pos)) {
 				return 0;
 			}
 			state = match state {
@@ -516,6 +556,11 @@ impl Screen {
 				return true;
 			}
 			count += 1;
+			// A mark ends a URL shorter than the characters looked at, once
+			// something follows its `//`.
+			if row.is_end(pos) {
+				return count > 3;
+			}
 			let ch = row.ch(pos);
 			if slashes < 3 {
 				if !self.hostname_char(ch) {
@@ -682,7 +727,7 @@ impl Screen {
 			if row.next(x) < row.cols || (!newlines_allowed && !row.wrapped) {
 				break;
 			}
-			let Some(next) = self.row(y + 1) else {
+			let Some(next) = self.row_below(&row, y) else {
 				break;
 			};
 			let mut next_starts = self.row_starts_with_url_chars(&next, in_hostname);
@@ -765,6 +810,34 @@ fn is_bare_url(text: &str) -> bool {
 			!label.is_empty() && label.chars().all(|ch| ch.is_alphanumeric() || ch == '-')
 		})
 		&& port.is_none_or(is_port)
+}
+
+/// Whether `ch` ends a link or a file path written in text: a Chinese or
+/// Japanese sentence mark or bracket, which stands against the words around it
+/// without a space, or the full-width space.
+///
+/// These are the characters of the CJK Symbols and Punctuation and Halfwidth
+/// and Fullwidth Forms blocks that Unicode classes as terminal punctuation or
+/// as an opening or closing bracket, and the double quotes Chinese text uses.
+/// Marks that names hold stay out: the middle dot, the wave dash, the
+/// iteration marks, `’` (an apostrophe) and full-width symbols such as `／`.
+#[must_use]
+pub const fn ends_link(ch: char) -> bool {
+	matches!(
+		ch,
+		'“' | '”'
+			| '\u{3000}'..='。'
+			| '〈'..='】'
+			| '〔'..='〛'
+			| '〝'..='〟'
+			| '！' | '（'
+			| '）' | '，'
+			| '．' | '：'
+			| '；' | '？'
+			| '［' | '］'
+			| '｛' | '｝'
+			| '｟'..='､'
+	)
 }
 
 /// Whether `ch` is punctuation, Unicode general category `P*`, which is
@@ -933,6 +1006,119 @@ mod tests {
 				"display: {display}"
 			);
 		}
+	}
+
+	/// The URLs under the columns of a row showing `text`, in order; `None`
+	/// between them.
+	fn along(text: &str) -> Vec<Option<String>> {
+		let mut screen = Screen::new(80, 2);
+		screen.feed(text.as_bytes());
+		let mut found: Vec<_> = (0..80)
+			.map(|col| screen.url_at(0, col).map(|u| u.url))
+			.collect();
+		found.dedup();
+		found
+	}
+
+	#[test]
+	fn chinese_and_japanese_marks_end_a_url() {
+		let url = "https://example.com/a";
+		for text in [
+			"见 https://example.com/a。然后继续",
+			"见 https://example.com/a，然后继续",
+			"見て https://example.com/a、次へ",
+			"（https://example.com/a）然后",
+			"「https://example.com/a」と『次』",
+			"【https://example.com/a】《书》",
+			"“https://example.com/a”然后",
+			"见：https://example.com/a；然后！",
+			"https://example.com/a（说明）",
+		] {
+			let links: Vec<_> = along(text).into_iter().flatten().collect();
+			assert_eq!(links, [url], "{text}");
+		}
+		for ch in "“”　、。〈〉《》「」『』【】〔〕〖〗〘〙〚〛〝〞〟！（），．：；？［］｛｝｟｠｡｢｣､"
+			.chars()
+		{
+			assert_eq!(along(&format!("{url}{ch}然后")), [Some(url.to_owned()), None], "{ch}");
+		}
+		// Both of two URLs with only a mark between them.
+		assert_eq!(along("https://example.com/a，https://example.com/b。"), [
+			Some(url.to_owned()),
+			None,
+			Some("https://example.com/b".to_owned()),
+			None
+		]);
+		for (text, url) in [
+			("（www.example.com/a）然后", "http://www.example.com/a"),
+			("在 localhost:3000。然后", "http://localhost:3000"),
+			// Balanced brackets, letters and encoded marks stay.
+			("（https://example.com/a_(b)）然后", "https://example.com/a_(b)"),
+			("https://example.com/a_(b)（说明）", "https://example.com/a_(b)"),
+			("https://example.com/ガイド・入門。次へ", "https://example.com/ガイド・入門"),
+			(
+				"https://example.com/%E3%80%82?q=%EF%BC%8C#节。然后",
+				"https://example.com/%E3%80%82?q=%EF%BC%8C#节",
+			),
+		] {
+			let links: Vec<_> = along(text).into_iter().flatten().collect();
+			assert_eq!(links, [url], "{text}");
+		}
+		// A short host links whole, from its scheme's first letter on.
+		for url in ["http://t.co", "https://t.co", "ftp://a.b"] {
+			assert_eq!(along(&format!("{url}。然后")), [Some(url.to_owned()), None], "{url}");
+		}
+		let screen = Screen::new(30, 1);
+		assert_eq!(screen.url_of("https://example.com/a。").as_deref(), Some(url));
+	}
+
+	/// An address that holds a mark unencoded is cut there: nothing tells it
+	/// from the text's, unless a selection gives its end. A file's name may
+	/// hold one, so a `file://` URL is not cut.
+	#[test]
+	fn a_mark_inside_an_address_ends_it_but_not_a_selected_or_file_url() {
+		let web = "https://example.com/wiki/你好，世界";
+		assert_eq!(along(&format!("{web} ok")), [
+			Some("https://example.com/wiki/你好".to_owned()),
+			None
+		]);
+		let file = "file:///tmp/报告（终稿）.txt";
+		assert_eq!(along(&format!("{file} ok")), [Some(file.to_owned()), None]);
+		let screen = Screen::new(30, 1);
+		for url in [web, file] {
+			assert_eq!(screen.url_of(url).as_deref(), Some(url));
+		}
+	}
+
+	/// A web address beside a file: the mark frees the cells after it for
+	/// the usual path lookup, or for a second URL whose name keeps its marks.
+	#[test]
+	fn a_web_url_stops_before_a_file() {
+		let web = "http://localhost:3000/x";
+		let file = "file:///tmp/报告（终稿）.txt";
+		assert_eq!(along("localhost:3000/x；src/main.rs"), [Some(web.to_owned()), None]);
+		assert_eq!(along(&format!("localhost:3000/x；{file} ")), [
+			Some(web.to_owned()),
+			None,
+			Some(file.to_owned()),
+			None
+		]);
+	}
+
+	#[test]
+	fn a_wrapped_url_ends_at_a_mark_on_its_last_row() {
+		let url = "https://example.com/a/b/c";
+		// The mark in the middle of the second row, then at its start.
+		for (cols, after) in [(20, 7), (25, 2)] {
+			let mut screen = Screen::new(cols, 3);
+			screen.feed(format!("{url}。然后").as_bytes());
+			assert_eq!(screen.url_at(0, 9).map(|u| u.url).as_deref(), Some(url), "{cols} columns");
+			assert_eq!(screen.url_at(1, after), None, "{cols} columns");
+		}
+		let mut screen = Screen::new(20, 3);
+		let file = "file:///tmp/a/b/c/d/报告（终稿）.txt";
+		screen.feed(file.as_bytes());
+		assert_eq!(screen.url_at(0, 9).map(|u| u.url).as_deref(), Some(file));
 	}
 
 	#[test]
