@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Changed
+
+#### omp & agent chats
+
+- Message times show in your device's time zone whatever machine omp runs on: `5m ago`, then the clock time, with the exact time on hover (needs an omp with support)
+
 ## 1.0.4
 
 ### Added

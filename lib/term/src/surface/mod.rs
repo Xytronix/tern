@@ -888,6 +888,8 @@ pub struct SurfaceBlind {
 	pub links:      bool,
 	/// Phone pickers that select without activating (feature `picker-tap`).
 	pub picker_tap: bool,
+	/// Past moments in the viewer's time zone (feature `ago`).
+	pub ago:        bool,
 }
 
 /// The program name and version a host announces to its children
@@ -931,6 +933,8 @@ pub struct Surfaces {
 	pub(crate) clock:       u64,
 	/// Whether the host set the clock yet.
 	pub(crate) clock_set:   bool,
+	/// When the output being parsed was sent ([`crate::Screen::set_sent_at`]).
+	pub(crate) sent_at:     Option<i64>,
 	/// The host's hello inputs.
 	pub(crate) env:         SurfaceEnv,
 	/// Retention budget in bytes.

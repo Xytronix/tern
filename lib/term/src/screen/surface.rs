@@ -68,7 +68,7 @@ const CREDITS: u64 = 2;
 /// Features the `hello` reply lists ([`Screen::surface_features`] leaves
 /// `tray` out while [`SurfaceEnv::no_tray`], and what the views cannot draw
 /// or report, [`Screen::set_surface_blind`]).
-const FEATURES: [&str; 20] = [
+const FEATURES: [&str; 21] = [
 	"blobs",
 	"settle",
 	"adopt",
@@ -89,6 +89,7 @@ const FEATURES: [&str; 20] = [
 	"hibernate",
 	"links",
 	"picker-tap",
+	"ago",
 ];
 /// Chunk size of snapshot replay messages.
 const SNAPSHOT_CHUNK: usize = 60_000;
@@ -280,6 +281,7 @@ impl Screen {
 				"hold" => !blind.hold,
 				"links" => !blind.links,
 				"picker-tap" => !blind.picker_tap,
+				"ago" => !blind.ago,
 				_ => true,
 			})
 			.collect();
@@ -385,6 +387,31 @@ impl Screen {
 			}
 		}
 		self.tsp.surfaces.clock = now_ms;
+	}
+
+	/// Sets when the output fed next was sent (Unix ms on this machine's
+	/// clock; `None`: now), which the past moments in it count from: a mirror
+	/// may be fed output long after, when it was away or asleep.
+	pub(crate) const fn set_sent_at(&mut self, at: Option<i64>) {
+		self.tsp.surfaces.sent_at = at;
+	}
+
+	/// Counts the past moments (`elapsed` `format:"ago"`) of a snapshot read
+	/// from disk from when they were, `now` being the present in Unix ms on
+	/// the clock of the machine that wrote it. A live screen's snapshot needs
+	/// none of it: its ages are current.
+	pub fn thaw_ages(&mut self, now: i64) {
+		for surface in &mut self.tsp.surfaces.list {
+			surface.doc.thaw_ages(now);
+		}
+	}
+
+	/// Counts the past moments of a live screen's snapshot from `at`, when it
+	/// arrived (Unix ms), however long it waited to be read.
+	pub fn age_from(&mut self, at: i64) {
+		for surface in &mut self.tsp.surfaces.list {
+			surface.doc.age_from(at);
+		}
 	}
 
 	/// The host clock (monotonic milliseconds) last passed to
@@ -1318,9 +1345,10 @@ impl Screen {
 			return;
 		};
 		let clock = self.tsp.surfaces.clock;
+		let sent = self.tsp.surfaces.sent_at;
 		let restoring = self.tsp.surfaces_restoring;
 		let surface = self.tsp.surfaces.get_mut(key).expect("open surface");
-		let errors = surface.doc.apply_frame(ops, clock);
+		let errors = surface.doc.apply_sent(ops, clock, sent);
 		surface.seq = seq;
 		let stands_in = surface.stands_in;
 		let named = named(ops, &surface.doc);
@@ -2067,7 +2095,10 @@ impl Screen {
 			let (sf, root_id) = (json!(surface.id), json!(root.id()));
 			let mut frame = format!("{{\"sf\":{sf},\"s\":{},\"ops\":[", surface.seq).into_bytes();
 			if !root.props().is_empty() {
-				push_op(&mut frame, &json!(["set", root_id, root.props()]));
+				next_op(&mut frame);
+				frame.extend_from_slice(format!("[\"set\",{root_id},").as_bytes());
+				doc.write_props_wire(root, self.tsp.surfaces.clock, &mut frame);
+				frame.push(b']');
 			}
 			let mut memo = surface.wire.0.lock();
 			for child in doc.children(root) {

@@ -337,7 +337,7 @@ pub(super) fn stamp(
 	greeted: &mut bool,
 ) -> io::Result<Bytes> {
 	match request {
-		Some(Request::Hello { version, kind, window, fresh, every, .. }) => {
+		Some(Request::Hello { version, kind, window, fresh, every, ago, .. }) => {
 			*greeted = true;
 			let hello = Request::Hello {
 				version:  *version,
@@ -346,6 +346,7 @@ pub(super) fn stamp(
 				window:   window.clone(),
 				fresh:    *fresh,
 				every:    *every,
+				ago:      *ago,
 			};
 			Ok(Bytes::from(hello.encode()))
 		},

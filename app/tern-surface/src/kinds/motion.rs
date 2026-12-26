@@ -125,6 +125,14 @@ struct Drawn {
 /// a kind asked for it ([`reformat`]), else the one it was sent with.
 fn elapsed(cx: &mut Cx<'_>, node: &Node, el: NodeId) {
 	let p = Props(node.props());
+	if p.str("format") == Some("ago") {
+		cx.st.clocks.timers.remove(node.id());
+		let hour12 = cx.env.surfaces.env().hour12;
+		let then = p.num("age").map(|_| node.since());
+		cx.st.clocks.agos.show(cx.ui, node.id(), el, then, hour12);
+		return;
+	}
+	cx.st.clocks.agos.remove(node.id());
 	let sent = p.num("age").unwrap_or(0.0);
 	// The age advanced by the screen clock since it arrived, so a redraw
 	// for another prop keeps the count (and a countdown its end).

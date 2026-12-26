@@ -74,6 +74,8 @@ pub(super) struct Conn {
 	/// only its welcome and their answers, through [`Self::frame`] (forks
 	/// through [`json::fork_answer`]).
 	pub(super) json:     bool,
+	/// It draws past moments ([`wire::Request::Hello`]'s `ago`).
+	pub(super) ago:      bool,
 }
 
 /// A connection's window key: which it shows, its id block and the
@@ -485,6 +487,7 @@ impl Client {
 				since: 0,
 				pid,
 				json: false,
+				ago: false,
 			},
 			events:             Events::NONE,
 			sessions:           Sessions::default(),

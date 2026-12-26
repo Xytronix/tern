@@ -347,8 +347,9 @@ impl FrozenSurfaceArchive {
 			chunk_data.extend_from_slice(&search);
 			start_block = start_block.checked_add(block_count)?;
 		}
-		let mut regions =
-			vec![json!({"id": main.id(), "k": main.kind().as_str(), "p": main.props()})];
+		let mut regions = vec![
+			json!({"id": main.id(), "k": main.kind().as_str(), "p": doc.props_wire_at(main, now)?}),
+		];
 		let mut settled = Vec::new();
 		let mut remember = |node: &Node| {
 			if node.settled() {

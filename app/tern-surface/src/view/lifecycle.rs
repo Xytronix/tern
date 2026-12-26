@@ -931,6 +931,12 @@ impl View {
 		if !hibernated && let Some(t) = st.clocks.timers.tick(ui, now) {
 			due(t);
 		}
+		// A past moment ages while its program sleeps too.
+		if !st.out_of_sight()
+			&& let Some(t) = st.clocks.agos.tick(ui, now)
+		{
+			due(t);
+		}
 		for (el, rate, unit, settled) in st.clocks.rates.values_mut().filter(|_| !hibernated) {
 			// A settled rate's text is its target's, written once.
 			let moving = rate.moving(now);

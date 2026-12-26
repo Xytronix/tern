@@ -1797,6 +1797,7 @@ impl Daemon {
 		// resuming takes what it missed from it ([`Pane::sent`]).
 		tee.imageless.get_or_insert_default();
 		pane.term.set_surface_clock(clock);
+		let at_ms = Some(stencil_time::clock::now().as_millisecond());
 		pane.term.pump_tee(&mut tee);
 		let blobs = pane.term.screen_mut().take_relayed_blobs();
 		let images = pane.term.screen_mut().take_relayed_images();
@@ -1840,19 +1841,19 @@ impl Daemon {
 		pane.sent.numbered(seq, numbering);
 		let output = |bytes: Option<Vec<u8>>| {
 			let bytes = Bytes::from(bytes.filter(|bytes| !bytes.is_empty())?);
-			Some(Reply::Output { pane: id, bytes, seq, credit: 0 })
+			Some(Reply::Output { pane: id, bytes, seq, credit: 0, at_ms })
 		};
 		// Each output reaches a window that pulls, if only as its count, so
 		// the last one it applied says exactly where it is.
 		let bytes = Bytes::from(tee.imageless.unwrap_or_default());
 		if blobs.is_empty() && images.is_empty() {
 			let empty = bytes.is_empty();
-			let imageless = Reply::Output { pane: id, bytes, seq, credit: 0 };
+			let imageless = Reply::Output { pane: id, bytes, seq, credit: 0, at_ms };
 			self.tell_pane_at(id, &imageless, |level| {
 				imaged(level) && (level >= wire::PULL_LEVEL || !empty)
 			});
 		} else {
-			self.tell_asset_output(id, floor, blobs, images, bytes);
+			self.tell_asset_output(id, floor, blobs, images, bytes, at_ms);
 		}
 		if let Some(blobless) = output(tee.blobless) {
 			self.tell_pane_at(id, &blobless, |level| blobbed(level) && !imaged(level));
@@ -1951,6 +1952,7 @@ impl Daemon {
 		blobs: Vec<RelayedBlob>,
 		images: Vec<RelayedImage>,
 		bytes: Bytes,
+		at_ms: Option<i64>,
 	) {
 		let pane = self.panes.get_mut(&id).expect("output's pane");
 		let seq = pane.seq;
@@ -1996,7 +1998,7 @@ impl Daemon {
 			.map(|reply| shared_frame(&reply, limit))
 			.collect();
 		let empty = bytes.is_empty();
-		let output = Reply::Output { pane: id, bytes, seq, credit: 0 };
+		let output = Reply::Output { pane: id, bytes, seq, credit: 0, at_ms };
 		let plain = shared_frame(&output, limit);
 		// A live group may use one oversized delivery, not a frame-sized
 		// bulk allowance per image. Larger groups recover via a checkpoint.
@@ -2428,6 +2430,7 @@ impl Daemon {
 					window:   String::new(),
 					fresh:    false,
 					every:    false,
+					ago:      false,
 				};
 				self.request(id, hello);
 			},
@@ -2536,7 +2539,10 @@ impl Daemon {
 		#[cfg(hosts)]
 		self.push_heard(from, Instant::now());
 		match request {
-			Request::Hello { version, identity, kind, window, fresh, every } => {
+			Request::Hello { version, identity, kind, window, fresh, every, ago } => {
+				if let Some(client) = self.clients.get_mut(&from) {
+					client.conn.ago = ago;
+				}
 				// Only a window shows every window, its own key where what it
 				// starts begins (a window's: its panes show there).
 				let every = every && kind.is_window();
@@ -3285,20 +3291,26 @@ impl Daemon {
 	/// place of the inline one (as a page over the pane); below
 	/// [`wire::HOLD_LEVEL`], a held key (as its auto-repeat); below
 	/// [`wire::LINKS_LEVEL`], an `md`'s claimed links (as their text);
-	/// below [`wire::PICKER_TAP_LEVEL`], a select-only phone tap.
+	/// below [`wire::PICKER_TAP_LEVEL`], a select-only phone tap. A window whose
+	/// hello lacks `ago` draws no past moments, whatever its level.
 	fn blind(&self) -> SurfaceBlind {
-		self
-			.clients
-			.values()
-			.filter(|c| c.conn.ready && c.conn.kind.is_window())
+		let windows = || {
+			self
+				.clients
+				.values()
+				.filter(|c| c.conn.ready && c.conn.kind.is_window())
+		};
+		let ago = windows().any(|c| !c.conn.ago);
+		windows()
 			.map(|c| c.conn.version)
 			.min()
 			.map_or_default(|level| SurfaceBlind {
-				jobs:       level < wire::JOB_LINES_LEVEL,
-				inline:     level < wire::INLINE_SCREEN_LEVEL,
-				hold:       level < wire::HOLD_LEVEL,
-				links:      level < wire::LINKS_LEVEL,
+				jobs: level < wire::JOB_LINES_LEVEL,
+				inline: level < wire::INLINE_SCREEN_LEVEL,
+				hold: level < wire::HOLD_LEVEL,
+				links: level < wire::LINKS_LEVEL,
 				picker_tap: level < wire::PICKER_TAP_LEVEL,
+				ago,
 			})
 	}
 
@@ -3480,6 +3492,7 @@ impl Daemon {
 			plugins: catalog,
 			window: Some(client.key.window.clone()),
 			room: crate::limits::this_room(),
+			now_ms: Some(stencil_time::clock::now().as_millisecond()),
 		}) {
 			return;
 		}

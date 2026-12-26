@@ -1115,7 +1115,8 @@ fn hello_is_answered_only_when_enabled_and_for_version_one() {
 			"hold",
 			"hibernate",
 			"links",
-			"picker-tap"
+			"picker-tap",
+			"ago"
 		])
 	);
 	let kinds = reply["kinds"].as_array().expect("the kinds");
@@ -3572,4 +3573,187 @@ fn local_navigation_suppresses_mouse_and_host_reports() {
 	s.set_local_navigation(false);
 	assert!(!s.local_navigation());
 	assert!(s.mouse_reporting());
+}
+
+/// How long ago node `n` of `s` says it was, to the minute.
+fn minutes_ago(s: &Screen) -> i64 {
+	let node = surface_s1(s).doc().get("n").expect("the node");
+	(stencil_time::clock::now().as_millisecond() - node.since() + 30_000).div_euclid(60_000)
+}
+
+fn ago_screen(props: &Value) -> Screen {
+	let mut s = screen(40, 8, 100, crate::SURFACE_BUDGET);
+	s.set_surface_clock(1000);
+	s.feed(&msg("o", &json!({"id": "s1"})));
+	s.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 1, "ops": [["add", "main", "s1", null,
+		{"id": "main", "k": "col", "c": [{"id": "n", "k": "elapsed", "p": props}]}]]}),
+	));
+	s
+}
+
+const MIN: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MIN;
+
+#[test]
+fn a_past_moment_survives_replay_and_ignores_a_host_clock_ahead() {
+	let s = ago_screen(&json!({"age": 5 * MIN, "format": "ago"}));
+	assert_eq!(minutes_ago(&s), 5);
+	let mut copy = Screen::restore(&s.save(), Config::default()).expect("restores");
+	copy.set_surface_clock(9_000_000);
+	assert_eq!(minutes_ago(&copy), 5, "a reconnected window sees the same moment");
+	// The snapshot waited 3 minutes to be read.
+	copy.age_from(stencil_time::clock::now().as_millisecond() - 3 * MIN);
+	assert_eq!(minutes_ago(&copy), 8);
+	assert_eq!(minutes_ago(&ago_screen(&json!({"age": -7 * MIN, "format": "ago"}))), 0);
+}
+
+#[test]
+fn a_moment_read_from_disk_counts_the_time_the_snapshot_lay_there() {
+	let now = stencil_time::clock::now().as_millisecond();
+	// Saved right after it was sent, read 3 days later.
+	let saved = |since: i64| ago_screen(&json!({"age": 0, "format": "ago", "since": since}));
+	let mut s = saved(now - 3 * DAY);
+	s.thaw_ages(now);
+	assert_eq!(minutes_ago(&s), 3 * DAY / MIN);
+	s.thaw_ages(now + DAY);
+	assert_eq!(minutes_ago(&s), 3 * DAY / MIN, "thawed once");
+	// The host runs 2 h ahead: read by its clock the age is right, by ours
+	// (no word of its clock) off by its error, and never negative.
+	let ahead = 120 * MIN;
+	let mut told = saved(now + ahead - 3 * DAY);
+	told.thaw_ages(now + ahead);
+	assert_eq!(minutes_ago(&told), 3 * DAY / MIN);
+	let mut untold = saved(now + ahead - 3 * DAY);
+	untold.thaw_ages(now);
+	assert_eq!(minutes_ago(&untold), 3 * DAY / MIN - 120);
+	let mut future = saved(now + ahead);
+	future.thaw_ages(now);
+	assert_eq!(minutes_ago(&future), 0);
+}
+
+#[test]
+fn a_saved_moment_keeps_its_time_through_copies_and_one_without_a_time_loses_its_age() {
+	let now = stencil_time::clock::now().as_millisecond();
+	let s = ago_screen(&json!({"age": 0, "format": "ago", "since": now - 2 * DAY}));
+	let mut copy = Screen::restore(&s.save(), Config::default()).expect("restores");
+	copy.thaw_ages(now);
+	assert_eq!(minutes_ago(&copy), 2 * DAY / MIN, "a copy not thawed passes the time on");
+	let mut old = ago_screen(&json!({"age": 0, "format": "ago"}));
+	old.thaw_ages(now);
+	assert!(
+		surface_s1(&old)
+			.doc()
+			.get("n")
+			.expect("kept")
+			.prop("age")
+			.is_none()
+	);
+	// Running timers are not touched.
+	let mut timer = ago_screen(&json!({"age": 5000}));
+	timer.thaw_ages(now + DAY);
+	assert_eq!(
+		surface_s1(&timer)
+			.doc()
+			.get("n")
+			.expect("kept")
+			.age_at(1000),
+		Some(5000)
+	);
+	assert!(!String::from_utf8_lossy(&timer.save()).contains("since"));
+}
+
+/// How long ago node `id` of `s` (a card's too) says it was, to the minute.
+fn node_minutes_ago(s: &Screen, id: &str) -> i64 {
+	let node = surface_s1(s).doc().get(id).expect("the node");
+	assert!(node.prop("age").is_some(), "{id} has a time");
+	(stencil_time::clock::now().as_millisecond() - node.since() + 30_000).div_euclid(60_000)
+}
+
+/// The moments of [`carded_screen`]: in cards of the root, `main`, a text and
+/// a fold.
+const CARDED: [&str; 4] =
+	["s1::hovercard/0", "main::hovercard/0", "host::hovercard/0", "src::folds.1::hovercard/0"];
+
+/// A screen with the past moment `props` in the cards [`CARDED`] names.
+fn carded_screen(props: &Value) -> Screen {
+	let mut s = screen(40, 8, 100, crate::SURFACE_BUDGET);
+	s.set_surface_clock(1000);
+	s.feed(&msg("o", &json!({"id": "s1"})));
+	let card = json!({"k": "col", "c": [{"k": "elapsed", "p": props}, {"k": "nope"}]});
+	s.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 1, "ops": [
+			["set", "s1", {"hovercard": card}],
+			["add", "main", "s1", null, {"id": "main", "k": "col", "p": {"hovercard": card}, "c": [
+				{"id": "host", "k": "text", "p": {"text": "hover", "hovercard": card}},
+				{"id": "src", "k": "code", "p": {"text": "a\nb\nc\nd", "folds": [
+					{"from": 1, "to": 2}, {"from": 3, "to": 4, "hovercard": card},
+				]}},
+			]}],
+		]}),
+	));
+	assert!(s.take_replies().is_empty());
+	s
+}
+
+#[test]
+fn a_moment_in_a_card_ages_through_copies_like_one_in_the_tree() {
+	let now = stencil_time::clock::now().as_millisecond();
+	let s = carded_screen(&json!({"age": 0, "format": "ago"}));
+	let mut copy = Screen::restore(&s.save(), Config::default()).expect("restores");
+	copy.age_from(now - 40 * MIN);
+	let again = Screen::restore(&copy.save(), Config::default()).expect("restores");
+	doc_of(&again).check();
+	for id in CARDED {
+		assert_eq!(node_minutes_ago(&copy, id), 40, "{id}");
+		assert_eq!(node_minutes_ago(&again, id), 40, "{id} in a window attached later");
+	}
+	// A pane going to sleep keeps `main`'s own card too.
+	let archive =
+		FrozenSurfaceArchive::from_surface(surface_s1(&copy), &HashMap::<String, f32>::new(), 1)
+			.expect("freezes");
+	let chunks = [archive.decode_chunk(0).expect("chunk 0")];
+	let key = surface_s1(&copy).key();
+	let woken = Surface::from_frozen_tail(key, &archive.header, &chunks);
+	for id in &CARDED[1..] {
+		let since = woken.doc().get(id).expect("the node").since();
+		assert_eq!((now - since + 30_000).div_euclid(MIN), 40, "{id} asleep");
+	}
+}
+
+#[test]
+fn a_moment_in_a_card_read_from_disk_counts_the_time_it_lay_there_or_shows_none() {
+	let now = stencil_time::clock::now().as_millisecond();
+	let mut s = carded_screen(&json!({"age": 0, "format": "ago", "since": now - 3 * DAY}));
+	s.thaw_ages(now);
+	let mut copy = Screen::restore(&s.save(), Config::default()).expect("restores");
+	copy.thaw_ages(now);
+	let mut old = carded_screen(&json!({"age": 0, "format": "ago"}));
+	old.thaw_ages(now);
+	let old_copy = Screen::restore(&old.save(), Config::default()).expect("restores");
+	for id in CARDED {
+		assert_eq!(node_minutes_ago(&s, id), 3 * DAY / MIN, "{id}");
+		assert_eq!(node_minutes_ago(&copy, id), 3 * DAY / MIN, "{id} saved again");
+		for s in [&old, &old_copy] {
+			assert!(doc_of(s).get(id).expect("kept").prop("age").is_none(), "{id} has no time");
+		}
+	}
+}
+
+#[test]
+fn a_moment_that_also_has_a_stopped_time_ages_through_copies() {
+	let now = stencil_time::clock::now().as_millisecond();
+	let s = ago_screen(&json!({"age": 0, "format": "ago", "stopped": 1000}));
+	let mut copy = Screen::restore(&s.save(), Config::default()).expect("restores");
+	copy.age_from(now - 40 * MIN);
+	let again = Screen::restore(&copy.save(), Config::default()).expect("restores");
+	assert_eq!(minutes_ago(&again), 40);
+	// And one saved 3 days after it was, copied before it is read by its time.
+	let saved = json!({"age": 0, "format": "ago", "stopped": 1000, "since": now - 3 * DAY});
+	let mut thawed =
+		Screen::restore(&ago_screen(&saved).save(), Config::default()).expect("restores");
+	thawed.thaw_ages(now);
+	assert_eq!(node_minutes_ago(&thawed, "n"), 3 * DAY / MIN);
 }

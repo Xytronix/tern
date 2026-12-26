@@ -482,7 +482,20 @@ fn turn(cx: &Cx<'_>, doc: &Document, node: &Node, user: bool) -> Menu {
 		let p = Props(n.props());
 		let role = p.str("role").unwrap_or_default();
 		if role == "omp.user.time" {
-			time = Some(view::copy_text(doc, n));
+			time = if n.kind() == Kind::Elapsed {
+				// Without an age its row shows no time either.
+				p.num("age").map(|_| {
+					let now = stencil_time::clock::now().as_millisecond();
+					crate::ago::text(
+						n.since(),
+						now,
+						&stencil_time::clock::zone(),
+						cx.env.surfaces.env().hour12,
+					)
+				})
+			} else {
+				Some(view::copy_text(doc, n))
+			};
 		}
 		if role == "omp.turn.usage" {
 			usage = Some(

@@ -3278,6 +3278,7 @@ impl Session {
 					}
 				},
 				Update::SurfaceChunk { pane, snapshot, chunk, bytes } => {
+					let host_now = daemon.host_now_ms();
 					let Some(p) = self.pane_mut(tag(pane)) else {
 						continue;
 					};
@@ -3310,6 +3311,7 @@ impl Session {
 							.map(stencil_term::Surface::key)
 					{
 						term.screen_mut().splice_surface_chunk(key, decoded);
+						term.screen_mut().thaw_ages(host_now);
 					}
 				},
 			}
@@ -4440,6 +4442,7 @@ fn hibernated_terminal(
 	let mut screen = stencil_term::Screen::restore(&meta.tail_screen, config.clone())
 		.unwrap_or_else(|_| stencil_term::Screen::with_config(meta.cols, meta.rows, config));
 	screen.set_surface_env(surfaces);
+	screen.thaw_ages(client.host_now_ms());
 	if !meta.header.is_empty() {
 		if let Some(header) = stencil_term::FrozenSurfaceHeader::decode(&meta.header) {
 			screen.index_hibernated_surface(&header, &meta.loaded);

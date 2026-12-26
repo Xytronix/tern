@@ -131,23 +131,29 @@ impl Parsed {
 		let mut consumed = 0u64;
 		while let Some(next) = self.backlog.front_mut() {
 			match next {
-				Output::Bytes { bytes, credit } if self.after_token.is_empty() || !bytes.is_empty() => {
+				Output::Bytes { bytes, credit, at }
+					if self.after_token.is_empty() || !bytes.is_empty() =>
+				{
 					let continuing = !self.after_token.is_empty();
 					let mut len = chunk.min(bytes.len());
 					if continuing {
 						len = self.screen.continuation_len(&bytes[..len]);
 					}
 					if len != 0 {
+						self.screen.set_sent_at(*at);
 						feed(&mut self.screen, Feed::Borrowed(&bytes[..len]), tee.as_deref_mut());
+						self.screen.set_sent_at(None);
 						changed = true;
 					}
 					if len < bytes.len() {
 						bytes.advance(len);
 					} else {
 						if continuing && *credit != 0 {
-							self
-								.after_token
-								.push(Output::Bytes { bytes: Bytes::new(), credit: *credit });
+							self.after_token.push(Output::Bytes {
+								bytes:  Bytes::new(),
+								credit: *credit,
+								at:     None,
+							});
 						} else {
 							consumed = consumed.saturating_add(*credit);
 						}

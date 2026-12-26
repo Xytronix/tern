@@ -2181,6 +2181,7 @@ impl Daemon {
 		if let Some(seed) = seed {
 			let screen = staging.screen_mut();
 			screen.seed_surfaces(seed.surfaces.0, &seed.surfaces.1);
+			screen.thaw_ages(stencil_time::clock::now().as_millisecond());
 			if let Err(error) = screen.restore_history(&seed.history) {
 				tracing::warn!(pane, %error, "cannot restore a waking pane's history");
 			}
@@ -2192,9 +2193,9 @@ impl Daemon {
 		// An omp whose session is as it left it takes its frozen surface
 		// back (`o` `adopt:true`) instead of drawing its transcript again.
 		if let Some((header, chunks)) = adopt_chunks {
-			staging
-				.screen_mut()
-				.load_hibernated_surface(&header, &chunks);
+			let screen = staging.screen_mut();
+			screen.load_hibernated_surface(&header, &chunks);
+			screen.thaw_ages(stencil_time::clock::now().as_millisecond());
 		}
 		if let Some(line) = typed_now {
 			// Re-verify the retained shell's identity and prompt state right

@@ -384,7 +384,7 @@ in `--t3`. It has `role="timer"`.
 | --- | --- | --- | --- |
 | `age` | number (ms) | `0` | Milliseconds already elapsed when you built the node. A negative age is a countdown that ends that many ms after it arrives |
 | `stopped` | number (ms) | none | Freezes the display at this many ms. The timer no longer ticks |
-| `format` | `"short"` \| `"clock"` | `"short"` | How the time reads. An unknown value reads as `short` |
+| `format` | `"short"` \| `"clock"` \| `"ago"` | `"short"` | How the time reads; `ago` needs the terminal feature `ago` ([Handshake](../protocol/handshake.md)). An unknown value reads as `short` |
 
 Formats (negative values show as zero):
 
@@ -393,6 +393,10 @@ Formats (negative values show as zero):
 | under 1 min | `12.3s` (tenths, rounded down so it never runs ahead) | `0:12` |
 | under 1 h | `4m 05s` | `4:05` |
 | 1 h or more | `1h 02m` | `1:02:03` |
+
+`ago` shows when something happened instead of how long it runs: `just now`, `5m ago` within the hour, then `14:32`,
+or `Dec 24, 14:32` on another day, in the time zone, clock and language of whoever looks. Hovering it shows the exact
+date and time. A negative age is now. Tern keeps the moment through reconnects, sleep and restarts.
 
 How ages work:
 

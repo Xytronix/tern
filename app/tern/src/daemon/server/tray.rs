@@ -493,6 +493,7 @@ mod tests {
 			window: window.to_owned(),
 			fresh: false,
 			every: false,
+			ago: true,
 		};
 		daemon.note(Note::Request(conn, hello));
 		heard(&rx);

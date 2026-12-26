@@ -76,6 +76,7 @@ type ElapsedFormat string
 const (
 	ElapsedShort ElapsedFormat = "short"
 	ElapsedClock ElapsedFormat = "clock"
+	ElapsedAgo   ElapsedFormat = "ago"
 )
 
 // Node builds the elapsed.

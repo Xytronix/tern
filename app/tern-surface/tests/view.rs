@@ -21055,3 +21055,51 @@ fn offscreen_work_runs_materialize_head_dom_lazily_on_scroll() {
 		"clicking a lazily materialized head toggles disclosure"
 	);
 }
+
+#[test]
+fn a_past_moment_shows_its_age_with_the_exact_time_on_hover_and_nothing_without_one() {
+	let mut pane = Pane::new();
+	pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+		{"id": "a", "k": "elapsed", "p": {"age": 301_000, "format": "ago"}},
+		{"id": "ahead", "k": "elapsed", "p": {"age": -900_000, "format": "ago"}},
+		{"id": "none", "k": "elapsed", "p": {"format": "ago"}},
+	]}]]));
+	pane.sync();
+	let shown = |pane: &Pane, id: &str| {
+		let el = pane.el(id).expect("drawn");
+		(pane.app.ui.text_content(el), pane.app.ui.attr(el, "title").is_some())
+	};
+	assert_eq!(shown(&pane, "a"), ("5m ago".to_owned(), true));
+	assert_eq!(shown(&pane, "ahead"), ("just now".to_owned(), true));
+	assert_eq!(shown(&pane, "none"), (String::new(), false));
+	// Sent again after a reconnect with its age then, it is no newer.
+	pane.frame(json!([["set", "a", {"age": 361_000}]]));
+	pane.sync();
+	assert_eq!(shown(&pane, "a").0, "6m ago");
+	pane.frame(json!([["set", "a", {"age": 4000, "format": "short"}]]));
+	pane.sync();
+	assert_eq!(shown(&pane, "a").0, "4.0s", "a timer again");
+}
+
+#[test]
+fn a_held_prompts_menu_tells_its_time_and_none_when_its_row_shows_none() {
+	let head = |time: Value| {
+		let mut pane = Pane::new();
+		pane.phone = true;
+		let root = pane.app.ui.root();
+		pane.app.ui.add_class(root, "tn-phone");
+		pane.main(&[json!({"id": "p", "k": "card", "p": {"role": "omp.user"}, "c": [
+			{"id": "p.md", "k": "md", "p": {"text": "Go on"}},
+			{"id": "p.time", "k": "elapsed", "p": time},
+		]})]);
+		let at = pane.app.ui.rect(pane.el("p.md").unwrap()).raw().center();
+		pane.hold_at(at);
+		pane.lift(at);
+		pane.sync();
+		only_text(&pane, ".sf-hold-head")
+	};
+	let role = "omp.user.time";
+	let told = head(json!({"role": role, "format": "ago", "age": 301_000}));
+	let turn = told.strip_suffix(" · 5m ago").expect(&told);
+	assert_eq!(head(json!({"role": role, "format": "ago"})), turn);
+}

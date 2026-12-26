@@ -943,6 +943,7 @@ mod tests {
 			window:   String::new(),
 			fresh:    false,
 			every:    false,
+			ago:      true,
 		}));
 		heard(&rx);
 		rx

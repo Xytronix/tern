@@ -397,9 +397,11 @@ impl std::fmt::Debug for Inbox {
 enum Output {
 	/// Credit is due when the last byte is parsed. An empty chunk can seal
 	/// preceding assets or carry a standalone receipt from an older daemon.
+	/// `at` is when it was sent, for [`Screen::set_sent_at`].
 	Bytes {
 		bytes:  Bytes,
 		credit: u64,
+		at:     Option<i64>,
 	},
 	Blob(RelayedBlob),
 	Image(RelayedImage),
@@ -468,13 +470,23 @@ impl Inbox {
 	/// Queues a live mirror frame and its end-of-frame receipt as one item.
 	/// Coalesced tiny frames return their combined credit at the last byte.
 	pub fn push_output(&self, bytes: Bytes, credit: u64) {
+		self.push_output_sent(bytes, credit, None);
+	}
+
+	/// [`Self::push_output`] of output sent at `at` (Unix ms on this machine's
+	/// clock; `None`: just now), however late it comes or is parsed: past
+	/// moments in it count from then. Frames coalesce only within a second,
+	/// under the first one's time.
+	pub fn push_output_sent(&self, bytes: Bytes, credit: u64, at: Option<i64>) {
 		const SMALL: usize = 256;
 		if bytes.is_empty() && credit == 0 {
 			return;
 		}
 		let mut queue = self.queue.lock();
-		if let Some(Output::Bytes { bytes: last, credit: owed }) = queue.back_mut()
-			&& (bytes.is_empty() || bytes.len() <= SMALL && last.len() < 4096)
+		let second = |at: Option<i64>| at.map(|ms| ms.div_euclid(1000));
+		if let Some(Output::Bytes { bytes: last, credit: owed, at: sent }) = queue.back_mut()
+			&& (bytes.is_empty()
+				|| bytes.len() <= SMALL && last.len() < 4096 && second(*sent) == second(at))
 		{
 			if !bytes.is_empty() {
 				// Preserve the coalesced buffer's spare capacity across frames.
@@ -487,7 +499,7 @@ impl Inbox {
 			}
 			*owed = owed.saturating_add(credit);
 		} else {
-			queue.push_back(Output::Bytes { bytes, credit });
+			queue.push_back(Output::Bytes { bytes, credit, at });
 		}
 		drop(queue);
 		#[cfg(native)]

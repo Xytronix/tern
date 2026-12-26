@@ -56,6 +56,8 @@ pub enum Request {
 		/// what it starts goes first. An older daemon shows it the window
 		/// `window`.
 		every:    bool,
+		/// It draws past moments (the surface feature `ago`).
+		ago:      bool,
 	},
 	/// Start a program in a new pane.
 	Spawn(Spawn),

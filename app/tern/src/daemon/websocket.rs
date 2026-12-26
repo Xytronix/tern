@@ -186,6 +186,7 @@ impl Conn {
 			window:   String::new(),
 			fresh:    false,
 			every:    self.every,
+			ago:      true,
 		};
 		Socket(self.socket.clone()).send(&hello);
 	}
@@ -221,12 +222,13 @@ impl Conn {
 					plugins,
 					window,
 					room,
+					now_ms,
 				}),
 			) => {
 				let mut shared = Shared::new(Socket(self.socket.clone()));
 				shared.every = self.every;
 				let shared = Arc::new(shared);
-				shared.welcomed(conn, version, room);
+				shared.welcomed(conn, version, room, now_ms);
 				let welcome = Welcome { ids, layout, identity, conn, build, version, plugins, window };
 				self.screens(panes, shared, welcome);
 			},

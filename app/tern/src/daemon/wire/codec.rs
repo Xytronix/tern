@@ -6,7 +6,7 @@ impl From<&Request> for pb::Request {
 	fn from(request: &Request) -> Self {
 		use request::Kind;
 		let kind = match request {
-			Request::Hello { version, identity, kind, window, fresh, every } => {
+			Request::Hello { version, identity, kind, window, fresh, every, ago } => {
 				Kind::Hello(request::Hello {
 					version:  *version,
 					identity: identity.as_ref().map(pb::Identity::from),
@@ -14,6 +14,7 @@ impl From<&Request> for pb::Request {
 					window:   window.clone(),
 					fresh:    *fresh,
 					every:    *every,
+					ago:      *ago,
 				})
 			},
 			Request::Spawn(spawn) => Kind::Spawn(pb::Spawn::from(spawn)),
@@ -356,6 +357,7 @@ impl TryFrom<pb::Request> for Request {
 				window:   m.window,
 				fresh:    m.fresh,
 				every:    m.every,
+				ago:      m.ago,
 			},
 			Kind::Spawn(m) => Self::Spawn(m.try_into()?),
 			Kind::RestartPane(m) => Self::RestartPane {
@@ -680,6 +682,7 @@ impl From<&Reply> for pb::Reply {
 				plugins,
 				window,
 				room,
+				now_ms,
 			} => Kind::Welcome(reply::Welcome {
 				ids:        *ids,
 				layout:     layout.clone(),
@@ -692,6 +695,7 @@ impl From<&Reply> for pb::Reply {
 				window:     window.clone(),
 				cpus:       room.map(|r| u32::from(r.cpus)),
 				memory_mib: room.map(|r| r.memory_mib),
+				now_ms:     *now_ms,
 			}),
 			Reply::Snapshot { pane, cols, rows, exited, keep_open, screen, instance, restart_id } => {
 				Kind::Snapshot(reply::Snapshot {
@@ -716,11 +720,12 @@ impl From<&Reply> for pb::Reply {
 					request:    *request,
 				})
 			},
-			Reply::Output { pane, bytes, seq, credit } => Kind::Output(reply::Output {
+			Reply::Output { pane, bytes, seq, credit, at_ms } => Kind::Output(reply::Output {
 				pane: *pane,
 				bytes: bytes.clone(),
 				seq: *seq,
 				credit: *credit,
+				at_ms: *at_ms,
 				..Default::default()
 			}),
 			Reply::Blob { pane, id, mime, bytes } => Kind::Blob(reply::Blob {
@@ -1035,6 +1040,7 @@ impl TryFrom<pb::Reply> for Reply {
 					(Some(cpus), Some(memory_mib)) => Some(Room { cpus: u16_of(cpus)?, memory_mib }),
 					_ => None,
 				},
+				now_ms:   m.now_ms,
 			},
 			Kind::Snapshot(m) => Self::Snapshot {
 				pane:       m.pane,
@@ -1059,8 +1065,12 @@ impl TryFrom<pb::Reply> for Reply {
 				Self::CheckpointPart { pane: m.pane, bytes: m.bytes }
 			},
 			Kind::Output(m) if m.receipt != 0 => Self::PaneReceipt { pane: m.pane, bytes: m.receipt },
-			Kind::Output(m) => {
-				Self::Output { pane: m.pane, bytes: m.bytes, seq: m.seq, credit: m.credit }
+			Kind::Output(m) => Self::Output {
+				pane:   m.pane,
+				bytes:  m.bytes,
+				seq:    m.seq,
+				credit: m.credit,
+				at_ms:  m.at_ms,
 			},
 			Kind::Blob(m) => Self::Blob { pane: m.pane, id: m.id, mime: m.mime, bytes: m.bytes },
 			Kind::Image(m) => Self::Image {
@@ -1267,10 +1277,10 @@ impl Reply {
 	/// A live output with a receipt, sharing the plain replay frame's payload.
 	#[cfg(native)]
 	pub(in crate::daemon) fn with_output_credit(&self, credit: u64) -> Option<Self> {
-		let Self::Output { pane, bytes, seq, .. } = self else {
+		let Self::Output { pane, bytes, seq, at_ms, .. } = self else {
 			return None;
 		};
-		Some(Self::Output { pane: *pane, bytes: bytes.clone(), seq: *seq, credit })
+		Some(Self::Output { pane: *pane, bytes: bytes.clone(), seq: *seq, credit, at_ms: *at_ms })
 	}
 
 	/// The message as a frame payload.
