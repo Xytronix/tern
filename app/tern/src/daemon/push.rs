@@ -35,7 +35,7 @@ pub(super) use self::{
 	live::{ALERT_LIFE, Asks, Event, Post, Seen, Step, Surface, mint},
 	policy::{Desk, Fact, Looker, Push, Watch, Watched, decide, falls_back, watch},
 	poll::{Heard, Polled, Poller},
-	send::{End, Message, Outcome, Sender, Told},
+	send::{Carried, End, Message, Outcome, Sender, Told},
 	store::{Grant, Store},
 };
 use crate::{
@@ -156,19 +156,21 @@ pub(super) fn message(
 	})
 }
 
-/// `post` as the sender posts it for `grant`'s live surface until `by`: its
-/// state, numbered `seq` and said by host `host` at `at` (Unix seconds),
-/// with its text sealed under the grant's key ([`activity::content`]).
+/// `post`, which carries `calls`, as the sender posts it for `grant`'s live
+/// surface at `now`: its state, numbered `seq` and said by host `host` at
+/// `at` (Unix seconds), with its text sealed under the grant's key
+/// ([`activity::content`]).
 ///
 /// # Errors
 /// When the system gives no random nonce or the text cannot be sealed.
 pub(super) fn surface_message(
 	grant: &Grant,
 	post: &Post,
+	calls: Vec<Carried>,
 	seq: u64,
 	host: &str,
 	at: u64,
-	by: Instant,
+	now: Instant,
 ) -> Result<Message, SealError> {
 	let state = activity::content(&post.shown, host, at, seq, &grant.key, &grant.grant)?;
 	Ok(Message {
@@ -184,7 +186,8 @@ pub(super) fn surface_message(
 			urgent: post.urgent(),
 			stale_s: live::STALE_S,
 			dismiss_s: post.dismiss_s,
+			calls,
 		},
-		expires: by,
+		expires: now + post.life(),
 	})
 }

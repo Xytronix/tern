@@ -34,8 +34,9 @@ use crate::{
 	daemon::{
 		identity::{self, Actor},
 		push::{
-			self, ALERT_LIFE, Asks, Desk, End, Event, Fact, Grant, Heard, Kind, Looker, Outcome,
-			Polled, Poller, Post, Push, Seen, Sender, Step, Store, Surface, Told, Watch, Watched,
+			self, ALERT_LIFE, Asks, Carried, Desk, End, Event, Fact, Grant, Heard, Kind, Looker,
+			Outcome, Polled, Poller, Post, Push, Seen, Sender, Step, Store, Surface, Told, Watch,
+			Watched,
 		},
 		wire::PushGrant,
 	},
@@ -88,18 +89,20 @@ fn calls(call: &Push, panes: &BTreeMap<u64, Pane>) -> bool {
 			.is_some_and(|p| p.attention.state() == AttentionState::Waiting)
 }
 
-/// When notifications tell the calls `owed` to `grant` at the latest: the
-/// earliest time of those posted before. `None` without one, and while a
-/// call is among them that no notification would tell.
-fn owed_by(owed: &[Owed], grant: &Grant, panes: &BTreeMap<u64, Pane>) -> Option<Instant> {
-	let mut by: Option<Instant> = None;
-	for Owed { push, posted } in owed.iter().filter(|owed| calls(&owed.push, panes)) {
-		if !push::falls_back(grant, push.kind) {
-			return None;
-		}
-		by = by.into_iter().chain(posted.map(|(_, by)| by)).min();
-	}
-	by
+/// The calls `owed` to `grant` that a state posted to its live surface
+/// carries: what its sender needs to end it in time for the notifications
+/// that tell them otherwise.
+fn carried(owed: &[Owed], grant: &Grant, panes: &BTreeMap<u64, Pane>) -> Vec<Carried> {
+	owed
+		.iter()
+		.filter(|owed| calls(&owed.push, panes))
+		.filter_map(|Owed { push, posted }| {
+			posted.map(|(first, by)| Carried {
+				first,
+				by: push::falls_back(grant, push.kind).then_some(by),
+			})
+		})
+		.collect()
 }
 
 /// The daemon's pushes.
@@ -661,32 +664,29 @@ impl Daemon {
 
 	/// Hands `post` for grant `grant`'s live surface to the sender at `now`
 	/// (`at` in Unix seconds), for no longer than the calls it carries may
-	/// wait ([`owed_by`]). When it cannot be sealed, the calls left to the
+	/// wait ([`carried`]). When it cannot be sealed, the calls left to the
 	/// surface go as notifications.
 	fn post_surface(&mut self, grant: &str, post: &Post, at: u64, now: Instant) {
 		let Some(given) = self.push.store.get(grant) else {
 			return;
 		};
 		let seq = given.next_shown(unix_ms());
-		let mut by = now + post.life();
-		if post.event != Event::End
-			&& let Some(live) = self.push.surfaces.get(grant)
-			&& let Some(owed) = owed_by(&live.owed, given, &self.panes)
-		{
-			by = by.min(owed);
-		}
-		match push::surface_message(given, post, seq, &self.push.host, at, by) {
+		let calls = match self.push.surfaces.get_mut(grant) {
+			Some(live) if post.event != Event::End => {
+				for owed in &mut live.owed {
+					owed.posted.get_or_insert((seq, now + ALERT_LIFE));
+				}
+				carried(&live.owed, given, &self.panes)
+			},
+			_ => Vec::new(),
+		};
+		match push::surface_message(given, post, calls, seq, &self.push.host, at, now) {
 			Ok(message) => {
 				let (event, alert) = (post.event.as_str(), post.alert);
 				tracing::debug!(event, seq, alert, device = %given.device, "posting a live surface");
 				self.push.sender.post(message);
 				self.push.store.posted(grant, seq, at);
 				if let Some(live) = self.push.surfaces.get_mut(grant) {
-					if post.event != Event::End {
-						for owed in &mut live.owed {
-							owed.posted.get_or_insert((seq, now + ALERT_LIFE));
-						}
-					}
 					// What its phone may answer: the questions still open
 					// among those it was shown, and this one.
 					let asks = &self.push.asks;
@@ -1404,7 +1404,7 @@ mod tests {
 	/// calls it carries; `None` when it keeps its whole time.
 	fn ends_by(daemon: &Daemon, given: &PushGrant) -> Option<Instant> {
 		let grant = daemon.push.store.get(&given.grant).expect("the grant");
-		owed_by(&daemon.push.surfaces[&given.grant].owed, grant, &daemon.panes)
+		Carried::end(&carried(&daemon.push.surfaces[&given.grant].owed, grant, &daemon.panes), 0)
 	}
 
 	/// The id of the next notification `posts` brings, whatever states come

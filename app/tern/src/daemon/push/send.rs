@@ -12,6 +12,10 @@
 //! turn, so a busy surface cannot cut short a wait the gateway asked for.
 //! A grant's surface states also keep to the gateway's budget for them
 //! ([`Pace`]): they wait on the host for room rather than draw `429`s.
+//! A state goes for no longer than the calls for the user it carries may
+//! wait ([`Carried`]), but for those the gateway took with an earlier one:
+//! the thread, which posts one message at a time, knows of that before it
+//! takes up the next, and before the loop does.
 //! Every message's end goes back to the loop ([`Outcome`]), which alone
 //! changes the grants.
 
@@ -86,7 +90,47 @@ pub(in crate::daemon) enum What {
 		stale_s:   u32,
 		/// How many seconds the final state of an [`Event::End`] stays.
 		dismiss_s: u32,
+		/// The calls for the user it carries that notifications tell when it
+		/// does not.
+		calls:     Vec<Carried>,
 	},
+}
+
+/// A call for the user that a live surface's state carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::daemon) struct Carried {
+	/// The number of the first state posted with it: once the gateway took
+	/// that one or a later one, the call is told.
+	pub(in crate::daemon) first: u64,
+	/// When a notification tells it instead; `None` when none would.
+	pub(in crate::daemon) by:    Option<Instant>,
+}
+
+impl Carried {
+	/// When notifications tell `calls` at the latest, the gateway having
+	/// taken the states up to number `taken`: the earliest time of those
+	/// not told yet. `None` without one, and while one is among them that
+	/// no notification would tell.
+	pub(in crate::daemon) fn end(calls: &[Self], taken: u64) -> Option<Instant> {
+		let mut end: Option<Instant> = None;
+		for call in calls.iter().filter(|call| call.first > taken) {
+			let by = call.by?;
+			end = Some(end.map_or(by, |end| end.min(by)));
+		}
+		end
+	}
+}
+
+impl Message {
+	/// Ends a live surface's state with the calls it carries, the gateway
+	/// having taken the states up to number `taken` ([`Carried::end`]).
+	fn settle(&mut self, taken: u64) {
+		if let What::Surface { calls, .. } = &self.what
+			&& let Some(end) = Carried::end(calls, taken)
+		{
+			self.expires = self.expires.min(end);
+		}
+	}
 }
 
 impl What {
@@ -399,19 +443,23 @@ fn run(jobs: &Receiver<Job>, report: &(dyn Fn(Outcome) + Send + Sync)) {
 	let agent = crate::account::http_agent(Some(POST_TIMEOUT));
 	let mut queue = Queue::default();
 	let mut pace = Pace::default();
+	// The number of the newest state the gateway took, by grant.
+	let mut taken: HashMap<String, u64> = HashMap::default();
 	loop {
 		let job = match queue.next() {
 			Some(at) => jobs.recv_deadline(at),
 			None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
 		};
 		match job {
-			Ok(Job::Post(message)) => {
+			Ok(Job::Post(mut message)) => {
+				message.settle(taken.get(&message.grant).copied().unwrap_or_default());
 				queue.put(Waiting { message, attempt: 0, at: Instant::now() });
 				continue;
 			},
 			Ok(Job::Forget(grant)) => {
 				queue.forget(&grant);
 				pace.forget(&grant);
+				taken.remove(&grant);
 				continue;
 			},
 			Err(RecvTimeoutError::Disconnected) => return,
@@ -449,10 +497,23 @@ fn run(jobs: &Receiver<Job>, report: &(dyn Fn(Outcome) + Send + Sync)) {
 		}
 		let end = match answer {
 			None => Some(End::Expired),
-			Some((Verdict::Sent, _)) => Some(End::Sent),
+			Some((Verdict::Sent, _)) => {
+				if let Told::Surface { event, seq } = message.what.told()
+					&& event != Event::End
+				{
+					match taken.get_mut(&message.grant) {
+						Some(newest) => *newest = seq,
+						None => {
+							taken.insert(message.grant.clone(), seq);
+						},
+					}
+				}
+				Some(End::Sent)
+			},
 			Some((Verdict::Forget, status)) => {
 				queue.forget(&message.grant);
 				pace.forget(&message.grant);
+				taken.remove(&message.grant);
 				Some(End::Forget(status))
 			},
 			Some((Verdict::Refuse, status)) => Some(End::Refused(status)),
@@ -527,15 +588,22 @@ fn body(message: &Message, ttl_s: u64) -> String {
 /// status (0 when it was not reached, which is worth another try); `None`
 /// when the message is no longer worth delivering.
 fn post(agent: &ureq::Agent, message: &Message, now: Instant) -> Option<(Verdict, u16)> {
-	let left = message.expires.saturating_duration_since(now).as_secs();
-	if left == 0 {
+	let left = message.expires.saturating_duration_since(now);
+	let ttl_s = left.as_secs();
+	// A notification says its time in whole seconds and none is no time; a
+	// surface's state says none and goes until its time is over.
+	let over = match message.what {
+		What::Notify { .. } => ttl_s == 0,
+		What::Surface { .. } => left.is_zero(),
+	};
+	if over {
 		return None;
 	}
 	let answer = agent
 		.post(&message.url)
 		.header("Authorization", &format!("Bearer {}", message.secret))
 		.header("Content-Type", stencil_filetype::mime::APPLICATION_JSON)
-		.send(body(message, left).as_bytes());
+		.send(body(message, ttl_s).as_bytes());
 	Some(match answer {
 		Ok(response) => {
 			let status = response.status().as_u16();
@@ -590,6 +658,7 @@ mod tests {
 				urgent: event == Event::End,
 				stale_s: 180,
 				dismiss_s: if event == Event::End { 240 } else { 0 },
+				calls: Vec::new(),
 			},
 			expires: Instant::now() + Duration::from_mins(10),
 		}
