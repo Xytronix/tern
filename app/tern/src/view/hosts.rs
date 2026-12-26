@@ -60,7 +60,10 @@ use super::{
 	reactive::{self, Change, Phase, Reaction},
 	sessions, tabbar,
 };
-use crate::session::hosts::{self, Host, HostId, HostState};
+use crate::{
+	daemon::identity::marked_name,
+	session::hosts::{self, Host, HostId, HostState},
+};
 
 pub(in crate::view) const HOSTS: stencil_ui::Sheet = sheet!("../../styles/hosts.css");
 
@@ -1573,8 +1576,9 @@ pub fn open_verify(app: &mut Tern, id: HostId) {
 	let Some(host) = app.session.host(id) else {
 		return;
 	};
+	let name = marked_name(&host.name);
 	let (address, title) =
-		(host.address().to_owned(), tr!("stage.hosts.verify", host_name = host.name.as_str(),));
+		(host.address().to_owned(), tr!("stage.hosts.verify", host_name = &*name,));
 	open_titled(app, &address, &title);
 	follow(app, id);
 }
@@ -2315,7 +2319,7 @@ fn sync_dialog(app: &mut Tern) {
 		ui,
 		d.card,
 		foot,
-		host.map_or("", |h| h.name.as_str()),
+		&marked_name(host.map_or("", |h| h.name.as_str())),
 		fingerprint,
 		approved.is_some(),
 	);
@@ -2332,6 +2336,7 @@ fn render_error(ui: &mut Document, parent: NodeId, error: Option<&str>, phone: b
 	);
 }
 
+/// The step that verifies a host's key; `name` has what hides in it marked.
 fn render_verify(
 	ui: &mut Document,
 	card: NodeId,

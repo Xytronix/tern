@@ -31,7 +31,7 @@
 //! [`undo_toast`] puts an Undo toast at the bottom, over a terminal's key
 //! row or a chat's composer.
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use serde_json::{Value, json};
 use stencil_i18n::tr;
@@ -46,6 +46,7 @@ use stencil_ui::{
 	Document, EventKind, Key, NodeId, PointerButton, ScrollBlock, Tag,
 	anim::Fill,
 	css::{InsetRect, Keyword, Length, Property as P, Transform, Value as Css},
+	text::{HiddenText, marked},
 	ui,
 };
 use tern_icons::Icon;
@@ -159,6 +160,8 @@ pub struct Spec {
 	sub:      Option<String>,
 	/// Done or Cancel.
 	dismiss:  Dismiss,
+	/// Whether it asks before something is lost.
+	danger:   bool,
 	/// Where it opens.
 	detent:   Detent,
 	/// Whether it offers Medium.
@@ -178,6 +181,7 @@ impl Spec {
 			title:    title.into(),
 			sub:      None,
 			dismiss:  Dismiss::Done,
+			danger:   false,
 			detent:   Detent::Large,
 			medium:   true,
 			class:    None,
@@ -199,6 +203,14 @@ impl Spec {
 	/// Done or Cancel.
 	pub const fn dismiss(mut self, dismiss: Dismiss) -> Self {
 		self.dismiss = dismiss;
+		self
+	}
+
+	/// Its title asks before something is lost for good: Cancel leads, and the
+	/// question has a row of its own under it (`.ps-danger`).
+	pub const fn destructive(mut self) -> Self {
+		self.dismiss = Dismiss::Cancel;
+		self.danger = true;
 		self
 	}
 
@@ -315,6 +327,8 @@ struct Page {
 	title:  String,
 	/// The line under it.
 	sub:    Option<String>,
+	/// Whether it asks before something is lost ([`Spec::destructive`]).
+	danger: bool,
 	/// The body's scroll when another page covered it.
 	scroll: f32,
 	/// Runs when it pops or the sheet closes.
@@ -594,7 +608,7 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 	super::phone::close(app);
 	let prev = app.ui.focused();
 	let typing = softkeys::engaged(app);
-	let Spec { title, sub, dismiss, detent, medium, class, skins, on_close } = spec;
+	let Spec { title, sub, dismiss, danger, detent, medium, class, skins, on_close } = spec;
 	let ui = &mut app.ui;
 	let body = ui.body();
 	let scrim = scrim_node(ui);
@@ -620,6 +634,13 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 			}}
 			on:pointerdown={|doc, ev| {
 				if ev.button != PointerButton::Primary {
+					return;
+				}
+				// A question longer than its room scrolls under the finger instead.
+				if doc
+					.closest(ev.target, ".ps-titles")
+					.is_some_and(|titles| doc.user_scrollable(titles)[1])
+				{
 					return;
 				}
 				// The arena chooses a drag or scroll before delivering the move.
@@ -722,7 +743,7 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 	let parts = Parts { root, start, end, lead, done, page, foot };
 	let o = Open {
 		root,
-		pages: vec![Page { title, sub, scroll: 0.0, leave: None }],
+		pages: vec![Page { title, sub, danger, scroll: 0.0, leave: None }],
 		dismiss,
 		medium,
 		detent,
@@ -816,8 +837,13 @@ pub fn push(app: &mut Tern, title: impl Into<String>, build: impl FnOnce(&mut Te
 	ui.append(body, page);
 	ui!(patch ui, page => <div class="ps-page"/>);
 	ui.set_scroll(body, 0.0, 0.0);
-	o.pages
-		.push(Page { title: title.into(), sub: None, scroll: 0.0, leave: None });
+	o.pages.push(Page {
+		title:  title.into(),
+		sub:    None,
+		danger: false,
+		scroll: 0.0,
+		leave:  None,
+	});
 	let root = o.root;
 	show_head(ui, o);
 	slide(ui, page, PUSH);
@@ -976,9 +1002,15 @@ fn show_head(ui: &mut Document, o: &Open) {
 	let back = ui.get_element_by_id("ps-back").expect("sheet back");
 	let pushed = n > 1;
 	ui.toggle_class(o.root, "ps-pushed", pushed);
+	ui.toggle_class(o.root, "ps-danger", top.danger);
 	ui.set_attr(back, "hidden", !pushed);
 	ui.set_attr(cancel, "hidden", pushed || o.dismiss != Dismiss::Cancel);
 	ui.set_text(title, &top.title);
+	// A question is heard as it is drawn, what hides in it marked.
+	match marked(&top.title, HiddenText::Mark) {
+		Cow::Owned(spoken) if top.danger => ui.set_attr(title, "aria-label", spoken),
+		_ => ui.remove_attr(title, "aria-label"),
+	}
 	ui.set_text(sub, top.sub.as_deref().unwrap_or_default());
 	ui.set_attr(sub, "hidden", top.sub.is_none());
 	if let Some(under) = pushed.then(|| &o.pages[n - 2]) {

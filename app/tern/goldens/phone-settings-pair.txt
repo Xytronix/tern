@@ -1,9 +1,10 @@
 # Pairing from the phone (settings-06): "Pair a computer" opens the scanner as a phone sheet, the
 # camera's frame under corner brackets (headless has no camera: the frame says so), the two steps
 # to show the code on the computer and "Add a host by address" in the foot. Then a code is read:
-# the brackets turn green and close in, the pill names the computer and the confirm card names the
-# account, a shortened host key and the code's time left over Cancel and Pair. Last, a code that
-# does not say when it expires: no Code row.
+# the confirm card takes the camera's place and names the computer, the account, a shortened host
+# key and the code's time left over Cancel and Pair. Then a code that does not say when it expires:
+# no Code row. Last, on the smallest phone, the longest name a code may carry, unbroken, wraps
+# whole and a tap on the host key shows all of it.
 size 390 844 3
 phone
 home-indicator 34
@@ -14,3 +15,8 @@ remote scan-code can@studio 581
 shot phone-settings-pair-found
 remote scan-code you@build-01 0
 shot phone-settings-pair-found-noexp
+size 320 568 3
+remote scan-code maria@build-east-continuous-integration-04-aaaaaaaaaaaaaaaaaaaaaaaaaaa 581
+shot phone-settings-pair-found-long
+click .tn-pp-rows button.ps-row
+shot phone-settings-pair-found-key

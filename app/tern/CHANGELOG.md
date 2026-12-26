@@ -70,6 +70,7 @@ versions (`src/changelog.rs`).
 - A malformed TIFF image could crash Tern by running it out of memory
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
+- Pairing codes whose names contain invisible characters or line breaks are now refused, and trusting a host key shows them in the host's name as markers
 
 #### Browser blocks
 
@@ -78,6 +79,8 @@ versions (`src/changelog.rs`).
 #### iOS & Android
 
 - A program's title and message in the phone's Needs You list could hide or reorder characters; they now show as markers such as `<U+200B>`
+- Pairing a computer hid its name, account and host key under the camera; they now show in full before you pair
+- The host name was cut when trusting a changed key; it now wraps whole
 
 #### macOS
 

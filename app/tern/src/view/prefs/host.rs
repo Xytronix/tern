@@ -33,12 +33,13 @@ use web_time::Instant;
 
 use super::{HostSnapshot, TernPrefsModel, kit};
 use crate::{
+	daemon::identity::marked_name,
 	session::hosts::{HostId, HostState},
 	view::{
 		Tern,
 		hosts::{self as hostview, Pick},
 		menus,
-		phone_sheet::{self, Detent, Dismiss, Row, Spec},
+		phone_sheet::{self, Detent, Row, Spec},
 		touch::{self, Haptic},
 	},
 };
@@ -884,8 +885,9 @@ fn tick(doc: &mut Document, root: NodeId) {
 // confirmations
 
 /// A small sheet confirming a destructive action titled `title`, saying
-/// exactly what it does (`sentence`): Cancel (bold) leads, `action` is the
-/// one row. A warning tap as it rises; a rigid one on confirming.
+/// exactly what it does (`sentence`) over `action`, the page's one row, so a
+/// sentence longer than the sheet scrolls: Cancel (bold) leads. A warning tap
+/// as it rises; a rigid one on confirming.
 fn confirm(
 	app: &mut Tern,
 	title: &str,
@@ -895,14 +897,18 @@ fn confirm(
 ) {
 	touch::haptic(app, Haptic::Warning);
 	let f = Rc::new(f);
+	let sentence = sentence.to_owned();
 	let spec = Spec::new(title)
-		.sub(sentence)
-		.dismiss(Dismiss::Cancel)
+		.destructive()
 		.at(Detent::Medium)
 		.class("tn-hc")
 		.skins(&[super::PHONE_SETTINGS_HOSTS]);
 	phone_sheet::open(app, spec, move |app, parts| {
 		let ui = &mut app.ui;
+		let say = ui.create(Tag::P);
+		ui.add_class(say, "tn-hc-say");
+		ui.append_text(say, &sentence);
+		ui.append(parts.page, say);
 		let group = phone_sheet::group(ui, parts.page, &action);
 		let f = Rc::clone(&f);
 		Row::new(action)
@@ -965,12 +971,15 @@ pub fn move_host(app: &mut Tern, id: HostId, up: bool) {
 }
 
 /// Trust new key…: shows the key host `id` presented instead of its pinned
-/// one, and once confirmed pins it and connects again.
+/// one, and once confirmed pins it and connects again. The key follows the name
+/// in one sentence: what hides in the name, or reorders or pushes down the text
+/// after it, is marked, but not what the sentence's own language is spelled
+/// with.
 pub fn confirm_retrust(app: &mut Tern, id: HostId) {
 	let Some((name, key)) = app
 		.session
 		.host(id)
-		.and_then(|h| Some((h.name.clone(), h.changed_key.clone()?)))
+		.and_then(|h| Some((marked_name(&h.name).into_owned(), h.changed_key.clone()?)))
 	else {
 		return;
 	};

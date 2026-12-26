@@ -14,9 +14,9 @@
 //! `styles/phone-settings-pair.css`): the picture in a rounded frame under
 //! corner brackets that breathe while searching, a status pill, how to show
 //! the code, and "Add a host by address" in the foot. A code read does not
-//! pair at once: the picture freezes, the brackets turn green and a card
-//! names the computer, the account, its host key and the code's time left,
-//! over Cancel (scan again) and Pair.
+//! pair at once: the camera stops and a card takes its place, naming in full
+//! the computer, the account, its host key and the code's time left, over
+//! Cancel (scan again) and Pair.
 
 use std::sync::Arc;
 
@@ -94,6 +94,8 @@ enum ScanAction {
 	Pair,
 	ClearOther,
 	Tick,
+	/// Shows the whole host key, or its short form again.
+	Key,
 }
 
 /// The painter and the actions live for this visit to the scanner.
@@ -119,6 +121,12 @@ fn mount_feed(app: &mut Tern, root: NodeId, feed: NodeId) {
 					app.scan.ticks += 1;
 					sync_phone(app);
 				},
+				ScanAction::Key => {
+					if let Some(f) = app.scan.found.as_mut() {
+						f.whole_key = !f.whole_key;
+					}
+					sync_phone(app);
+				},
 			}
 		});
 		true
@@ -128,15 +136,18 @@ fn mount_feed(app: &mut Tern, root: NodeId, feed: NodeId) {
 /// A code read on the phone, waiting for Pair or Cancel.
 struct Found {
 	/// The link as read.
-	url:     String,
+	url:       String,
 	/// What the user is being asked to trust.
-	name:    String,
-	user:    String,
-	key:     String,
+	name:      String,
+	user:      String,
+	/// The host key's whole fingerprint.
+	key:       String,
+	/// The card shows `key` whole.
+	whole_key: bool,
 	/// When its code stops working (Unix seconds), when it says.
-	expires: Option<i64>,
+	expires:   Option<i64>,
 	/// The system opened it (no camera ran): Cancel closes the sheet.
-	linked:  bool,
+	linked:    bool,
 }
 
 /// What the sheet shows.
@@ -326,12 +337,20 @@ fn upload(app: &mut Tern, feed: NodeId, side: u32, rgba: Vec<u8>) {
 	app.ui.update_painted(feed, |f: &mut Feed| f.0 = Some(key));
 }
 
-/// Stops the camera and lets go of its picture and pending notes.
+/// Stops the camera and leaves its feed.
 fn stop(app: &mut Tern) {
+	quiet(app);
+	app.scan.feed = None;
+}
+
+/// Stops the camera and lets go of its picture and pending notes; its feed
+/// stays for another start.
+fn quiet(app: &mut Tern) {
 	app.scan.camera = None;
 	app.scan.inbox = Arc::default();
 	app.scan.other = false;
-	if let (Some(feed), Some((key, _))) = (app.scan.feed.take(), app.scan.image.take()) {
+	if let (Some(feed), Some((key, _))) = (app.scan.feed, app.scan.image.take()) {
+		app.ui.update_painted(feed, |f: &mut Feed| f.0 = None);
 		app.ui.release_image_for(feed, key);
 	}
 }
@@ -484,15 +503,15 @@ fn closed_phone(app: &mut Tern) {
 	stop(app);
 }
 
-/// Patches the phone sheet's two content slots. A confirmation keeps the
-/// live preview node (its last frame) but replaces the instructions.
+/// Patches the phone sheet's two content slots. A confirmation takes the
+/// whole page: the preview's node stays mounted, hidden, for the next scan.
 fn sync_phone(app: &mut Tern) {
 	let Some(parts) = app.scan.phone else {
 		return;
 	};
 	let phase = &app.scan.phase;
 	let found = app.scan.found.as_ref();
-	let live = *phase == Phase::Live || found.is_some();
+	let live = *phase == Phase::Live;
 	let bad = matches!(phase, Phase::Denied | Phase::Failed(_));
 	let other = app.scan.other;
 	let remaining = found
@@ -505,24 +524,19 @@ fn sync_phone(app: &mut Tern) {
 	let ui = &mut app.ui;
 	ui!(patch ui, parts.page =>
 		<div>
-			<div class="tn-pp-view">
+			<div class="tn-pp-view" hidden={found.is_some()}>
 				<div ref={&mut feed} class="tn-pp-feed" class:live={live} role="img" aria-label={tr!("stage.scan.camera")}/>
-				<span class="tn-pp-aim" class:live={live && found.is_none()} class:found={found.is_some()} aria-hidden="true"/>
+				<span class="tn-pp-aim" class:live={live} aria-hidden="true"/>
 				<div class="tn-pp-status" class:bad={bad} role="status" hidden={live}>
 					<p class="tn-pp-why">{status(phase)}</p>
 					<button class="tn-pp-retry tp-press tp-btn" type="button" hidden={!(bad && camera::SUPPORTED)}
 						on:click={ScanAction::Retry}>{tr!("stage.scan.try_again")}</button>
 				</div>
-				<div class="tn-pp-pill" class:found={found.is_some()} hidden={!live}>
-					<span class="tn-pp-pi" aria-hidden="true" hidden={found.is_some()}><i:scan-qr/></span>
-					<span class="tn-pp-pi ok" aria-hidden="true" hidden={found.is_none()}><i:check/></span>
-					if let Some(f) = found {
-						<span aria-live="polite">{tr!("stage.scan.s_code", name = f.name.as_str())}</span>
-					} else {
-						<span ref={&mut hint} aria-live="polite" class:other={other}>
-							{if other { tr!("stage.scan.that_s_not_a_tern_code") } else { tr!("stage.scan.looking_for_a_tern_code") }}
-						</span>
-					}
+				<div class="tn-pp-pill" hidden={!live}>
+					<span class="tn-pp-pi" aria-hidden="true"><i:scan-qr/></span>
+					<span ref={&mut hint} aria-live="polite" class:other={other}>
+						{if other { tr!("stage.scan.that_s_not_a_tern_code") } else { tr!("stage.scan.looking_for_a_tern_code") }}
+					</span>
 				</div>
 			</div>
 			if let Some(f) = found {
@@ -530,13 +544,17 @@ fn sync_phone(app: &mut Tern) {
 					<div class="tn-pp-who">
 						<span class="tn-pp-ic" aria-hidden="true"><i:laptop/></span>
 						<div class="tn-pp-id">
-							<div class="tn-pp-t">{tr!("stage.scan.pair_with", name = f.name.as_str())}</div>
+							<div class="tn-pp-t" aria-live="polite">{tr!("stage.scan.pair_with", name = f.name.as_str())}</div>
 							<div class="tn-pp-m">{format!("{}@{}", f.user, f.name)}</div>
 						</div>
 					</div>
 					<div class="ps-group tn-pp-rows">
 						<div class="ps-row"><span class="ps-lbl">{tr!("stage.scan.acts_as")}</span><span class="ps-val">{f.user.as_str()}</span></div>
-						<div class="ps-row"><span class="ps-lbl">{tr!("stage.scan.host_key")}</span><span class="ps-val">{f.key.as_str()}</span></div>
+						<button class="ps-row" type="button" aria-expanded={if f.whole_key { "true" } else { "false" }} on:click={ScanAction::Key}>
+							<span class="ps-lbl">{tr!("stage.scan.host_key")}</span>
+							<span class="ps-val">{if f.whole_key { f.key.clone() } else { short_key(&f.key) }}</span>
+							<span class="ps-chev" aria-hidden="true"><i:chev/></span>
+						</button>
 						if let Some(rest) = remaining {
 							<div class="ps-row">
 								<span class="ps-lbl">{tr!("stage.scan.code")}</span>
@@ -585,9 +603,9 @@ fn sync_phone(app: &mut Tern) {
 	}
 }
 
-/// A pairing code was read on the phone: the picture freezes, the brackets
-/// close in green and the confirm card names what Pair would do. A link
-/// Tern can't use says why on the toast pairing gives.
+/// A pairing code was read on the phone: the camera stops and its view gives
+/// way to the confirm card, which names what Pair would do. A link Tern can't
+/// use says why on the toast pairing gives.
 fn found(app: &mut Tern, url: String) {
 	if app.scan.phone.is_none() {
 		return;
@@ -598,20 +616,24 @@ fn found(app: &mut Tern, url: String) {
 		super::pair::open_url(app, &url);
 		return;
 	};
-	// The last frame stays: nothing updates it until Cancel.
-	app.scan.camera = None;
-	app.scan.inbox = Arc::default();
-	app.scan.other = false;
+	quiet(app);
 	touch::haptic(app, Haptic::Medium);
 	app.scan.found = Some(Found {
 		url,
 		name: link.name,
 		user: link.user,
-		key: short_key(&link.fingerprint),
+		key: link.fingerprint,
+		whole_key: false,
 		expires: link.expires,
 		linked: false,
 	});
 	sync_phone(app);
+	// The card reads from its top, wherever the instructions were scrolled.
+	if let Some(parts) = app.scan.phone
+		&& let Some(body) = app.ui.closest(parts.page, ".ps-body")
+	{
+		app.ui.set_scroll(body, 0.0, 0.0);
+	}
 }
 
 /// A fingerprint shortened to its head and tail: `SHA256:q3Yk…Q2wM`.

@@ -21,10 +21,14 @@
 //! assert_eq!(chain.to_string(), "alice@github via tailscale from 100.101.102.103 as alice@server");
 //! ```
 
-use std::fmt;
+use std::{
+	borrow::Cow,
+	fmt::{self, Write as _},
+};
 
 use serde::{Deserialize, Serialize};
 use stencil_os::user;
+use stencil_ui::text::is_hidden;
 
 /// Pane environment variable holding the pane's [`Identity`] as JSON.
 pub const IDENTITY_ENV: &str = "TERN_IDENTITY";
@@ -230,6 +234,30 @@ pub fn hostname() -> String {
 		Some(short) if !short.is_empty() => sanitize(short),
 		_ => String::from("localhost"),
 	}
+}
+
+/// Whether `c` in a computer's or user's name hides, reorders the text
+/// around it or leaves a gap: any white space but a space, which no name
+/// needs and some of which breaks the line (U+2028).
+pub const fn hides(c: char) -> bool {
+	is_hidden(c) || (c.is_whitespace() && c != ' ')
+}
+
+/// `name` for a question about the computer's key, each character that
+/// [`hides`] as a marker (`<U+2028>`).
+pub fn marked_name(name: &str) -> Cow<'_, str> {
+	if !name.contains(hides) {
+		return Cow::Borrowed(name);
+	}
+	let mut out = String::with_capacity(name.len() + 16);
+	for c in name.chars() {
+		if hides(c) {
+			let _ = write!(out, "<U+{:04X}>", u32::from(c));
+		} else {
+			out.push(c);
+		}
+	}
+	Cow::Owned(out)
 }
 
 #[cfg(test)]

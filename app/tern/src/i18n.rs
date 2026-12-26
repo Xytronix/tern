@@ -105,8 +105,11 @@ mod tests {
 		};
 		// The phone's Needs You list draws what happened in a pane and what
 		// the pane is called, and Back names the list itself.
+		// A host key's sheets and Forget ask with the last three.
 		check("phone.attention.needs_you");
-		for group in ["cli.inbox.", "cli.session_pane."] {
+		for group in
+			["cli.inbox.", "cli.session_pane.", "phone.hosts.", "prefs.host.", "stage.hosts."]
+		{
 			assert!(keys.iter().any(|key| key.starts_with(group)), "no messages in {group}");
 			for key in keys.iter().filter(|key| key.starts_with(group)) {
 				check(key);

@@ -14,6 +14,9 @@
 			color-scheme: dark;
 			background: var(--bg-1);
 			box-shadow: inset 0 0 0 1px var(--l1);
+			&[hidden] {
+				display: none;
+			}
 		}
 		.tn-pp-feed {
 			position: absolute;
@@ -25,7 +28,7 @@
 			}
 		}
 		/* Where to hold the code: a rounded square of corner marks. They breathe
-	   while the camera looks; a code read turns them green and draws them in. */
+	   while the camera looks. */
 		.tn-pp-aim {
 			position: absolute;
 			top: 44px;
@@ -42,15 +45,8 @@
 				linear-gradient(#000 0 0) right / 4px 52% no-repeat exclude,
 				linear-gradient(#000 0 0);
 			pointer-events: none;
-			transition:
-				border-color 0.2s var(--ease),
-				transform 0.45s spring(450ms, 0.2);
 			&.live {
 				animation: tnPpBreathe 2.6s var(--ease) infinite;
-			}
-			&.found {
-				border-color: var(--ok);
-				transform: scale(0.94);
 			}
 		}
 		.tn-pp-status {
@@ -120,12 +116,6 @@
 			.ico {
 				width: 18px;
 				height: 18px;
-			}
-			&.ok {
-				color: var(--ok-ink);
-			}
-			&[hidden] {
-				display: none;
 			}
 		}
 
@@ -204,7 +194,8 @@
 			}
 		}
 
-		/* ---------- the confirm card: it rises under the frozen picture */
+		/* ---------- the confirm card, in the camera's place. Names and keys come from the code: they
+		   wrap, never cut */
 		.tn-pp-card {
 			margin: 12px 12px 0;
 			padding: 18px 0 4px;
@@ -217,7 +208,12 @@
 				background: var(--fill-2);
 			}
 			.ps-row {
+				height: auto;
 				min-height: var(--tp-row, 44px);
+				padding-block: 10px;
+			}
+			[aria-expanded='true'] .ps-chev {
+				transform: rotate(180deg);
 			}
 			.ps-row + .ps-row::before {
 				left: 16px;
@@ -226,6 +222,9 @@
 				max-width: 60%;
 				font-size: 14px;
 				color: var(--t1);
+				text-align: end;
+				white-space: normal;
+				overflow-wrap: anywhere;
 			}
 		}
 		.tn-pp-who {
@@ -250,21 +249,17 @@
 			}
 		}
 		.tn-pp-id {
+			flex: 1;
 			min-width: 0;
+			overflow-wrap: anywhere;
 		}
 		.tn-pp-t {
-			overflow: hidden;
-			font: 600 20px/26px var(--sans);
+			font: 600 18px/23px var(--sans);
 			color: var(--t1);
-			text-overflow: ellipsis;
-			white-space: nowrap;
 		}
 		.tn-pp-m {
-			overflow: hidden;
 			font: 13px/18px var(--sans);
 			color: var(--t3);
-			text-overflow: ellipsis;
-			white-space: nowrap;
 		}
 		.tn-card .tn-pp-left,
 		.tn-pp-left {
@@ -279,6 +274,7 @@
 			font: 13px/18px var(--sans);
 			color: var(--t3);
 			text-wrap: pretty;
+			overflow-wrap: anywhere;
 		}
 	}
 }

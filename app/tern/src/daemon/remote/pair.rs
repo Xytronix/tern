@@ -38,6 +38,7 @@ use stencil_sshkey::{self as sshkey, PublicKey};
 #[cfg(desktop)]
 use super::HOST_KEYS;
 use super::{HostSpec, spec};
+use crate::daemon::identity::hides;
 
 /// The link's scheme (declared in the app's `Info.plist`s).
 pub const SCHEME: &str = "tern";
@@ -125,7 +126,7 @@ pub enum LinkError {
 	/// The fingerprint is not the endpoint id's.
 	#[error("{}", stencil_i18n::tr!("daemon.remote_pair.link_s_fingerprint_does_match_host"))]
 	Fingerprint,
-	/// A blank, overlong or unprintable host name.
+	/// A blank, overlong or unprintable host name, or one hiding characters.
 	#[error("{}", stencil_i18n::tr!("daemon.remote_pair.link_s_host_name_valid"))]
 	BadName,
 	/// A user name that is not one.
@@ -204,7 +205,7 @@ impl Link {
 		}
 		let name = name.ok_or(LinkError::Missing("host name"))?;
 		let name = name.trim();
-		if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+		if name.is_empty() || name.chars().count() > MAX_NAME || name.contains(hides) {
 			return Err(LinkError::BadName);
 		}
 		let user = user.ok_or(LinkError::Missing("user"))?;
@@ -213,9 +214,10 @@ impl Link {
 			|| user.len() > MAX_NAME
 			|| user.starts_with('-')
 			|| user.trim() != user
-			|| user.chars().any(|c| {
-				c.is_control() || (c.is_whitespace() && c != ' ') || matches!(c, '@' | ':' | '/')
-			}) {
+			|| user
+				.chars()
+				.any(|c| hides(c) || matches!(c, '@' | ':' | '/'))
+		{
 			return Err(LinkError::BadUser);
 		}
 		let secret = key.ok_or(LinkError::Missing("code"))?;
@@ -715,7 +717,8 @@ pub fn code(dir: &Path, now: i64) -> Result<(Link, Offer), String> {
 	let link = Link {
 		id,
 		fingerprint,
-		name: crate::daemon::identity::hostname(),
+		// A phone refuses a name that hides characters: this one goes without.
+		name: crate::daemon::identity::hostname().replace(hides, ""),
 		user,
 		secret: offer.secret.clone(),
 		expires: Some(offer.expires),

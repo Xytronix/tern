@@ -1843,6 +1843,125 @@ fn switch_host_uses_the_keyboard_for_saved_and_attached_hosts() {
 	assert!(!app.session.settings.reconnect_hosts);
 }
 
+/// Trusting a host's key, first met or changed, names the host and shows the
+/// key whole on the smallest phone at the largest text, in the sheet or by
+/// scrolling it. What hides, reorders or pushes down text in the name is a
+/// marker.
+#[test]
+fn trusting_a_host_key_shows_all_of_the_name_and_the_key() {
+	use tern::{session::hosts::HostState, settings};
+
+	// Connecting reads the pinned keys of the process-wide configuration.
+	const CHILD_DIR: &str = "TERN_TEST_PHONE_TRUST_DIR";
+	let Some(dir) = std::env::var_os(CHILD_DIR).map(PathBuf::from) else {
+		let (_tmp, dir) = scratch();
+		let status = Command::new(std::env::current_exe().expect("the test binary"))
+			.args([
+				"--exact",
+				"remote::trusting_a_host_key_shows_all_of_the_name_and_the_key",
+				"--nocapture",
+			])
+			.env(CHILD_DIR, &dir)
+			.env(settings::CONFIG_DIR_ENV, dir.join("client"))
+			.status()
+			.expect("run in a private profile");
+		assert!(status.success(), "the child exited with {status}");
+		return;
+	};
+	std::fs::create_dir_all(dir.join("client")).expect("client config directory");
+	// With nothing to log in with, that could be the answer instead of the key.
+	authorize(&dir, &[&key(&dir.join("id_device"))]);
+	tern::device::import(&stencil_secrets::secrets(), &dir.join("id_device"))
+		.expect("the device key");
+	let server = serve(&dir, 0);
+	let print = server.fingerprint.as_str();
+	let address = format!("can@127.0.0.1:{}", server.port);
+	let spec: HostSpec = address.parse().expect("a spec");
+	KnownHosts::at(dir.join("client/known_hosts"))
+		.trust(&spec.authority(), "SHA256:the-key-it-had-before")
+		.expect("pin");
+
+	let long = "m".repeat(60);
+	let pushed = format!("studio{}x", "\u{2028}".repeat(20));
+	let names = [
+		(long.as_str(), long.clone()),
+		("build\u{202e}01", String::from("build<U+202E>01")),
+		(pushed.as_str(), format!("studio{}x", "<U+2028>".repeat(20))),
+	];
+	// Long enough for a sheet to rise or leave.
+	let frames = |app: &mut Tern| {
+		for _ in 0..3 {
+			let now = app.ui.now + 1000.0;
+			Doc::tick(app, now);
+			stencil_window::update(app, now);
+		}
+	};
+	for (ui_font, (name, drawn)) in [13, 20]
+		.into_iter()
+		.flat_map(|font| names.iter().map(move |name| (font, name)))
+	{
+		let settings = Settings { ui_font_size: Some(ui_font), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, dir.clone(), true));
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		view::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		let id = app.session.add_host(&address).expect("a host");
+		let got =
+			view_until(&mut app, "the changed key", |app| app.session.host(id)?.changed_key.clone());
+		assert_eq!(got, print);
+		app.session.rename_host(id, name);
+		// Leaving the first meeting's sheet drops the host: it comes last.
+		for changed in [true, false] {
+			if !changed {
+				app.session
+					.set_host_state(id, HostState::Verify(print.to_owned()));
+			}
+			view::prefs::open(&mut app, Some(view::prefs::Page::Hosts));
+			frames(&mut app);
+			let ask = app.ui.query_all(".tn-hr-verify").expect("a selector")[0];
+			assert!(app.ui.click(ask), "the host's row asks");
+			frames(&mut app);
+
+			let ui = &app.ui;
+			let parts: &[&str] = if changed {
+				&[".tn-hc .ps-title", ".tn-hc .ps-sub:not([hidden]), .tn-hc-say"]
+			} else {
+				&[".tn-hd-t", ".tn-hs-blk", ".tn-hs-note"]
+			};
+			let mut said = String::new();
+			for part in parts {
+				for el in ui.query_all(part).expect("a selector") {
+					said += &ui.text_content(el);
+					let r = ui.rect_now(el).raw();
+					assert!(r.x >= -0.5 && r.x + r.w <= 320.5, "{part} at {ui_font}: {r:?}");
+					let (scroll, client) = (ui.scroll_size(el), ui.client_size(el));
+					assert!(scroll.w <= client.w + 1.0, "{part} at {ui_font} is cut across");
+					assert!(scroll.h <= client.h + 4.0, "{part} at {ui_font} is cut below");
+					// At Medium the page's foot is under the screen: scrolling
+					// brings the sheet up to it, then scrolls the page.
+					let page = ui.closest(el, ".ps-body");
+					let reached = page.is_some_and(|page| {
+						let p = ui.rect_now(page).raw();
+						r.y + r.h <= p.y + p.h + 0.5 || ui.max_scroll(page)[1] > 0.0
+					});
+					assert!(r.y >= 0.0 && (r.y + r.h <= 568.5 || reached), "{part}: {r:?}");
+				}
+			}
+			assert!(said.contains(drawn.as_str()), "the host's name: {said:?}");
+			if changed {
+				assert!(said.contains(print), "the whole key: {said}");
+			} else {
+				for block in view::hosts::fingerprint_blocks(print) {
+					assert!(said.contains(block), "{block} of the key: {said}");
+				}
+			}
+			view::phone_sheet::close(&mut app);
+			frames(&mut app);
+		}
+	}
+}
+
 #[test]
 fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() {
 	use stencil_ui::{InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton};

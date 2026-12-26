@@ -254,6 +254,8 @@
 
 		/* ---------- the Add host sheet */
 		.ps-sheet.tn-hs {
+			/* a host's name wraps whole, one long word too */
+			overflow-wrap: anywhere;
 			.tn-hs-card {
 				padding: 4px 16px 16px;
 			}
@@ -504,7 +506,9 @@
 				font-weight: 600;
 			}
 			.ps-head {
-				padding-bottom: 16px;
+				/* no column as wide as the unbroken text that spans them all */
+				grid-template-columns: repeat(3, minmax(0, 1fr));
+				padding-bottom: 6px;
 			}
 			/* the question on its own row under Cancel, across the whole head */
 			.ps-titles {
@@ -515,14 +519,11 @@
 				padding: 0 12px;
 				text-align: center;
 			}
-			.ps-title {
-				white-space: normal;
-			}
-			.ps-sub {
-				overflow: visible;
+			.tn-hc-say {
+				margin: 0 12px 16px;
 				font: 15px/21px var(--sans);
+				text-align: center;
 				color: var(--t2);
-				white-space: normal;
 			}
 			.ps-row .ps-lbl {
 				font-size: 17px;
