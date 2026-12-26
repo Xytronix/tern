@@ -1846,6 +1846,7 @@ impl Script {
 				title: None,
 				dirty: false,
 				goto,
+				must_exist: false,
 			};
 			let cwd = path
 				.parent()
