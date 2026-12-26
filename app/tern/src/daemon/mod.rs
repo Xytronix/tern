@@ -531,17 +531,22 @@
 //!   surface is posted how the panes stand.
 //! - `end` once nothing has been under way for 3 minutes, the last state
 //!   staying 240 seconds; at once when no pane has anything left to show.
-//! - `409 no_activity`: the gateway has no surface to post to. While the
-//!   grant's phone is attached its token is on the way, so the state is posted
-//!   again with the phone's next message or the next change, 5 seconds later at
-//!   the latest, a few times, and no surface is started. With the phone gone a
-//!   push starts one (`start`), once per stretch of work, as it does for work
-//!   that begins after the host ended the surface. No second surface is started
-//!   beside one a push started.
+//! - `409 no_activity`: the gateway has no surface to post to. The phone,
+//!   attached or gone, may have begun one whose token is on the way, so the
+//!   state is posted again with the phone's next message or the next change, 5
+//!   seconds later at the latest, a few times.
+//! - `start`, a push that starts a surface: only with the phone gone and for a
+//!   pane that still waits on its user unanswered, as it always alerts. Work, a
+//!   finished turn or a failure alone starts none. It follows the first `409`
+//!   to a state that tells of the wait. A phone known to run no surface (the
+//!   host ended it, or no token came in all those tries) is sent it at once,
+//!   and nothing before a pane waits; a turn that ends meanwhile goes as its
+//!   notification. One is started per stretch of work, and no second one beside
+//!   it.
 //! - No push starts a surface while the host's own user is at the machine (as
 //!   above): it would light their phone up for what the host tells them itself.
-//!   A surface that runs is posted as ever. The start is made once they are
-//!   gone, if agents are still under way.
+//!   A surface that runs is posted as ever. Once they are gone, a pane that
+//!   still waits starts one; work alone does not.
 //! - `410`: that surface is gone for good. Nothing more is posted for the grant
 //!   until the client that gave it hands it over again, which a phone does when
 //!   it has a new surface; the grant itself stays, and notifications go on.

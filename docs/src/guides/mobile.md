@@ -53,13 +53,13 @@ A paired computer reaches the phone while Tern is closed there:
 
 - An agent that starts waiting for you (an approval, a question) sends a
   notification. Tap it to open its pane.
-- While agents work, the Lock Screen shows a Live Activity with what they
-  are doing, one per computer, and **Allow** and **Deny** when one asks for
-  approval. On an iPhone (iOS 17.2 or later) it is also in the Dynamic
-  Island; on Android it is an ongoing notification, a Live Update on
-  Android 16. Once it shows, it alerts when an agent waits for you and,
-  unless **Turn finished** is **Off**, when a turn fails. A successful turn
-  only updates it.
+- A Live Activity on the Lock Screen shows what agents are doing, one per
+  computer, with **Allow** and **Deny** when one asks for approval. It starts
+  when you leave Tern while they work, or later once one waits for you. On an
+  iPhone (iOS 17.2 or later) it is also in the Dynamic Island; on Android it
+  is an ongoing notification, a Live Update on Android 16. Once it shows, it
+  alerts when an agent waits for you and, unless **Turn finished** is
+  **Off**, when a turn fails. A successful turn only updates it.
 
 **Settings › Agents › Notifications** on the phone chooses what it gets:
 **Needs attention** (on), **Turn finished** (**Off**, **Failures only** or
@@ -84,12 +84,11 @@ The phone is told only when nothing nearer to you is:
 | --- | --- |
 | Tern is in front on the phone | Tern shows everything itself and runs no Live Activity. A wait you leave unanswered for 30 seconds is sent as a notification all the same. |
 | At the computer: you touched its keyboard or pointer within the last minute, and Tern has a window open there (macOS and Windows) | Nothing. Tern tells you on the computer. No notification is sent and no Live Activity is started, however long you stay. |
-| Away from both | A notification as soon as an agent waits, and a Live Activity while agents work. |
+| Away from both | As soon as an agent waits, a Live Activity tells you, or a notification when none can start. Agents that only work start none. |
 
 A minute after you stop using the computer, the phone hears about whatever
-still waits, and the Live Activity starts if agents are still at work. Come
-back, and the phone goes quiet again; a Live Activity that is already
-showing stays and keeps up without a sound.
+still waits. Come back, and the phone goes quiet again; a Live Activity that
+is already showing stays and keeps up without a sound.
 
 The Live Activity ends when you open Tern on the phone, or three minutes
 after the last agent stops. On Linux, Tern cannot tell whether you are at

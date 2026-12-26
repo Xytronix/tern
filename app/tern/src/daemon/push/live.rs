@@ -7,18 +7,17 @@
 //!   announce, and is posted every change of what it shows ([`Surface::look`]).
 //!   Elapsed time is the view's own timer: nothing is posted for it.
 //! - While the phone's app is in front it shows the panes itself and runs no
-//!   surface: nothing is posted, and what the host knew of one is forgotten.
-//! - The gateway has no surface to post to (`409`): while the phone is
-//!   attached, or after a push started one, its token is on the way and the
-//!   state is posted again with the phone's next message or the next change,
-//!   [`AGAIN`] later at the latest, a few times; otherwise a push starts one
-//!   ([`Step::Start`]), once per stretch of work. A surface the host ended is
-//!   started anew the same way: an ended one takes no more states.
-//! - The host's user is at the machine with a window of it open
-//!   ([`Seen::here`]): no push starts a surface, which would light their phone
-//!   up for what the host tells them itself. One that runs is posted as ever,
-//!   and a start held back is made once they are gone, if agents are still
-//!   under way.
+//!   surface: nothing is posted, and what the host knew of one is forgotten. It
+//!   may begin one as it leaves, which the host does not hear of when its
+//!   connection goes first: the state is posted then as to one that runs.
+//! - The gateway has no surface to post to (`409`): its token may be on the
+//!   way, and the state is posted again with the phone's next message or the
+//!   next change, [`AGAIN`] later at the latest, a few times.
+//! - A push starts one on a phone that is away and runs none ([`Step::Start`]),
+//!   once per stretch of work. That always alerts, so it is done only to tell
+//!   of an agent that waits on the user ([`Seen::waits`]). Until one does, a
+//!   phone known to run none is posted nothing: the host ended its surface,
+//!   which takes no more states, or the token never came.
 //! - The surface is gone (`410`): nothing more is posted until the phone hands
 //!   its grant over again.
 //! - Nothing has been under way for [`IDLE_END`]: the surface ends, its last
@@ -233,15 +232,14 @@ pub(in crate::daemon) struct Seen<'a> {
 	pub(in crate::daemon) front:     bool,
 	/// The grant's phone is attached to the host.
 	pub(in crate::daemon) attached:  bool,
-	/// The host's user is at the machine with a window of it open
-	/// (`Watch::Here`): no push starts a surface for them.
-	pub(in crate::daemon) here:      bool,
 	/// The policy leaves a call to the surface at this look: its state is
 	/// posted whether it changed or not.
 	pub(in crate::daemon) announced: bool,
 	/// The calls left to it at this look or earlier that the gateway is not
 	/// known to have taken: its next state carries them.
 	pub(in crate::daemon) call:      Call,
+	/// One of them is a wait that lasts: a push may start a surface for it.
+	pub(in crate::daemon) waits:     bool,
 	/// When it looks.
 	pub(in crate::daemon) now:       Instant,
 }
@@ -256,7 +254,7 @@ pub(in crate::daemon) enum Step {
 	/// The calls left to the surface go as notifications after all.
 	FallBack,
 	/// The phone runs no surface and is away: a push starts one with the
-	/// state last posted ([`Surface::posted`]), carrying the calls.
+	/// state last posted ([`Surface::posted`]), carrying the waits.
 	Start,
 }
 
@@ -280,18 +278,16 @@ pub(in crate::daemon) struct Surface {
 	/// (the phone handed the gateway no token for it): none is tried again.
 	unstartable:   bool,
 	/// The token the gateway may still hold is of a surface that ended (by
-	/// the host's own end, or by the app coming to the front): being told
-	/// it is gone says nothing of the next one.
+	/// the host's own end, or by the app coming to the front), or it never
+	/// got one: being told it is gone says nothing of the next one.
 	ended:         bool,
+	/// The phone is known to run none: the host ended its surface, or the
+	/// token of one never came. The app coming to the front does not say so,
+	/// as it may begin one when it leaves.
+	none:          bool,
 	/// How many times in a row its state was posted again for a token on
 	/// its way.
 	tries:         u8,
-	/// The host's user was at the machine at the last look.
-	here:          bool,
-	/// A push would have started one, but for the host's user being at
-	/// the machine: nothing is posted until they are gone, and then the
-	/// start is made.
-	withheld:      bool,
 }
 
 /// A state for an end that leaves nothing on the phone, when the host no
@@ -324,9 +320,8 @@ impl Surface {
 			started:       false,
 			unstartable:   false,
 			ended:         false,
+			none:          false,
 			tries:         0,
-			here:          false,
-			withheld:      false,
 		}
 	}
 
@@ -343,18 +338,15 @@ impl Surface {
 
 	/// Whether a call for the user is left to it (told by its next state)
 	/// rather than pushed as a notification, the phone's app being in
-	/// front (`front`) or not. A start held back for the host's user
-	/// carries the call once they are gone.
+	/// front (`front`) or not.
 	pub(in crate::daemon) const fn announces(&self, front: bool) -> bool {
-		!front
-			&& (self.withheld
-				|| matches!(self.stand, Stand::Idle | Stand::Running | Stand::Awaiting { .. }))
+		!front && matches!(self.stand, Stand::Idle | Stand::Running | Stand::Awaiting { .. })
 	}
 
-	/// Whether a start is held back until the host's user is gone: the
-	/// caller looks again when they may be.
-	pub(in crate::daemon) const fn withheld(&self) -> bool {
-		self.withheld
+	/// Whether a push may start one: the phone is away (not `attached`),
+	/// and none was started or found unstartable in this stretch of work.
+	const fn startable(&self, attached: bool) -> bool {
+		!attached && !self.started && !self.unstartable
 	}
 
 	/// When to look again though nothing changed: a state to post again,
@@ -418,7 +410,7 @@ impl Surface {
 	/// None runs any more as far as the host knows: the next stretch of
 	/// work begins anew.
 	fn rest(&mut self) {
-		*self = Self { ended: self.ended, ..Self::new(false) };
+		*self = Self { ended: self.ended, none: self.none, ..Self::new(false) };
 	}
 
 	/// The post giving it `shown`, with what is left to it (`call`).
@@ -441,7 +433,7 @@ impl Surface {
 
 	/// The post ending it with `shown`, which stays `dismiss_s` seconds.
 	fn end(&mut self, shown: Shown, dismiss_s: u32) -> Post {
-		*self = Self { ended: true, ..Self::new(false) };
+		*self = Self { ended: true, none: true, ..Self::new(false) };
 		Post { event: Event::End, shown, call: Call::None, dismiss_s }
 	}
 
@@ -459,11 +451,7 @@ impl Surface {
 			Some(_) if !under_way => self.idle.or(Some(seen.now)),
 			_ => None,
 		};
-		// A start held back for the host's user is made once they are gone.
-		let resumed = self.withheld && !seen.here;
-		self.withheld &= seen.here;
-		self.here = seen.here;
-		let changed = self.immediate_changed(seen.shown) || resumed;
+		let changed = self.immediate_changed(seen.shown);
 		let call = seen.call;
 		match (self.stand, seen.shown) {
 			(Stand::Stopped, _) => None,
@@ -473,27 +461,16 @@ impl Surface {
 					self.rest();
 					return None;
 				};
-				// None runs, and none is started while the host's user is
-				// there.
-				if self.withheld || (!changed && !seen.announced) {
-					return None;
+				if self.stand == Stand::Idle && self.none {
+					// None takes a state, and nobody is there to begin one: a
+					// push does, for a wait alone.
+					if self.startable(seen.attached) {
+						return seen.waits.then(|| self.start(shown, seen.now));
+					}
+					// The phone there may begin its own.
+					self.none &= !seen.attached;
 				}
-				// The one that ended takes no more states, and nobody is
-				// there to begin another.
-				let anew = self.stand == Stand::Idle
-					&& self.ended
-					&& !seen.attached
-					&& !self.started
-					&& !self.unstartable;
-				if anew && seen.here {
-					self.withheld = true;
-					return None;
-				}
-				Some(if anew {
-					self.start(shown, seen.now)
-				} else {
-					self.update(shown, call, seen.now)
-				})
+				(changed || seen.announced).then(|| self.update(shown, call, seen.now))
 			},
 			(Stand::Awaiting { at, .. }, Some(shown)) => (changed || seen.announced || at <= seen.now)
 				.then(|| self.update(shown, call, seen.now)),
@@ -531,18 +508,21 @@ impl Surface {
 
 	/// The gateway's answer `end` to its post of `event` arrived at `now`:
 	/// `latest` when no newer post was made since, `attached` while the
-	/// grant's phone is connected to the host.
+	/// grant's phone is connected to the host, `waits` while a wait left to
+	/// the surface lasts ([`Seen::waits`]).
 	pub(in crate::daemon) fn answered(
 		&mut self,
 		event: Event,
 		end: End,
 		latest: bool,
 		attached: bool,
+		waits: bool,
 		now: Instant,
 	) -> Step {
 		if event == Event::Start {
 			self.started |= end == End::Sent;
 			self.unstartable |= end == End::Missing;
+			self.none &= end != End::Sent;
 		}
 		// A newer post's answer decides.
 		if !latest {
@@ -555,6 +535,7 @@ impl Surface {
 				// one a push just started has yet to hand its token over.
 				if event == Event::Update {
 					self.ended = false;
+					self.none = false;
 				}
 				return Step::Told;
 			},
@@ -568,28 +549,22 @@ impl Surface {
 		}
 		// A token of a surface that ended says nothing of the next.
 		let missing = end == End::Missing || (end == End::Gone && self.ended);
-		// Its token is on the way, or the gateway was out of reach.
-		let again = (missing && (attached || self.started)) || end == End::Expired;
+		let startable = missing && self.startable(attached);
+		// Its token may be on the way, or the gateway was out of reach.
+		let again = (missing && (attached || self.started || startable)) || end == End::Expired;
 		match event {
+			Event::Update if startable && waits => Step::Start,
 			Event::Update if again => {
 				if self.tries < TRIES {
 					self.tries += 1;
 					self.stand = Stand::Awaiting { at: now + AGAIN, soon: now + SOON };
 				} else {
 					self.tries = 0;
-					self.stand = Stand::Off;
+					self.stand = if startable { Stand::Idle } else { Stand::Off };
+					self.ended |= startable;
+					self.none |= startable;
 				}
 				Step::FallBack
-			},
-			Event::Update if missing && !self.unstartable && self.posted.is_some() => {
-				if self.here {
-					// The host tells its user itself: once they are gone.
-					self.withheld = true;
-					self.stand = Stand::Off;
-					Step::FallBack
-				} else {
-					Step::Start
-				}
 			},
 			Event::Update if end == End::Gone => {
 				self.stand = Stand::Stopped;
@@ -753,9 +728,9 @@ mod tests {
 			shown,
 			front: false,
 			attached: false,
-			here: false,
 			announced: false,
 			call: Call::None,
+			waits: false,
 			now,
 		}
 	}
@@ -764,7 +739,7 @@ mod tests {
 	fn running(shown: &Shown, now: Instant) -> Surface {
 		let mut surface = Surface::new(false);
 		assert!(surface.look(&seen(Some(shown), now)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Sent, true, false, now), Step::Told);
+		assert_eq!(surface.answered(Event::Update, End::Sent, true, false, false, now), Step::Told);
 		surface
 	}
 
@@ -875,84 +850,52 @@ mod tests {
 		assert_eq!(surface.look(&seen(Some(&done), later)), None);
 	}
 
-	#[test]
-	fn no_push_starts_a_surface_while_the_hosts_user_is_there_and_one_does_once_they_are_gone() {
-		let now = Instant::now();
-		let works = shown(1, 0, 20);
-		let here = |shown| Seen { here: true, ..seen(shown, now) };
-		// The phone may run one of its own: the state is posted to find out.
-		let mut surface = Surface::new(false);
-		assert_eq!(surface.look(&here(Some(&works))).map(told), Some((Event::Update, false)));
-		let none = surface.answered(Event::Update, End::Missing, true, false, now);
-		assert_eq!(none, Step::FallBack, "no start for a user at the host");
-		assert!(surface.withheld() && !surface.runs());
-		assert!(surface.announces(false), "the start to come carries what the panes ask");
-		// Nothing is posted to a phone that runs none while they stay.
-		let more = shown(2, 0, 20);
-		assert_eq!(surface.look(&here(Some(&more))), None);
-		// Gone: the state is posted again, and a push starts one.
-		assert_eq!(surface.look(&seen(Some(&more), now)).map(told), Some((Event::Update, false)));
-		assert!(!surface.withheld());
-		assert_eq!(surface.answered(Event::Update, End::Missing, true, false, now), Step::Start);
-		assert_eq!(surface.posted(), Some(&more));
-
-		// One the host ended itself is known to take no states: nothing
-		// is posted for the next stretch of work until they are gone.
-		let mut surface = running(&shown(1, 0, 5), now);
-		assert_eq!(surface.look(&seen(None, now)).map(told), Some((Event::End, false)));
-		assert_eq!(surface.answered(Event::End, End::Sent, true, false, now), Step::Told);
-		assert_eq!(surface.look(&here(Some(&works))), None);
-		assert!(surface.withheld());
-		assert_eq!(surface.look(&seen(Some(&works), now)).map(told), Some((Event::Start, true)));
+	/// What a look at `now` sees of `shown` when a wait it shows is left to
+	/// the surface, the phone away.
+	fn called(shown: &Shown, now: Instant) -> Seen<'_> {
+		let call = Call::Alert { by: now + ALERT_LIFE };
+		Seen { announced: true, call, waits: true, ..seen(Some(shown), now) }
 	}
 
 	#[test]
-	fn a_start_held_back_is_dropped_with_the_work_and_a_running_surface_is_posted_as_ever() {
+	fn after_the_hosts_own_end_only_a_wait_starts_a_surface_anew() {
 		let now = Instant::now();
-		let works = shown(1, 0, 20);
-		let here = |shown| Seen { here: true, ..seen(shown, now) };
-		let mut surface = Surface::new(false);
-		assert!(surface.look(&here(Some(&works))).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Missing, true, false, now), Step::FallBack);
-		// The agents are done before the user leaves: nothing to start.
-		assert_eq!(surface.look(&here(None)), None);
-		assert!(!surface.withheld());
-		assert_eq!(surface.look(&seen(None, now)), None);
-		// A surface the phone runs is none of this: its states go on.
-		let mut surface = running(&works, now);
-		let waits = shown(1, 1, 20);
-		assert_eq!(surface.look(&here(Some(&waits))).map(told), Some((Event::Update, false)));
-		assert!(!surface.withheld());
-	}
-
-	#[test]
-	fn work_after_the_hosts_own_end_starts_a_surface_anew_unless_the_phone_is_there() {
-		let now = Instant::now();
-		let works = shown(1, 0, 20);
+		let (works, waits) = (shown(1, 0, 20), shown(1, 1, 30));
 		let ended = || {
 			let mut surface = running(&shown(1, 0, 5), now);
 			assert_eq!(surface.look(&seen(None, now)).map(told), Some((Event::End, false)));
-			assert_eq!(surface.answered(Event::End, End::Sent, true, false, now), Step::Told);
+			assert_eq!(surface.answered(Event::End, End::Sent, true, false, false, now), Step::Told);
 			surface
 		};
-		// An ended surface takes no more states: a push starts the next.
+		// An ended surface takes no more states: work posts nothing, nor does
+		// a turn that ends, which leaves it to a notification.
 		let mut surface = ended();
-		let post = surface.look(&seen(Some(&works), now)).expect("a post");
-		let call = Call::Alert { by: now + ALERT_LIFE };
-		assert_eq!((post.event, post.call, post.urgent()), (Event::Start, call, false));
-		assert_eq!(surface.answered(Event::Start, End::Sent, true, false, now), Step::Told);
-		let more = shown(2, 0, 20);
-		assert_eq!(surface.look(&seen(Some(&more), now)).map(told), Some((Event::Update, false)));
+		assert_eq!(surface.look(&seen(Some(&works), now)), None);
+		let turn = Seen { announced: true, ..seen(Some(&works), now) };
+		assert_eq!(surface.look(&turn), None);
+		assert_eq!(surface.look(&called(&waits, now)).map(told), Some((Event::Start, true)));
+		assert_eq!(surface.answered(Event::Start, End::Sent, true, false, true, now), Step::Told);
+		assert_eq!(surface.look(&seen(Some(&works), now)).map(told), Some((Event::Update, false)));
 		// The phone attached begins its own: the host only tells it.
 		let mut surface = ended();
 		let attached = Seen { attached: true, ..seen(Some(&works), now) };
 		assert_eq!(surface.look(&attached).map(told), Some((Event::Update, false)));
+		// A start that did not go leaves it without one: work after that posts
+		// nothing either.
+		let mut surface = ended();
+		assert_eq!(surface.look(&called(&waits, now)).map(told), Some((Event::Start, true)));
+		let refused = surface.answered(Event::Start, End::Refused(413), true, false, true, now);
+		assert_eq!(refused, Step::FallBack);
+		assert_eq!(surface.look(&seen(None, now)), None);
+		assert_eq!(surface.look(&seen(Some(&works), now)), None);
 		// A phone that gave no token to start with is not asked twice.
 		let mut surface = ended();
-		assert_eq!(surface.look(&seen(Some(&works), now)).map(told), Some((Event::Start, true)));
-		assert_eq!(surface.answered(Event::Start, End::Missing, true, false, now), Step::FallBack);
-		assert_eq!(surface.look(&seen(Some(&more), now)).map(told), Some((Event::Update, false)));
-		assert_eq!(surface.answered(Event::Update, End::Missing, true, false, now), Step::FallBack);
+		assert_eq!(surface.look(&called(&waits, now)).map(told), Some((Event::Start, true)));
+		let none = surface.answered(Event::Start, End::Missing, true, false, true, now);
+		assert_eq!(none, Step::FallBack);
+		assert_eq!(surface.look(&called(&works, now)).map(told), Some((Event::Update, true)));
+		let none = surface.answered(Event::Update, End::Missing, true, false, true, now);
+		assert_eq!(none, Step::FallBack);
 		assert!(!surface.announces(false));
 	}
 
@@ -1008,12 +951,26 @@ mod tests {
 		// It leaves: the surface it starts is told how the panes stand.
 		let away = Seen { attached: true, ..seen(Some(&works), now) };
 		assert_eq!(surface.look(&away).map(told), Some((Event::Update, false)));
+		// Its connection goes before it says that it left: told the same, until
+		// the gateway said often enough that there is none.
+		let front = Seen { front: true, attached: true, ..seen(Some(&works), now) };
+		assert_eq!(surface.look(&front), None);
+		let gone = seen(Some(&works), now + AGAIN);
+		for _ in 0..=TRIES {
+			assert_eq!(surface.look(&gone).map(told), Some((Event::Update, false)));
+			assert_eq!(
+				surface.answered(Event::Update, End::Gone, true, false, false, now),
+				Step::FallBack
+			);
+		}
+		assert_eq!(surface.look(&seen(Some(&shown(2, 0, 5)), now)), None);
+		assert_eq!(surface.look(&called(&waits, now)).map(told), Some((Event::Start, true)));
 	}
 
 	/// The gateway answers `surface`'s update at `at` that it has no
 	/// surface to post to, the phone attached.
 	fn missing(surface: &mut Surface, at: Instant) -> Step {
-		surface.answered(Event::Update, End::Missing, true, true, at)
+		surface.answered(Event::Update, End::Missing, true, true, false, at)
 	}
 
 	#[test]
@@ -1041,7 +998,7 @@ mod tests {
 		assert_eq!(surface.look(&seen(Some(&works), later)), None);
 		let more = shown(2, 0, 5);
 		assert_eq!(surface.look(&seen(Some(&more), later)).map(told), update);
-		assert_eq!(surface.answered(Event::Update, End::Sent, true, true, later), Step::Told);
+		assert_eq!(surface.answered(Event::Update, End::Sent, true, true, false, later), Step::Told);
 		assert!(surface.announces(false));
 	}
 
@@ -1071,36 +1028,52 @@ mod tests {
 	}
 
 	#[test]
-	fn no_surface_on_a_phone_that_is_away_is_started_once_by_a_push() {
+	fn no_surface_on_a_phone_that_is_away_is_started_once_and_only_for_a_wait() {
 		let now = Instant::now();
-		let works = shown(1, 0, 5);
+		let (works, waits) = (shown(1, 0, 5), shown(1, 1, 6));
+		let missing = |surface: &mut Surface, waits| {
+			surface.answered(Event::Update, End::Missing, true, false, waits, now)
+		};
+		// The app may have begun one as it left: its token is waited for.
 		let mut surface = Surface::new(false);
 		assert!(surface.look(&seen(Some(&works), now)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Missing, true, false, now), Step::Start);
-		assert_eq!(surface.posted(), Some(&works), "what the start shows");
-		assert_eq!(surface.answered(Event::Start, End::Sent, true, false, now), Step::Told);
+		for _ in 0..TRIES {
+			assert_eq!(missing(&mut surface, false), Step::FallBack);
+			assert_eq!(surface.next(), Some(now + AGAIN));
+			let again = surface.look(&seen(Some(&works), now + AGAIN));
+			assert_eq!(again.map(told), Some((Event::Update, false)));
+		}
+		// It never came: work posts nothing more, and a wait starts one.
+		assert_eq!(missing(&mut surface, false), Step::FallBack);
+		assert!(!surface.runs() && surface.announces(false));
+		assert_eq!(surface.next(), None);
+		assert_eq!(surface.look(&seen(Some(&shown(2, 0, 5)), now)), None);
+		assert_eq!(surface.look(&called(&waits, now)).map(told), Some((Event::Start, true)));
+		// A wait that comes before that starts one too.
+		let mut surface = Surface::new(false);
+		assert!(surface.look(&called(&waits, now)).is_some());
+		assert_eq!(missing(&mut surface, true), Step::Start);
+		assert_eq!(surface.posted(), Some(&waits), "what the start shows");
+		assert_eq!(surface.answered(Event::Start, End::Sent, true, false, true, now), Step::Told);
 		// Its token is on the way: no second surface beside it.
-		let more = shown(2, 0, 5);
-		assert!(surface.look(&seen(Some(&more), now)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Missing, true, false, now), Step::FallBack);
+		assert!(surface.look(&called(&shown(2, 1, 6), now)).is_some());
+		assert_eq!(missing(&mut surface, true), Step::FallBack);
 		assert_eq!(surface.next(), Some(now + AGAIN));
-		// A start the device has no token for leaves it to notifications.
-		let mut surface = Surface::new(false);
-		assert!(surface.look(&seen(Some(&works), now)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Missing, true, false, now), Step::Start);
-		assert_eq!(surface.answered(Event::Start, End::Missing, true, false, now), Step::FallBack);
-		assert!(!surface.announces(false) && !surface.runs());
 	}
 
 	#[test]
 	fn a_start_that_went_counts_even_when_a_newer_post_was_made_since() {
 		let now = Instant::now();
 		let mut surface = Surface::new(false);
-		assert!(surface.look(&seen(Some(&shown(1, 0, 5)), now)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Missing, true, false, now), Step::Start);
-		assert!(surface.look(&seen(Some(&shown(2, 0, 5)), now)).is_some());
-		assert_eq!(surface.answered(Event::Start, End::Sent, false, false, now), Step::Nothing);
-		assert_eq!(surface.answered(Event::Update, End::Missing, true, false, now), Step::FallBack);
+		assert!(surface.look(&called(&shown(0, 1, 5), now)).is_some());
+		assert_eq!(
+			surface.answered(Event::Update, End::Missing, true, false, true, now),
+			Step::Start
+		);
+		assert!(surface.look(&seen(Some(&shown(1, 1, 5)), now)).is_some());
+		assert_eq!(surface.answered(Event::Start, End::Sent, false, false, true, now), Step::Nothing);
+		let none = surface.answered(Event::Update, End::Missing, true, false, true, now);
+		assert_eq!(none, Step::FallBack);
 	}
 
 	#[test]
@@ -1110,7 +1083,10 @@ mod tests {
 		let mut surface = running(&works, now);
 		let more = shown(2, 0, 5);
 		assert!(surface.look(&seen(Some(&more), now)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Gone, true, false, now), Step::FallBack);
+		assert_eq!(
+			surface.answered(Event::Update, End::Gone, true, false, false, now),
+			Step::FallBack
+		);
 		assert!(!surface.announces(false) && !surface.runs());
 		let later = now + Duration::from_hours(1);
 		assert_eq!(surface.look(&seen(Some(&shown(3, 0, 5)), later)), None, "whatever changes");
@@ -1124,18 +1100,24 @@ mod tests {
 		assert_eq!(surface.look(&front), None);
 		let away = Seen { attached: true, ..seen(Some(&more), later) };
 		assert_eq!(surface.look(&away).map(told), Some((Event::Update, false)));
-		assert_eq!(surface.answered(Event::Update, End::Gone, true, true, later), Step::FallBack);
+		assert_eq!(
+			surface.answered(Event::Update, End::Gone, true, true, false, later),
+			Step::FallBack
+		);
 		assert!(surface.announces(false) && surface.next() == Some(later + AGAIN));
-		// The phone gone too, a push starts one.
+		// The phone gone too, a push starts one for a wait.
 		let gone = seen(Some(&more), later + AGAIN);
 		assert_eq!(surface.look(&gone).map(told), Some((Event::Update, false)));
-		assert_eq!(surface.answered(Event::Update, End::Gone, true, false, later), Step::Start);
-		assert_eq!(surface.answered(Event::Start, End::Sent, true, false, later), Step::Told);
+		assert_eq!(surface.answered(Event::Update, End::Gone, true, false, true, later), Step::Start);
+		assert_eq!(surface.answered(Event::Start, End::Sent, true, false, false, later), Step::Told);
 		// That one gone is gone for good.
 		assert!(surface.look(&seen(Some(&works), later)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Sent, true, false, later), Step::Told);
+		assert_eq!(surface.answered(Event::Update, End::Sent, true, false, false, later), Step::Told);
 		assert!(surface.look(&seen(Some(&more), later)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Gone, true, false, later), Step::FallBack);
+		assert_eq!(
+			surface.answered(Event::Update, End::Gone, true, false, false, later),
+			Step::FallBack
+		);
 		assert!(!surface.announces(false));
 	}
 
@@ -1146,9 +1128,9 @@ mod tests {
 		let refused = End::Refused(413);
 		let mut surface = running(&works, now);
 		assert!(surface.look(&seen(Some(&shown(2, 0, 5)), now)).is_some());
-		assert_eq!(surface.answered(Event::Update, refused, false, false, now), Step::Nothing);
+		assert_eq!(surface.answered(Event::Update, refused, false, false, false, now), Step::Nothing);
 		assert!(surface.announces(false), "a newer post is on its way");
-		assert_eq!(surface.answered(Event::Update, refused, true, false, now), Step::FallBack);
+		assert_eq!(surface.answered(Event::Update, refused, true, false, false, now), Step::FallBack);
 		assert!(!surface.announces(false));
 		assert_eq!(surface.next(), None);
 		// The next change tries again.
@@ -1156,16 +1138,22 @@ mod tests {
 		// A gateway out of reach is tried again by itself, phone or not.
 		let mut surface = running(&works, now);
 		assert!(surface.look(&seen(Some(&shown(2, 0, 5)), now)).is_some());
-		assert_eq!(surface.answered(Event::Update, End::Expired, true, false, now), Step::FallBack);
+		assert_eq!(
+			surface.answered(Event::Update, End::Expired, true, false, false, now),
+			Step::FallBack
+		);
 		assert_eq!(surface.next(), Some(now + AGAIN));
 		// A grant the gateway dropped is the caller's to forget.
 		let mut surface = running(&works, now);
 		let dropped = End::Forget(404);
-		assert_eq!(surface.answered(Event::Update, dropped, true, false, now), Step::Nothing);
+		assert_eq!(surface.answered(Event::Update, dropped, true, false, false, now), Step::Nothing);
 		// An end nobody took leaves nothing to do but tell what was owed.
 		let mut surface = running(&works, now);
 		assert!(surface.look(&seen(None, now)).is_some());
-		assert_eq!(surface.answered(Event::End, End::Missing, true, false, now), Step::FallBack);
+		assert_eq!(
+			surface.answered(Event::End, End::Missing, true, false, false, now),
+			Step::FallBack
+		);
 		assert!(!surface.runs() && surface.announces(false));
 	}
 

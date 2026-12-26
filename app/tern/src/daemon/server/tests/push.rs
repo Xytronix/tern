@@ -838,3 +838,155 @@ fn a_finished_turn_that_ends_its_surface_waits_for_no_answer_without_a_failure_b
 	told.sort_unstable();
 	assert_eq!(told, ["finished", "silent"]);
 }
+
+#[test]
+fn a_phone_that_goes_with_its_app_in_front_is_posted_the_work_and_its_end() {
+	// Its word that the app left is lost with the connection, or comes with it.
+	for says_so in [false, true] {
+		let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+		let (wakeup, mut daemon, _given, _phone) = live(&url);
+		let now = Instant::now();
+		daemon.note(Note::Request(2, Request::Presence { active: true }));
+		written(&mut daemon, 7, WORKING);
+		daemon.push_due(now);
+		assert!(posts.is_empty(), "the app shows it itself");
+		if says_so {
+			daemon.note(Note::Request(2, Request::Presence { active: false }));
+		}
+		daemon.note(Note::Gone(2));
+		daemon.push_due(now);
+		// The app may have begun a surface as it left.
+		assert_eq!(surface_post(&next_post(&posts).1), ("update", false, "normal"), "{says_so}");
+		outcome(&mut daemon, &wakeup);
+		written(&mut daemon, 7, CLEAR);
+		daemon.push_due(now);
+		assert_eq!(surface_post(&next_post(&posts).1), ("end", false, "high"), "{says_so}");
+	}
+}
+
+#[test]
+fn a_start_leaves_a_failure_to_the_answer_of_the_state_that_carries_it() {
+	let mut wrong = Vec::new();
+	for (then, status, expected) in [
+		(CLEAR.to_vec(), 202, &[][..]),
+		(CLEAR.to_vec(), 413, &["failed"]),
+		(CLEAR.to_vec(), 500, &["failed"]),
+		([WORKING, DONE, CLEAR].concat(), 202, &["finished"]),
+		([WORKING, DONE, CLEAR].concat(), 413, &["failed", "finished"]),
+	] {
+		let (url, posts, go) = held_gateway(vec![status]);
+		let (wakeup, mut daemon, _given, _phone) = live(&url);
+		daemon.note(Note::Gone(2));
+		fed_pane(&mut daemon, 8, "");
+		fed_pane(&mut daemon, 9, "");
+		let now = Instant::now();
+		written(&mut daemon, 7, FAILED);
+		daemon.push_due(now);
+		assert_eq!(heard_as(&next_post(&posts)), "alert");
+		// The surface ends, and another pane's wait starts one, before the loop
+		// hears what became of the failure.
+		written(&mut daemon, 7, CLEAR);
+		daemon.push_due(now);
+		written(&mut daemon, 7, &then);
+		written(&mut daemon, 8, BLOCKED);
+		daemon.push_due(now);
+		drop(go);
+		surface_answered(&mut daemon, &wakeup, Event::Start, End::Sent);
+		// The last wait comes after all the rest.
+		written(&mut daemon, 9, BLOCKED);
+		daemon.push_due(now);
+		let mut told = Vec::new();
+		loop {
+			let post = next_post(&posts);
+			match (heard_as(&post), post.1["event"].as_str()) {
+				("alert", Some("start")) | ("silent", _) => {},
+				("alert", _) => break,
+				(kind, _) => told.push(kind.to_owned()),
+			}
+		}
+		if told != expected {
+			wrong.push((status, then.len(), told));
+		}
+	}
+	assert_eq!(wrong, []);
+}
+
+/// Fails when anything more reaches the gateway behind `posts`.
+pub(in crate::daemon::server) fn nothing_more(posts: &Receiver<(String, serde_json::Value)>) {
+	let more = posts.recv_timeout(Duration::from_millis(100));
+	assert!(more.is_err(), "{more:?}");
+}
+
+/// The first `answers` posts of a daemon whose phone is gone and whose pane 7
+/// said `said`, the gateway answering `statuses`: a push that starts a surface
+/// as `start`, any other as [`heard_as`] says.
+fn heard_away(said: &[u8], statuses: &[u16], answers: usize) -> Vec<String> {
+	let (url, posts) = live_gateway(statuses.to_vec(), &Arc::default());
+	let (wakeup, mut daemon, _given, _phone) = live(&url);
+	daemon.note(Note::Gone(2));
+	written(&mut daemon, 7, said);
+	daemon.push_due(Instant::now());
+	let told = (0..answers).map(|_| {
+		let post = next_post(&posts);
+		outcome(&mut daemon, &wakeup);
+		if post.1["event"] == "start" {
+			String::from("start")
+		} else {
+			heard_as(&post).to_owned()
+		}
+	});
+	let told = told.collect();
+	nothing_more(&posts);
+	told
+}
+
+#[test]
+fn a_push_starts_a_surface_for_a_wait_alone_and_a_turn_that_ended_is_pushed_once() {
+	for (said, statuses, told) in [
+		(WORKING.to_vec(), &[409][..], &["silent"][..]),
+		(BLOCKED.to_vec(), &[409, 202], &["alert", "start"]),
+		(DONE.to_vec(), &[409], &["silent", "finished"]),
+		(FAILED.to_vec(), &[409], &["alert", "failed"]),
+		([FAILED, WORKING].concat(), &[409], &["alert", "failed"]),
+		([FAILED, DONE].concat(), &[409], &["alert", "failed", "finished"]),
+		// The start tells of the wait, not of the failure before it.
+		([FAILED, BLOCKED].concat(), &[409, 202, 202], &["alert", "failed", "start"]),
+		// A start that does not go leaves the wait to its notification.
+		(BLOCKED.to_vec(), &[409, 409], &["alert", "start", "needs-you"]),
+	] {
+		let case = String::from_utf8_lossy(&said).into_owned();
+		assert_eq!(heard_away(&said, statuses, told.len()), told, "{case:?}");
+	}
+}
+
+#[test]
+fn after_the_hosts_own_end_work_posts_nothing_and_a_turn_is_pushed_at_once() {
+	for (said, told) in [
+		(DONE.to_vec(), &["finished"][..]),
+		([FAILED, DONE].concat(), &["failed", "finished"]),
+		(BLOCKED.to_vec(), &["start"]),
+		([FAILED, BLOCKED].concat(), &["failed", "start"]),
+	] {
+		let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+		let (wakeup, mut daemon, _given, _phone) = live(&url);
+		daemon.note(Note::Gone(2));
+		let now = Instant::now();
+		for says in [WORKING, CLEAR] {
+			written(&mut daemon, 7, says);
+			daemon.push_due(now);
+			assert_eq!(heard_as(&next_post(&posts)), "silent");
+			outcome(&mut daemon, &wakeup);
+		}
+		written(&mut daemon, 7, WORKING);
+		daemon.push_due(now);
+		written(&mut daemon, 7, &said);
+		daemon.push_due(now);
+		for &expected in told {
+			let post = next_post(&posts);
+			let start = post.1["event"] == "start";
+			assert_eq!(if start { "start" } else { heard_as(&post) }, expected);
+			outcome(&mut daemon, &wakeup);
+		}
+		nothing_more(&posts);
+	}
+}

@@ -81,11 +81,12 @@ pub struct AgentSettings {
 	/// and [`Self::notify_turn_finished`] would post plays a sound instead,
 	/// unless its pane has the focus.
 	pub sound_in_front:         bool,
-	/// A phone: while agents on a connected computer are under way and
-	/// Tern is not in front, the Lock Screen shows what they do (an iOS
-	/// Live Activity, an Android ongoing notification), one per computer,
-	/// with Allow and Deny when one asks for approval. It rides on the
-	/// notifications above: with both off, no computer reaches the phone.
+	/// A phone: the Lock Screen shows what the agents on a connected computer
+	/// do (an iOS Live Activity, an Android ongoing notification), one per
+	/// computer, with Allow and Deny when one asks for approval. It starts when
+	/// the user leaves Tern while they are under way, or later once one waits
+	/// on the user. It rides on the notifications above: with both off, no
+	/// computer reaches the phone.
 	pub live_activity:          bool = true,
 }
 

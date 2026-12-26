@@ -168,8 +168,8 @@ app; `tern remote pair` prints one in a terminal. See
 the app, pairing and adding hosts by address.
 
 A paired computer reaches the phone while the app is closed: an agent that
-starts waiting for you sends a notification, and while agents work a Live
-Activity (iOS) or an ongoing notification (Android) shows what they do.
+starts waiting for you sends a notification or starts a Live Activity (iOS)
+or an ongoing notification (Android), which shows what your agents do.
 Settings › Agents › Notifications › Live Activity turns that off.
 
 ## When a host doesn't connect
