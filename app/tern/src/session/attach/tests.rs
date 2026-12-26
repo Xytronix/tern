@@ -2608,3 +2608,403 @@ fn fresh_desktop_windows_suppress_remote_host_reconnection() {
 	}
 	holder.detach();
 }
+
+/// A shell on another host whose window, out of focus, wants to hear of long
+/// commands.
+#[cfg(desktop)]
+struct FarShell {
+	session: Session,
+	client:  Client,
+	sent:    std::sync::Arc<parking_lot::Mutex<Vec<crate::daemon::wire::Request>>>,
+	/// The pane in the window.
+	id:      u64,
+}
+
+#[cfg(desktop)]
+impl FarShell {
+	/// The daemon run [`Self::open`] attaches to.
+	const EPOCH: u64 = 7;
+
+	/// The shell, in sync at output 1 and at time 0.
+	fn open() -> Self {
+		use crate::daemon::{client, identity::Identity, wire::VERSION};
+
+		stencil_time::clock::set_virtual(0.0);
+		let mut settings = crate::settings::Settings::default();
+		settings.agents.notify_long_command = true;
+		let (client, sent) = client::recording(VERSION, None);
+		let mut session = Session::new(settings, std::env::temp_dir(), true);
+		session
+			.attach_client("me@box", client.clone(), Welcome {
+				ids:      1 << 20,
+				layout:   None,
+				identity: Identity::local(),
+				conn:     1,
+				build:    None,
+				version:  VERSION,
+				plugins:  None,
+				window:   None,
+			})
+			.expect("a host");
+		session.set_window_focused(false);
+		let id = session.focus_id().expect("a pane there");
+		let mut shell = Self { session, client, sent, id };
+		shell.list(Self::EPOCH);
+		shell.send_screen(&stencil_term::Screen::new(80, 24));
+		shell.synced(1, false);
+		shell.session.poll();
+		shell
+	}
+
+	/// The daemon, in run `epoch`, lists the pane.
+	fn list(&self, epoch: u64) {
+		let panes = vec![native(self.id)];
+		self
+			.client
+			.hear(crate::daemon::wire::Reply::Panes { epoch, panes });
+	}
+
+	fn send_screen(&self, screen: &stencil_term::Screen) {
+		self.client.hear(crate::daemon::wire::Reply::Snapshot {
+			pane:       native(self.id),
+			cols:       80,
+			rows:       24,
+			exited:     None,
+			keep_open:  false,
+			screen:     Bytes::from(screen.save_live()),
+			instance:   1,
+			restart_id: 0,
+		});
+	}
+
+	fn synced(&self, seq: u64, replayed: bool) {
+		self.client.hear(crate::daemon::wire::Reply::Synced {
+			pane: native(self.id),
+			seq,
+			lines: 0,
+			replayed,
+			gone: false,
+			generation: 0,
+			child_pid: None,
+		});
+	}
+
+	fn print(&self, bytes: &'static [u8], seq: u64) {
+		self.client.hear(crate::daemon::wire::Reply::Output {
+			pane: native(self.id),
+			bytes: Bytes::from_static(bytes),
+			seq,
+			credit: 0,
+		});
+	}
+
+	fn running(&self) -> bool {
+		let pane = self.session.pane(self.id).expect("the pane");
+		pane.commands.running.is_some()
+	}
+
+	fn press(&mut self, key: stencil_term::Key, mods: stencil_term::Mods) {
+		let pane = self.session.pane_mut(self.id).expect("the pane");
+		assert!(pane.term.as_mut().expect("its terminal").press(key, mods));
+	}
+
+	/// Whether the end of the last long command may be told outside Tern.
+	fn told(&self) -> bool {
+		let entry = self.session.inbox.entries().first();
+		entry.expect("in Tern it is told of").run.is_some()
+	}
+}
+
+/// Output that waited for a host's link to come back says that a command
+/// started or ended, not when: only one the window followed throughout is
+/// timed.
+#[cfg(desktop)]
+#[test]
+fn a_command_that_started_or_ended_while_its_host_was_out_of_reach_is_no_long_one() {
+	const START: &[u8] = b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07";
+	const END: &[u8] = b"\x1b]133;D;0\x07";
+	// When each is heard: before the drop, with the missed output (twice: with
+	// a look before all of it is in) or after.
+	for (what, started_before, ended_meanwhile, polled_between, told) in [
+		("ended meanwhile", true, true, false, false),
+		("ended meanwhile, heard before all of it is in", true, true, true, false),
+		("started meanwhile", false, false, false, false),
+		("ended after the link was back", true, false, false, true),
+	] {
+		let mut shell = FarShell::open();
+		if started_before {
+			shell.print(START, 2);
+			shell.session.poll();
+			assert!(shell.running(), "{what}");
+		}
+		stencil_time::clock::set_virtual(3_000.0);
+		shell.client.drop_link();
+		shell.session.poll();
+		stencil_time::clock::set_virtual(70_000.0);
+		shell.client.restore_link();
+		shell.list(FarShell::EPOCH);
+		if !started_before {
+			shell.print(START, 2);
+		}
+		if ended_meanwhile {
+			shell.print(END, 3);
+		}
+		if polled_between {
+			shell.session.poll();
+		}
+		shell.synced(3, true);
+		shell.session.poll();
+		if !ended_meanwhile {
+			assert!(shell.running(), "{what}");
+			stencil_time::clock::set_virtual(110_000.0);
+			shell.print(END, 4);
+			shell.session.poll();
+		}
+		assert!(!shell.running(), "{what}");
+		assert_eq!(shell.told(), told, "{what}");
+	}
+}
+
+/// A screen sent anew may show the line that ran before, run again since:
+/// nothing tells the runs apart, so neither is timed.
+#[cfg(desktop)]
+#[test]
+fn a_command_whose_screen_was_sent_anew_is_no_long_one() {
+	const START: &[u8] = b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07";
+	const END: &[u8] = b"\x1b]133;D;0\x07";
+	for (what, again) in [("run again meanwhile", true), ("the same run goes on", false)] {
+		let mut shell = FarShell::open();
+		let mut daemon = stencil_term::Screen::new(80, 24);
+		shell.print(START, 2);
+		daemon.feed(START);
+		shell.session.poll();
+		assert!(shell.running(), "{what}");
+		stencil_time::clock::set_virtual(10_000.0);
+		shell.client.drop_link();
+		shell.session.poll();
+		if again {
+			daemon.feed(END);
+			daemon.feed(START);
+		}
+		stencil_time::clock::set_virtual(3_605_000.0);
+		shell.client.restore_link();
+		shell.list(FarShell::EPOCH);
+		shell.send_screen(&daemon);
+		shell.synced(5, false);
+		shell.session.poll();
+		assert!(shell.running(), "{what}");
+		stencil_time::clock::set_virtual(3_612_000.0);
+		shell.print(END, 6);
+		shell.session.poll();
+		assert!(!shell.running(), "{what}");
+		assert!(!shell.told(), "{what}");
+	}
+}
+
+/// What is typed while a host is out of reach waits for its link: it quits a
+/// command once it is sent, not when the key was pressed.
+#[cfg(desktop)]
+#[test]
+fn a_key_kept_for_a_lost_link_counts_as_typed_when_it_is_sent() {
+	use stencil_term::{Key, Mods};
+
+	use crate::daemon::wire::Request;
+
+	for (what, typed, told) in
+		[("typed while the link was lost", 100, false), ("typed long before it dropped", 60, true)]
+	{
+		let mut shell = FarShell::open();
+		shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07", 2);
+		shell.session.poll();
+		let mut dropped = false;
+		for at in [60, 90, 100] {
+			stencil_time::clock::set_virtual(f64::from(at) * 1000.0);
+			if at == 90 {
+				shell.client.drop_link();
+				shell.session.poll();
+				dropped = true;
+			} else if at == typed {
+				shell.press(Key::Char('c'), Mods::CTRL);
+				assert_eq!(shell.session.held_keys(shell.id), u32::from(dropped), "{what}");
+			}
+		}
+
+		stencil_time::clock::set_virtual(160_000.0);
+		shell.client.restore_link();
+		shell.list(FarShell::EPOCH);
+		shell.synced(2, true);
+		shell.session.poll();
+		let inputs =
+			|r: &&Request| matches!(r, Request::Input { bytes, .. } if bytes[..] == *b"\x03");
+		assert_eq!(shell.sent.lock().iter().filter(inputs).count(), 1, "{what}: it went out");
+
+		stencil_time::clock::set_virtual(162_000.0);
+		shell.print(b"\x1b]133;D;130\x07", 3);
+		shell.session.poll();
+		assert!(!shell.running(), "{what}");
+		assert_eq!(shell.told(), told, "{what}");
+	}
+}
+
+/// While a paused machine wakes its host's input is no longer held, but its
+/// link is still down: a key waits in the link's queue and counts once it is
+/// sent.
+#[cfg(desktop)]
+#[test]
+fn a_key_typed_before_a_paused_host_is_back_counts_as_typed_when_it_is_sent() {
+	use stencil_term::{Key, Mods};
+
+	for (what, typed_awake) in [("typed before it woke", false), ("typed while it woke", true)] {
+		let mut shell = FarShell::open();
+		shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07", 2);
+		shell.session.poll();
+		stencil_time::clock::set_virtual(98_000.0);
+		shell.client.drop_link();
+		shell.session.poll();
+		stencil_time::clock::set_virtual(100_000.0);
+		if !typed_awake {
+			shell.press(Key::Char('c'), Mods::CTRL);
+		}
+		shell.session.wake_paused(host_of(shell.id));
+		shell.client.drop_link();
+		shell.session.poll();
+		assert_eq!(shell.session.held_keys(shell.id), 0, "{what}: the link's queue has it");
+		if typed_awake {
+			shell.press(Key::Char('c'), Mods::CTRL);
+		}
+
+		stencil_time::clock::set_virtual(160_000.0);
+		shell.client.restore_link();
+		shell.list(FarShell::EPOCH);
+		shell.synced(2, true);
+		shell.session.poll();
+		stencil_time::clock::set_virtual(162_000.0);
+		shell.print(b"\x1b]133;D;130\x07", 3);
+		shell.session.poll();
+		assert!(!shell.running(), "{what}");
+		assert!(!shell.told(), "{what}");
+	}
+}
+
+/// A focus report waits for a lost link as a key does, but nobody typed it.
+#[cfg(desktop)]
+#[test]
+fn a_focus_report_kept_for_a_lost_link_does_not_count_as_typed() {
+	let mut shell = FarShell::open();
+	shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07\x1b[?1004h", 2);
+	shell.session.poll();
+	stencil_time::clock::set_virtual(600_000.0);
+	shell.client.drop_link();
+	shell.session.poll();
+	let pane = shell.session.pane_mut(shell.id).expect("the pane");
+	assert!(pane.term.as_mut().expect("its terminal").focus(false));
+	assert_eq!(shell.session.held_keys(shell.id), 1, "the report waits");
+
+	stencil_time::clock::set_virtual(604_000.0);
+	shell.client.restore_link();
+	shell.list(FarShell::EPOCH);
+	shell.synced(2, true);
+	shell.session.poll();
+	stencil_time::clock::set_virtual(620_000.0);
+	shell.print(b"\x1b]133;D;0\x07", 3);
+	shell.session.poll();
+	assert!(!shell.running());
+	assert!(shell.told());
+}
+
+/// fish 4 marks a command's start itself, 4.0.0 without the line, and then its
+/// shell integration does: the time counts from the first mark, the name comes
+/// from the line.
+#[cfg(desktop)]
+#[test]
+fn a_long_command_whose_start_is_marked_twice_counts_from_the_first_mark() {
+	const BARE: &[u8] = b"\x1b]133;A\x07$ \x1b]133;C\x07";
+	const WITH_LINE: &[u8] = b"\x1b]133;A\x07$ \x1b]133;C;cmdline_url=make%20-j\x07";
+	const AGAIN: &[u8] = b"\x1b]133;C;cmdline_url=make%20-j\x07";
+	const BARE_TWICE: &[u8] = b"\x1b]133;A\x07$ \x1b]133;C\x07\x1b]133;C;cmdline_url=make%20-j\x07";
+	const LINE_TWICE: &[u8] =
+		b"\x1b]133;A\x07$ \x1b]133;C;cmdline_url=make%20-j\x07\x1b]133;C;cmdline_url=make%20-j\x07";
+	for (what, first, second) in [
+		("no line, two reads", BARE, Some(AGAIN)),
+		("the line twice, two reads", WITH_LINE, Some(AGAIN)),
+		("no line, one read", BARE_TWICE, None),
+		("the line twice, one read", LINE_TWICE, None),
+	] {
+		let mut shell = FarShell::open();
+		shell.print(first, 2);
+		shell.session.poll();
+		stencil_time::clock::set_virtual(5_000.0);
+		if let Some(second) = second {
+			shell.print(second, 3);
+			shell.session.poll();
+		}
+		stencil_time::clock::set_virtual(31_000.0);
+		shell.print(b"built\r\n\x1b]133;D;0\x07\x1b]133;D;0\x07", 4);
+		shell.session.poll();
+		assert!(!shell.running(), "{what}");
+		let run = shell.session.inbox.entries()[0].run.as_ref().expect(what);
+		assert_eq!(run.name.as_deref(), Some("make"), "{what}");
+		assert_eq!(run.took.as_secs(), 31, "{what}");
+	}
+}
+
+/// The second mark of a start heard late does not tell when the first was
+/// written.
+#[cfg(desktop)]
+#[test]
+fn a_start_heard_late_stays_untimed_when_it_is_marked_again() {
+	let mut shell = FarShell::open();
+	shell.client.drop_link();
+	shell.session.poll();
+	stencil_time::clock::set_virtual(70_000.0);
+	shell.client.restore_link();
+	shell.list(FarShell::EPOCH);
+	shell.print(b"\x1b]133;A\x07$ \x1b]133;C\x07", 2);
+	shell.session.poll();
+	shell.synced(2, true);
+	shell.session.poll();
+	shell.print(b"\x1b]133;C;cmdline_url=make\x07", 3);
+	shell.session.poll();
+	assert!(shell.running());
+	stencil_time::clock::set_virtual(110_000.0);
+	shell.print(b"\x1b]133;D;0\x07", 4);
+	shell.session.poll();
+	assert!(!shell.running());
+	assert!(!shell.told());
+}
+
+/// A program or a nested shell that writes marks of its own hides when the
+/// command around it started: nothing is told, however its marks are read.
+#[cfg(desktop)]
+#[test]
+fn a_command_with_marks_of_its_own_inside_is_no_long_one() {
+	// After another command: the shell is known to report ends.
+	const START: &[u8] =
+		b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;C;cmdline_url=pi\x07\x1b]133;C;cmdline_url=pi\x07";
+	for (what, marks) in [
+		("pi in one read", &[&b"\x1b]133;A\x07Done\x1b]133;B\x07\x1b]133;C\x07"[..]][..]),
+		("pi in three", &[b"\x1b]133;A\x07Done", b"\x1b]133;B\x07", b"\x1b]133;C\x07"]),
+		("an output mark alone", &[b"\x1b]133;C\x07"]),
+		("a nested fish 4", &[
+			b"\x1b]133;A\x07> \x1b]133;C;cmdline_url=pi\x07",
+			b"\x1b]133;C;cmdline_url=pi\x07",
+		]),
+	] {
+		let mut shell = FarShell::open();
+		shell.print(START, 2);
+		shell.session.poll();
+		stencil_time::clock::set_virtual(1_080_000.0);
+		let mut seq = 3;
+		for bytes in marks {
+			shell.print(bytes, seq);
+			shell.session.poll();
+			seq += 1;
+		}
+		assert!(shell.running(), "{what}");
+		stencil_time::clock::set_virtual(1_800_000.0);
+		shell.print(b"\x1b]133;D;124\x07", seq);
+		shell.session.poll();
+		assert!(!shell.running(), "{what}");
+		assert!(!shell.told(), "{what}");
+	}
+}

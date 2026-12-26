@@ -720,6 +720,8 @@ impl Screen {
 		if !cap.shadow {
 			self.vt.printed += cap.scratch.vt.printed - printed;
 		}
+		// Taken, so a later start mark starts over here too.
+		self.shell.command_drew |= std::mem::take(&mut cap.scratch.shell.command_drew);
 		cap.scratch.replies.clear();
 		cap.scratch.events.clear();
 		cap.drain_history();

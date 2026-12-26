@@ -97,6 +97,11 @@ pub(super) struct Parsed {
 	/// it lands.
 	#[cfg(native)]
 	deferred_in_flight: bool,
+	/// When keys were last typed or text pasted ([`Terminal::typed_at`]). The
+	/// owner's, not the parser's: here a [`Terminal`] to move stays small.
+	///
+	/// [`Terminal::typed_at`]: super::Terminal::typed_at
+	typed_at:           Option<web_time::Instant>,
 }
 
 impl Parsed {
@@ -297,6 +302,7 @@ impl Lease {
 			after_token: Vec::new(),
 			#[cfg(native)]
 			deferred_in_flight: false,
+			typed_at: None,
 		};
 		Self {
 			id,
@@ -339,6 +345,16 @@ impl Lease {
 	/// [`Lease::screen`], to change.
 	pub(super) fn screen_mut(&mut self) -> &mut Screen {
 		&mut self.get_mut().screen
+	}
+
+	/// [`super::Terminal::typed_at`].
+	pub(super) fn typed_at(&self) -> Option<web_time::Instant> {
+		self.get().typed_at
+	}
+
+	/// Keys or a paste go to the program now.
+	pub(super) fn typed(&mut self) {
+		self.get_mut().typed_at = Some(stencil_time::clock::instant());
 	}
 
 	/// Applies the host's clock sample, retaining its original timebase for
@@ -1538,6 +1554,81 @@ mod tests {
 		assert!(term.pump());
 		assert!(matches!(term.events()[..], [Event::Bell]));
 		assert!(!term.backlogged());
+	}
+
+	/// A large frame prepared off the lock keeps its place among the shell's
+	/// marks: what counts as a start marked again, whether the command drew
+	/// and when the user last typed are as if it were parsed in one go.
+	#[test]
+	fn a_large_frame_off_lock_keeps_its_place_among_the_shell_marks() {
+		const START: &[u8] = b"\x1b]133;C;cmdline=omp\x07";
+		const OPEN: &[u8] = b"\x1b_tsp;o;{\"id\":\"out\",\"mode\":\"flow\",\"listen\":false}\x1b\\";
+		let body = serde_json::json!({
+			"sf": "out",
+			"s": 1,
+			"ops": [["add", "main", "out", null,
+				{"id": "main", "k": "text", "p": {"text": "x".repeat(16_384)}}]]
+		})
+		.to_string();
+		let mut frame = Vec::new();
+		crate::surface::wire::chunked(&mut frame, "f", "c=big", body.as_bytes(), 2048);
+		let config = || Config { surfaces: true, ..Config::default() };
+		// Whether the second mark repeats the start, the end is plain and the
+		// command drew in the cells.
+		for (what, parts, expected) in [
+			("marked twice, then a frame", vec![START, START, OPEN, &frame], (true, true, false)),
+			("a mark after a frame", vec![START, OPEN, &frame, START], (false, false, false)),
+			("text after a frame", vec![START, START, OPEN, &frame, b"done"], (true, true, true)),
+		] {
+			let mut wire = parts.concat();
+			let end = wire.len();
+			wire.extend_from_slice(b"\x1b]133;D;0\x07");
+			let mut reference = Screen::with_config(80, 24, config());
+			reference.feed(&wire[..end]);
+			assert_eq!(reference.command_drew(), expected.2, "{what}");
+			reference.feed(&wire[end..]);
+
+			let (done_tx, done_rx) = flume::unbounded();
+			let inbox = Inbox::with_on_consumed(move |bytes, _| {
+				if bytes > 0 {
+					let _ = done_tx.send(bytes);
+				}
+			});
+			let mut term = Terminal::remote(Screen::with_config(80, 24, config()), Silent, &inbox);
+			term.state.typed();
+			let typed = term.typed_at();
+			assert!(typed.is_some());
+			term.release();
+			term.parse_in_background(Wake::Noop);
+			inbox.push_output(Bytes::from(wire), 42);
+			done_rx.recv_timeout(Duration::from_secs(30)).expect(what);
+			let deadline = Instant::now() + Duration::from_secs(30);
+			let mut events = Vec::new();
+			while !events
+				.iter()
+				.any(|e| matches!(e, Event::CommandFinished { .. }))
+			{
+				assert!(Instant::now() < deadline, "{what}: the end never came");
+				term.pump();
+				events.extend(term.events());
+				term.release();
+				std::thread::sleep(Duration::from_millis(1));
+			}
+			let marks = |events: &[Event]| -> Vec<bool> {
+				events
+					.iter()
+					.filter_map(|event| match event {
+						Event::CommandStarted { repeated, .. } => Some(*repeated),
+						Event::CommandFinished { plain, .. } => Some(*plain),
+						_ => None,
+					})
+					.collect()
+			};
+			assert_eq!(marks(&events), [false, expected.0, expected.1], "{what}");
+			assert_eq!(marks(&reference.take_events()), marks(&events), "{what}");
+			assert_eq!(term.screen().command_drew(), expected.2, "{what}");
+			assert_eq!(term.typed_at(), typed, "{what}");
+		}
 	}
 
 	/// A large (>4 KiB) chunked TSP frame parsed by the background worker takes

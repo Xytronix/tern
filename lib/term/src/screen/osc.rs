@@ -188,7 +188,8 @@ impl Screen {
 
 	/// Whether the running command (since its `OSC 133;C`; the pane's
 	/// program without shell integration) began a synchronized update
-	/// (?2026 / BSU): it draws its frames in the cells, not on a surface.
+	/// (?2026 / BSU) or printed text before asking for a surface, shown in a
+	/// lens block or not: it draws its frames in the cells, not on a surface.
 	#[must_use]
 	pub const fn command_drew(&self) -> bool {
 		self.shell.command_drew
@@ -254,6 +255,11 @@ impl Screen {
 			return;
 		}
 		self.change_status(|records| records.report(body));
+		// Kept apart from the records: a prompt mark or a full reset while the
+		// command runs forgets that they were reported.
+		if self.host.status.reported() {
+			self.shell.command_plain = false;
+		}
 	}
 
 	/// Installs the per-terminal OSC 7577 authentication token.
@@ -380,7 +386,10 @@ impl Screen {
 		};
 		for action in actions {
 			match action {
-				NotifyAction::Show(notification) => self.events.push(Event::Notification(notification)),
+				NotifyAction::Show(notification) => {
+					self.shell.command_plain = false;
+					self.events.push(Event::Notification(notification));
+				},
 				NotifyAction::Close(id) => self.events.push(Event::CloseNotification(id)),
 				NotifyAction::Reply(bytes) => self.push_reply(bell, &bytes),
 				NotifyAction::Progress { state, percent } => {
@@ -564,8 +573,11 @@ impl Screen {
 					// moves the cursor).
 					self.lens_finish(0);
 					self.lens_clamp_before_prompt();
-					// The previous command's output ended here. Its input
-					// modes go back only when the shell does not report ends.
+					// The previous command's output ended here, maybe only by
+					// a program's own mark. Its input modes go back only when
+					// the shell does not report ends.
+					self.shell.command_cut |= self.shell.command_running;
+					self.shell.command_plain = false;
 					self.finish_command(0, !self.shell.ends_reported);
 					// The program that reported is gone.
 					self.change_status(Records::prompt);
@@ -620,10 +632,24 @@ impl Screen {
 				if params.is_some_and(|params| params.starts_with(b"cmdline")) {
 					self.host.status.command();
 				}
+				// fish 4 marks a start itself, 4.0.0 without the line, and then
+				// the integration does with it. Any other mark while a command
+				// runs may be a program's own, which is no start.
+				let shell = &self.shell;
+				let repeated = shell.command_running
+					&& !shell.command_drew
+					&& !shell.command_hello
+					&& !shell.command_opened
+					&& !cmdline.is_empty()
+					&& (shell.command_line.is_empty() || shell.command_line == cmdline);
+				if !repeated {
+					self.shell.command_plain = !self.shell.command_running && !self.shell.command_cut;
+				}
 				self.shell.command_running = true;
 				self.shell.command_line.clone_from(&cmdline);
 				self.shell.command_drew = false;
 				self.shell.command_hello = false;
+				self.shell.command_opened = false;
 				// A program's own marks inside the command keep the shell's
 				// modes from its start.
 				if self.shell.command_input.is_none() {
@@ -634,9 +660,11 @@ impl Screen {
 				}
 				self.elide_started();
 				self.lens_open(&cmdline, expanded.as_deref());
-				self
-					.events
-					.push(Event::CommandStarted { cmdline, cwd: self.shell.cwd.clone() });
+				self.events.push(Event::CommandStarted {
+					cmdline,
+					cwd: self.shell.cwd.clone(),
+					repeated,
+				});
 			},
 			b'D' => {
 				self.shell.prompt_input = None;
@@ -645,7 +673,13 @@ impl Screen {
 					.and_then(|params| params.parse::<i32>().ok())
 					.unwrap_or(0);
 				self.lens_finish(status);
+				// A restored screen may have missed the marks before the start:
+				// until the shell reported an end, only a command line tells
+				// that the start was a shell's mark.
+				self.shell.command_plain &=
+					self.shell.ends_reported || !self.shell.command_line.is_empty();
 				self.shell.ends_reported = true;
+				self.shell.command_cut = false;
 				self.finish_command(status, true);
 				// A program's own `133;A` already ended the command; the
 				// shell's end still gives its input modes back.
@@ -684,7 +718,9 @@ impl Screen {
 			.set_progress(ProgressState::Unset, 0);
 		self.change_status(|records| records.progress(ProgressState::Unset, 0));
 		tracing::debug!(status = exit_status, "shell command finished");
-		self.events.push(Event::CommandFinished { exit_status });
+		self
+			.events
+			.push(Event::CommandFinished { exit_status, plain: self.shell.command_plain });
 	}
 
 	/// Input modes a killed program changed and never reset go back to the
@@ -1426,19 +1462,25 @@ mod tests {
 		osc(&mut screen, "\x1b]133;C;cmdline=ls\\ -la\x07");
 		assert_eq!(screen.prompt_mark(0), Prompt::Output);
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
-			cmdline: "ls -la".to_owned(),
-			cwd:     None,
+			cmdline:  "ls -la".to_owned(),
+			cwd:      None,
+			repeated: false,
 		}]);
 		// Quotes are resolved too.
 		osc(&mut screen, "\x1b]133;C;cmdline=echo\\ \\\"hi\\ there\\\"\x07");
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
-			cmdline: "echo \"hi there\"".to_owned(),
-			cwd:     None,
+			cmdline:  "echo \"hi there\"".to_owned(),
+			cwd:      None,
+			repeated: false,
 		}]);
-		// D ends it with the reported status.
+		// D ends it with the reported status. The second C came while the
+		// first command ran, so it may not be the shell's.
 		osc(&mut screen, "\x1b]133;D;42\x07");
 		assert_eq!(screen.last_exit_status(), 42);
-		assert_eq!(screen.take_events(), vec![Event::CommandFinished { exit_status: 42 }]);
+		assert_eq!(screen.take_events(), vec![Event::CommandFinished {
+			exit_status: 42,
+			plain:       false,
+		}]);
 		// A stored status survives a following mark with no status, and a D
 		// without a command does nothing.
 		osc(&mut screen, "\x1b]133;D\x07");
@@ -1447,13 +1489,133 @@ mod tests {
 		// `cmdline_url=` is percent decoded.
 		osc(&mut screen, "\x1b]133;C;cmdline_url=%2Fbin%2Fsh\x07");
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
-			cmdline: "/bin/sh".to_owned(),
-			cwd:     None,
+			cmdline:  "/bin/sh".to_owned(),
+			cwd:      None,
+			repeated: false,
 		}]);
 		// A following A ends the running command with status 0.
 		osc(&mut screen, "\x1b]133;A\x07");
 		assert_eq!(screen.last_exit_status(), 0);
-		assert_eq!(screen.take_events(), vec![Event::CommandFinished { exit_status: 0 }]);
+		assert_eq!(screen.take_events(), vec![Event::CommandFinished {
+			exit_status: 0,
+			plain:       false,
+		}]);
+	}
+
+	#[test]
+	fn only_a_command_marked_to_its_end_that_stays_inline_and_silent_is_plain() {
+		let plain = |output: &str| {
+			let mut screen = Screen::new(20, 4);
+			osc(&mut screen, "\x1b]133;A\x07$ \x1b]133;C;cmdline=run\x07");
+			osc(&mut screen, output);
+			osc(&mut screen, "\x1b]133;D;0\x07");
+			// The last: a program's own prompt mark ends the command before.
+			screen
+				.take_events()
+				.into_iter()
+				.rev()
+				.find_map(|event| match event {
+					Event::CommandFinished { plain, .. } => Some(plain),
+					_ => None,
+				})
+				.expect("the command finished")
+		};
+		assert!(plain("building\r\ndone\r\n"));
+		assert!(plain("\x1b[?25l 40%\r 80%\r\x1b[?25h"), "a progress bar");
+		assert!(plain("\x1b]9;4;1;40\x07\x1b]9;4;0\x07"), "cargo's progress reports");
+		assert!(plain("\x1b[?2004h* Building\r\x1b[?2004l"), "gum spin around a build");
+		assert!(plain("\x1b[?1000h\x1b[?1000l"), "an inline program with the mouse");
+		let after_pi = "\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D\x07\x1b]133;A\x07\x1b]133;C\x07";
+		assert!(plain(after_pi), "the command after a program with its own marks");
+		for (what, output) in [
+			("less, vim", "\x1b[?1049hfile\x1b[?1049l"),
+			("an old full-screen program", "\x1b[?47h\x1b[?47l"),
+			("an agent's status", "\x1b]7501;state=working\x07"),
+			("its own notification", "\x1b]9;Build done\x07"),
+			("tmux -CC", "\x1bP1000p%begin 1 0 0\r\n%exit\r\n\x1b\\"),
+			("a shell's own prompt", "\x1b]133;A\x07$ "),
+			("pi's messages", "\x1b]133;A\x07msg\x1b]133;B\x07\x1b]133;C\x07"),
+			("a program's own output mark", "\x1b]133;C\x07"),
+			("an agent's status before a full reset", "\x1b]7501;state=working\x07\x1bc"),
+		] {
+			assert!(!plain(output), "{what}");
+		}
+	}
+
+	#[test]
+	fn a_start_marked_twice_is_one_start() {
+		// What fish 4.0.0 and later releases mark a start with, each before the
+		// shell integration does; 4.0.2 resets its input modes in between.
+		const MODES: &str = "\x1b[?2004l\x1b[>4;0m\x1b[=0u\x1b>";
+		const LINE: &str = "\x1b]133;C;cmdline_url=make%20-j\x07";
+		const BARE: &str = "\x1b]133;C\x07";
+		// The events of the starts, and whether the command was plain.
+		let run = |before: &str, reads: &[&str]| {
+			let mut screen = Screen::new(20, 4);
+			osc(&mut screen, before);
+			osc(&mut screen, "\x1b]133;A\x07$ ");
+			screen.take_events();
+			for read in reads {
+				osc(&mut screen, read);
+			}
+			osc(&mut screen, "building\r\n\x1b]133;D;0\x07\x1b]133;D;0\x07");
+			let mut starts = Vec::new();
+			let mut ends = Vec::new();
+			for event in screen.take_events() {
+				match event {
+					Event::CommandStarted { cmdline, repeated, .. } => starts.push((cmdline, repeated)),
+					Event::CommandFinished { plain, .. } => ends.push(plain),
+					_ => {},
+				}
+			}
+			(starts, ends)
+		};
+		let line = || "make -j".to_owned();
+		// The first command of a shell, and one after another.
+		for before in ["", "\x1b]133;A\x07$ \x1b]133;C;cmdline=ls\x07\x1b]133;D;0\x07"] {
+			for (first, shown) in [(BARE, String::new()), (LINE, line())] {
+				let expected = (vec![(shown, false), (line(), true)], vec![true]);
+				let whole = format!("{first}{MODES}{LINE}");
+				assert_eq!(run(before, &[&whole]), expected, "{before:?} {whole:?}");
+				assert_eq!(run(before, &[first, MODES, LINE]), expected, "{before:?} {first:?}");
+			}
+			// Marks a program may have written: no second mark of the start.
+			for (what, first, second) in [
+				("after output", LINE, "Hi\x1b]133;C;cmdline_url=make%20-j\x07"),
+				("after sized text", LINE, "\x1b]66;;Hi\x07\x1b]133;C;cmdline_url=make%20-j\x07"),
+				("after a repeat", LINE, "\x1b[b\x1b]133;C;cmdline_url=make%20-j\x07"),
+				("another line", LINE, "\x1b]133;C;cmdline_url=cc\x07"),
+				("no line", LINE, BARE),
+				("never a line", BARE, BARE),
+				("after its own prompt", LINE, "\x1b]133;A\x07\x1b]133;C;cmdline_url=make%20-j\x07"),
+			] {
+				let whole = format!("{first}{second}");
+				for (starts, ends) in [run(before, &[&whole]), run(before, &[first, second])] {
+					assert!(starts.iter().all(|(_, repeated)| !repeated), "{what}: {starts:?}");
+					assert!(ends.iter().all(|plain| !plain), "{what}: {ends:?}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_command_a_restored_screen_already_ran_is_not_plain() {
+		// Saved while it runs, or while it draws a message in marks of its own.
+		for (before, after) in [("", ""), ("\x1b]133;A\x07msg", "\x1b]133;B\x07\x1b]133;C\x07")] {
+			let mut screen = Screen::new(20, 4);
+			osc(&mut screen, "\x1b]133;A\x07$ \x1b]133;C;cmdline=run\x07");
+			osc(&mut screen, before);
+			let mut restored =
+				Screen::restore(&screen.save(), crate::Config::default()).expect("a snapshot");
+			osc(&mut restored, after);
+			restored.take_events();
+			osc(&mut restored, "\x1b]133;D;0\x07");
+			assert_eq!(
+				restored.take_events(),
+				vec![Event::CommandFinished { exit_status: 0, plain: false }],
+				"{before:?}"
+			);
+		}
 	}
 
 	#[test]
@@ -1469,7 +1631,7 @@ mod tests {
 			osc(&mut screen, "\x1b]133;D;0\x07");
 			assert_eq!(
 				screen.take_events(),
-				vec![Event::CommandFinished { exit_status: 0 }],
+				vec![Event::CommandFinished { exit_status: 0, plain: true }],
 				"{reset:?}"
 			);
 		}

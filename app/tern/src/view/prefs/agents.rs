@@ -1,10 +1,10 @@
 //! The Agents page: Default (what agent blocks run, where they open),
-//! Notifications (which agent events post a system notification while Tern
-//! is in the background, on a desktop whether an agent waiting on you comes
-//! to the middle of the window and whether a shell command asking for a
-//! password posts one, and on a phone whether they reach it while Tern is
-//! closed and whether the Lock Screen shows what the agents do), Hibernation
-//! (when idle panes' programs sleep to free memory and how they wake);
+//! Notifications (which agent events, and on a desktop which shell commands,
+//! post a system notification while Tern is in the background, whether an agent
+//! waiting on you comes to the middle of the window, and on a phone whether
+//! they reach it while Tern is closed and whether the Lock Screen shows what
+//! the agents do), Hibernation (when idle panes' programs sleep to free memory
+//! and how they wake);
 //! on desktop also ACP chats (typed agent CLIs open as ACP chats, Claude's
 //! thinking), a group per built-in agent (its CLI and adapter, whether it
 //! opens as one and uses its own file and terminal tools), Custom agents
@@ -40,7 +40,7 @@ use crate::{
 	settings::{
 		AgentPlacement, DEFAULT_AGENT, HibernateSettings, MAX_HIBERNATE_IDLE_MINUTES,
 		MAX_HIBERNATE_RSS_MB, THOUGHT_LINES_RANGE,
-		agents::{AgentSettings, McpTransport},
+		agents::{AgentSettings, LONG_COMMAND_RANGE, McpTransport},
 	},
 	view::{commands::Command, keymap::command_label as key, menus},
 };
@@ -519,8 +519,7 @@ fn wake_on_type(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 /// is not the active app ([`crate::view::notices`]), and outside the phone
 /// shell whether macOS shows a Dock badge, whether they play a sound while
 /// Tern is active, whether an agent waiting on you comes to the middle of
-/// the window ([`crate::view::summon`]) and whether a shell command asking
-/// for a password posts one ([`crate::view::password`]).
+/// the window ([`crate::view::summon`]) and which shell commands post one.
 fn notifications(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.agents.notifications"));
 	switch(
@@ -581,16 +580,7 @@ fn notifications(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMod
 		);
 	}
 	if cfg!(desktop) && !model.phone {
-		switch(
-			doc,
-			prefs,
-			model,
-			sec,
-			&stencil_i18n::tr!("prefs.agents.password"),
-			&stencil_i18n::tr!("prefs.agents.password_detail"),
-			|s| s.agents.notify_password,
-			|s, v| s.agents.notify_password = v,
-		);
+		commands(doc, prefs, model, sec);
 	}
 	#[cfg(native)]
 	if model.push_live_offered {
@@ -612,6 +602,50 @@ fn notifications(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMod
 			doc.add_class(status, "push-status");
 		}
 	}
+}
+
+/// Notifications' rows about shell commands.
+fn commands(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, sec: NodeId) {
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.agents.long_command"),
+		&stencil_i18n::tr!("prefs.agents.long_command_detail"),
+		|s| s.agents.notify_long_command,
+		|s, v| s.agents.notify_long_command = v,
+	);
+	if model.settings.agents.notify_long_command {
+		stepper(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.agents.long_command_after"),
+			&stencil_i18n::tr!("prefs.agents.long_command_after_detail"),
+			|s| i64::from(s.agents.long_command_seconds),
+			|s, v| {
+				s.agents.long_command_seconds = u32::try_from(v).unwrap_or(*LONG_COMMAND_RANGE.start());
+			},
+			Steps::new(
+				i64::from(*LONG_COMMAND_RANGE.start()),
+				i64::from(*LONG_COMMAND_RANGE.end()),
+				5,
+			)
+			.unit(stencil_i18n::tr!("prefs.units.s")),
+		);
+	}
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.agents.password"),
+		&stencil_i18n::tr!("prefs.agents.password_detail"),
+		|s| s.agents.notify_password,
+		|s, v| s.agents.notify_password = v,
+	);
 }
 
 /// What the Notifications section says about notifications reaching a phone

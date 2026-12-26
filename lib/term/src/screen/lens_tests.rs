@@ -674,14 +674,52 @@ fn the_expanded_command_line_is_recognized() {
 	s.feed(b"\x1b]133;C;cmdline=ll;cmdline_expanded=ls\\ -la\x07");
 	assert_eq!(lenses.asked.lock()[0], ("ls -la".to_owned(), "ll".to_owned()));
 	assert!(block(&s).is_some());
-	assert!(
-		s.take_events()
-			.contains(&Event::CommandStarted { cmdline: "ll".to_owned(), cwd: None })
-	);
+	assert!(s.take_events().contains(&Event::CommandStarted {
+		cmdline:  "ll".to_owned(),
+		cwd:      None,
+		repeated: false,
+	}));
 	assert_eq!(prop(&s, "line"), "ls -la");
 	assert_eq!(prop(&s, "cmd"), "ll");
 	s.feed(b"\x1b]133;D;0\x07\x1b]133;C;cmdline=echo\\;ls\x07");
 	assert_eq!(lenses.asked.lock()[1], ("echo;ls".to_owned(), "echo;ls".to_owned()));
+}
+
+/// fish 4 marks a start twice before the program runs: a mark after output
+/// is one of the program's own, whether a block or the grid shows it.
+#[test]
+fn a_mark_after_diverted_output_is_not_the_start_marked_again() {
+	for (output, again) in [
+		("", true),
+		("\x1b[1m", true),
+		("building", false),
+		("構築", false),
+		("\x1b]66;;building\x07", false),
+		("\x1b[?2026h", false),
+	] {
+		for diverts in [true, false] {
+			let mut s = if diverts {
+				lensed(20, 6, 100).0
+			} else {
+				plain(20, 6, 100)
+			};
+			s.feed(run("ls").as_bytes());
+			s.feed(output.as_bytes());
+			assert_eq!(s.capturing().is_some(), diverts, "{output:?}");
+			s.feed(run("ls").as_bytes());
+			s.feed(b"\x1b]133;D;0\x07");
+			let marks: Vec<bool> = s
+				.take_events()
+				.into_iter()
+				.filter_map(|event| match event {
+					Event::CommandStarted { repeated, .. } => Some(repeated),
+					Event::CommandFinished { plain, .. } => Some(plain),
+					_ => None,
+				})
+				.collect();
+			assert_eq!(marks, [false, again, again], "{output:?}, diverts: {diverts}");
+		}
+	}
 }
 
 #[test]

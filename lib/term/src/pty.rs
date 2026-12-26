@@ -1364,6 +1364,30 @@ impl Terminal {
 	/// for `kitten ssh` (a password, say), input answers it instead of
 	/// reaching the program.
 	pub fn write(&mut self, bytes: &[u8]) {
+		// A surface's events are its view's, not typed. Whole strings: Alt+_
+		// alone sends what starts one.
+		if !(bytes.starts_with(b"\x1b_") && bytes.ends_with(b"\x1b\\")) {
+			self.state.typed();
+		}
+		self.deliver(bytes);
+	}
+
+	/// When keys were last typed or text pasted for the program, by the user
+	/// or for them; what the pointer, the focus and a surface report is none.
+	/// This terminal alone knows: not what another window sent the program.
+	#[must_use]
+	pub fn typed_at(&self) -> Option<Instant> {
+		self.state.typed_at()
+	}
+
+	/// What was typed while the link was lost goes out only now: that is when
+	/// it counts as typed ([`Self::typed_at`]).
+	pub fn held_input_sent(&mut self) {
+		self.state.typed();
+	}
+
+	/// [`Self::write`], whoever the input is from.
+	fn deliver(&mut self, bytes: &[u8]) {
 		self.state.screen_mut().scroll_display(i32::MIN);
 		if let Some(input) = &mut self.deferred {
 			input.write(bytes);
@@ -1396,6 +1420,7 @@ impl Terminal {
 	/// the flavors are dropped. A remote terminal hands the paste to the far
 	/// end ([`Link::paste`]).
 	pub fn paste(&mut self, text: &str, flavors: Vec<(String, Vec<u8>)>) {
+		self.state.typed();
 		if let Some(input) = &mut self.deferred {
 			self.state.screen_mut().scroll_display(i32::MIN);
 			input.paste(text, flavors);
@@ -1481,6 +1506,7 @@ impl Terminal {
 			&& self.screen().termios_signals()
 			&& self.signal_for_key(bytes[0])
 		{
+			self.state.typed();
 			return true;
 		}
 		self.write(&bytes);
@@ -1549,7 +1575,7 @@ impl Terminal {
 		}
 		match crate::mouse::encode_mouse(&event, tracking, encoding) {
 			Some(bytes) => {
-				self.write(&bytes);
+				self.deliver(&bytes);
 				true
 			},
 			None => false,
@@ -1564,7 +1590,7 @@ impl Terminal {
 	pub fn mouse_leave(&mut self, mods: crate::Mods, x: u32, y: u32) -> bool {
 		match crate::mouse::encode_mouse_leave(mods, x, y, self.screen().mouse_encoding()) {
 			Some(bytes) => {
-				self.write(&bytes);
+				self.deliver(&bytes);
 				true
 			},
 			None => false,

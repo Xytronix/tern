@@ -641,6 +641,14 @@ struct ShellState {
 	last_exit_status: i32,
 	/// Whether an `OSC 133;C` started a command that has not ended yet.
 	command_running:  bool,
+	/// The running command did nothing since its `OSC 133;C` that
+	/// [`Event::CommandFinished`]'s `plain` rules out. Snapshots leave it
+	/// out: a restored screen did not see the command start.
+	command_plain:    bool,
+	/// An `OSC 133;A` ended a command and no `OSC 133;D` came since: maybe a
+	/// running program's own mark (pi prints one per message), so the next
+	/// `OSC 133;C` may be its own too and not a command's start.
+	command_cut:      bool,
 	/// The running command's OSC 133;C line, empty when not supplied.
 	command_line:     String,
 	/// The shell's input modes at the last `OSC 133;C`, which `OSC 133;D`
@@ -662,6 +670,9 @@ struct ShellState {
 	/// The running command asked for a surface (a TSP `hello`) before it
 	/// printed: its first paint does not mark it as drawing in the cells.
 	command_hello:    bool,
+	/// The running command opened a surface, with or without a `hello`: a
+	/// start mark after it is not the shell's second one.
+	command_opened:   bool,
 	/// Folded and over-budget command output (see `screen/elide.rs`).
 	elided:           elide::Elided,
 	/// Prompt bars in `history`: (absolute line, bar), oldest first (see
@@ -880,12 +891,15 @@ impl Screen {
 				prompt_redraw:    false,
 				last_exit_status: 0,
 				command_running:  false,
+				command_plain:    false,
+				command_cut:      false,
 				command_line:     String::new(),
 				command_input:    None,
 				ends_reported:    false,
 				command_row:      None,
 				command_drew:     false,
 				command_hello:    false,
+				command_opened:   false,
 				elided:           elide::Elided::default(),
 				bar_index:        bar::BarIndex::default(),
 				bars:             bar::Bars::default(),

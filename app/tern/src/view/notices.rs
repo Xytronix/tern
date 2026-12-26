@@ -5,8 +5,9 @@
 //! Settings › Agents › Notifications › Needs attention,
 //! `agents.notify_needs_attention`, on by default) and, when asked for, one
 //! saying its turn ended (Turn finished, `agents.notify_turn_finished`).
-//! A shell command that waits for a password posts apart from the inbox
-//! (`super::password`).
+//! On a desktop also a shell command that ran long (Long command finished,
+//! `agents.notify_long_command`, off by default: [`tells_command`]); one that
+//! waits for a password posts apart from the inbox (`super::password`).
 //!
 //! They follow the needs-attention inbox ([`crate::inbox`]): an entry
 //! recorded while none of Tern's windows is the key window posts one through
@@ -82,9 +83,9 @@ use super::{
 };
 use crate::{
 	attention::{self, Answer, Prompt},
-	inbox::{Entry, notice_body, without_icons},
+	inbox::{CommandRun, Entry, notice_body, phrase, without_icons},
 	session::{
-		Alert, Session,
+		Alert, Session, duration,
 		hosts::{Host, HostId, HostState, host_of},
 	},
 	settings::agents::AgentSettings,
@@ -411,12 +412,18 @@ fn due(
 		.entries()
 		.iter()
 		.rev()
-		.filter(|e| e.seq >= from && posts_here(e.alert, active, &s.settings.agents, pushes(e.pane)))
+		.filter(|e| e.seq >= from)
+		.filter(|e| {
+			posts_here(e.alert, active, &s.settings.agents, pushes(e.pane))
+				|| !active && tells_command(s, e)
+		})
 		.filter_map(|e| Some((e, notification(s, e)?)))
 		.filter_map(|(e, n)| {
-			let repeat = posted
-				.get(&e.pane)
-				.is_some_and(|last| last.first == e.first && last.body == n.body);
+			// Each command that ends is news, even one just like the last.
+			let repeat = e.run.is_none()
+				&& posted
+					.get(&e.pane)
+					.is_some_and(|last| last.first == e.first && last.body == n.body);
 			if repeat {
 				return None;
 			}
@@ -472,14 +479,25 @@ pub const fn posts(alert: Alert, active: bool, agents: &AgentSettings) -> bool {
 
 /// Whether the settings have `alert` call for the user: a program waiting
 /// on you when Needs attention is on, one saying its turn finished or failed
-/// when Turn finished is on. A bell, a long command finishing and a program
-/// exiting never do.
+/// when Turn finished is on. A bell and a program exiting never do, nor does
+/// a long command finishing, which only posts, when asked for
+/// ([`tells_command`]), and has no sound.
 const fn calls(alert: Alert, agents: &AgentSettings) -> bool {
 	match alert {
 		Alert::Waiting => agents.notify_needs_attention,
 		Alert::Finished | Alert::Failed => agents.notify_turn_finished,
 		Alert::Bell | Alert::Done(_) | Alert::Exited(_) => false,
 	}
+}
+
+/// Whether entry `e` is a command's end the user asked to hear of
+/// ([`Entry::run`]) and Long command finished is still on, its host not
+/// quieted. Never on a phone.
+fn tells_command(s: &Session, e: &Entry) -> bool {
+	cfg!(desktop)
+		&& s.settings.agents.notify_long_command
+		&& e.run.is_some()
+		&& !s.pane_host_quiet(e.pane)
 }
 
 /// A click on notification `id` (on its `action` button, if any).
@@ -550,8 +568,11 @@ pub fn take_raise(app: &mut Tern) -> bool {
 /// The notification for entry `e`; `None` once its pane is gone.
 fn notification(s: &Session, e: &Entry) -> Option<Notification> {
 	let row = Row::of(s, e)?;
-	let body = notice_body(row.alert, &row.label, &row.detail);
 	let session = session_name(s, row.pane);
+	if let Some(run) = &e.run {
+		return Some(command_notice(row.pane, session, run, row.alert));
+	}
+	let body = notice_body(row.alert, &row.label, &row.detail);
 	let actions = approval(s, row.pane).map_or_default(|a| a.actions());
 	Some(Notification {
 		id: id(row.pane),
@@ -571,6 +592,31 @@ pub(super) fn session_name(s: &Session, pane: u64) -> Option<String> {
 		.filter(|&space| space != s.space)
 		.and_then(|space| s.space_of(space))
 		.map(|sp| without_icons(sp.name.clone()))
+}
+
+/// The notification that command `run` in pane `pane` ended as `alert` says.
+///
+/// A lock screen may show it, so it names the program alone: neither the
+/// command line nor the pane's label, which may repeat it.
+fn command_notice(
+	pane: u64,
+	session: Option<String>,
+	run: &CommandRun,
+	alert: Alert,
+) -> Notification {
+	Notification {
+		id: id(pane),
+		title: command_title(run.name.as_deref()),
+		subtitle: session,
+		body: format!("{} · {}", phrase(alert), duration(run.took)),
+		..Notification::default()
+	}
+}
+
+/// What a notification about a command calls it: its program's `name`, else
+/// just a command.
+pub(super) fn command_title(name: Option<&str>) -> String {
+	name.map_or_else(|| tr!("cli.session.command").into_owned(), str::to_owned)
 }
 
 impl Answer {
@@ -658,6 +704,7 @@ fn pane_of(id: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
 	use stencil_platform::HostError;
+	use stencil_term::{Key, Mods, MouseAction, MouseButton, MouseEvent, Terminal};
 	use stencil_window::system::{Call, HasSystem as _, SystemEvent};
 
 	use super::*;
@@ -749,6 +796,234 @@ mod tests {
 			due(&s, s.inbox.next(), false, &[], &mut HashMap::new()).is_empty(),
 			"each entry posts once"
 		);
+	}
+
+	/// What a user does to a pane.
+	type Act = fn(&mut Terminal);
+
+	const KEY: Act = |term| assert!(term.press(Key::Char('q'), Mods::EMPTY));
+	const PASTE: Act = |term| term.paste("yes", Vec::new());
+
+	/// A session with Long command finished on, its pane and what feeds the
+	/// pane's terminal, on a clock of its own.
+	fn running() -> (Session, u64, stencil_term::Inbox) {
+		let mut s = session(AgentSettings { notify_long_command: true, ..agents(true, true) });
+		let pane = s.focus_id().expect("a pane");
+		s.set_window_focused(false);
+		stencil_time::clock::set_virtual(0.0);
+		let feed = played(&mut s, pane);
+		(s, pane, feed)
+	}
+
+	/// Gives pane `pane` a terminal: what feeds it.
+	fn played(s: &mut Session, pane: u64) -> stencil_term::Inbox {
+		let feed = stencil_term::Inbox::new();
+		let screen = stencil_term::Screen::new(80, 24);
+		let term = Terminal::remote(screen, crate::session::tests::Played, &feed);
+		s.pane_mut(pane).expect("the pane").term = Some(term);
+		feed
+	}
+
+	/// Lets `secs` pass.
+	fn pass(secs: u32) {
+		let ms = f64::from(secs).mul_add(1000.0, CLOCK.get());
+		CLOCK.set(ms);
+		stencil_time::clock::set_virtual(ms);
+	}
+
+	/// Command `line` in pane `pane` prints `output` and ends with `status`
+	/// after `secs` seconds, the user doing `acts` so many seconds in: what is
+	/// due once it did.
+	fn used(
+		(s, pane, feed): (&mut Session, u64, &stencil_term::Inbox),
+		(line, output, secs, status): (&str, &str, u32, i32),
+		acts: &[(u32, Act)],
+	) -> Vec<Notification> {
+		let from = s.inbox.next();
+		let marks = format!("\x1b]133;A\x07$ \x1b]133;C;cmdline_url={line}\x07{output}");
+		feed.push(marks.as_bytes());
+		s.poll();
+		let mut now = 0;
+		for &(at, act) in acts {
+			pass(at - now);
+			now = at;
+			act(
+				s.pane_mut(pane)
+					.expect("the pane")
+					.term
+					.as_mut()
+					.expect("its terminal"),
+			);
+		}
+		pass(secs - now);
+		feed.push(format!("\x1b]133;D;{status}\x07").as_bytes());
+		s.poll();
+		due(s, from, false, &[], &mut HashMap::new())
+	}
+
+	/// As [`used`], in the focused pane left alone.
+	fn ran(
+		s: &mut Session,
+		feed: &stencil_term::Inbox,
+		run: (&str, &str, u32, i32),
+	) -> Vec<Notification> {
+		let pane = s.focus_id().expect("a pane");
+		used((s, pane, feed), run, &[])
+	}
+
+	thread_local! {
+		static CLOCK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_long_command_posts_its_program_result_and_time_alone() {
+		let (mut s, pane, feed) = running();
+		// A shell's title repeats the whole command line.
+		s.pane_mut(pane).expect("the pane").title = String::from("curl -H token");
+		let line = "API_KEY=hunter2%20/usr/bin/curl%20-H%20%22Authorization:%20s3cret%22";
+		assert_eq!(ran(&mut s, &feed, (line, "", 125, 0)), [Notification {
+			id: format!("pane:{pane}"),
+			title: String::from("curl"),
+			body: String::from("Finished · 2m 05s"),
+			..Notification::default()
+		}]);
+		let failed = ran(&mut s, &feed, ("cargo%20build", "\x1b]9;4;1;40\x07", 30, 101));
+		assert_eq!(failed.len(), 1, "a tool drawing its progress is no agent");
+		assert_eq!((&*failed[0].title, &*failed[0].body), ("cargo", "Failed with 101 · 30.0s"));
+		let inline = "\x1b[?25l\x1b[?2004h* Building\r\x1b[?2004l\x1b[?25h";
+		let spun = ran(&mut s, &feed, ("gum%20spin%20--%20make", inline, 30, 0));
+		assert_eq!(spun.len(), 1, "a spinner around a build takes no screen of its own");
+		let unnamed = ran(&mut s, &feed, ("make%20&&%20make%20install", "", 30, 0));
+		assert_eq!((unnamed.len(), &*unnamed[0].title), (1, "Command"));
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_long_command_stays_quiet_unless_it_may_be_told() {
+		let (mut s, pane, feed) = running();
+		let make = ("make", "", 60, 0);
+		assert_eq!(ran(&mut s, &feed, make).len(), 1);
+		assert_eq!(ran(&mut s, &feed, ("make", "", 29, 0)).len(), 0, "under the limit");
+		s.settings.agents.long_command_seconds = 10;
+		assert_eq!(ran(&mut s, &feed, ("make", "", 29, 0)).len(), 1, "the limit is the user's");
+		for (what, output) in [
+			("tmux -CC", "\x1bP1000p%begin 1 0 0\r\n%exit\r\n\x1b\\"),
+			("a full-screen program", "\x1b[?1049h\x1b[?1049l"),
+			("a program that notified", "\x1b]9;Done\x07"),
+			("an agent at work", "\x1b]7501;state=working\x07"),
+		] {
+			let due = ran(&mut s, &feed, ("make", output, 60, 0));
+			assert!(due.iter().all(|n| !n.body.contains('·')), "{what}: {due:?}");
+		}
+		s.settings.agents.notify_long_command = false;
+		assert_eq!(ran(&mut s, &feed, make).len(), 0, "off");
+		s.settings.agents.notify_long_command = true;
+		let tab = s.pane_tab(pane).expect("its tab").id;
+		s.mute_tab(tab, true);
+		assert_eq!(ran(&mut s, &feed, make).len(), 0, "a muted tab");
+		s.mute_tab(tab, false);
+		s.set_window_focused(true);
+		assert_eq!(ran(&mut s, &feed, make).len(), 0, "in the focused pane");
+		s.set_window_focused(false);
+		let from = s.inbox.next();
+		assert_eq!(ran(&mut s, &feed, make).len(), 1);
+		assert_eq!(due(&s, from, true, &[], &mut HashMap::new()), [], "Tern is active");
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_command_is_long_by_the_time_since_the_user_last_typed_to_it() {
+		let (mut s, pane, feed) = running();
+		let mouse: Act = |term| {
+			let _ = term.focus(true);
+			let _ = term.focus(false);
+			let _ = term.mouse(&MouseEvent {
+				action: MouseAction::Press,
+				button: Some(MouseButton::Left),
+				mods:   Mods::EMPTY,
+				col:    1,
+				row:    1,
+				x:      8,
+				y:      16,
+			});
+		};
+		let interrupt: Act = |term| assert!(term.press(Key::Char('c'), Mods::CTRL));
+		for (what, line, status, acts, told) in [
+			("nobody typed", "make", 0, &[][..], true),
+			("a program quit by a key", "top", 0, &[(60, KEY)], false),
+			("an answered prompt, then a long run", "sudo%20make", 0, &[(20, KEY)], true),
+			("an answer, then a short run", "sudo%20make", 0, &[(40, KEY)], false),
+			("an answer pasted", "sudo%20make", 0, &[(40, PASTE)], false),
+			("the next command typed ahead", "make", 0, &[(10, KEY), (45, KEY)], false),
+			("^C", "make", 130, &[(60, interrupt)], false),
+			("killed from elsewhere", "make", 143, &[], true),
+			("the pointer and the focus", "make", 0, &[(50, mouse)], true),
+			("a one-off agent command", "claude%20-p%20hi", 0, &[], true),
+			("one on several lines", "claude%20-p%20%22a%0Ab%22", 0, &[], true),
+		] {
+			let due = used((&mut s, pane, &feed), (line, "done\r\n", 60, status), acts);
+			assert_eq!(due.len(), usize::from(told), "{what}: {due:?}");
+		}
+		// Typed before it started: the shell held it.
+		KEY(
+			s.pane_mut(pane)
+				.expect("the pane")
+				.term
+				.as_mut()
+				.expect("its terminal"),
+		);
+		assert_eq!(ran(&mut s, &feed, ("make", "", 30, 0)).len(), 1, "typed ahead of it");
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_long_command_on_another_host_goes_by_what_is_typed_here() {
+		let (mut s, ..) = running();
+		let host = s.stage_host("me@devbox").expect("a host");
+		s.new_space_on(host, None);
+		let there = s
+			.panes
+			.iter()
+			.find(|pane| host_of(pane.id) == host)
+			.map(|pane| pane.id)
+			.expect("a pane on the host");
+		let feed = played(&mut s, there);
+		let make = ("make", "", 60, 0);
+		let ids = |due: Vec<Notification>| due.into_iter().map(|n| n.id).collect::<Vec<_>>();
+		assert_eq!(ids(used((&mut s, there, &feed), make, &[])), [id(there)]);
+		assert_eq!(ids(used((&mut s, there, &feed), make, &[(59, KEY)])), [""; 0]);
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_command_on_a_quiet_host_posts_nothing() {
+		let mut s = session(AgentSettings { notify_long_command: true, ..agents(true, true) });
+		let here = s.focus_id().expect("a pane");
+		let host = s.stage_host("me@devbox").expect("a host");
+		s.new_space_on(host, None);
+		let there = s
+			.panes
+			.iter()
+			.find(|pane| host_of(pane.id) == host)
+			.map(|pane| pane.id)
+			.expect("a pane on the host");
+		let from = s.inbox.next();
+		for pane in [there, here] {
+			let took = std::time::Duration::from_mins(1);
+			let run = CommandRun { name: Some(String::from("make")), took };
+			s.record_command(pane, 0, String::from("make"), Some(run));
+		}
+		let ids = |s: &Session| {
+			due(s, from, false, &[], &mut HashMap::new())
+				.into_iter()
+				.map(|n| n.id)
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(ids(&s), [id(there), id(here)]);
+		let address = s.host(host).expect("staged").address().to_owned();
+		s.settings.quiet_hosts = vec![address];
+		assert_eq!(ids(&s), [id(here)], "only the other host is quiet");
 	}
 
 	#[test]

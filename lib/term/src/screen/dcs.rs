@@ -48,6 +48,8 @@ impl Screen {
 
 	/// A chunk of control mode (`end`: its last).
 	pub(super) fn tmux_control_heard(&mut self, data: &[u8], end: bool) {
+		// Its windows are worked in, whoever takes what it writes.
+		self.shell.command_plain = false;
 		let tmux = &mut self.host.tmux;
 		if !tmux.wanted {
 			return;

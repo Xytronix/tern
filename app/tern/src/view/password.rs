@@ -286,8 +286,7 @@ pub fn sync(app: &mut Tern) {
 			prompt.mark = Some(Mark::of(term));
 			let notification = Notification {
 				id: id(ask.pane),
-				title: notice_name(&ask.line)
-					.map_or_else(|| tr!("cli.session.command").into_owned(), str::to_owned),
+				title: notices::command_title(notice_name(&ask.line)),
 				subtitle: notices::session_name(&app.session, ask.pane),
 				body: tr!("cli.inbox.waiting_for_a_password").into_owned(),
 				..Notification::default()

@@ -1,5 +1,6 @@
-//! A shell command posts a system notification while it waits for a password,
-//! when the user asked for it and is elsewhere.
+//! A shell command posts a system notification when the user asked for it and
+//! is elsewhere: once it ends after a long run, and while it waits for a
+//! password.
 #![cfg(unix)]
 
 use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, thread, time::Duration};
@@ -92,6 +93,49 @@ impl<'a> Away<'a> {
 			.map(|n| format!("{}: {}", text(n, "title"), text(n, "body")))
 			.collect()
 	}
+}
+
+/// A build that ends once `end` is there.
+const BUILD: &str = r"printf '\033]133;C;cmdline_url=cargo%%20build%%20--token%%20s3cret\007'
+until_file end
+printf '\033]133;D;0\007'";
+
+#[test]
+fn a_long_command_is_told_of_until_its_pane_is_seen() {
+	let dir = tempfile::tempdir().expect("a folder");
+	let agents = AgentSettings {
+		notify_long_command: true,
+		long_command_seconds: 5,
+		..AgentSettings::default()
+	};
+	let mut window = Away::open("command-notices", dir.path(), BUILD, agents);
+	window.run("wait 6000");
+	assert!(window.shown().is_empty(), "it runs on");
+	window.go("end");
+	window.until("it ended", |window| !window.runs());
+	window.run("wait 16");
+	let shown = window.shown();
+	assert_eq!(shown.len(), 1, "{shown:?}");
+	let took = shown[0]
+		.strip_prefix("cargo: Finished · ")
+		.and_then(|took| took.strip_suffix('s'))
+		.and_then(|took| took.parse::<f32>().ok());
+	assert!(took.is_some_and(|took| (6.0..60.0).contains(&took)), "{shown:?}");
+	window.run("window-focus on");
+	window.run("wait 1100");
+	assert!(window.shown().is_empty(), "its pane was seen");
+}
+
+#[test]
+fn a_long_command_says_nothing_by_default() {
+	let dir = tempfile::tempdir().expect("a folder");
+	let agents = AgentSettings { long_command_seconds: 5, ..AgentSettings::default() };
+	let mut window = Away::open("command-default", dir.path(), BUILD, agents);
+	window.run("wait 6000");
+	window.go("end");
+	window.until("it ended", |window| !window.runs());
+	window.run("wait 100");
+	assert!(window.shown().is_empty());
 }
 
 #[test]

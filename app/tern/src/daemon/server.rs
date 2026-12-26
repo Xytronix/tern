@@ -4675,7 +4675,7 @@ fn answer(id: u64, pane: &mut Pane) -> (Vec<Event>, Vec<Hook>, Observed, bool, b
 					sleep_changed = true;
 				}
 			},
-			ShellEvent::CommandStarted { cmdline, cwd } => {
+			ShellEvent::CommandStarted { cmdline, cwd, .. } => {
 				if pane.handles.handle.is_some() {
 					sleep_changed = true;
 				}
@@ -4690,7 +4690,7 @@ fn answer(id: u64, pane: &mut Pane) -> (Vec<Event>, Vec<Hook>, Observed, bool, b
 				hooks.push(Hook::Started { line: cmdline.clone(), cwd });
 				pane.running = Some((cmdline, Instant::now()));
 			},
-			ShellEvent::CommandFinished { exit_status, quit } => {
+			ShellEvent::CommandFinished { exit_status, quit, .. } => {
 				let handle = pane.handles.command_finished();
 				if handle.is_some() {
 					sleep_changed = true;

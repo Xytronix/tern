@@ -1000,6 +1000,11 @@ pub struct PaneCommands {
 	/// When the running command started, on the wall clock, and where its
 	/// output starts in the scrollback ([`stencil_term::Screen::command_row`]).
 	pub run_mark:       Option<(jiff::Timestamp, Option<u64>)>,
+	/// The link to its host dropped, and not all it printed meanwhile is in:
+	/// when a command that starts or ends now did so is not known.
+	pub behind:         bool,
+	/// The running command started while [`Self::behind`].
+	pub untimed:        bool,
 	/// The running command reported its status or progress at least once,
 	/// so what it says, not its lifetime, says whether it works
 	/// ([`Pane::busy`]).
@@ -1202,6 +1207,8 @@ impl Pane {
 				last:       None,
 				ran:        VecDeque::new(),
 				run_mark:   None,
+				behind:     false,
+				untimed:    false,
 				reports:    false,
 			},
 			term: None,

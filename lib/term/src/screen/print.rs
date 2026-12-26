@@ -34,9 +34,6 @@ impl Screen {
 	/// [`crate::parser::Handler::print_ascii`] receive), and is all printable
 	/// ASCII when `ascii` says so.
 	pub(super) fn print_text(&mut self, text: &str, ascii: bool) {
-		// A command printing before any `hello` draws in the cells: Tern
-		// stops holding typing for it (`hermes` without its Tern frontend).
-		self.shell.command_drew |= !self.shell.command_hello;
 		let bytes = text.as_bytes();
 		self.writing_row(self.cursor.row);
 		if ascii
@@ -640,6 +637,14 @@ impl Screen {
 		self.writing_row(self.cursor.row);
 	}
 
+	/// The program prints text ([`Screen::printed`]). A command printing
+	/// before any `hello` draws in the cells: Tern stops holding typing for it
+	/// (`hermes` without its Tern frontend).
+	const fn text_printed(&mut self) {
+		self.vt.printed += 1;
+		self.shell.command_drew |= !self.shell.command_hello;
+	}
+
 	/// Text is about to land on row `row`. kitty clears a selection touching
 	/// the row it draws into, so typing over selected text drops it. An
 	/// anchor row ([`Line::surface`]) holds no text: a program printing into
@@ -650,7 +655,7 @@ impl Screen {
 	/// screen of its own that never saw the anchor (`Write-Progress`
 	/// restoring what it covered), which takes nothing back.
 	fn writing_row(&mut self, row: usize) {
-		self.vt.printed += 1;
+		self.text_printed();
 		self.clear_selection_on_line(row);
 		if !self.behind_conpty()
 			&& let Some(line) = self.grid.get_mut(row)
@@ -1136,7 +1141,7 @@ impl Screen {
 		if width > self.cols || height > region {
 			return; // too big for the screen: the block is discarded
 		}
-		self.vt.printed += 1;
+		self.text_printed();
 		self.move_cursor_past(width);
 		if self.cursor.row > self.vt.bottom {
 			// Nothing scrolls below the region: the block ends on the last row

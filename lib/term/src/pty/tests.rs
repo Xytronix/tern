@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::*;
-use crate::{Key, KeyAction, Mods, MouseAction, MouseEvent, Prompt};
+use crate::{Key, KeyAction, Mods, MouseAction, MouseButton, MouseEvent, Prompt};
 
 /// Pumps `term` until `check` holds or `timeout` passes.
 fn wait_until(
@@ -2826,7 +2826,7 @@ fn shell_integration_resume_file_emits_command_lifecycle_in_bash_and_zsh() {
 			for event in term.events() {
 				match event {
 					crate::Event::CommandStarted { cmdline, .. } => started.push(cmdline),
-					crate::Event::CommandFinished { exit_status } => finished.push(exit_status),
+					crate::Event::CommandFinished { exit_status, .. } => finished.push(exit_status),
 					_ => {},
 				}
 			}
@@ -2855,5 +2855,42 @@ fn shell_integration_resume_file_emits_command_lifecycle_in_bash_and_zsh() {
 			);
 		}
 		let _ = std::fs::remove_dir_all(&fixture);
+	}
+}
+
+#[test]
+fn only_keys_and_pastes_count_as_typed() {
+	type Act = fn(&mut Terminal);
+	stencil_time::clock::set_virtual(0.0);
+	for encoding in ["", "\x1b[?1006h", "\x1b[?1015h", "\x1b[?1016h"] {
+		let mut screen = Screen::new(20, 5);
+		screen.feed(format!("\x1b[?1000h\x1b[?1004h{encoding}").as_bytes());
+		let mut term = Terminal::remote(screen, Silent, &Inbox::new());
+		let press = MouseEvent {
+			action: MouseAction::Press,
+			button: Some(MouseButton::Left),
+			mods:   Mods::EMPTY,
+			col:    1,
+			row:    1,
+			x:      8,
+			y:      16,
+		};
+		assert!(term.mouse(&press));
+		let _ = term.mouse_leave(Mods::EMPTY, 8, 16);
+		assert!(term.focus(true));
+		term.write(b"\x1b_tsp;v;1\x1b\\");
+		assert_eq!(term.typed_at(), None, "{encoding:?}");
+	}
+	let typed: [(&str, Act); 4] = [
+		("a key", |term| assert!(term.press(Key::Char('q'), Mods::EMPTY))),
+		("Alt+_", |term| assert!(term.press(Key::Char('_'), Mods::ALT))),
+		("text", |term| term.write("é".as_bytes())),
+		("a paste", |term| term.paste("yes", Vec::new())),
+	];
+	for (n, (what, act)) in typed.into_iter().enumerate() {
+		let mut term = Terminal::remote(Screen::new(20, 5), Silent, &Inbox::new());
+		stencil_time::clock::set_virtual(1000.0 * n as f64);
+		act(&mut term);
+		assert_eq!(term.typed_at(), Some(stencil_time::clock::instant()), "{what}");
 	}
 }

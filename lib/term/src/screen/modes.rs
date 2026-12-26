@@ -210,6 +210,11 @@ impl Screen {
 
 	/// DECSET / DECRST for one private mode.
 	pub(super) fn set_private_mode(&mut self, mode: u32, on: bool) {
+		// Not the mouse or bracketed paste: inline programs that take no input
+		// (a spinner around a build) turn them on too.
+		if on && matches!(mode, 47 | 1047 | 1049) {
+			self.shell.command_plain = false;
+		}
 		match mode {
 			1 => self.modes.app_cursor = on,
 			3 => {

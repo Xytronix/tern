@@ -924,6 +924,7 @@ impl PrefsModel for TernPrefsModel {
 				|| old.lsp.enabled != next.lsp.enabled
 				|| old.files.math_input != next.files.math_input
 				|| old.hibernate.enabled != next.hibernate.enabled
+				|| old.agents.notify_long_command != next.agents.notify_long_command
 				|| old.renderer != next.renderer;
 			app.session.settings = next;
 			app.session.save_settings();

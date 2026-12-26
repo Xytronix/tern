@@ -217,6 +217,19 @@ fn reconnect_resume_requires_cloud_idle_worker_and_cooldown() {
 	}
 }
 
+#[cfg(desktop)]
+impl Session {
+	/// Has reconnecting host `id` shown as waking from a pause, as its
+	/// lifecycle worker reports it.
+	pub(in crate::session) fn wake_paused(&mut self, id: HostId) {
+		let started = Instant::now();
+		let host = self.host_mut(id).expect("the host");
+		host.cloud_resume.in_flight = Some(started);
+		host.cloud_resume.resuming(started, &mut host.link.state);
+		assert_eq!(host.link.state, HostState::Resuming);
+	}
+}
+
 #[test]
 #[cfg(desktop)]
 fn reconnecting_displays_resuming_until_link_returns() {

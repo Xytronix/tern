@@ -228,6 +228,20 @@ pub struct Entry {
 	pub count:  u32,
 	/// When it last happened; `None` in headless sessions (no clocks).
 	pub at:     Option<Instant>,
+	/// The command that ended, when its end may be told outside Tern
+	/// ([`crate::view::notices`]).
+	pub run:    Option<CommandRun>,
+}
+
+/// A command that ran long since the user last typed to it, inline and without
+/// a notification of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandRun {
+	/// Its program's name, never its arguments, which may hold secrets;
+	/// `None` when the command line does not plainly start with one.
+	pub name: Option<String>,
+	/// How long it ran.
+	pub took: Duration,
 }
 
 impl Entry {
@@ -305,7 +319,7 @@ impl Inbox {
 			});
 		self
 			.entries
-			.insert(0, Entry { seq, first, pane, alert, kind, detail, count, at });
+			.insert(0, Entry { seq, first, pane, alert, kind, detail, count, at, run: None });
 	}
 
 	/// Refreshes a program status message without counting it as another
@@ -441,6 +455,23 @@ impl Session {
 	/// ([`crate::session::park`]).
 	pub fn record(&mut self, pane: u64, alert: Alert, detail: String) {
 		self.record_as(pane, alert, Kind::of(alert), Some(detail));
+	}
+
+	/// Records that a long command in pane `pane` finished with `status`;
+	/// `run` when its end may be told outside Tern.
+	pub(crate) fn record_command(
+		&mut self,
+		pane: u64,
+		status: i32,
+		detail: String,
+		run: Option<CommandRun>,
+	) {
+		let seq = self.inbox.next;
+		self.record(pane, Alert::Done(status), detail);
+		// A muted tab recorded nothing.
+		if let Some(entry) = self.inbox.entries.first_mut().filter(|e| e.seq == seq) {
+			entry.run = run;
+		}
 	}
 
 	/// Records an out-of-sight program status wait separately from notices.

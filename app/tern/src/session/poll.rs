@@ -3,6 +3,7 @@
 use stencil_filetype::{clipboard::Text, mime};
 
 use super::{exits::Exit, *};
+use crate::inbox::CommandRun;
 
 /// What [`Session::poll`] changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +84,7 @@ impl Session {
 		let mut primary = None;
 		enum AlertChange {
 			New(u64, Alert, Option<String>),
+			Command(u64, i32, String, Option<CommandRun>),
 			StatusWait(u64, Option<String>),
 			/// `reported`: by the program itself, not its progress alone.
 			Failed {
@@ -120,6 +122,13 @@ impl Session {
 			screen.set_clipboard_policy(clipboard_policy);
 			screen.set_allow_hyperlinks(hyperlinks);
 			let listened = term.screen().surfaces().listening();
+			// Asked first: what it missed is queued by the time it is in sync.
+			let caught_up = pane.commands.behind
+				&& self.hosts.iter().any(|h| {
+					let client = h.link.client.as_ref();
+					h.id == hosts::host_of(pane.id)
+						&& client.is_some_and(|c| c.in_sync(hosts::native(pane.id)))
+				});
 			screens |= term.pump();
 			let events = term.events();
 			let seen = focus == Some(pane.id);
@@ -183,7 +192,7 @@ impl Session {
 							.prompts
 							.observe(pane.id, &pane.dir.path, Some(state), new_prompt);
 					},
-					ShellEvent::CommandStarted { cmdline, cwd } => {
+					ShellEvent::CommandStarted { cmdline, cwd, repeated } => {
 						pane.commands.handles.command_started();
 						self.out.completions.push(Completing::Moved(pane.id));
 						self
@@ -199,10 +208,17 @@ impl Session {
 							.generation
 							.checked_add(1)
 							.expect("shell command generation exhausted");
-						pane.commands.running =
-							Some(Running { line: cmdline, started: stencil_time::clock::instant() });
-						pane.commands.run_mark =
-							Some((stencil_time::clock::now(), term.screen().command_row()));
+						if repeated && let Some(run) = &mut pane.commands.running {
+							// It started at the first mark, which may lack the
+							// line.
+							run.line = cmdline;
+						} else {
+							pane.commands.running =
+								Some(Running { line: cmdline, started: stencil_time::clock::instant() });
+							pane.commands.run_mark =
+								Some((stencil_time::clock::now(), term.screen().command_row()));
+							pane.commands.untimed = pane.commands.behind;
+						}
 						pane.surfaced = false;
 						pane.commands.reports = false;
 					},
@@ -219,7 +235,7 @@ impl Session {
 							pane.title.clear();
 						}
 					},
-					ShellEvent::CommandFinished { exit_status, .. } => {
+					ShellEvent::CommandFinished { exit_status, plain, .. } => {
 						let _ = pane.commands.handles.command_finished();
 						self.out.completions.push(Completing::Moved(pane.id));
 						// A program that died mid-work leaves its progress up.
@@ -262,7 +278,24 @@ impl Session {
 							});
 						if took >= LONG_COMMAND && !seen {
 							let detail = crate::inbox::done_detail(&run.line, exit_status, Some(took));
-							alerts.push(AlertChange::New(pane.id, Alert::Done(exit_status), Some(detail)));
+							// Since it started or the user last typed to it: what ends
+							// right after a key was quit by it.
+							let alone = term
+								.typed_at()
+								.map_or(took, |at| stencil_time::clock::since(at).min(took));
+							let agents = &self.settings.agents;
+							// An agent block and a surface tell of themselves. When
+							// one started or ended with its host out of reach is
+							// not known.
+							let told = (agents.notify_long_command
+								&& plain
+								&& !pane.commands.behind
+								&& !pane.commands.untimed
+								&& !pane.surfaced
+								&& pane.agent.command.is_none()
+								&& alone.as_secs() >= u64::from(agents.long_command_seconds))
+							.then(|| CommandRun { name: notice_name(&run.line).map(str::to_owned), took });
+							alerts.push(AlertChange::Command(pane.id, exit_status, detail, told));
 							toasts.push(finished_toast(pane.id, &run.line, exit_status, took));
 						}
 						pane.commands.finished = Some(pane.commands.generation);
@@ -461,6 +494,9 @@ impl Session {
 				let line = attention::line_hash(records);
 				changed |= std::mem::replace(&mut pane.signals.line, line) != line;
 			}
+			if caught_up && !term.backlogged() {
+				pane.commands.behind = false;
+			}
 			if streamed {
 				if pane
 					.surface_facts
@@ -585,6 +621,9 @@ impl Session {
 						.or_else(|| self.pane(id).map(Pane::label))
 						.unwrap_or_default();
 					self.record(id, alert, detail);
+				},
+				AlertChange::Command(id, status, detail, run) => {
+					self.record_command(id, status, detail, run);
 				},
 				AlertChange::StatusWait(id, detail) => self.record_status_wait(id, detail),
 				AlertChange::Failed { pane: id, detail, reported } => {

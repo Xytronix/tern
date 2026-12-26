@@ -52,6 +52,10 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 			"audio chime bell ding notification foreground focused",
 		),
 		(
+			stencil_i18n::tr!("prefs.agents.long_command"),
+			"build done notify notification shell duration seconds background",
+		),
+		(
 			stencil_i18n::tr!("prefs.agents.password"),
 			"sudo ssh passphrase prompt echo notify notification shell background",
 		),

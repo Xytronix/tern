@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 use stencil_settings::settings;
 
+/// The seconds [`AgentSettings::long_command_seconds`] can be set to: from
+/// what a command must run to be told of inside Tern to an hour.
+pub const LONG_COMMAND_RANGE: std::ops::RangeInclusive<u32> = 5..=3600;
+
 /// The built-in agent ids a custom agent can't take: `stencil_acp`'s built-in
 /// table, which the wasm and iOS builds lack.
 const BUILT_IN: &[&str] = &["claude", "codex", "copilot", "agy", "vibe"];
@@ -79,6 +83,16 @@ pub struct AgentSettings {
 	/// and [`Self::notify_turn_finished`] would post plays a sound instead,
 	/// unless its pane has the focus.
 	pub sound_in_front:         bool,
+	/// While Tern is not the active app, a shell command that ends at least
+	/// [`Self::long_command_seconds`] after it started and after the user last
+	/// typed in its pane posts a system notification with its program's name,
+	/// how it ended and how long it took. One-off agent commands (`claude -p`)
+	/// count. Not for full-screen programs, agent blocks, programs that notify
+	/// themselves, muted tabs and quiet hosts (`quiet_hosts`). A desktop only.
+	pub notify_long_command:    bool,
+	/// The seconds a command must run, and nobody type to it, for
+	/// [`Self::notify_long_command`].
+	pub long_command_seconds:   u32 = 30,
 	/// While Tern is not the active app, a shell command that stops to ask
 	/// for a password (`view::password`) posts a system notification with its
 	/// program's name. Not in muted tabs and on quiet hosts. A desktop only.
@@ -447,8 +461,12 @@ impl AgentSettings {
 
 	/// Drops custom agents with an invalid or built-in id, a blank command,
 	/// or an id an earlier one already took, and MCP servers with a
-	/// [`McpServer::problem`] or a name an earlier one already took.
+	/// [`McpServer::problem`] or a name an earlier one already took. Keeps
+	/// [`Self::long_command_seconds`] in [`LONG_COMMAND_RANGE`].
 	pub fn clamp(&mut self) {
+		self.long_command_seconds = self
+			.long_command_seconds
+			.clamp(*LONG_COMMAND_RANGE.start(), *LONG_COMMAND_RANGE.end());
 		let mut seen = HashSet::new();
 		self.custom.retain(|agent| {
 			let id = agent.id.as_str();
@@ -590,6 +608,7 @@ mod tests {
 		assert!(empty.notify_needs_attention);
 		assert!(!empty.notify_turn_finished);
 		assert!(!empty.sound_in_front);
+		assert!(!empty.notify_long_command);
 		assert!(!empty.notify_password);
 		assert!(empty.live_activity);
 		assert_eq!(empty, AgentSettings::default());

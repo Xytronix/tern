@@ -1159,6 +1159,7 @@ impl Screen {
 	/// snapshot being replayed) restore a surface; lens blocks only come
 	/// back this way. A program's `key=` and `buf=` are ignored.
 	fn surface_open(&mut self, message: &MessageRef<'_>, body: &Value) {
+		self.shell.command_opened |= !self.tsp.surfaces_restoring;
 		let Some(id) = body
 			.get("id")
 			.and_then(Value::as_str)

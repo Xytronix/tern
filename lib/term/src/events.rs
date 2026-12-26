@@ -108,15 +108,28 @@ pub enum Event {
 		/// shell sends it as one `%q`-encoded (or URL-escaped) value, which
 		/// is unquoted (percent decoded) here. Empty when the shell sent
 		/// none.
-		cmdline: String,
+		cmdline:  String,
 		/// The shell's last reported working directory at the start marker.
-		cwd:     Option<PathBuf>,
+		cwd:      Option<PathBuf>,
+		/// The start reported just before, marked a second time: the same
+		/// command, which did not start anew. fish 4 marks a start itself,
+		/// then its shell integration does; `cmdline` is the line of both, or
+		/// the one the first left out.
+		repeated: bool,
 	},
 	/// OSC 133 A or D: the previous command finished (its output started at
 	/// the last OSC 133;C).
 	CommandFinished {
 		/// The exit status reported by OSC 133 D, 0 when it sent none.
 		exit_status: i32,
+		/// The shell marked both its start and its end, and in between it
+		/// never took the alternate screen, entered no tmux control mode,
+		/// reported no status (OSC 7501), sent no notification of its own and
+		/// printed no OSC 133 A or C of its own. A start that may be such a
+		/// mark of a program counts as one.
+		/// False for a command that already ran when this screen was restored:
+		/// it may be another run of the line shown before.
+		plain:       bool,
 	},
 	/// A color escape code changed the terminal's colors (OSC 4/10/11/12/17/
 	/// 19/21/104, the color stack, or a configuration reload): repaint.

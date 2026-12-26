@@ -834,6 +834,35 @@ trait Pipe: Sized {
 
 impl<T> Pipe for T {}
 
+/// fish 4 marks a start twice before the program runs: a mark after the
+/// program asked for a surface is one of its own.
+#[test]
+fn a_mark_after_a_hello_is_not_the_start_marked_again() {
+	const START: &[u8] = b"\x1b]133;C;cmdline=omp\x07";
+	for (what, asked, plain) in [
+		("nothing", Vec::new(), true),
+		("a hello", msg("q", &json!({"q": "hello", "v": [1], "app": "omp"})), false),
+		(
+			"a surface opened without a hello",
+			msg("o", &json!({"id": "out", "mode": "flow", "listen": false})),
+			false,
+		),
+	] {
+		let mut s = screen(80, 24, 100, 1 << 20);
+		// The command before opened one too: each start is on its own.
+		s.feed(START);
+		s.feed(&msg("o", &json!({"id": "old", "mode": "flow", "listen": false})));
+		s.feed(b"\x1b]133;D;0\x07");
+		s.take_events();
+		s.feed(START);
+		s.feed(&asked);
+		s.feed(START);
+		s.feed(b"\x1b]133;D;0\x07");
+		let end = crate::Event::CommandFinished { exit_status: 0, plain };
+		assert!(s.take_events().contains(&end), "{what}");
+	}
+}
+
 /// Tern holds typing for a starting agent until it draws: one that prints
 /// before asking for a surface (`hermes` without its Tern frontend) draws in
 /// the cells, one that asks first (omp) is still awaited.
