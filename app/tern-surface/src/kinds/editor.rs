@@ -841,17 +841,10 @@ impl Ed {
 		Copied { text, decor }
 	}
 
-	/// The selection `op` works on, or the whole atom it deletes at `cursor`.
-	fn sel_for(
-		&self,
-		text: &str,
-		op: Op<'_>,
-		cursor: usize,
-		now: f64,
-		mut drawn: impl FnMut(usize, Motion) -> Option<usize>,
-	) -> Option<Sel> {
-		let mut decor = self.edit_decor(now);
-		let sel = self
+	/// The user's selection, or the program's with its caret at `cursor`, whole
+	/// atoms only.
+	fn selected(&self, cursor: usize, now: f64) -> Option<Sel> {
+		self
 			.sel
 			.filter(|_| !(self.predict.expired(now) && self.predict.has_splices()))
 			.or_else(|| {
@@ -860,10 +853,21 @@ impl Ed {
 					.newest()
 					.is_none()
 					.then_some(Sel { anchor: self.anchor?, head: cursor })
-			});
-		if let Some(sel) = sel.filter(|s| !s.is_empty()) {
-			return Some(snap_sel(decor, sel));
-		}
+			})
+			.filter(|s| !s.is_empty())
+			.map(|sel| snap_sel(self.edit_decor(now), sel))
+	}
+
+	/// The whole atom or token `op` deletes at `cursor` with nothing selected.
+	fn token_for(
+		&self,
+		text: &str,
+		op: Op<'_>,
+		cursor: usize,
+		now: f64,
+		mut drawn: impl FnMut(usize, Motion) -> Option<usize>,
+	) -> Option<Sel> {
+		let mut decor = self.edit_decor(now);
 		let motion = match op {
 			Op::Command(EditCommand::DeleteBackward) => Motion::Left,
 			Op::Command(EditCommand::DeleteForward) => Motion::Right,
@@ -2007,11 +2011,13 @@ fn edit_plan(
 		let runs = current.then(|| runs(ui, flow, d)).flatten();
 		drawn(ui, flow, runs.as_deref(), text, at, m, &mut goal)
 	};
-	let sel = ed.sel_for(text, op, cursor, ui.now, &mut drawn_at);
+	let selected = ed.selected(cursor, ui.now);
+	let sel = selected.or_else(|| ed.token_for(text, op, cursor, ui.now, &mut drawn_at));
 	let plan = ed.plan(text, cursor, sel, op, ui.now, drawn_at, local)?;
-	// What no keys can do goes on to the program as the key it is.
+	// What no keys can do goes on to the program as the key it is, unless it
+	// is to replace a selection.
 	if !local
-		&& sel.is_none()
+		&& selected.is_none()
 		&& ed.open()
 		&& let Plan::Replace { from, to, text: with, .. } = &plan
 	{

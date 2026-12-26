@@ -7887,6 +7887,47 @@ fn nothing_typed_over_a_word_picked_in_doubt_is_lost() {
 	}
 }
 
+/// Nor does a delete beside a chip or, on a phone, a file mention go missing
+/// while typing is in doubt: nothing is selected, and as no keys can take back
+/// the whole token, the key goes to the program.
+#[test]
+fn a_delete_beside_a_chip_in_doubt_reaches_the_program() {
+	let atom = json!([{"from": 4, "to": 9, "atom": true}]);
+	let mention = json!([{"from": 4, "to": 9, "s": "accent strong"}]);
+	let back = (EditCommand::DeleteBackward, Input::Backspace);
+	let word = (EditCommand::DeleteWordBackward, Input::Key(5));
+	let forward = (EditCommand::DeleteForward, Input::Key(4));
+	for (decor, cursor, (cmd, key), wanted) in [
+		(&atom, 9, back.clone(), "see [img"),
+		(&atom, 9, word, "see "),
+		(&atom, 4, forward, "see img]"),
+		(&mention, 9, back, "see [img"),
+	] {
+		for phone in [false, true] {
+			let case = format!("{cmd:?}, {decor}, phone: {phone}");
+			let mut pane = Pane::new();
+			pane.phone = phone;
+			pane.frame(json!([
+				["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+					{"id": "ed", "k": "editor", "p": {
+						"text": "see [img]", "cursor": cursor, "decor": decor,
+					}},
+				]}],
+				["focus", "ed"],
+			]));
+			pane.sync();
+			let mut omp = Program::new("see [img]");
+			omp.cursor = cursor;
+			omp.write(&mut pane, Input::Key(9));
+			omp.insert(&mut pane, "x");
+			omp.backspace(&mut pane);
+			omp.apply(&mut pane, EditOp::Command(cmd), Some(key.clone()));
+			while omp.read() {}
+			assert_eq!(omp.text, wanted, "{case}");
+		}
+	}
+}
+
 /// Typing the program never showed is not deleted by what is typed over a
 /// selection made after another key of unknown effect: with the program's
 /// text as long as the one drawn by then, an `edit` would fit it.
