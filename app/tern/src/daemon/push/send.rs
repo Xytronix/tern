@@ -241,7 +241,7 @@ impl Queue {
 	/// Queues `waiting` in place of an older message about the same
 	/// notification or the same live surface, which it takes the turn and
 	/// the failed tries of: a newer state goes no sooner than the older
-	/// one would have.
+	/// one would have, and ends in its own time.
 	fn put(&mut self, mut waiting: Waiting) {
 		let (grant, id) = (&waiting.message.grant, &waiting.message.id);
 		if let Some(at) = self
@@ -251,7 +251,7 @@ impl Queue {
 		{
 			let older = self.0.remove(at);
 			waiting.attempt = waiting.attempt.max(older.attempt);
-			waiting.at = waiting.at.max(older.at);
+			waiting.at = waiting.at.max(older.at).min(waiting.message.expires);
 		}
 		self.0.push(waiting);
 	}
@@ -423,11 +423,11 @@ fn run(jobs: &Receiver<Job>, report: &(dyn Fn(Outcome) + Send + Sync)) {
 		};
 		let surface = matches!(waiting.message.what, What::Surface { .. });
 		// A surface's state waits for room in its grant's budget: the gateway
-		// would refuse it until then.
+		// would refuse it until then. It waits no longer than it is worth.
 		if surface {
 			let due = pace.due(&waiting.message.grant, now);
-			if due > now {
-				waiting.at = due;
+			if due > now && now < waiting.message.expires {
+				waiting.at = due.min(waiting.message.expires);
 				queue.put(waiting);
 				continue;
 			}
@@ -645,6 +645,23 @@ mod tests {
 		}
 		assert_eq!(backoff(0, 500), Duration::from_secs(1));
 		assert_eq!(backoff(u32::MAX, 30_000), Duration::from_mins(1));
+	}
+
+	#[test]
+	fn a_newer_message_ends_in_its_own_time_whatever_turn_it_takes() {
+		let now = Instant::now();
+		let mut queue = Queue::default();
+		let later = now + Duration::from_mins(1);
+		queue.put(Waiting {
+			message: surface("g", Event::Update, "old"),
+			attempt: 1,
+			at:      later,
+		});
+		let mut message = surface("g", Event::Update, "new");
+		message.expires = now + Duration::from_secs(30);
+		let expires = message.expires;
+		queue.put(Waiting { message, attempt: 0, at: now });
+		assert_eq!(queue.next(), Some(expires));
 	}
 
 	#[test]

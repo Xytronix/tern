@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### iOS & Android
+
+- The notification sent when a Live Activity could not be updated or started could come almost a minute after the event
+
 ## 1.0.4
 
 ### Added
