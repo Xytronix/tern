@@ -36,6 +36,8 @@ fn the_phone_marks_a_url_up_to_a_chinese_mark() {
 	for (text, url) in [
 		("见 https://a.example/b。然后", "https://a.example/b"),
 		("（http://t.example/c）然后", "http://t.example/c"),
+		("https://a.example。b.example/c", "https://a.example。b.example/c"),
+		("https://a.example。然后继续", "https://a.example"),
 	] {
 		show(&mut session, dir.path(), text);
 		run(&mut session, "link-hold example");

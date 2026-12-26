@@ -10,8 +10,10 @@
 //! a URL is trimmed (`http://moo.com.` gives `http://moo.com`), and a URL
 //! wrapped in brackets stops at the matching closing one. Chinese and Japanese
 //! sentence marks and brackets end a URL wherever they stand ([`ends_link`]),
-//! as those scripts put no space after them. A `file://` URL keeps them: a
-//! file's name may hold one.
+//! as those scripts put no space after them. `。`, `．` and `｡` also separate
+//! the labels of a host (UTS 46), so there the text around one tells whether
+//! the host goes on ([`joins_host`]). A `file://` URL keeps them all: a file's
+//! name may hold one.
 //!
 //! Beyond kitty, two shapes written without a scheme are URLs too, opened as
 //! `http://`: a `www.` host at a word start (as chat markdown links it) and
@@ -62,20 +64,38 @@ struct Row<'a> {
 	cols:    usize,
 	/// Whether the row's text continues on the next one.
 	wrapped: bool,
-	/// Whether a URL here keeps the marks that otherwise end one
-	/// ([`ends_link`]).
-	marks:   bool,
+	/// The range row.
+	y:       i64,
+	/// The marks of [`ends_link`] before this row and column are the URL's;
+	/// from there on they end it.
+	marks:   (i64, usize),
+}
+
+/// [`Row::marks`] of a URL that keeps none.
+const NO_MARKS: (i64, usize) = (i64::MIN, 0);
+
+/// [`Row::marks`] of a URL that keeps them all.
+const ALL_MARKS: (i64, usize) = (i64::MAX, 0);
+
+/// A character of a URL as [`Screen::host_chars`] reads it.
+struct HostChar {
+	/// The character.
+	ch:     char,
+	/// The range row and column after it.
+	next:   (i64, usize),
+	/// An empty column is before it: a wide character did not fit at the end
+	/// of the row above.
+	padded: bool,
 }
 
 impl Row<'_> {
 	/// The character at `col`; an erased cell past the stored ones, a blank
 	/// for a mark that ends a URL.
 	fn ch(&self, col: usize) -> char {
-		let ch = self.stored(col);
-		if !self.marks && ends_link(ch) {
+		if self.is_end(col) {
 			' '
 		} else {
-			ch
+			self.stored(col)
 		}
 	}
 
@@ -86,7 +106,7 @@ impl Row<'_> {
 
 	/// Whether `col` holds a mark that ends a URL.
 	fn is_end(&self, col: usize) -> bool {
-		!self.marks && ends_link(self.stored(col))
+		(self.y, col) >= self.marks && ends_link(self.stored(col))
 	}
 
 	/// Whether `col` is the second column of a wide character.
@@ -303,12 +323,12 @@ impl Screen {
 			return None;
 		}
 		let line = self.line_at_range(y)?;
-		Some(Row { cells: line.cells(), cols: self.cols, wrapped: line.wrapped, marks: false })
+		Some(Row { cells: line.cells(), cols: self.cols, wrapped: line.wrapped, y, marks: NO_MARKS })
 	}
 
-	/// The row below `row`, range row `y`, for the same URL.
-	fn row_below(&self, row: &Row<'_>, y: i64) -> Option<Row<'_>> {
-		Some(Row { marks: row.marks, ..self.row(y + 1)? })
+	/// The row below `row`, for the same URL.
+	fn row_below(&self, row: &Row<'_>) -> Option<Row<'_>> {
+		Some(Row { marks: row.marks, ..self.row(row.y + 1)? })
 	}
 
 	/// Whether `ch` may not appear in a URL (`url_excluded_characters`).
@@ -373,26 +393,35 @@ impl Screen {
 
 	/// The URL containing the cell at (`y`, `x`), scanned row by row.
 	fn detect_url(&self, y: i64, x: usize) -> Option<UrlSpan> {
-		let mut row = Row { marks: true, ..self.row(y)? };
+		let mut row = Row { marks: ALL_MARKS, ..self.row(y)? };
 		let mut start = self.url_start_at(&row, x);
-		if !Self::row_has_text_at(&row, start, FILE_SCHEME) {
-			row.marks = false;
+		let file = Self::row_has_text_at(&row, start, FILE_SCHEME);
+		if !file {
+			row.marks = NO_MARKS;
 			start = self.url_start_at(&row, x);
 		}
 		if start >= row.cols {
 			return None;
 		}
-		let next_starts = self
-			.row_below(&row, y)
-			.is_some_and(|next| self.row_starts_with_url_chars(&next, true));
 		let sentinel = Self::url_sentinel(&row, start);
+		if !file {
+			let host = (0..3).fold(row.find(start, ':'), |at, _| row.next(at));
+			row.marks = self.host_marks(&row, host, sentinel, false)?;
+			// The scheme found may be of a URL that ended before `x`.
+			if (start..=x).any(|col| row.is_end(col)) {
+				return None;
+			}
+		}
+		let next_starts = self
+			.row_below(&row)
+			.is_some_and(|next| self.row_starts_with_url_chars(&next, true));
 		let last_hostname = Self::last_hostname_char_pos(&row, start);
 		let end =
 			self.url_end_at(&row, x, true, sentinel, next_starts, x <= last_hostname, last_hostname);
 		if end <= start {
 			return None;
 		}
-		Some(self.extend_url(y, &row, start, end, sentinel, last_hostname))
+		Some(self.extend_url(&row, start, end, sentinel, last_hostname))
 	}
 
 	/// The run of URL characters containing the cell at (`y`, `x`) from where
@@ -404,8 +433,23 @@ impl Screen {
 			return None;
 		}
 		let start = self.bare_url_start_at(y, &row, x)?;
+		// After a label separator that is another URL's, it is of that host.
+		let before = if start > 0 {
+			Some(row)
+		} else {
+			self.row(y - 1).filter(|above| above.wrapped)
+		};
+		if let Some(before) = before {
+			let col = before.prev(if start > 0 { start } else { before.cols });
+			if separates_labels(before.stored(col)) && self.detect_url(before.y, col).is_some() {
+				return None;
+			}
+		}
 		let sentinel = Self::url_sentinel(&row, start);
 		if sentinel != '\0' && (start..=x).any(|col| row.ch(col) == sentinel) {
+			return None;
+		}
+		if self.host_marks(&row, start, sentinel, true)? != NO_MARKS {
 			return None;
 		}
 		let next_starts = self
@@ -416,7 +460,7 @@ impl Screen {
 		if end < x {
 			return None;
 		}
-		Some(self.extend_url(y, &row, start, end, sentinel, 0))
+		Some(self.extend_url(&row, start, end, sentinel, 0))
 	}
 
 	/// The column a URL written without a scheme and containing `x` starts
@@ -457,6 +501,73 @@ impl Screen {
 		None
 	}
 
+	/// The characters of the URL of `row` from `col` on, over the rows it
+	/// wraps onto, up to one no URL holds, `sentinel`, or a mark that is no
+	/// label separator.
+	fn host_chars<'a>(
+		&'a self,
+		row: &Row<'a>,
+		col: usize,
+		sentinel: char,
+	) -> impl Iterator<Item = HostChar> + 'a {
+		let last_y = row.y + MAX_WRAPPED_ROWS as i64;
+		let (mut row, mut col) = (*row, col);
+		std::iter::from_fn(move || {
+			let mut padded = false;
+			if col + 1 == row.cols && row.wrapped && row.stored(col) == '\0' {
+				padded = true;
+				col += 1;
+			}
+			if col >= row.cols {
+				if row.y >= last_y || (self.url_excluded('\n') && !row.wrapped) {
+					return None;
+				}
+				row = self.row_below(&row)?;
+				col = 0;
+			}
+			let ch = row.stored(col);
+			if ch == sentinel || !self.hostname_char(ch) || (ends_link(ch) && !separates_labels(ch)) {
+				return None;
+			}
+			col = row.next(col);
+			Some(HostChar { ch, next: (row.y, col), padded })
+		})
+	}
+
+	/// The [`Row::marks`] of the URL of `row` whose host is at `host`: up to
+	/// the last label separator of its host. `None` when the host cannot be
+	/// followed over a row's end, as a part of it is another host. `bare`: the
+	/// URL is written without a scheme.
+	fn host_marks(
+		&self,
+		row: &Row<'_>,
+		host: usize,
+		sentinel: char,
+		bare: bool,
+	) -> Option<(i64, usize)> {
+		if !self
+			.host_chars(row, host, sentinel)
+			.take_while(|c| !ends_authority(c.ch))
+			.any(|c| separates_labels(c.ch))
+		{
+			return Some(NO_MARKS);
+		}
+		let chars: Vec<HostChar> = self.host_chars(row, host, sentinel).collect();
+		let text: Vec<char> = chars.iter().map(|c| c.ch).collect();
+		let mut marks = NO_MARKS;
+		let mut end = 0;
+		while end < text.len() && !ends_authority(text[end]) {
+			if separates_labels(text[end]) {
+				if !joins_host(&text[..end], &text[end + 1..], bare) {
+					break;
+				}
+				marks = chars[end].next;
+			}
+			end += 1;
+		}
+		(marks == NO_MARKS || !chars[..end].iter().any(|c| c.padded)).then_some(marks)
+	}
+
 	/// Whether the row's characters from `col` on spell `text`.
 	fn row_has_text_at(row: &Row<'_>, col: usize, text: &str) -> bool {
 		let mut col = col;
@@ -481,16 +592,27 @@ impl Screen {
 			.max()
 			.unwrap_or(0);
 		// First a "://" just after the cursor, then one anywhere before it. A
-		// short URL's end may lie between the cursor and where this starts.
-		let ahead = self.find_colon_slash(row, x + max_prefix_len + 3, x.saturating_sub(2), true);
-		if ahead != 0
-			&& self.has_url_beyond_colon_slash(row, ahead)
-			&& let Some(start) = self.url_prefix_at(row, ahead)
-			&& start <= x
-		{
-			return start;
+		// short URL's end may lie between the cursor and where this starts, so
+		// without a URL around `x` it starts over from each mark on the way.
+		let mut from = (x + max_prefix_len + 3).min(row.cols - 1);
+		if row.is_spacer(from) && (x..row.cols).any(|col| row.is_end(col)) {
+			from = row.prev(from + 1);
 		}
-		let colon = self.find_colon_slash(row, x, 0, false);
+		loop {
+			let ahead = self.find_colon_slash(row, from, x.saturating_sub(2));
+			if ahead != 0
+				&& self.has_url_beyond_colon_slash(row, ahead)
+				&& let Some(start) = self.url_prefix_at(row, ahead)
+				&& start <= x
+			{
+				return start;
+			}
+			let Some(mark) = (x + 1..from).rev().find(|&col| row.is_end(col)) else {
+				break;
+			};
+			from = mark;
+		}
+		let colon = self.find_colon_slash(row, x, 0);
 		if colon == 0
 			|| row.cols < colon + MIN_URL_LEN + 3
 			|| !self.has_url_beyond_colon_slash(row, colon)
@@ -501,9 +623,9 @@ impl Screen {
 	}
 
 	/// The column of the `:` of the `://` at or before `x`, or 0 when there is
-	/// none; every character walked over must be a hostname character, or with
-	/// `past_ends` a mark that ends a URL.
-	fn find_colon_slash(&self, row: &Row<'_>, x: usize, limit: usize, past_ends: bool) -> usize {
+	/// none; every character walked over must be a hostname character or a mark
+	/// that ends a URL.
+	fn find_colon_slash(&self, row: &Row<'_>, x: usize, limit: usize) -> usize {
 		#[derive(Clone, Copy, PartialEq, Eq)]
 		enum State {
 			Any,
@@ -512,9 +634,6 @@ impl Screen {
 		}
 		let limit = limit.max(2);
 		let mut pos = x.min(row.cols.saturating_sub(1));
-		if past_ends && row.is_spacer(pos) && row.is_end(row.prev(pos + 1)) {
-			pos = row.prev(pos + 1);
-		}
 		if pos < limit {
 			return 0;
 		}
@@ -527,7 +646,7 @@ impl Screen {
 			State::Any
 		};
 		loop {
-			if !(self.hostname_char(row.ch(pos)) || past_ends && row.is_end(pos)) {
+			if !(self.hostname_char(row.ch(pos)) || row.is_end(pos)) {
 				return 0;
 			}
 			state = match state {
@@ -711,7 +830,6 @@ impl Screen {
 	/// for a URL stopped by a blank row.
 	fn extend_url(
 		&self,
-		y: i64,
 		row: &Row<'_>,
 		start: usize,
 		end: usize,
@@ -719,7 +837,7 @@ impl Screen {
 		last_hostname_char_pos: usize,
 	) -> UrlSpan {
 		let newlines_allowed = !self.url_excluded('\n');
-		let (mut row, mut y, mut x) = (*row, y, end);
+		let (mut row, mut y, mut x) = (*row, row.y, end);
 		let mut last_hostname = last_hostname_char_pos;
 		let orig_y = y;
 		for _ in 0..MAX_WRAPPED_ROWS {
@@ -727,7 +845,7 @@ impl Screen {
 			if row.next(x) < row.cols || (!newlines_allowed && !row.wrapped) {
 				break;
 			}
-			let Some(next) = self.row_below(&row, y) else {
+			let Some(next) = self.row_below(&row) else {
 				break;
 			};
 			let mut next_starts = self.row_starts_with_url_chars(&next, in_hostname);
@@ -810,6 +928,85 @@ fn is_bare_url(text: &str) -> bool {
 			!label.is_empty() && label.chars().all(|ch| ch.is_alphanumeric() || ch == '-')
 		})
 		&& port.is_none_or(is_port)
+}
+
+/// Whether `ch` ends the authority of a URL, its host and what is written with
+/// it.
+const fn ends_authority(ch: char) -> bool {
+	matches!(ch, '/' | '?' | '#')
+}
+
+/// Whether `ch` is a mark that separates the labels of a host as `.` does
+/// (UTS 46).
+const fn separates_labels(ch: char) -> bool {
+	matches!(ch, '。' | '．' | '｡')
+}
+
+/// Whether a label separator ([`separates_labels`]) in a URL's authority, with
+/// `before` and `after` around it, is part of the host rather than the end of
+/// a sentence. Where both can be, it is: a part of a host is another host.
+/// `bare`: the URL is written without a scheme, and so may the next one be.
+fn joins_host(before: &[char], after: &[char], bare: bool) -> bool {
+	let label = after
+		.iter()
+		.position(|&ch| ends_authority(ch) || separates_labels(ch))
+		.unwrap_or(after.len());
+	// Another URL starts in the text after it.
+	if after[..label].ends_with(&[':']) && after[label..].starts_with(&['/', '/'])
+		|| bare
+			&& BARE_PREFIXES
+				.iter()
+				.any(|prefix| after.iter().copied().take(prefix.len()).eq(prefix.chars()))
+	{
+		return false;
+	}
+	let end = after
+		.iter()
+		.position(|&ch| ends_authority(ch))
+		.unwrap_or(after.len());
+	let (rest, tail) = after.split_at(end);
+	if rest.contains(&'@') {
+		return true;
+	}
+	let host = &before[before
+		.iter()
+		.rposition(|&ch| ch == '@')
+		.map_or(0, |at| at + 1)..];
+	// Nothing of a host follows its port; an IPv6 literal has one too, or `:`s.
+	if host.contains(&':') {
+		return false;
+	}
+	match after[..label] {
+		[] => return false,
+		[first, ..] if first.is_ascii_alphanumeric() => return true,
+		['_' | '-' | '%', second, ..] if second.is_ascii_alphanumeric() => return true,
+		[first, ..] if first.is_ascii() => return false,
+		_ => {},
+	}
+	// Words, or a label in another script: a path, query, port or ASCII label
+	// after it, or no whole host before it, tells a host.
+	let port = rest
+		.array_windows()
+		.any(|&[ch, next]| ch == ':' && next.is_ascii_digit());
+	let goes_on = match tail {
+		['/', '/', ..] => !rest.ends_with(&[':']),
+		['/', ..] | [_, _, ..] => true,
+		_ => false,
+	};
+	let ascii_label = rest
+		.array_windows()
+		.any(|&[ch, next]| (ch == '.' || separates_labels(ch)) && next.is_ascii_alphabetic());
+	port || goes_on || ascii_label || !is_whole_host(host)
+}
+
+/// Whether `host` reads as a whole host name: `localhost`, or labels of which
+/// the last is ASCII, as most top-level domains are.
+fn is_whole_host(host: &[char]) -> bool {
+	let separates = |ch: char| ch == '.' || separates_labels(ch);
+	match host.iter().rposition(|&ch| separates(ch)) {
+		Some(at) => at > 0 && at + 1 < host.len() && host[at + 1..].iter().all(char::is_ascii),
+		None => host.iter().copied().eq("localhost".chars()),
+	}
 }
 
 /// Whether `ch` ends a link or a file path written in text: a Chinese or
@@ -1119,6 +1316,231 @@ mod tests {
 		let file = "file:///tmp/a/b/c/d/报告（终稿）.txt";
 		screen.feed(file.as_bytes());
 		assert_eq!(screen.url_at(0, 9).map(|u| u.url).as_deref(), Some(file));
+	}
+
+	/// The links along `text`, as (URL, first column, last column).
+	fn spans(text: &str) -> Vec<(String, u16, u16)> {
+		let mut screen = Screen::new(80, 2);
+		screen.feed(text.as_bytes());
+		let mut found: Vec<(String, u16, u16)> = Vec::new();
+		for col in 0..80 {
+			let Some(link) = screen.url_at(0, col) else {
+				continue;
+			};
+			match found.last_mut() {
+				Some((url, _, last)) if *url == link.url && *last + 1 == col => *last = col,
+				_ => found.push((link.url, col, col)),
+			}
+		}
+		found
+	}
+
+	/// A URL that `text` holds, with the columns it takes there.
+	fn placed(text: &str, url: &str) -> (String, u16, u16) {
+		let width = |text: &str| {
+			text
+				.chars()
+				.map(|ch| if ch.is_ascii() || ch == '｡' { 1 } else { 2 })
+				.sum::<u16>()
+		};
+		let start = width(&text[..text.find(url).expect("the URL is in the text")]);
+		(url.to_owned(), start, start + width(url) - 1)
+	}
+
+	/// `。`, `．` and `｡` separate a host's labels too: cutting there would open
+	/// another host.
+	#[test]
+	fn a_label_separator_inside_a_host_does_not_end_the_url() {
+		for url in [
+			"https://example.com。example.net/docs",
+			"https://example.com．example.net/docs",
+			"https://example.com｡example.net/docs",
+			"https://example.com。example.net",
+			"https://example.com。_x.example.net",
+			"https://example.com。-x.example.net/docs",
+			"https://example.com。例え.jp",
+			"https://example.com。例え。jp",
+			"https://example.com。例え。例え。jp/x",
+			"https://example.com。%65xample.net/docs",
+			"https://a。b。example/docs",
+			"https://例え。jp/x",
+			"https://例え。jp",
+			"https://例え。テスト/x",
+			"https://例え。テスト",
+			"https://www.例え。テスト",
+			"https://例え。例え。テスト/x",
+			"https://example.com。例え/x",
+			"https://example.com。例え?q=1",
+			"https://example.com。例え#x",
+			"https://example.com。例え:8080",
+			"https://example.com。例え:8080/x",
+			"https://example。com:8080/x",
+			"https://user。name@example.net/x",
+			"https://user.name。名@example.net/x",
+			"https://user.name:80。x@example.net/x",
+			"https://user.name。@example.net/x",
+			"ftp://a。b.example",
+			// These may be a sentence's end too, but the part before the mark
+			// may be another host.
+			"https://example.com。Then",
+			"https://example.com。然后看src/main.rs",
+			"https://example.com。www.example.net/x",
+			"https://例え.テスト。次へ",
+			"https://sub.例え。テスト",
+			"https://intranet。然后",
+		] {
+			for (before, after) in [("", ""), ("见。", " ok"), ("（", "）然后"), ("(", ") a/b")]
+			{
+				let text = format!("{before}{url}{after}");
+				assert_eq!(spans(&text), [placed(&text, url)], "{text}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_port_after_a_label_separator_tells_a_host_before_punctuation() {
+		let url = "https://example.com。例え:8080";
+		for after in ["。", "。然后", "，然后", ".", " ok"] {
+			let text = format!("{url}{after}");
+			let first = spans(&text).into_iter().next().map(|(url, ..)| url);
+			assert!(first.is_some_and(|found| found.starts_with(url)), "{text}");
+		}
+		assert_eq!(spans(&format!("{url})")), [placed(&format!("{url})"), &format!("{url})"))]);
+	}
+
+	#[test]
+	fn a_label_separator_after_a_host_ends_the_url() {
+		for (url, after) in [
+			("https://example.com", "。然后继续下一步"),
+			("https://example.com", "．然后继续下一步"),
+			("https://example.com", "｡然后继续下一步"),
+			("https://example.com/docs", "。然后继续下一步"),
+			("https://example.com/docs", "。example.net/x"),
+			("https://example.com?q", "。example.net/x"),
+			("https://example.com#x", "。example.net/x"),
+			("https://example.com", "。然后（src/main.rs）"),
+			("https://example.com", "。然后。再继续"),
+			("https://example.com", "。版本1.2发布"),
+			("https://example.com", "。好吗?"),
+			("https://example.com", "。"),
+			("https://example.com", "。/docs"),
+			("https://example.com", "。』"),
+			("https://localhost", "。然后"),
+			("https://localhost:3000", "。然后"),
+			("https://localhost:3000", "。Then"),
+			("https://localhost:3000", "。然后看src/main.rs"),
+			("https://[::1]", "。然后"),
+			("https://[::1]:80", "。然后"),
+			("https://127.0.0.1", "。然后"),
+			("https://me@example.com", "。然后"),
+			("https://例え.jp", "。次へ"),
+			("https://例え。jp", "。次へ"),
+			("https://例え。テスト", "。"),
+			("https://例え。テスト/x", "。次へ"),
+			("https://a。b.example", "。然后"),
+		] {
+			for before in ["", "见。", "（"] {
+				let text = format!("{before}{url}{after}");
+				assert_eq!(spans(&text), [placed(&text, url)], "{text}");
+			}
+		}
+		// Quotes and brackets around the URL and the sentence.
+		assert_eq!(along("(https://example.com。然后) a/b"), [
+			None,
+			Some("https://example.com".to_owned()),
+			None
+		]);
+	}
+
+	#[test]
+	fn urls_next_to_each_other_are_separate_on_every_cell() {
+		for (first, between, second) in [
+			("ftp://a", "｡", "ftp://b.example"),
+			("ftp://a", "。", "ftp://b.example"),
+			("ftp://a", "，", "ftp://b.example"),
+			("ftp://a", "。然后", "ftp://b.example"),
+			("https://a.example", "。", "https://b.example"),
+			("https://a.example", "。然后", "https://b.example/x"),
+			("https://a。example", "。", "https://b。example/x"),
+			("https://例え。テスト", "。", "https://b.example"),
+			("https://例え。テスト", "。", "file:///tmp/a。b"),
+		] {
+			let text = format!("{first}{between}{second}");
+			assert_eq!(spans(&text), [placed(&text, first), placed(&text, second)], "{text}");
+		}
+		assert_eq!(spans("www.a.example。www.b.example/x"), [
+			("http://www.a.example".to_owned(), 0, 12),
+			("http://www.b.example/x".to_owned(), 15, 29)
+		]);
+	}
+
+	/// Without a scheme no host holds such a mark, as before; the part before
+	/// it alone would be another host.
+	#[test]
+	fn a_host_without_a_scheme_is_not_cut_at_a_label_separator() {
+		for text in [
+			"www.example.com。example.net/docs",
+			"www.example.com。例え/docs",
+			"www.例え。jp/x",
+			"www.a.例え。テスト",
+		] {
+			assert_eq!(spans(text), [], "{text}");
+		}
+		for (text, url, start, end) in [
+			("www.example.com。然后", "http://www.example.com", 0, 14),
+			("www.example.com/a。example.net", "http://www.example.com/a", 0, 16),
+			("见。www.example.com。", "http://www.example.com", 4, 18),
+			("localhost:3000。然后", "http://localhost:3000", 0, 13),
+			("localhost:3000。x.example", "http://localhost:3000", 0, 13),
+			("localhost:3000。Then", "http://localhost:3000", 0, 13),
+			("127.0.0.1:80/a。b/c", "http://127.0.0.1:80/a", 0, 13),
+		] {
+			assert_eq!(spans(text), [(url.to_owned(), start, end)], "{text}");
+		}
+	}
+
+	#[test]
+	fn a_host_wrapped_at_a_label_separator_is_not_cut() {
+		let url = "https://example.com。example.net/docs";
+		// The mark in the first row's last columns, at the second's start, and
+		// inside each row.
+		for (cols, pad) in [(21, 0), (19, 0), (15, 0), (25, 0), (40, 19), (40, 21)] {
+			let mut screen = Screen::new(cols, 4);
+			screen.feed(format!("{}{url} ok", " ".repeat(pad)).as_bytes());
+			for col in u16::try_from(pad).expect("a short row")..cols {
+				let found = screen.url_at(0, col).map(|u| u.url);
+				assert_eq!(found.as_deref(), Some(url), "{cols} columns, {pad} before, at {col}");
+			}
+		}
+		for (cols, text) in [(21, "https://example.com。然后"), (19, "https://example.com。然后")]
+		{
+			let mut screen = Screen::new(cols, 3);
+			screen.feed(text.as_bytes());
+			for col in 0..19 {
+				let found = screen.url_at(0, col).map(|u| u.url);
+				assert_eq!(found.as_deref(), Some("https://example.com"), "{cols} columns, at {col}");
+			}
+		}
+		// Nor is the rest of the host a URL of its own on the second row.
+		let mut screen = Screen::new(21, 3);
+		screen.feed("https://example.com。www.example.net/x".as_bytes());
+		assert_eq!(screen.url_at(1, 3), None);
+		// A wide mark that does not fit leaves the row's last column empty.
+		for (text, expected) in [
+			("https://example.com。example.net/docs", None),
+			("https://example.com。然后", Some("https://example.com")),
+			("https://example.com然后", Some("https://example.com")),
+		] {
+			let mut screen = Screen::new(20, 4);
+			screen.feed(text.as_bytes());
+			for col in 0..19 {
+				assert_eq!(
+					screen.url_at(0, col).map(|u| u.url).as_deref(),
+					expected,
+					"{text} at {col}"
+				);
+			}
+		}
 	}
 
 	#[test]
