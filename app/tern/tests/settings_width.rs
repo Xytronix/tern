@@ -214,6 +214,54 @@ fn a_wrapped_choice_has_a_hairline_between_its_lines() {
 	}
 }
 
+/// In a remote tab, a setting each machine keeps has a small choice of the two
+/// under its label: where they do not fit on one line, both still show and
+/// take a click.
+#[test]
+fn a_remote_tabs_machine_choice_shows_both_machines() {
+	for (width, height, setup) in [
+		(320.0, 568.0, &["phone", "ready", "locale de"][..]),
+		(420.0, 700.0, &["ready", "ui-font-size 20", "locale de"]),
+	] {
+		let (mut session, _dir) = booted("settings-machine", width, height, setup);
+		run(&mut session, "remote loopback can@devbox");
+		run(&mut session, "prefs plugins");
+		run(&mut session, "wait 600");
+		let ui = &session.app().ui;
+		let groups = ui.query_all(".tn-at.pf-seg").expect("selector");
+		assert!(!groups.is_empty(), "{width}px: a choice of the two machines");
+		for group in groups {
+			let options = ui.query_all_in(group, "button").expect("selector");
+			let boxes: Vec<_> = options.iter().map(|&n| ui.rect_now(n).raw()).collect();
+			let [host, client] = boxes[..] else {
+				panic!("{width}px: host and client, not {boxes:?}");
+			};
+			assert!(client.y > host.y + 5.0, "{width}px: {host:?} and {client:?} share a line");
+			let group = ui.rect_now(group).raw();
+			for r in [host, client] {
+				assert!(
+					r.x >= group.x - 0.5
+						&& r.right() <= group.right() + 0.5
+						&& r.y >= group.y - 0.5
+						&& r.bottom() <= group.bottom() + 0.5,
+					"{width}px: the option at {r:?} is cut off by its group {group:?}"
+				);
+			}
+		}
+		// Host is the first option, client (the default) the second.
+		for option in [1, 2] {
+			let option = format!(".tn-at.pf-seg > button:nth-of-type({option})");
+			run(&mut session, &format!("click \"{option}\""));
+			run(&mut session, "wait 600");
+			let ui = &session.app().ui;
+			let chosen = ui.query_all(&option).expect("selector")[0];
+			assert!(ui.has_class(chosen, "on"), "{width}px: a click chooses {option}");
+		}
+		let out = misplaced(&mut session, "plugins");
+		assert!(out.is_empty(), "{width}px: {}", out.join("\n"));
+	}
+}
+
 #[test]
 fn a_large_font_in_a_narrow_window_keeps_settings_inside_their_cards() {
 	check("settings-narrow-font", 440.0, 560.0, &["ready", "ui-font-size 20"]);

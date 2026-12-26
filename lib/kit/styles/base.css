@@ -172,8 +172,9 @@
 .seg.mode-seg.sm {
 	height: var(--ctl-h-sm);
 }
-.pf-seg.sm {
+.pf-seg.mode-seg.sm {
 	--seg-h: var(--ctl-h-sm);
+	height: auto;
 }
 .seg.mode-seg.sm,
 .pf-seg.sm {
