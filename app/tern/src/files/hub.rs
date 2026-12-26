@@ -1412,7 +1412,7 @@ impl State {
 				.wait_deadline(deadline);
 			match woke {
 				Ok(Wake::Msg(Ok(Msg::Stop) | Err(_))) => break,
-				Ok(Wake::Msg(Ok(msg))) => self.handle(msg),
+				Ok(Wake::Msg(Ok(msg))) => self.handle(msg, Instant::now()),
 				Ok(Wake::Lsp(Ok(ev))) => self.handle_lsp_event(ev),
 				Ok(Wake::Lsp(Err(_))) => {},
 				Err(flume::select::SelectError::Timeout) => {},
@@ -1461,17 +1461,6 @@ impl State {
 			})
 			.flatten()
 			.min()
-	}
-
-	/// The watcher saw `path` change at `now`: its buffer is compared with it
-	/// once it has rested ([`Entry::settled_at`]).
-	fn unsettle(&mut self, path: &Path, now: Instant) {
-		if let Some(handle) = self.paths.get(path)
-			&& let Some(entry) = self.files.get_mut(handle)
-		{
-			let first = entry.settling.map_or(now, |(first, _)| first);
-			entry.settling = Some((first, now));
-		}
 	}
 
 	/// At `now`, compares the buffers whose changed file has rested, writes
@@ -1524,8 +1513,8 @@ impl State {
 		}
 	}
 
-	/// Applies one message.
-	fn handle(&mut self, msg: Msg) {
+	/// Applies one message that came at `now`.
+	fn handle(&mut self, msg: Msg, now: Instant) {
 		let _span = tracing::trace_span!("file_hub_message").entered();
 		match msg {
 			Msg::Join(conn, access, sink) => {
@@ -1552,9 +1541,13 @@ impl State {
 			Msg::Watch(paths) => {
 				tracing::debug!(count = paths.len(), "file watcher batch received");
 				let mut git = false;
-				let now = Instant::now();
 				for path in &paths {
-					self.unsettle(path, now);
+					if let Some(handle) = self.paths.get(path)
+						&& let Some(entry) = self.files.get_mut(handle)
+					{
+						let first = entry.settling.map_or(now, |(first, _)| first);
+						entry.settling = Some((first, now));
+					}
 					git |= self.git_watch.contains_key(path);
 				}
 				for (&(conn, id), path) in &self.watched {
@@ -3133,7 +3126,9 @@ impl State {
 		self.pool.finish();
 		while let Ok(msg) = rx.try_recv() {
 			match msg {
-				Msg::Saved { .. } | Msg::Journaled { .. } | Msg::Loaded { .. } => self.handle(msg),
+				Msg::Saved { .. } | Msg::Journaled { .. } | Msg::Loaded { .. } => {
+					self.handle(msg, Instant::now());
+				},
 				_ => {},
 			}
 		}
@@ -3565,11 +3560,14 @@ mod tests {
 		let mut state =
 			State::new(flume::unbounded().0, Pool::start(1).unwrap(), None, None, Notes::new(None));
 		let (tx, replies) = flume::unbounded();
-		state.handle(Msg::Join(
-			1,
-			Access::Edit,
-			Sink::Values(std::sync::Arc::new(move |r| tx.send(r).unwrap())),
-		));
+		state.handle(
+			Msg::Join(
+				1,
+				Access::Edit,
+				Sink::Values(std::sync::Arc::new(move |r| tx.send(r).unwrap())),
+			),
+			std::time::Instant::now(),
+		);
 		let mut entry = Entry::new(path.clone(), Rope::new(), TextMeta::default());
 		entry.loading = Some(Vec::new());
 		state.files.insert(42, entry);
@@ -3610,11 +3608,15 @@ mod tests {
 		let (tx, rx) = flume::unbounded();
 		let mut state = State::new(tx, Pool::start(1).unwrap(), None, None, Notes::new(None));
 		let (tx, replies) = flume::unbounded();
-		state.handle(Msg::Join(
-			1,
-			Access::Edit,
-			Sink::Values(std::sync::Arc::new(move |r| tx.send(r).unwrap())),
-		));
+		let mut now = Instant::now();
+		state.handle(
+			Msg::Join(
+				1,
+				Access::Edit,
+				Sink::Values(std::sync::Arc::new(move |r| tx.send(r).unwrap())),
+			),
+			now,
+		);
 		let mut entry = Entry::new(path.clone(), Rope::from("mine x\n"), TextMeta::default());
 		entry.disk = Some(write("x\n"));
 		entry.clean = None;
@@ -3627,7 +3629,7 @@ mod tests {
 		let heard = |state: &mut State, now: Instant| -> Vec<Disk> {
 			state.timers(now);
 			while state.files[&42].checking {
-				state.handle(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+				state.handle(rx.recv_timeout(Duration::from_secs(10)).unwrap(), now);
 			}
 			replies
 				.try_iter()
@@ -3639,14 +3641,14 @@ mod tests {
 		};
 		let nearly = WATCH_SETTLE * 99 / 100;
 
-		let mut now = Instant::now();
+		let batch = || Msg::Watch(vec![path.clone()]);
 		let mut last = write("theirs 1\n");
-		state.unsettle(&path, now);
+		state.handle(batch(), now);
 		for step in 2..=5 {
 			now += WATCH_SETTLE * 3 / 4;
 			assert_eq!(heard(&mut state, now), [], "before step {step}");
 			last = write(&format!("theirs {step}\n"));
-			state.unsettle(&path, now);
+			state.handle(batch(), now);
 		}
 		assert_eq!(heard(&mut state, now + nearly), []);
 		now += WATCH_SETTLE;
@@ -3656,7 +3658,7 @@ mod tests {
 		// Written again after it rested: heard of again.
 		now += WATCH_SETTLE;
 		let again = write("theirs again\n");
-		state.unsettle(&path, now);
+		state.handle(batch(), now);
 		assert_eq!(heard(&mut state, now + nearly), []);
 		assert_eq!(heard(&mut state, now + WATCH_SETTLE), [again]);
 	}

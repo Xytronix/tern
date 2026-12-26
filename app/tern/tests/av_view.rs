@@ -3,11 +3,6 @@
 //! `Mode::Video` without touching a platform webview (`.ed-ext-page`), renders
 //! them cleanly, and switches to hex and back.
 
-use std::{
-	thread,
-	time::{Duration, Instant},
-};
-
 use stencil_harness::{Session, Viewport};
 use stencil_image::{Format, Limits, decode};
 use stencil_window::Json;
@@ -303,12 +298,7 @@ fn video_opens_natively_and_renders_frame_without_webview() {
 	tap(&mut session, ".ed-video .ed-av-play");
 	run(&mut session, "wait 100");
 	// The player starts on its own thread, in real time.
-	let deadline = Instant::now() + Duration::from_secs(10);
-	while count(&mut session, ".ed-video.playing") == 0 {
-		assert!(Instant::now() < deadline, "the video never played");
-		thread::sleep(Duration::from_millis(2));
-		run(&mut session, "wait 0");
-	}
+	run(&mut session, "expect-node .ed-video.playing");
 	tap(&mut session, ".ed-info-btn:not(.ed-off)");
 	assert_eq!(count(&mut session, ".ed-facts-info"), 1);
 }
