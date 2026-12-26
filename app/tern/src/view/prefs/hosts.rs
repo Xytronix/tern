@@ -156,7 +156,9 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 
 /// Marks host row `ph` `below` while its buttons `acts` do not fit beside
 /// `who`, its name and status: the stylesheet shows the icon buttons there
-/// without a hover, which would leave their line blank.
+/// without a hover, which would leave their line blank. A `@container` query
+/// cannot tell: where a row wraps depends on its button's label and the font,
+/// not on the row's width alone.
 fn mark_below(doc: &mut Document, ph: NodeId, who: NodeId, acts: NodeId) {
 	doc.observe_size(ph, move |doc, ph, _| {
 		let below = doc.rect_now(acts).raw().y >= doc.rect_now(who).raw().bottom();
@@ -191,7 +193,7 @@ fn host(
 				<div class="t"><span class="nm">{name.clone()}</span><span class="dim">{where_}</span></div>
 				<div ref={&mut sub} class="s"/>
 			</div>
-			<div ref={&mut acts} class="tn-ph-acts"/>
+			<div ref={&mut acts} class="tn-ph-acts acts"/>
 		</div>
 	);
 	mark_below(doc, ph, who, acts);
@@ -384,7 +386,7 @@ fn shared(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel) {
 					<div class="t"><span class="nm">{offer.name.clone()}</span><span class="dim">{offer.address.clone()}</span></div>
 					<div class="s">{stencil_i18n::tr!("prefs.hosts.saved_on_from", from = stencil_i18n::Arg::display(&(from)))}</div>
 				</div>
-				<div ref={&mut acts} class="tn-ph-acts"/>
+				<div ref={&mut acts} class="tn-ph-acts acts"/>
 			</div>
 		);
 		let offer = offer.clone();
@@ -499,7 +501,7 @@ fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: No
 					<div class="t"><span class="nm">{name.clone()}</span><span class="dim">{address.clone()}</span></div>
 					<div class="s">{stencil_i18n::tr!("prefs.hosts.saved_not_connected")}</div>
 				</div>
-				<div ref={&mut acts} class="tn-ph-acts"/>
+				<div ref={&mut acts} class="tn-ph-acts acts"/>
 			</div>
 		);
 		mark_below(doc, ph, who, acts);

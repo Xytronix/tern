@@ -5,6 +5,7 @@
 //! which have the width, keep their touch sizes.
 
 use stencil_harness::{Session, Viewport};
+use stencil_image::{Format, Limits, decode};
 use stencil_ui::{css::Property, gfx};
 use tern::view::{Tern, prefs::Page};
 
@@ -147,6 +148,59 @@ fn the_prompt_segments_sides_stay_equal() {
 		panic!("Left and Right, not {sides:?}");
 	};
 	assert!(left.w > 0.0 && (left.w - right.w).abs() < 0.5, "{left:?} and {right:?} differ");
+}
+
+/// Segments on several lines are still one group: a hairline between the lines
+/// and an outline as light at the left of each line as at its right.
+#[test]
+fn a_wrapped_choice_has_a_hairline_between_its_lines() {
+	let (mut session, _dir) = booted("settings-lines", 440.0, 6000.0, &["ready", "locale de"]);
+	for page in ["general", "files", "disassembler"] {
+		run(&mut session, &format!("prefs {page}"));
+		run(&mut session, "wait 600");
+		let ui = &session.app().ui;
+		let groups: Vec<(gfx::Rect, Vec<(gfx::Rect, bool)>)> = ui
+			.query_all(".pf-seg")
+			.expect("selector")
+			.into_iter()
+			.map(|group| {
+				let segments = ui.children(group).iter().copied();
+				let segments = segments.filter(|&n| !ui.has_class(n, "mthumb"));
+				let boxes = segments.map(|n| (ui.rect_now(n).raw(), ui.has_class(n, "on")));
+				(ui.rect_now(group).raw(), boxes.collect())
+			})
+			.collect();
+		let (shot, _) = session.control(&format!("shot {page}"));
+		let shot = shot.expect("a picture").expect("its path");
+		let png = std::fs::read(shot["png"].as_str().expect("png path")).expect("the picture");
+		let picture = decode(Format::Png, &png, Limits::NONE).expect("a PNG");
+		let at = |x: f32, y: f32| picture.pixel(x as u32, y as u32).0;
+		let mut lines = 0;
+		for (group, segments) in groups {
+			for &(r, on) in &segments {
+				let (x, end) = (r.x + 5.0, r.bottom());
+				if !on && end + 5.0 < group.bottom() {
+					lines += 1;
+					let surface = at(x, end - 6.0);
+					assert!(
+						(-2..=1).any(|dy| at(x, end + dy as f32) != surface),
+						"{page}: nothing between {r:?} and the line under it"
+					);
+				}
+				let starts_line = r.x < group.x + 2.0 && r.y > group.y + 5.0;
+				let chosen = |&(s, on): &(gfx::Rect, bool)| on && (s.y - r.y).abs() < 2.0;
+				if starts_line && !segments.iter().any(chosen) {
+					let y = r.y + r.h / 2.0;
+					assert_eq!(
+						at(group.x + 0.5, y),
+						at(group.right() - 0.5, y),
+						"{page}: the outline left and right of the line at {r:?}"
+					);
+				}
+			}
+		}
+		assert!(lines > 0, "{page} has a wrapped choice");
+	}
 }
 
 #[test]

@@ -166,7 +166,8 @@
 			height: auto;
 			min-height: 36px;
 		}
-		/* likewise a control wider than the row: a wide field takes the row, a segmented control wraps its options */
+		/* likewise a control wider than the row: a wide field takes the row, a segmented control wraps its options
+		   (kit base.css) */
 		.pf-ctl {
 			max-width: 100%;
 		}
@@ -182,58 +183,14 @@
 				max-width: 100%;
 			}
 		}
-		.pf-seg {
-			max-width: 100%;
-		}
-		/* (the segment designer's Left | Right has the room: it keeps its equal halves) */
-		.pf-seg:where(:not(.tn-sd-to)) {
-			display: flex;
-			flex-wrap: wrap;
-			height: auto;
-			> button {
-				flex: 1 0 0;
-				max-width: 100%;
-				height: var(--ctl-h);
-				min-height: 0;
-			}
-			&.sm > button {
-				height: var(--ctl-h-sm);
-			}
-		}
-		&.stack .pf-row.stack .pf-seg {
-			height: auto;
-			> button {
-				height: 44px;
-			}
-		}
-		/* a choice wider than the whole row ends in an ellipsis (`clip` keeps its label's width as its minimum) */
-		.pf-seg:not(.ph-ap-seg) > button:not(.ico-seg) {
-			display: block;
-			overflow: clip;
-			text-overflow: ellipsis;
-		}
 		/* several buttons or steppers take another line at the row's end */
 		.pf-row:not(.stack) > .pf-ctl:is(.acts, .pair) {
 			flex-wrap: wrap;
 			justify-content: flex-end;
 		}
-		/* a button wider than the whole row wraps its label */
-		.pf-row:not(.stack) > .pf-ctl.acts {
-			.pf-btns {
-				min-width: 0;
-				max-width: 100%;
-			}
-			.btn {
-				max-width: 100%;
-				height: auto;
-				padding-block: 4px;
-				text-align: start;
-				white-space: normal;
-				overflow-wrap: anywhere;
-				> .ico {
-					flex: none;
-				}
-			}
+		.pf-row:not(.stack) > .pf-ctl.acts .pf-btns {
+			min-width: 0;
+			max-width: 100%;
 		}
 		/* a field beside its button gives way first */
 		.pf-inline .pf-in {
@@ -275,27 +232,10 @@
 			justify-content: flex-end;
 			max-width: 100%;
 			margin-left: auto;
-			.btn {
-				max-width: 100%;
-				height: auto;
-				padding-block: 4px;
-				text-align: start;
-				white-space: normal;
-				overflow-wrap: anywhere;
-				> .ico {
-					flex: none;
-				}
-			}
 		}
 		.tn-ph.below .tn-ph-icons > .icon-btn {
 			opacity: 1;
 		}
-	}
-	/* a button whose label may wrap is still as tall as the others (`:where`: a touch screen's taller minimum, touch.css,
-	   goes before it) */
-	:where(:scope.sheet:not(.stack) .pf-row:not(.stack) > .pf-ctl.acts .btn),
-	:where(:scope.sheet .tn-ph-acts .btn) {
-		min-height: var(--ctl-h);
 	}
 	/* ---------- the stage's own sheet (the phone shell reparents its stack to <body>; a program's settings sit in
    .sf-prefs under their skin): quiet field rings, a segmented thumb that travels, controls that answer on the
@@ -1031,6 +971,8 @@
 				}
 			}
 			.tn-sd-to {
+				/* Left | Right: equal halves */
+				display: grid;
 				flex: none;
 				grid-auto-columns: minmax(0, 1fr);
 			}
