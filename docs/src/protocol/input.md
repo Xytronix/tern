@@ -67,7 +67,8 @@ reach it as an event it drops.
   is open (its list). On PC keyboards, without a selection, Ctrl+Home/End
   (the text's start or end) stay yours too.
 - Over a misspelling decorated `typo`, the context menu leads with the
-  platform spell checker's guesses; a pick sends an `edit`.
+  platform spell checker's guesses; a pick sends an `edit`. It offers none
+  while you have yet to show text typed since.
 - On iPhone, iPad and Android, the keyboard reads the focused editor's
   text around the caret, the composer's or any other's (a field in the
   transcript or a sheet): a suggestion, autocorrection or dictation
@@ -79,27 +80,39 @@ reach it as an event it drops.
   input queued before it, so keep applying input in the order it arrives.
 - Text typed at your `cursor` draws there at once, before you read it, and
   stays while you draw nothing (you are still starting, or your event loop
-  is busy), however long. It goes when a frame shows it. When none does, it
-  goes five seconds after your first frame since the last key, but not
-  before you drew five frames since that key: earlier ones may have left
-  before you read it. The keys still reach you as typed and in order, so a
-  Return typed after the text sends it. On iPhone and iPad the system's
+  is busy). It goes when a frame shows it. When none does, it goes five
+  seconds after your first frame since the last key once Tern applied five
+  frames of yours since that key (earlier ones may have left before you read
+  it), otherwise a minute after that first frame, and after five minutes in
+  any case. None of these limits runs out while the link to you is lost; they
+  start over once it is back. The keys still reach you as typed and in order,
+  so a Return typed after the text sends it. On iPhone and iPad the system's
   caret sits after it while the input travels to you.
 - After a key or paste whose effect Tern cannot foresee, no `edit` replaces
-  typing you have not shown until you show it, one second passed since you
-  drew five frames after it (they tell that you read it), or a time limit ends
-  the wait (a minute after a frame, five minutes without one). What replaces
-  only text typed since that key reaches you as ⌫ and typed text; anything
-  else reaches you as the key or text it is, at your `cursor`.
+  typing you have not shown until you show it, one second passed since Tern
+  applied five frames of yours after it (whatever their `s`; it takes them as
+  a sign that you read it), or a time limit ends the wait (a minute after a
+  frame, five minutes without one). No limit ends it while the link to you is
+  lost, and all start over once it is back. Five seconds after your first
+  frame since the last input, once Tern expects no other text of you, an
+  `edit` may replace text again, though Tern cannot tell that you show all
+  that was typed; what is typed still goes as keys. What replaces only text
+  typed since that key reaches you as ⌫ and typed text; anything else reaches
+  you as the key or text it is, at your `cursor`. Tern tells this from the
+  texts you show: a paste with line breaks, or a text you show again by
+  chance, can end the wait early, and an `edit` whose `len` then happens to
+  fit replaces what you have not shown.
 - A message sent from a prompt composer (Return, or a click on
   `omp.composer.send`) stays drawn whole, dimmed, while you still show an
   older part of it. It goes once you show an empty text or a draft of your
-  own, one second after you drew five frames since the Return (they tell
-  that you read it), five seconds after your first frame since if you show
-  all of it (you did not take it), and otherwise a minute after that frame,
-  or five minutes after the Return. Typing and ⌫ after it draw below it.
-  Meanwhile native editing steps aside: its keys reach you as keys, and
-  undo does nothing. Set `sendable: false` while Return would not send.
+  own, one second after Tern applied five frames of yours since the Return
+  (whatever their `s`; it takes them as a sign that you read it), five seconds
+  after your first frame since if you show all of it (you did not take it),
+  and otherwise a minute after that frame, or five minutes after the Return.
+  Typing and ⌫ after it draw below it. Meanwhile native editing steps aside:
+  its keys reach you as keys, and undo does nothing. A composer that leaves
+  `sendable` unset marks its messages too: set `sendable: false` while Return
+  would not send.
 - While the link to a program on another machine is lost, a field keeps
   what is typed into it (and what was on its way when the link went) as a
   draft, drawn in place of your text; nothing goes to you. Once the link is

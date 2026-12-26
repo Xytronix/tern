@@ -7047,7 +7047,7 @@ fn typing_drawn(pane: &Pane) -> String {
 }
 
 /// Typing goes to the program as typed and draws at the caret at once: it
-/// stays however long the program draws nothing (still starting, or busy),
+/// stays while the program draws nothing (still starting, or busy),
 /// with the program's ghost going on after it while the ghost leads with
 /// it, and goes when a frame shows it, or once the program's frames prove it
 /// read the typing without showing it for the wait.
@@ -7375,11 +7375,7 @@ fn no_edit_builds_on_typing_before_an_unknown_key() {
 	let mut pane = busy_composer("one");
 	pane.view.sent(&mut pane.app.ui, EditSent::Text(" two"));
 	pane.view.sent(&mut pane.app.ui, EditSent::Other);
-	assert_eq!(edits(&mut pane, &[EditCommand::DeleteWordBackward]), [(0, 3, 3)]);
-
-	let mut pane = busy_composer("one");
-	pane.view.sent(&mut pane.app.ui, EditSent::Text(" two"));
-	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	assert!(edits(&mut pane, &all).is_empty(), "the text drawn lacks what was typed");
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("x"));
 	assert_eq!(typing_drawn(&pane), "one{x}|", "typing since draws at the program's caret");
 	assert!(edits(&mut pane, &all).is_empty(), "and nothing replaces text over it");
@@ -7699,7 +7695,8 @@ enum Input {
 	Text(String),
 	Backspace,
 	Return,
-	/// A key Tern cannot foresee: ←, Home, or one that changes nothing.
+	/// A key Tern cannot foresee: ←, Home, a key that changes nothing, Ctrl+U,
+	/// Delete or Ctrl+W (any other changes nothing).
 	Key(u32),
 	Edit(Value),
 }
@@ -7734,11 +7731,25 @@ impl Program {
 			},
 			Input::Key(0) => self.cursor = self.cursor.saturating_sub(1),
 			Input::Key(1) => self.cursor = 0,
+			Input::Key(3) => {
+				self.text.drain(..std::mem::take(&mut self.cursor));
+			},
+			Input::Key(5) => {
+				let word = self.text[..self.cursor].rfind(' ').map_or(0, |at| at + 1);
+				self.text.drain(word..self.cursor);
+				self.cursor = word;
+			},
+			Input::Key(4) if self.cursor < self.text.len() => {
+				self.text.remove(self.cursor);
+			},
 			Input::Edit(event) => {
 				let at = |key: &str| event[key].as_u64().expect("an offset") as usize;
 				if at("len") == self.text.len() {
 					let with = event["text"].as_str().expect("a text");
-					self.text.replace_range(at("from")..at("to"), with);
+					let old: String = self.text.drain(at("from")..at("to")).collect();
+					let drawn = event["drawn"].as_str().unwrap_or(&old);
+					assert!(old.chars().all(|c| drawn.contains(c)), "{old:?} went unseen: {drawn:?}");
+					self.text.insert_str(at("from"), with);
 					self.cursor = at("cursor");
 				}
 			},
@@ -7765,11 +7776,17 @@ impl Program {
 		// The grid keeps from the program what the composer accepts, and what
 		// that then does not take is gone.
 		let accepted = pane.view.accepts(&pane.app.ui, op);
+		let read = host_reads(pane).map(|host| host.0);
+		let drawn = typing_drawn(pane) + &read.unwrap_or_default();
 		let edited = pane.view.edit(&mut pane.app.ui, op);
 		assert_eq!(edited.is_some(), accepted, "{op:?}");
 		let pass = edited.as_ref().is_none_or(|edited| edited.pass);
 		if let Some(edited) = edited {
-			self.input.extend(edited.event.map(Input::Edit));
+			// It may delete only what the composer drew or the host read.
+			self.input.extend(edited.event.map(|mut event| {
+				event["drawn"] = drawn.into();
+				Input::Edit(event)
+			}));
 			if let Some(keys) = edited.keys {
 				let erase = std::iter::repeat_n(Input::Backspace, keys.erase);
 				self.input.extend(erase);
@@ -7870,6 +7887,291 @@ fn nothing_typed_over_a_word_picked_in_doubt_is_lost() {
 	}
 }
 
+/// Typing the program never showed is not deleted by what is typed over a
+/// selection made after another key of unknown effect: with the program's
+/// text as long as the one drawn by then, an `edit` would fit it.
+#[test]
+fn typing_dropped_by_an_unknown_key_is_never_edited_away() {
+	let select = |cmd| EditOp::Command(cmd);
+	let left = select(EditCommand::MoveWordLeft { extend: true });
+	let text = |text: &str| Input::Text(text.to_owned());
+	let start = || Input::Key(1);
+	for (shown, input, over, wanted) in [
+		("abc def", vec![Input::Key(3), text("fix bug"), Input::Key(0)], left, "fix buXg"),
+		("abc", vec![start(), text("d"), Input::Key(4)], left, "dXbc"),
+		// After a message, typing since goes the same way.
+		("abc", vec![Input::Return, text("fix"), Input::Key(0)], left, "fiXx"),
+	] {
+		let mut pane = busy_composer(shown);
+		let mut omp = Program::new(shown);
+		for input in input {
+			omp.write(&mut pane, input);
+		}
+		omp.apply(&mut pane, over, None);
+		omp.insert(&mut pane, "X");
+		while omp.read() {}
+		assert_eq!(omp.text, wanted);
+	}
+}
+
+/// Nor is it by a spelling correction of the text drawn, which the text the
+/// program holds by then may be as long as.
+#[test]
+fn a_correction_never_replaces_typing_the_program_has_not_shown() {
+	let typo = tern_surface::Misspelling {
+		node:    "ed".into(),
+		range:   0..3,
+		word:    "teh".into(),
+		guesses: Vec::new(),
+	};
+	for foreseen in [false, true] {
+		let mut pane = busy_composer("teh cat");
+		let mut omp = Program::new("teh cat");
+		if foreseen {
+			omp.apply(&mut pane, EditOp::Command(EditCommand::SelectAll), None);
+			omp.insert(&mut pane, "fix bug");
+		} else {
+			omp.write(&mut pane, Input::Key(3));
+			omp.write(&mut pane, Input::Text("fix bug".to_owned()));
+		}
+		omp.input
+			.extend(pane.view.replace(&typo, "the").map(Input::Edit));
+		while omp.read() {}
+		assert_eq!(omp.text, "fix bug", "foreseen: {foreseen}");
+		shows(&mut pane, &omp.text, omp.cursor);
+		shows(&mut pane, "teh dog", 7);
+		assert!(pane.view.replace(&typo, "the").is_some(), "foreseen: {foreseen}");
+	}
+}
+
+/// Nor by the draft editor, whether it opened before that typing or would
+/// after it: it gets the draft once the program answered, and its key stays
+/// the host's meanwhile.
+#[test]
+fn the_draft_editor_never_replaces_typing_the_program_has_not_shown() {
+	let draft = |pane: &Pane| {
+		let surface = pane.screen.surfaces().live().expect("a live surface");
+		pane.view.draft(&pane.app.ui, surface)
+	};
+	for opened_before in [false, true] {
+		let mut pane = Pane::new();
+		pane.frame(json!([
+			["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+				{"id": "composer", "k": "col", "p": {"role": "omp.editor"}, "c": [
+					{"id": "ed", "k": "editor", "p": {"text": "abc def", "cursor": 7}},
+				]},
+			]}],
+			["focus", "ed"],
+		]));
+		pane.sync();
+		let mut omp = Program::new("abc def");
+		let before = draft(&pane).expect("the composer's draft");
+		for input in [Input::Key(3), Input::Text("fix bug".to_owned()), Input::Key(0)] {
+			omp.write(&mut pane, input);
+		}
+		assert!(pane.view.has_draft(&pane.app.ui), "the key is not the program's");
+		let opened = if opened_before {
+			Some(before)
+		} else {
+			draft(&pane)
+		};
+		let put_back = opened.and_then(|opened| {
+			pane
+				.view
+				.redraft(&mut pane.app.ui, &opened.node, "abc defX", 8)
+		});
+		omp.input.extend(put_back.map(Input::Edit));
+		while omp.read() {}
+		assert_eq!(omp.text, "fix bug", "opened before: {opened_before}");
+		shows(&mut pane, &omp.text, omp.cursor);
+		draw_on(&mut pane, 5);
+		pass(&mut pane, 1100.0);
+		assert_eq!(draft(&pane).map(|d| d.text).as_deref(), Some("fix bug"));
+	}
+}
+
+/// So is typing before the only key of unknown effect, or in an edit.
+#[test]
+fn typing_before_an_unknown_key_is_never_edited_away() {
+	let right = EditOp::Command(EditCommand::MoveRight { extend: true });
+	let mut pane = busy_composer("abc");
+	shows(&mut pane, "abc", 0);
+	let mut omp = Program::new("abc");
+	omp.cursor = 0;
+	omp.write(&mut pane, Input::Text("d".to_owned()));
+	omp.write(&mut pane, Input::Key(4));
+	omp.apply(&mut pane, right, None);
+	omp.insert(&mut pane, "X");
+	while omp.read() {}
+	assert_eq!(omp.text, "dXbc");
+	// Typed over a selection, it went in an edit.
+	let mut pane = busy_composer("abc");
+	let mut omp = Program::new("abc");
+	let one = EditOp::Command(EditCommand::MoveLeft { extend: true });
+	omp.apply(&mut pane, one, None);
+	omp.insert(&mut pane, "Y");
+	omp.write(&mut pane, Input::Key(9));
+	omp.apply(&mut pane, one, None);
+	omp.insert(&mut pane, "X");
+	while omp.read() {}
+	assert_eq!(omp.text, "abYX");
+}
+
+/// Nor is it once the program showed only what the key did, or part of the
+/// typing since: the draft editor stays shut, no correction goes out and no
+/// edit replaces the rest, until the program shows it all.
+#[test]
+fn typing_a_frame_leaves_out_is_never_edited_away() {
+	let text = |text: &str| Input::Text(text.to_owned());
+	for (shown, input, wanted) in [
+		("abc", vec![Input::Key(0), text("hello")], "abhelloc"),
+		("abc", vec![Input::Key(0), text("h"), text("i")], "abhic"),
+		// As long as the text before.
+		("abc", vec![Input::Key(0), Input::Backspace, text("x")], "axc"),
+		// The letter typed stands before the caret already.
+		("hello", vec![Input::Key(0), text("l")], "helllo"),
+		("abb", vec![Input::Key(0), text("b"), text("b")], "abbbb"),
+		// ⌫ over the typing itself.
+		("abc", vec![Input::Key(0), text("x"), Input::Backspace, text("yz")], "abyzc"),
+		("abc", vec![text("\n"), text("de")], "abc\nde"),
+		// Typed anew with letters of the text before.
+		("abc def", vec![Input::Key(3), text("fa"), text("d")], "fad"),
+	] {
+		for read in 1..input.len() {
+			for how in ["draft", "correction", "edit"] {
+				let case = format!("{input:?}, {read} read, {how}");
+				let mut pane = Pane::new();
+				pane.frame(json!([
+					["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+						{"id": "composer", "k": "col", "p": {"role": "omp.editor"}, "c": [
+							{"id": "ed", "k": "editor", "p": {"text": shown, "cursor": shown.len()}},
+						]},
+					]}],
+					["focus", "ed"],
+				]));
+				pane.sync();
+				let draft = |pane: &Pane| {
+					let surface = pane.screen.surfaces().live().expect("a live surface");
+					pane.view.draft(&pane.app.ui, surface)
+				};
+				let mut omp = Program::new(shown);
+				for input in &input {
+					omp.write(&mut pane, input.clone());
+				}
+				for _ in 0..read {
+					omp.read();
+					shows(&mut pane, &omp.text, omp.cursor);
+				}
+				let mut wanted = wanted.to_owned();
+				match how {
+					"draft" => assert_eq!(draft(&pane), None, "{case}"),
+					"correction" => {
+						let typo = tern_surface::Misspelling {
+							node:    "ed".into(),
+							range:   0..omp.text.len(),
+							word:    omp.text.clone(),
+							guesses: Vec::new(),
+						};
+						assert_eq!(pane.view.replace(&typo, "the"), None, "{case}");
+					},
+					_ => {
+						omp.apply(&mut pane, EditOp::Command(EditCommand::SelectAll), None);
+						omp.insert(&mut pane, "X");
+						// Its caret is after the typing.
+						let at = wanted.len() - usize::from(matches!(input[0], Input::Key(0)));
+						wanted.insert(at, 'X');
+					},
+				}
+				while omp.read() {
+					shows(&mut pane, &omp.text, omp.cursor);
+				}
+				assert_eq!(omp.text, wanted, "{case}");
+				assert_eq!(draft(&pane).map(|d| d.text), Some(wanted), "{case}");
+			}
+		}
+	}
+}
+
+/// Once an idle program shows all that was typed around a key of unknown
+/// effect, a selection is replaced again within the short wait, though its
+/// frames came late and nothing tells that they show it all.
+#[test]
+fn edits_work_again_soon_after_a_late_program_shows_it_all() {
+	let text = |text: &str| Input::Text(text.to_owned());
+	for (shown, input) in [
+		("", vec![text("a"), text("b"), Input::Key(0), text("c")]),
+		("", vec![text("a"), text("b"), Input::Key(3), text("c"), text("d")]),
+		("the", vec![text(" catt"), Input::Key(5), text("d"), text("o")]),
+		("abc", vec![Input::Key(0), text("x"), Input::Backspace]),
+		// Typed anew with letters of the text before.
+		("fix the tests", vec![Input::Key(3), text("f"), text("i"), text("x")]),
+		("the catt", vec![Input::Key(5), text("c"), text("a"), text("t")]),
+	] {
+		// Keys the program is late by (all: typed fast), ms between two, and
+		// whether one frame shows what it still had to read.
+		for (late, gap, once) in
+			[(1, 150.0, false), (3, 150.0, false), (9, 20.0, false), (9, 20.0, true)]
+		{
+			for over in ["X", ""] {
+				let case = format!("{input:?}, {late} late, once: {once}, {over:?}");
+				let mut pane = busy_composer(shown);
+				let mut omp = Program::new(shown);
+				for input in &input {
+					omp.write(&mut pane, input.clone());
+					pass(&mut pane, gap);
+					if omp.input.len() > late {
+						omp.read();
+						shows(&mut pane, &omp.text, omp.cursor);
+					}
+				}
+				while omp.read() {
+					if !once || omp.input.is_empty() {
+						pass(&mut pane, gap);
+						shows(&mut pane, &omp.text, omp.cursor);
+					}
+				}
+				pass(&mut pane, EXPECT_MS + 100.0);
+				omp.apply(&mut pane, EditOp::Command(EditCommand::SelectAll), None);
+				if over.is_empty() {
+					omp.backspace(&mut pane);
+				} else {
+					omp.insert(&mut pane, over);
+				}
+				while omp.read() {}
+				assert_eq!(omp.text, over, "{case}");
+			}
+		}
+	}
+}
+
+/// What is typed over a selection stays even when the program drew once and
+/// then stalled past that wait: the edit it drops never holds the text.
+#[test]
+fn a_character_typed_over_a_selection_outlasts_a_stall() {
+	for (shown, input, read, wanted) in [
+		("abc", vec![Input::Key(3)], 0, "X"),
+		("abc def", vec![Input::Key(5)], 0, "abc X"),
+		("abc", vec![Input::Key(0), Input::Key(4)], 1, "abX"),
+	] {
+		for stall in [4000.0, 6000.0, 30_000.0] {
+			let mut pane = busy_composer(shown);
+			let mut omp = Program::new(shown);
+			for input in &input {
+				omp.write(&mut pane, input.clone());
+			}
+			for _ in 0..read {
+				omp.read();
+			}
+			shows(&mut pane, &omp.text, omp.cursor);
+			pass(&mut pane, stall);
+			omp.apply(&mut pane, EditOp::Command(EditCommand::SelectAll), None);
+			omp.insert(&mut pane, "X");
+			while omp.read() {}
+			assert_eq!(omp.text, wanted, "{input:?}, stalled {stall} ms");
+		}
+	}
+}
+
 /// The program showing where typing after a key of unknown effect went ends
 /// what holds an edit back, though it then draws nothing more: a tap moves its
 /// caret, and what is typed over a selection replaces it.
@@ -7944,7 +8246,7 @@ fn input_a_slow_program_reads_is_never_lost_or_doubled() {
 					omp.insert(&mut pane, &format!("{a}\n{b}"));
 				},
 				5 => omp.backspace(&mut pane),
-				6 => omp.write(&mut pane, Input::Key(roll(3))),
+				6 => omp.write(&mut pane, Input::Key(roll(5))),
 				7 | 8 => {
 					if let Some((text, _)) = host_reads(&mut pane) {
 						let len = text.len() as u32 + 1;
@@ -8084,8 +8386,11 @@ fn frames_drawn_while_the_link_was_lost_prove_no_held_key_read() {
 	pane.view.sent(&mut pane.app.ui, EditSent::Other);
 	pane.sync();
 	pane.view.set_offline(false, pane.now);
-	pane.seq += 60;
-	draw_on(&mut pane, 1);
+	// All that came meanwhile applies before the next draw.
+	for i in 0..60 {
+		pane.frame(json!([["set", "dock", {"aria": format!("missed {i}")}]]));
+	}
+	pane.sync();
 	pass(&mut pane, 1100.0);
 	let select = EditOp::Command(EditCommand::SelectAll);
 	pane.view.edit(&mut pane.app.ui, select).expect("selected");
@@ -8094,6 +8399,188 @@ fn frames_drawn_while_the_link_was_lost_prove_no_held_key_read() {
 		.edit(&mut pane.app.ui, EditOp::Insert("X"))
 		.expect("replaced");
 	assert_eq!(edited.keys.expect("a key").text, "X");
+}
+
+/// However long the link stays lost, typing it holds behind a key of unknown
+/// effect or a message stays drawn, but never becomes a draft, which would
+/// replace it, and no edit goes out over it.
+#[test]
+fn no_time_makes_typing_behind_held_input_a_draft() {
+	for before in [EditSent::Other, EditSent::Clear] {
+		for (drawn, outage) in [(false, 301_000.0), (true, 61_000.0)] {
+			let case = format!("{before:?} {drawn}");
+			let mut pane = busy_composer("abc");
+			draw_on(&mut pane, 1);
+			if drawn {
+				pane.view.sent(&mut pane.app.ui, before);
+				pane.view.sent(&mut pane.app.ui, EditSent::Text("def"));
+				draw_on(&mut pane, 1);
+			}
+			pane.view.set_offline(true, pane.now);
+			pane.sync();
+			if !drawn {
+				pane.view.sent(&mut pane.app.ui, before);
+				pane.view.sent(&mut pane.app.ui, EditSent::Text("def"));
+			}
+			pass(&mut pane, outage);
+			assert_eq!((typing_drawn(&pane).as_str(), marked(&pane)), ("abc{def}|", false), "{case}");
+			pane.view.sent(&mut pane.app.ui, EditSent::Text("x"));
+			pane.sync();
+			assert!(!pane.view.unsent(), "{case}: the link keeps it all");
+			pass(&mut pane, 301_000.0);
+			assert_eq!(typing_drawn(&pane), "abc{defx}|", "{case}");
+			let all = [EditCommand::SelectAll, EditCommand::DeleteBackward];
+			assert!(edits(&mut pane, &all).is_empty(), "{case}: it could fit what was typed");
+			pane.view.set_offline(false, pane.now);
+			pane.sync();
+			assert!(edits(&mut pane, &all).is_empty(), "{case}: nor before the program read it");
+		}
+	}
+}
+
+/// The time limits of a key the lost link held run from when it goes out: a
+/// link back just before they were over leaves what the key did in doubt.
+#[test]
+fn a_held_key_waits_in_full_once_the_link_is_back() {
+	let mut pane = busy_composer("abc");
+	draw_on(&mut pane, 1);
+	pane.view.set_offline(true, pane.now);
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.sync();
+	pass(&mut pane, 295_000.0);
+	pane.view.set_offline(false, pane.now);
+	pane.sync();
+	let replace = |pane: &mut Pane| {
+		let select = EditOp::Command(EditCommand::SelectAll);
+		pane.view.edit(&mut pane.app.ui, select).expect("selected");
+		pane
+			.view
+			.edit(&mut pane.app.ui, EditOp::Insert("X"))
+			.expect("replaced")
+	};
+	pass(&mut pane, 6000.0);
+	assert_eq!(replace(&mut pane).keys.expect("a key").text, "X");
+
+	// It ends all the same, though the program draws nothing.
+	let mut pane = busy_composer("abc");
+	pane.view.set_offline(true, pane.now);
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.sync();
+	pass(&mut pane, 400_000.0);
+	pane.view.set_offline(false, pane.now);
+	pane.sync();
+	pass(&mut pane, 301_000.0);
+	assert_eq!(replace(&mut pane).keys, None);
+}
+
+/// ⌫ with nothing to erase as far as Tern can tell may still erase what a key
+/// before it brought (↑ an older message) or a message the program kept: what
+/// is typed over a selection before the program read that ⌫ is never lost.
+#[test]
+fn a_backspace_that_erases_nothing_expected_is_waited_for() {
+	let type_over = |pane: &mut Pane, omp: &mut Program| {
+		let select = EditOp::Command(EditCommand::SelectAll);
+		pane.view.edit(&mut pane.app.ui, select).expect("selected");
+		omp.insert(pane, "X");
+		while omp.read() {}
+		assert_eq!(omp.text, "olX");
+	};
+	// ↑, which the program read, then the ⌫, which it has not.
+	let mut pane = busy_composer("");
+	let mut omp = Program::new("");
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	omp.backspace(&mut pane);
+	(omp.text, omp.cursor) = ("old".to_owned(), 3);
+	shows(&mut pane, "old", 3);
+	type_over(&mut pane, &mut omp);
+
+	// Return the program read and refused, then the ⌫.
+	let mut pane = busy_composer("old");
+	let mut omp = Program::new("old");
+	draw_on(&mut pane, 1);
+	pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+	draw_on(&mut pane, 5);
+	omp.backspace(&mut pane);
+	pass(&mut pane, 1100.0);
+	assert!(!marked(&pane));
+	type_over(&mut pane, &mut omp);
+
+	// One the program took leaves nothing in doubt.
+	let mut pane = busy_composer("old");
+	pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+	pane.view.sent(&mut pane.app.ui, EditSent::Backspace);
+	pane.view.sent(&mut pane.app.ui, EditSent::Text("next"));
+	shows(&mut pane, "next", 4);
+	pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+	assert!(marked(&pane));
+}
+
+/// Typing the program reads without showing it goes a minute after its next
+/// frame, or five minutes on without one, though it draws nothing more. Return
+/// then marks nothing as sent, and Escape leaves the agent shown.
+#[test]
+fn typing_an_idle_program_never_shows_goes_by_time() {
+	for (frames, wait) in [(1, 60_000.0), (0, 300_000.0)] {
+		let mut pane = Pane::new();
+		pane.frame(json!([
+			["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+				{"id": "col", "k": "col", "p": {"composerPart": "composer"}, "c": [
+					{"id": "exit", "k": "row",
+						"p": {"composerPart": "exit", "actions": {"click": "root"}}},
+					{"id": "ed", "k": "editor", "p": {"text": "", "cursor": 0}},
+				]},
+			]}],
+			["focus", "ed"],
+		]));
+		pane.sync();
+		let leaves = |pane: &Pane| {
+			let surface = pane.screen.surfaces().live().expect("a surface");
+			pane.view.leaves_agent(&pane.app.ui, surface)
+		};
+		assert!(leaves(&pane));
+		pane.view.sent(&mut pane.app.ui, EditSent::Text("?"));
+		draw_on(&mut pane, frames);
+		pass(&mut pane, wait - 1000.0);
+		assert_eq!((typing_drawn(&pane).as_str(), leaves(&pane)), ("{?}|", false));
+		pass(&mut pane, 1100.0);
+		assert_eq!((typing_drawn(&pane).as_str(), leaves(&pane)), ("|", true));
+		pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+		assert_eq!((typing_drawn(&pane).as_str(), marked(&pane)), ("|", false));
+	}
+}
+
+/// Only frames Tern applied tell that the program read a key: its own numbers
+/// for them say nothing.
+#[test]
+fn a_jump_in_the_frame_numbers_proves_no_key_read() {
+	for frames in [4, 5] {
+		let mut pane = busy_composer("one");
+		draw_on(&mut pane, 6);
+		pane.view.sent(&mut pane.app.ui, EditSent::Other);
+		pane.seq += 1_000_000;
+		draw_on(&mut pane, frames);
+		pass(&mut pane, 1100.0);
+		let select = EditOp::Command(EditCommand::SelectAll);
+		pane.view.edit(&mut pane.app.ui, select).expect("selected");
+		let edited = pane
+			.view
+			.edit(&mut pane.app.ui, EditOp::Insert("X"))
+			.expect("replaced");
+		// A key while the edit may be dropped, else part of the edit.
+		assert_eq!(edited.keys.is_some(), frames == 4, "{frames} frames");
+	}
+	// Nor for a message: the program still shows the text before it.
+	let mut pane = busy_composer("");
+	draw_on(&mut pane, 1);
+	pane.view.sent(&mut pane.app.ui, EditSent::Text("one"));
+	pane.view.sent(&mut pane.app.ui, EditSent::Clear);
+	pane.seq += 1_000_000;
+	draw_on(&mut pane, 1);
+	pass(&mut pane, 1100.0);
+	assert_eq!((typing_drawn(&pane).as_str(), marked(&pane)), ("{one}|", true));
+	draw_on(&mut pane, 4);
+	pass(&mut pane, 1100.0);
+	assert_eq!((typing_drawn(&pane).as_str(), marked(&pane)), ("|", false));
 }
 
 /// A message that ends before the program read its Return leaves that on its

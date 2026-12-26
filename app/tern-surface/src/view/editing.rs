@@ -153,29 +153,24 @@ impl View {
 		}
 		st.host.offline = offline;
 		// The program shows where it stands now that the link is back.
-		if !offline
-			&& let Some(id) = &st.editing.focus
-			&& let Some(m) = st.nodes.get_mut(id)
-		{
-			kinds::editor::reconnected(m);
-			st.editing.settle |= kinds::editor::sending(m);
-		}
+		st.editing.settle |= !offline;
 		// A hibernated surface's editors edit locally anyway, their draft
 		// handed to the program it wakes ([`View::local_draft`]); a program
 		// without `edit` events takes its text as keys only, which the link
 		// keeps for it.
-		if offline && !st.host.hibernated && st.host.features.edit {
-			let mut fields = Vec::new();
-			for kind in [Kind::Editor, Kind::Input] {
-				fields.extend(st.nodes.entries_of_kind(kind).map(|(id, _)| id.clone()));
-			}
-			for id in fields {
-				if let Some(m) = st.nodes.get_mut(&id)
-					&& kinds::editor::go_offline(m, now)
-				{
-					st.editing.redraw.push(id);
-					st.editing.waiting = true;
-				}
+		let drafts = offline && !st.host.hibernated && st.host.features.edit;
+		let mut fields = Vec::new();
+		for kind in [Kind::Editor, Kind::Input] {
+			fields.extend(st.nodes.entries_of_kind(kind).map(|(id, _)| id.clone()));
+		}
+		for id in fields {
+			let Some(m) = st.nodes.get_mut(&id) else {
+				continue;
+			};
+			kinds::editor::set_offline(m, offline, now);
+			if drafts && kinds::editor::go_offline(m, now) {
+				st.editing.redraw.push(id);
+				st.editing.waiting = true;
 			}
 		}
 		st.dirty = true;
@@ -486,7 +481,8 @@ impl View {
 
 	/// The `edit` event (its `sf` set) replacing `typo` with `with`, for the
 	/// host to send the program; `None` when the editor is gone or its text
-	/// no longer holds the word.
+	/// no longer holds the word, or may lack typing the program has not shown
+	/// ([`kinds::editor::replace`]).
 	pub fn replace(&mut self, typo: &Misspelling, with: &str) -> Option<Value> {
 		let mut st = self.st.borrow_mut();
 		let mut event = kinds::editor::replace(st.nodes.get_mut(&typo.node)?, typo, with)?;
@@ -502,9 +498,10 @@ impl View {
 	/// draft editor, ⌃G): its focused editor, else the composer's first,
 	/// with the attachments `surface` shows in the composer's chips row
 	/// ([`attachments`], pasted texts [`unfolded`]). `None` without a drawn
-	/// composer editor, while native editing steps aside from it
-	/// ([`kinds::editor::content`]) or when the program does not apply
-	/// `edit` events, which [`View::redraft`] sends.
+	/// composer editor, while native editing steps aside from it or its text
+	/// may lack typing the program has not shown ([`kinds::editor::content`]),
+	/// or when the program does not apply `edit` events, which
+	/// [`View::redraft`] sends.
 	pub fn draft(&self, ui: &stencil_ui::Document, surface: &Surface) -> Option<Draft> {
 		let st = self.st.borrow();
 		if !st.host.features.edit {
@@ -522,8 +519,9 @@ impl View {
 		Some(Draft { node: node.to_owned(), text, cursor, attachments })
 	}
 
-	/// Whether [`View::draft`] has a draft now, without copying its text or
-	/// reading its attachments.
+	/// Whether the composer holds a draft for [`View::draft`], without copying
+	/// its text or reading its attachments: also while that waits for the
+	/// program to take a message or show typing its text may lack.
 	pub fn has_draft(&self, ui: &stencil_ui::Document) -> bool {
 		let st = self.st.borrow();
 		st.host.features.edit
@@ -573,7 +571,8 @@ impl View {
 	/// The `edit` event (its `sf` set) putting `text` in composer editor
 	/// `node` ([`Draft::node`]) in place of all it holds now, the caret at
 	/// byte `cursor` of `text`, for the host to send the program. `None`
-	/// when that editor is gone or native editing steps aside from it.
+	/// when that editor is gone, or has no text to replace now
+	/// ([`kinds::editor::content`]).
 	pub fn redraft(
 		&mut self,
 		ui: &mut stencil_ui::Document,
@@ -1161,10 +1160,10 @@ fn inline_picker(ui: &stencil_ui::Document, st: &State) -> Option<NodeId> {
 		.map(|m| m.el)
 }
 
-/// The program's frame `seq` drew: the wait of what the focused editor
-/// expects starts ([`kinds::editor::heard`]), and what is over goes
-/// ([`kinds::editor::lapse`]), now or once a timer runs ([`arm`]).
-pub(super) fn program_drew(cx: &mut Cx<'_>, seq: u64) {
+/// The program's frames drew, `frames` applied so far: the wait of what the
+/// focused editor expects starts ([`kinds::editor::heard`]), and what is over
+/// goes ([`kinds::editor::lapse`]), now or once a timer runs ([`arm`]).
+pub(super) fn program_drew(cx: &mut Cx<'_>, frames: u64) {
 	let st = &mut *cx.st;
 	let Some(id) = st.editing.focus.clone() else {
 		return;
@@ -1172,7 +1171,7 @@ pub(super) fn program_drew(cx: &mut Cx<'_>, seq: u64) {
 	let Some(m) = st.nodes.get_mut(&id) else {
 		return;
 	};
-	kinds::editor::heard(m, cx.ui.now, seq);
+	kinds::editor::heard(m, cx.ui.now, frames);
 	if kinds::editor::lapse(cx.ui, m) {
 		st.refit.push(id.clone());
 		st.dirty = true;
@@ -1182,7 +1181,12 @@ pub(super) fn program_drew(cx: &mut Cx<'_>, seq: u64) {
 
 /// Sets the timer that drops what editor `id` expects or draws as sent once
 /// it may be over ([`kinds::editor::wait`]): no frame may follow to do it.
-fn arm(ui: &mut stencil_ui::Document, rc: &Rc<RefCell<State>>, st: &mut State, id: &str) {
+pub(super) fn arm(
+	ui: &mut stencil_ui::Document,
+	rc: &Rc<RefCell<State>>,
+	st: &mut State,
+	id: &str,
+) {
 	let Some(m) = st.nodes.get_mut(id) else {
 		return;
 	};
@@ -1210,7 +1214,6 @@ fn arm(ui: &mut stencil_ui::Document, rc: &Rc<RefCell<State>>, st: &mut State, i
 /// Stops drawing the message on its way from the focused editor
 /// ([`kinds::editor::stop_sending`]).
 pub(super) fn stop_sending(ui: &mut stencil_ui::Document, st: &mut State) {
-	st.editing.settle = false;
 	if let Some(id) = &st.editing.focus
 		&& let Some(m) = st.nodes.get_mut(id)
 		&& kinds::editor::stop_sending(ui, m)

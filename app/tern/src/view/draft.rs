@@ -7,13 +7,16 @@
 //! and as a glimpse stands ([`super::glimpse::RECT`], `.tn-gl-scrim`, the
 //! file block's chrome), the caret where the composer had it, in sight.
 //! omp's own ⌃G (the draft in `$EDITOR` in the pty) never runs while it
-//! can: the key is Tern's then, and the program's again without one.
+//! can: the key is Tern's then, and the program's again without one. While a
+//! message is on its way to the program, or the draft may lack typing it has
+//! not shown, the key opens nothing.
 //!
 //! Drafts are not panes: nothing can keep them beside, in a tab or in
 //! picture in picture. Esc, ⌃G again or a press outside sends a composer draft
 //! back in one `edit` event (the whole draft, the caret where it was left here,
 //! [`tern_surface::View::redraft`]) and give the composer's pane the
-//! keys. Pasted text the program sends whole opens as that text, as omp's
+//! keys; one the composer does not take is kept as unsent and opens again.
+//! Pasted text the program sends whole opens as that text, as omp's
 //! own ⌃G hands it to `$EDITOR`; it goes back as text. Other attachments
 //! stay the program's, a chip living on while its label (`📷 #1`) does:
 //! here the labels are pills, a peek shows one under the pointer, the foot
@@ -156,8 +159,8 @@ pub fn applies(app: &Tern) -> bool {
 	draft_open(app) || super::composer::focused_grid(app).is_some_and(|id| has_draft(app, id))
 }
 
-/// Whether [`toggle`] does anything (the palette offers it): the editor is
-/// open, or the focused pane's composer holds a draft.
+/// Whether the palette offers [`toggle`]: the editor is open, or the focused
+/// pane's composer holds a draft.
 pub fn available(app: &Tern) -> bool {
 	draft_open(app) || app.session.focus_id().is_some_and(|id| has_draft(app, id))
 }
@@ -223,7 +226,7 @@ fn has_draft(app: &Tern, pane: u64) -> bool {
 }
 
 /// Pane `pane`'s composer draft, when its live or hibernated surface has one to
-/// edit.
+/// edit now ([`tern_surface::View::draft`]).
 fn draft(app: &Tern, pane: u64) -> Option<tern_surface::Draft> {
 	let term = app.session.pane(pane)?.term.as_ref()?;
 	let surface = term.screen().surfaces().active_inline()?;
@@ -234,7 +237,7 @@ fn draft(app: &Tern, pane: u64) -> Option<tern_surface::Draft> {
 }
 
 /// Opens pane `pane`'s composer draft in the editor; false when it has
-/// none or the editor is open already.
+/// none to edit now or the editor is open already.
 pub fn open(app: &mut Tern, pane: u64) -> bool {
 	if is_open(app) {
 		return false;
@@ -690,8 +693,13 @@ fn shut(app: &mut Tern, exit: Exit) -> bool {
 			.is_some_and(|(term, views)| views.redraft(ui, term, &composer.node, &text, caret));
 		if told {
 			super::composer::keep_draft(app, pane, app.session.settings.hibernate.wake_on_type);
-		} else {
-			tracing::debug!(pane, "draft editor closed: its composer is gone");
+		} else if !text.is_empty()
+			&& text != composer.was.0
+			&& let Some(owner) = app.session.pane_mut(pane)
+		{
+			tracing::debug!(pane, "draft editor closed: its composer did not take the draft");
+			owner.keep_unsent(text);
+			owner.show_unsent = true;
 		}
 	}
 	if let Some((target, text)) = paste {

@@ -2183,7 +2183,8 @@ impl Views {
 
 	/// Puts `text` in the live view's composer editor `node` in place of its
 	/// draft, the caret at byte `cursor`, telling the program
-	/// ([`View::redraft`]); false when that editor is gone.
+	/// ([`View::redraft`]); false when that editor is gone or does not take it
+	/// now.
 	pub fn redraft(
 		&mut self,
 		ui: &mut Document,
@@ -2259,7 +2260,11 @@ impl Views {
 			for _ in 0..erase {
 				let _ = term.press(stencil_term::Key::Backspace, stencil_term::Mods::EMPTY);
 			}
-			if text.contains(char::is_control) {
+			let paste = text.contains(char::is_control);
+			if paste && term.input_held() && term.screen().bracketed_paste() {
+				// A paste request would overtake the input the lost link holds.
+				term.write(&stencil_term::encode_paste(&text, true));
+			} else if paste {
 				term.paste(&text, Vec::new());
 			} else if !text.is_empty() {
 				term.write(text.as_bytes());

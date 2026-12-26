@@ -2169,8 +2169,8 @@ pub struct Editing {
 	/// once the link is back sees to it until it settles
 	/// ([`kinds::editor::resend`]).
 	pub(crate) waiting: bool,
-	/// The link is back while a message was on its way: the next sync stops
-	/// drawing it ([`kinds::editor::stop_sending`]).
+	/// The link is back: the next sync stops drawing the message on its way
+	/// ([`kinds::editor::stop_sending`]) and times what is still in doubt.
 	pub(crate) settle: bool,
 }
 

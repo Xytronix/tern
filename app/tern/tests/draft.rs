@@ -118,6 +118,42 @@ fn ctrl_g_edits_the_draft_and_esc_puts_it_back() {
 	assert!(focused.contains("tv-input"), "the composer's grid has the keys: {focused}");
 }
 
+/// While the text drawn may lack typing the program has not shown, ⌃G opens
+/// nothing: put back, the older text would replace that typing.
+#[test]
+fn ctrl_g_opens_no_draft_the_typing_may_be_missing_from() {
+	let mut session = open_draft("draft-in-doubt");
+	for line in ["key Escape", "type \"fix\"", "key Escape", CTRL_G, "wait 300"] {
+		run(&mut session, line);
+	}
+	assert_eq!(state(&mut session)["draft"], Value::Null, "nothing older opens");
+	for n in 2..8 {
+		answer(&mut session, n, "fix bug");
+	}
+	for line in ["wait 1200", CTRL_G, "wait 300"] {
+		run(&mut session, line);
+	}
+	assert_eq!(state(&mut session)["draft"]["text"], "fix bug");
+}
+
+/// A draft the composer no longer takes as its editor closes is kept here.
+#[test]
+fn a_draft_its_composer_refuses_is_not_lost() {
+	let mut session = open_draft("draft-refused");
+	for line in [CTRL_G, "wait 300", "type \" More.\"", "wait 100"] {
+		run(&mut session, line);
+	}
+	let edited = format!("{} More.{}", &DRAFT[..CARET], &DRAFT[CARET..]);
+	assert_eq!(state(&mut session)["draft"]["text"], edited.as_str());
+	set_composer(&mut session, 2, &json!({"readonly": true}));
+	for line in ["key Escape", "wait 300"] {
+		run(&mut session, line);
+	}
+	let draft = state(&mut session)["draft"].clone();
+	assert_eq!(draft["text"], edited.as_str(), "{draft}");
+	assert_eq!(draft["node"], Value::Null, "no longer the composer's: {draft}");
+}
+
 #[test]
 fn keys_typed_as_ctrl_g_opens_the_editor_land_at_the_caret() {
 	let mut session = open_draft("draft-typeahead");
@@ -178,10 +214,15 @@ fn composer(session: &mut Session<Tern>) -> (String, bool) {
 
 /// omp's frame `n` showing `text` in its composer, the caret at its end.
 fn answer(session: &mut Session<Tern>, n: u32, text: &str) {
+	set_composer(session, n, &json!({"text": text, "cursor": text.len()}));
+}
+
+/// omp's frame `n` setting `props` on its composer's editor.
+fn set_composer(session: &mut Session<Tern>, n: u32, props: &Value) {
 	let dir = tempfile::tempdir().expect("scratch directory");
 	let path = dir.path().join("answer.jsonl");
 	let frame = json!({"dir": "out", "verb": "f", "body": {"sf": "s:1", "s": n, "ops": [
-		["set", "n.input", {"text": text, "cursor": text.len()}]
+		["set", "n.input", props]
 	]}});
 	fs::write(&path, format!("{frame}\n")).expect("write fixture");
 	run(session, &format!("surface-play {:?}", path.display().to_string()));

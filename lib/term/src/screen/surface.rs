@@ -1322,6 +1322,7 @@ impl Screen {
 		let surface = self.tsp.surfaces.get_mut(key).expect("open surface");
 		let errors = surface.doc.apply_frame(ops, clock);
 		surface.seq = seq;
+		surface.frames += u64::from(!restoring);
 		let stands_in = surface.stands_in;
 		let named = named(ops, &surface.doc);
 		let media: Vec<NamedMedia> = if restoring {

@@ -86,9 +86,9 @@
 //! run here.
 //!
 //! The typing predicted draws at the composer's caret at once, so a
-//! program still starting or busy shows it before reading it, however long
-//! that takes; the keys still reach the program as they are typed, in order
-//! (a Return after the text it sends).
+//! program still starting or busy shows it before reading it; the keys still
+//! reach the program as they are typed, in order (a Return after the text it
+//! sends).
 //!
 //! A hibernated pane's composer ([`Pane::hibernated`]) edits here with no
 //! program at all: typing, pastes, deletes, moves and undo apply to its

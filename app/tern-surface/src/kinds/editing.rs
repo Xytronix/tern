@@ -404,12 +404,16 @@ const SENT_CAP_MS: f64 = 300_000.0;
 /// run ahead of the input on a slow link.
 const TAKEN_MS: f64 = 1000.0;
 
-/// How far past the newest frame drawn when input went out a frame proves
-/// that the program read that input.
+/// How many frames applied after some input went out count as a sign that the
+/// program read it. Tern counts them itself: the program's own numbers only
+/// promise to rise. A surface read anew mounts its editors anew too, so no
+/// count outlives the one it began on.
 ///
-/// A program has at most its 2 credits and 2 frames echoing input
-/// unacknowledged, and an `ack` follows the input sent before it: a frame
-/// this far on needed an `ack` sent after the input.
+/// A program that keeps to its 2 credits needs an `ack` sent after the input
+/// for the third, as an `ack` follows the input sent before it. The other two
+/// are a margin the protocol knows nothing of, for a program that overdraws
+/// to echo input (omp does, by up to 2 frames). No strict proof all the same:
+/// other windows return credits too, hence [`TAKEN_MS`].
 const READ_FRAMES: u64 = 5;
 
 /// A program's text and caret (UTF-16): one it reported, or one it is
@@ -559,7 +563,8 @@ struct Pending {
 /// [`EXPECT_MS`] went by since it first drew after it ([`Predict::heard`]): a
 /// frame may have left before the input arrived. A program that draws no
 /// more proves nothing, so time alone ends them too ([`SENT_MS`],
-/// [`SENT_CAP_MS`]).
+/// [`SENT_CAP_MS`]), but not while the link is lost
+/// ([`Predict::set_lost`]).
 ///
 /// After input of unknown effect they are in doubt ([`Predict::unknown`]):
 /// the typing since draws, but no `edit` event replaces any text over it. One
@@ -575,14 +580,18 @@ pub struct Predict {
 	/// (document ms), where the wait runs from; `None` while it has drawn
 	/// nothing since.
 	drew:  Option<f64>,
-	/// The newest frame drawn.
+	/// How many of the program's frames were applied when it last drew.
 	frame: Option<u64>,
-	/// The newest frame drawn when the latest input went out.
+	/// [`Predict::frame`] when the latest input went out.
 	after: Option<u64>,
 	/// When the wait was first looked at since the latest input or match.
 	since: Option<f64>,
 	/// Input of unknown effect the program may not have read.
 	doubt: Option<Doubt>,
+	/// The link to the program is lost ([`Predict::set_lost`]).
+	lost:  bool,
+	/// Input went out while it was ([`Predict::hold`]): the link holds it.
+	held:  bool,
 }
 
 /// Input of unknown effect went to the program ([`Predict::unknown`]).
@@ -591,20 +600,95 @@ struct Doubt {
 	/// The state the program shows before it reads that input, and whether it
 	/// showed it: another state after it proves the input read. `None` when
 	/// more input followed.
-	last:  Option<(Echo, bool)>,
-	/// The newest frame drawn when the latest input went out.
-	after: Option<u64>,
+	last:   Option<(Echo, bool)>,
+	/// [`Predict::frame`] when the latest input went out.
+	after:  Option<u64>,
 	/// When the program's frames proved that it read all of that.
-	read:  Option<f64>,
+	read:   Option<f64>,
 	/// Whether typing followed that input: where it went is unknown.
-	typed: bool,
-	/// Whether the program had shown all input before that one: what it shows
-	/// as expected since then proves it read, and not just the input before.
-	alone: bool,
+	typed:  bool,
+	/// Whether such typing is no longer expected, though the program never
+	/// showed it: the text it shows may lack it.
+	unseen: bool,
+	/// What was typed since, when the program had shown all input before that
+	/// one: what it shows then may prove all of it read ([`Since::shown`]),
+	/// and not just the input before.
+	since:  Option<Since>,
 }
 
-/// Whether `frame` proves that the program read input that went out after
-/// frame `after`.
+impl Doubt {
+	/// Whether the program showing `text` with its caret at `cursor` tells
+	/// that it read all that was typed ([`Since::shown`]).
+	fn shown(&self, text: &str, cursor: usize) -> bool {
+		self
+			.since
+			.as_ref()
+			.is_some_and(|since| since.shown(text, cursor))
+	}
+}
+
+/// What was typed since input of unknown effect, all input before that being
+/// shown, or since the program last showed all of that.
+#[derive(Clone, Debug)]
+struct Since {
+	/// The text the program showed before.
+	before:  String,
+	/// What the keys typed since leave of what they typed.
+	run:     String,
+	/// What they left before each of them.
+	earlier: Vec<String>,
+}
+
+impl Since {
+	/// Text was `typed`, or ⌫ pressed (`None`).
+	fn key(&mut self, typed: Option<&str>) {
+		self.earlier.push(self.run.clone());
+		match typed {
+			Some(typed) => self.run.push_str(typed),
+			None => self
+				.run
+				.truncate(segment::prev_grapheme(&self.run, self.run.len())),
+		}
+	}
+
+	/// The program shows all that was typed in `text`.
+	fn restart(&mut self, text: &str) {
+		text.clone_into(&mut self.before);
+		self.run.clear();
+		self.earlier.clear();
+	}
+
+	/// Whether the program showing `text` with its caret at `cursor` shows
+	/// all that was typed: it stands before the caret, and the text is none
+	/// that part of it makes with the text before, wherever other input put
+	/// the caret and whatever it deleted. Other input may still have brought
+	/// the very text typed, which nothing tells.
+	fn shown(&self, text: &str, cursor: usize) -> bool {
+		if self.run.is_empty() {
+			return true;
+		}
+		let (head, tail) = text.split_at(utf16_to_byte(text, cursor));
+		head.ends_with(&self.run)
+			&& !self.earlier.iter().any(|run| {
+				*run != self.run
+					&& head
+						.strip_suffix(run.as_str())
+						.is_some_and(|head| is_left(&self.before, head, tail))
+			})
+	}
+}
+
+/// Whether `head` and `tail` together are what deleting some of `text` leaves.
+fn is_left(text: &str, head: &str, tail: &str) -> bool {
+	let mut text = text.chars();
+	head
+		.chars()
+		.chain(tail.chars())
+		.all(|left| text.any(|c| c == left))
+}
+
+/// Whether `frame` frames applied prove that the program read input that went
+/// out after `after` of them ([`READ_FRAMES`]).
 fn proves(frame: Option<u64>, after: Option<u64>) -> bool {
 	frame
 		.zip(after)
@@ -628,10 +712,18 @@ impl Predict {
 		self.queue.iter().any(|pending| pending.splice.is_some())
 	}
 
-	/// Whether the newest expectation holds typing in doubt: no `edit` event
-	/// replaces text of it.
+	/// Whether typing is in doubt that the newest expectation holds, or that
+	/// the program never showed: no `edit` event replaces text.
 	pub(super) fn open(&self) -> bool {
-		self.typed_in_doubt() && !self.queue.is_empty()
+		self
+			.doubt
+			.as_ref()
+			.is_some_and(|doubt| doubt.typed && (doubt.unseen || !self.queue.is_empty()))
+	}
+
+	/// Whether the program showing `text` is on its way to what is expected.
+	pub(super) fn expects(&self, text: &str) -> bool {
+		self.queue.iter().any(|pending| pending.next.text == text)
 	}
 
 	/// The input just expected went as a key at the caret.
@@ -668,13 +760,23 @@ impl Predict {
 	}
 
 	/// More input goes out: in doubt, another state no longer proves all of
-	/// it read, and no edit builds on what is expected once it was `typed`.
+	/// it read, the wait starts over, and no edit builds on what is expected
+	/// once it was `typed`.
 	pub(super) fn follow(&mut self, typed: bool) {
 		if let Some(doubt) = &mut self.doubt {
 			doubt.last = None;
 			doubt.after = self.frame;
 			doubt.read = None;
 			doubt.typed |= typed;
+			self.restart();
+		}
+	}
+
+	/// Text was `typed` at the caret, or ⌫ pressed (`None`): in doubt, the
+	/// program has yet to show that ([`Since`]).
+	pub(super) fn key(&mut self, typed: Option<&str>) {
+		if let Some(since) = self.doubt.as_mut().and_then(|doubt| doubt.since.as_mut()) {
+			since.key(typed);
 		}
 	}
 
@@ -692,10 +794,29 @@ impl Predict {
 			(None, Some(newest)) => Some((newest.next.clone(), false)),
 			(None, None) => Some((shown(), true)),
 		};
-		let alone = self.queue.is_empty() && self.doubt.as_ref().is_none_or(|d| d.alone && !d.typed);
+		let since = last
+			.as_ref()
+			.filter(|(_, shown)| *shown)
+			.map(|(echo, _)| Since {
+				before:  echo.text.clone(),
+				run:     String::new(),
+				earlier: Vec::new(),
+			});
+		let typed = self.drops_typing();
+		self.hold();
 		self.queue.clear();
 		self.restart();
-		self.doubt = Some(Doubt { last, after: self.frame, read: None, typed: false, alone });
+		self.doubt = Some(Doubt { last, after: self.frame, read: None, typed, unseen: typed, since });
+	}
+
+	/// Whether dropping what is expected drops typing the program may never
+	/// have shown, or did before: the text it shows may lack it.
+	fn drops_typing(&self) -> bool {
+		self.typed_in_doubt()
+			|| self
+				.queue
+				.iter()
+				.any(|e| e.typed || e.splice.is_some_and(|splice| splice.inserted > 0))
 	}
 
 	/// Input went out that nothing expected can follow, `typed` when text the
@@ -704,22 +825,46 @@ impl Predict {
 	/// unless more input followed that this waits for.
 	pub(super) fn lose(&mut self, typed: bool, read: Option<f64>) {
 		let read = read.filter(|_| !self.waits());
+		let typed = typed || self.drops_typing();
 		self.queue.clear();
 		self.restart();
-		self.doubt = Some(Doubt { last: None, after: self.frame, read, typed, alone: false });
+		self.doubt =
+			Some(Doubt { last: None, after: self.frame, read, typed, unseen: typed, since: None });
 	}
 
-	/// The link to the program is back: input it held goes out only now, and
-	/// the frames may have gone on meanwhile, so the proof and the wait for
-	/// it start over at the next frame.
-	pub(super) const fn reconnected(&mut self) {
-		self.frame = None;
-		self.after = None;
-		self.drew = None;
-		if let Some(doubt) = &mut self.doubt {
-			doubt.after = None;
-			doubt.read = None;
+	/// The link to the program is `lost`, or no longer.
+	///
+	/// While it is, no time limit ends anything, and the program reads
+	/// nothing of what the link holds, whatever it shows. That goes out once
+	/// the link is back, when the program may have gone on: another state
+	/// than before proves nothing, and the proof by frames and every wait
+	/// start over.
+	pub(super) fn set_lost(&mut self, lost: bool) {
+		if std::mem::replace(&mut self.lost, lost) && !lost {
+			let held = std::mem::take(&mut self.held);
+			self.frame = None;
+			self.restart();
+			if let Some(doubt) = &mut self.doubt {
+				doubt.last.take_if(|_| held);
+				doubt.after = None;
+				doubt.read = None;
+			}
 		}
+	}
+
+	/// Input goes out, which a lost link holds.
+	pub(super) const fn hold(&mut self) {
+		self.held |= self.lost;
+	}
+
+	/// Whether the link is lost and holds input.
+	pub(super) const fn held(&self) -> bool {
+		self.held
+	}
+
+	/// Whether the link is lost.
+	pub(super) const fn lost(&self) -> bool {
+		self.lost
 	}
 
 	/// Drops everything, doubt too: no program answers any more.
@@ -766,20 +911,25 @@ impl Predict {
 		if self.queue.is_empty() {
 			self.base = shown();
 		}
+		self.hold();
 		self.restart();
 		self.follow(false);
+		// The caret moves away from what was typed: no text shown proves it read.
+		if splice.is_none()
+			&& let Some(doubt) = &mut self.doubt
+		{
+			doubt.since.take_if(|since| !since.run.is_empty());
+		}
 		self.queue.push_back(Pending { next, splice, typed: false });
 	}
 
-	/// The program's frame `seq` was drawn at `now`: the expectations' wait
-	/// starts, unless it already runs.
-	pub fn heard(&mut self, now: f64, seq: u64) {
-		self.frame = Some(seq);
-		// A surface opened anew counts its frames afresh.
-		let since = |after: Option<u64>| Some(after.map_or(seq, |after| after.min(seq)));
-		self.after = since(self.after);
+	/// The program's frames were drawn at `now`, `frames` applied so far: the
+	/// expectations' wait starts, unless it already runs.
+	pub fn heard(&mut self, now: f64, frames: u64) {
+		self.frame = Some(frames);
+		self.after.get_or_insert(frames);
 		if let Some(doubt) = &mut self.doubt {
-			doubt.after = since(doubt.after);
+			doubt.after.get_or_insert(frames);
 			if proves(self.frame, doubt.after) {
 				doubt.read.get_or_insert(now);
 			}
@@ -835,14 +985,15 @@ impl Predict {
 	}
 
 	/// Whether what is expected and in doubt waited too long at `now` (see
-	/// [`Predict`]).
+	/// [`Predict`]); never while the link is lost.
 	pub fn expired(&self, now: f64) -> bool {
 		let wait = if proves(self.frame, self.after) {
 			EXPECT_MS
 		} else {
 			SENT_MS
 		};
-		self.waits()
+		!self.lost
+			&& self.waits()
 			&& (self.drew.is_some_and(|at| now - at > wait)
 				|| self.since.is_some_and(|at| now - at > SENT_CAP_MS))
 	}
@@ -852,6 +1003,9 @@ impl Predict {
 	/// read stays in doubt until then.
 	pub fn expire(&mut self, now: f64) {
 		if self.expired(now) {
+			if let Some(doubt) = &mut self.doubt {
+				doubt.unseen |= doubt.typed && !self.queue.is_empty();
+			}
 			self.queue.clear();
 			self
 				.doubt
@@ -862,6 +1016,17 @@ impl Predict {
 		if self.waits() {
 			self.since.get_or_insert(now);
 		}
+		// All typed may well show, or be erased again, though nothing tells: it
+		// holds edits back no longer, but stays in doubt, so what is typed goes
+		// as keys.
+		if !self.lost
+			&& self.drew.is_some_and(|at| now - at > EXPECT_MS)
+			&& self.queue.back().is_none_or(|e| e.next == self.base)
+			&& let Some(doubt) = &mut self.doubt
+		{
+			self.queue.clear();
+			doubt.unseen = false;
+		}
 	}
 
 	/// The program reported `text` with its caret at `cursor` (UTF-16) at
@@ -871,20 +1036,18 @@ impl Predict {
 		if let Some((last, shown)) = self.doubt.as_mut().and_then(|d| d.last.as_mut()) {
 			if last.is(text, cursor) {
 				*shown = true;
-			} else if *shown {
+			} else if *shown && !self.held {
 				self.doubt = None;
 			}
 		}
-		let Some(newest) = self.queue.back() else {
+		// The state before all of it may be one it returns to: that proves
+		// nothing read.
+		let waiting = !self.queue.is_empty();
+		if waiting && self.base.is(text, cursor) {
 			return;
-		};
-		if newest.next.is(text, cursor) {
-			// It read what was typed last, so all before it.
-			if self.doubt.as_ref().is_some_and(|doubt| doubt.alone) {
-				self.doubt = None;
-			}
-			self.clear(now);
-		} else if let Some(i) = self.queue.iter().position(|e| e.next.is(text, cursor)) {
+		}
+		let first = self.queue.iter().position(|e| e.next.is(text, cursor));
+		if let Some(i) = first.filter(|i| i + 1 < self.queue.len()) {
 			self.base = self
 				.queue
 				.drain(..=i)
@@ -893,7 +1056,23 @@ impl Predict {
 				.next;
 			// It read part of the input: the wait for the rest starts over.
 			self.restart();
-		} else if !self.base.is(text, cursor) {
+		} else {
+			let shown = !self.held && self.doubt.as_ref().is_some_and(|d| d.shown(text, cursor));
+			if shown && first.is_some() {
+				// It read what was typed last, so all before it.
+				self.doubt = None;
+			} else if let Some(doubt) = &mut self.doubt {
+				if shown {
+					doubt.unseen = false;
+					if let Some(since) = &mut doubt.since {
+						since.restart(text);
+					}
+				} else if waiting && (first.is_none() || doubt.since.is_some()) {
+					// The input in doubt, or that before, may have led here,
+					// not all typed since.
+					doubt.unseen |= doubt.typed;
+				}
+			}
 			self.clear(now);
 		}
 	}
@@ -912,6 +1091,9 @@ pub(super) struct Outgoing {
 	/// When the program first drew after that, or after it last read part of
 	/// the input.
 	drew:     Option<f64>,
+	/// Input that changes nothing expected went out since
+	/// ([`Outgoing::follow`]).
+	followed: bool,
 }
 
 /// One message of an [`Outgoing`].
@@ -921,7 +1103,7 @@ struct Message {
 	text:  String,
 	/// The texts the program may still show before it reads the Return.
 	steps: VecDeque<String>,
-	/// The newest frame drawn when it went out.
+	/// How many frames were applied when it went out.
 	after: Option<u64>,
 	/// When the program's frames proved that it read the Return.
 	read:  Option<f64>,
@@ -939,7 +1121,18 @@ impl Outgoing {
 		let mut messages = before.map_or_default(|o| o.messages);
 		messages.push_back(Message { text: sent.text, steps, after: typed.frame, read: None });
 		typed.clear(now);
-		Self { messages, since: now, drew: None }
+		Self { messages, since: now, drew: None, followed: false }
+	}
+
+	/// More input goes out that changes nothing expected, as ⌫ or Return with
+	/// nothing typed since: on a message the program did not take it still acts.
+	pub const fn follow(&mut self) {
+		self.followed = true;
+	}
+
+	/// Whether such input followed ([`Outgoing::follow`]).
+	pub const fn followed(&self) -> bool {
+		self.followed
 	}
 
 	/// The texts sent, oldest first.
@@ -969,12 +1162,12 @@ impl Outgoing {
 		true
 	}
 
-	/// The program's frame `seq` was drawn at `now`.
-	pub fn heard(&mut self, now: f64, seq: u64) {
+	/// The program's frames were drawn at `now`, `frames` applied so far.
+	pub fn heard(&mut self, now: f64, frames: u64) {
 		self.drew.get_or_insert(now);
 		for message in &mut self.messages {
-			message.after = Some(message.after.map_or(seq, |after| after.min(seq)));
-			if proves(Some(seq), message.after) {
+			message.after.get_or_insert(frames);
+			if proves(Some(frames), message.after) {
 				message.read.get_or_insert(now);
 			}
 		}
@@ -1012,12 +1205,16 @@ impl Outgoing {
 	}
 
 	/// When the frames proved that the program read the newest message, and so
-	/// all of them.
+	/// all of them; `None` when more input followed ([`Outgoing::follow`]).
 	pub fn read(&self) -> Option<f64> {
-		self.messages.back().and_then(|message| message.read)
+		self
+			.messages
+			.back()
+			.and_then(|message| message.read)
+			.filter(|_| !self.followed)
 	}
 
-	/// Whether the program read all of them by `now`.
+	/// Whether the program read all of them, and what followed, by `now`.
 	pub fn all_read(&self, now: f64) -> bool {
 		surely(self.read(), now)
 	}
@@ -1366,15 +1563,19 @@ mod tests {
 		// Held through a lost link, the key goes out once that is back: the
 		// frames drawn meanwhile prove nothing.
 		let mut p = doubted();
-		p.reconnected();
+		p.set_lost(true);
+		p.set_lost(false);
 		for (seq, read) in [(60, false), (59 + READ_FRAMES, false), (60 + READ_FRAMES, true)] {
 			p.heard(1.0, seq);
 			p.expire(1.0 + TAKEN_MS);
 			assert_eq!(!p.doubtful(), read, "frame {seq}");
 		}
 		// An edit builds on the one before it. What is typed meanwhile draws,
-		// but no edit builds on it.
-		let mut p = doubted();
+		// but no edit builds on it, nor on a text that may lack typing.
+		assert!(doubted().open());
+		let mut p = Predict::default();
+		p.expect(|| echo("abc", 3), echo("ab", 2), None);
+		p.unknown(|| echo("ab", 2));
 		p.expect(|| echo("ab", 2), echo("", 0), None);
 		assert!(!p.open());
 		p.follow(true);

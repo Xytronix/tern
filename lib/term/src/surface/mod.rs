@@ -190,6 +190,8 @@ pub struct Surface {
 	pub(crate) doc:            Document,
 	/// The last applied frame's `s`.
 	pub(crate) seq:            u64,
+	/// How many frames this screen applied ([`Surface::frames`]).
+	pub(crate) frames:         u64,
 	/// The highest `s` acknowledged to the program.
 	pub(crate) acked:          u64,
 	/// The stylesheets its `s` messages sent, in cascade order.
@@ -292,6 +294,7 @@ impl Surface {
 			stands_in: false,
 			doc: Document::new(id),
 			seq: 0,
+			frames: 0,
 			acked: 0,
 			sheets: Vec::new(),
 			sheets_version: 0,
@@ -501,6 +504,14 @@ impl Surface {
 	#[must_use]
 	pub const fn seq(&self) -> u64 {
 		self.seq
+	}
+
+	/// How many frames of its program this screen applied, whatever their
+	/// sequence numbers, which only the program gives a meaning. Frames
+	/// replayed to restore it count for nothing.
+	#[must_use]
+	pub const fn frames(&self) -> u64 {
+		self.frames
 	}
 
 	/// The latest `reveal` request (compare its `serial`).

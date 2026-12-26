@@ -18,6 +18,8 @@ versions (`src/changelog.rs`).
 #### omp & agent chats
 
 - A message sent while omp was busy could look cut short and unsent in the composer
+- A spelling correction or the draft editor could overwrite text typed while omp was busy
+- Edits in the draft editor were lost when the composer could not take them back
 
 ## 1.0.4
 

@@ -67,9 +67,9 @@
 //! and caret it is expected to hold ([`super::editing::Predict`]), and the
 //! typing expected at the caret draws there at once as typeahead does
 //! (`span.sf-ed-ahead`, the caret after it): a program still starting or
-//! busy shows what was typed before it reads it, however long that takes,
-//! and its own drawing takes over once its frame shows the text, or the
-//! expectation lapses ([`heard`], [`lapse`]). [`host_text`] shows the
+//! busy shows what was typed before it reads it, and its own drawing takes
+//! over once its frame shows the text, or the expectation lapses
+//! ([`heard`], [`lapse`]). [`host_text`] shows the
 //! host's text system (a phone keyboard's suggestions, `UIKit`'s text
 //! interaction) that text with the selection, the caret and the lines
 //! drawn, and [`select`] takes the selection it asks for. `.hosted` marks a
@@ -994,6 +994,18 @@ impl Ed {
 		self.unsent.is_none() && self.predict.open()
 	}
 
+	/// Whether a spelling correction may go out: the text drawn, which it is
+	/// measured against, is all the program will hold as far as Tern knows.
+	fn correctable(&self) -> bool {
+		let drawn = self.drawn.as_ref().map(|d| d.text.as_str());
+		self.outgoing.is_none()
+			&& !self.open()
+			&& self
+				.predict
+				.newest()
+				.is_none_or(|e| drawn == Some(e.text.as_str()))
+	}
+
 	/// The keys replacing `from..to` of the text expected (`text`, its caret
 	/// at `cursor`) with `with`: ⌫ back to where the two differ, then the
 	/// rest typed. `None` when that would take back text not typed as keys
@@ -1092,6 +1104,15 @@ impl Ed {
 		self.expect(next, splice);
 	}
 
+	/// Input that changes nothing expected went to the program, which may show
+	/// other text than expected by the time it reads that.
+	fn follow(&mut self) {
+		self.predict.follow(false);
+		if let Some(out) = &mut self.outgoing {
+			out.follow();
+		}
+	}
+
 	/// [`Ed::expect_edit`] for a key the host wrote, not an `edit` event.
 	fn expect_typing(&mut self, next: Echo, from: usize, to: usize, inserted: usize) {
 		self.predict.follow(true);
@@ -1115,7 +1136,20 @@ impl Ed {
 			}
 			if !out.advance(now) {
 				let taken = out.taken(now);
+				// No time limit takes away typing while the link is lost: it
+				// goes on at the program's caret, like any after input in doubt.
+				let typing = self
+					.predict
+					.newest()
+					.filter(|_| self.predict.lost())
+					.map(|e| e.text.clone());
 				self.end_outgoing(taken, now);
+				if let Some(typing) = typing.filter(|t| !t.is_empty())
+					&& self.predict.newest().is_none()
+					&& let Some(at) = self.echo(now)
+				{
+					self.expect_typing(at.typed(&typing), at.cursor, at.cursor, len16(&typing));
+				}
 			}
 		}
 		if self.predict.expired(now) && self.predict.has_splices() {
@@ -1127,11 +1161,14 @@ impl Ed {
 	/// No message is on its way any more at `now`. What was typed since stays
 	/// expected when the program took them (`taken`), else where it went is
 	/// unknown, and so is what follows until the program read every Return.
+	/// It read none of what a lost link holds.
 	fn end_outgoing(&mut self, taken: bool, now: f64) {
 		let Some(out) = self.outgoing.take() else {
 			return;
 		};
-		if taken {
+		if self.predict.held() {
+			self.predict.lose(self.predict.unshown(), None);
+		} else if taken {
 			self.predict.restart();
 		} else if !out.all_read(now) || self.predict.newest().is_some() {
 			self.predict.lose(self.predict.unshown(), out.read());
@@ -1583,12 +1620,17 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	}
 	ed.focused = focused;
 	let cursor = utf16_boundary(text, cursor.min(len));
+	// An editor drawn first while the link is lost.
+	ed.predict.set_lost(cx.st.host.offline);
 	// A selection made over the text expected (the host picking a word
 	// typed a moment ago) holds once the program's frame shows that text.
-	if ed.outgoing.as_mut().is_some_and(|out| !out.reconcile(text)) {
+	if let Some(out) = &mut ed.outgoing
+		&& !out.reconcile(text)
+	{
 		// It took them, or shows a draft of its own: its text tells which.
-		ed.outgoing = None;
-		ed.predict.restart();
+		// What followed them still acts on that draft.
+		let taken = !out.followed() || text.is_empty() || ed.predict.expects(text);
+		ed.end_outgoing(taken, ui.now);
 	}
 	ed.expire_prediction(ui.now);
 	let foreseen = ed.predict.newest().is_some_and(|e| e.text == text);
@@ -2199,6 +2241,7 @@ pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 	let el = m.el;
 	let ed = m.state::<Ed>();
 	ed.expire_prediction(now);
+	ed.predict.hold();
 	let Some(at) = ed.typing_echo(now) else {
 		return false;
 	};
@@ -2211,17 +2254,21 @@ pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 	}
 	match sent {
 		Sent::Text(typed) if !lost && !typed.is_empty() && !typed.contains(char::is_control) => {
+			ed.predict.key(Some(typed));
 			ed.expect_typing(at.typed(typed), at.cursor, at.cursor, len16(typed));
 		},
 		Sent::Backspace if !lost => {
+			ed.predict.key(None);
 			let next = at.backspace();
-			if next != at {
+			if next == at {
+				ed.follow();
+			} else {
 				let from = next.cursor;
 				ed.expect_typing(next, from, at.cursor, 0);
 			}
 		},
 		// Return on nothing typed since the message.
-		Sent::Clear if !lost && ed.outgoing.is_some() && at.text.trim().is_empty() => {},
+		Sent::Clear if !lost && ed.outgoing.is_some() && at.text.trim().is_empty() => ed.follow(),
 		// A draft kept through a lost link holds its Return back itself.
 		Sent::Clear | Sent::Submit
 			if ed.sendable
@@ -2237,7 +2284,7 @@ pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 			let before = ed.outgoing.take();
 			ed.outgoing = Some(Outgoing::add(before, at, &mut ed.predict, now));
 		},
-		Sent::Submit => ed.predict.follow(false),
+		Sent::Submit => ed.follow(),
 		_ if ed.unsent.is_some() || ed.masked() => ed.clear_prediction(now),
 		_ if ed.outgoing.is_some() => {
 			ed.predict
@@ -2282,24 +2329,32 @@ pub fn stop_sending(ui: &mut Document, m: &mut Mounted) -> bool {
 	true
 }
 
-/// The link to editor `m`'s program is back: what it held goes out only now
-/// ([`editing::Predict::reconnected`]).
-pub fn reconnected(m: &mut Mounted) {
+/// The link to editor `m`'s program is lost (`offline`), or back, at `now`:
+/// what it held goes out only now ([`editing::Predict::set_lost`]).
+///
+/// What waited too long by then goes first, as no wait is over while it is
+/// lost.
+pub fn set_offline(m: &mut Mounted, offline: bool, now: f64) {
 	if m.get::<Ed>().is_some() {
-		m.state::<Ed>().predict.reconnected();
+		let ed = m.state::<Ed>();
+		ed.expire_prediction(now);
+		ed.predict.set_lost(offline);
 	}
 }
 
-/// Frame `seq` of editor `m`'s program drew at `now`: the wait of what the
+/// The frames of editor `m`'s program drew at `now`, `frames` applied so far
+/// ([`stencil_term::surface::Surface::frames`]): the wait of what the
 /// editor expects starts ([`editing::Predict::heard`]).
-pub fn heard(m: &mut Mounted, now: f64, seq: u64) {
-	if m.get::<Ed>().is_none() {
+///
+/// Those that still come over a lost link answer nothing it holds.
+pub fn heard(m: &mut Mounted, now: f64, frames: u64) {
+	if m.get::<Ed>().is_none_or(|ed| ed.predict.held()) {
 		return;
 	}
 	let ed = m.state::<Ed>();
-	ed.predict.heard(now, seq);
+	ed.predict.heard(now, frames);
 	if let Some(out) = &mut ed.outgoing {
-		out.heard(now, seq);
+		out.heard(now, frames);
 		// What was typed since waits for the message first.
 		ed.predict.restart();
 	}
@@ -2678,8 +2733,10 @@ fn field_lines(ui: &Document, runs: &[Run], text: &str) -> Option<Vec<FieldLine>
 }
 
 /// The `typo` decoration of editor `m` (node `id`) under viewport point `at`,
-/// with the document's spell checker's guesses for it. `None` off a typo or
-/// without a checker. Needs layout.
+/// with the document's spell checker's guesses for it.
+///
+/// `None` off a typo, without a checker, or while [`replace`] would not correct
+/// it. Needs layout.
 pub fn misspelling_at(ui: &Document, m: &Mounted, id: &str, at: Vec2) -> Option<Misspelling> {
 	let checker = ui.spell_checker()?;
 	let hit = ui.hit_test(at.x, at.y)?;
@@ -2687,7 +2744,7 @@ pub fn misspelling_at(ui: &Document, m: &Mounted, id: &str, at: Vec2) -> Option<
 	if !ui.ancestors(typo).any(|a| a == m.el) {
 		return None;
 	}
-	let ed = m.get::<Ed>()?;
+	let ed = m.get::<Ed>().filter(|ed| ed.correctable())?;
 	let (flow, d) = (ed.text?, ed.drawn.as_ref()?);
 	let runs = runs(ui, flow, d)?;
 	let off = byte_to_utf16(&d.text, byte_at(ui, &runs, ui.text_position_at(at)?)?);
@@ -2708,10 +2765,11 @@ pub fn misspelling_at(ui: &Document, m: &Mounted, id: &str, at: Vec2) -> Option<
 /// The `edit` event replacing `typo` in editor `m` with `with`, the caret
 /// after it; `None` when the editor's text no longer holds the word there.
 ///
-/// It is measured against the text drawn: whether it still fits once the
-/// program reads what was typed before it is unknown.
+/// It is measured against the text drawn, so there is none either while a
+/// message is on its way or the program has yet to show other text: with that
+/// as long as the one drawn, the event would fit it and replace part of it.
 pub fn replace(m: &mut Mounted, typo: &Misspelling, with: &str) -> Option<Value> {
-	m.get::<Ed>().filter(|ed| ed.outgoing.is_none())?;
+	m.get::<Ed>().filter(|ed| ed.correctable())?;
 	let ed = m.state::<Ed>();
 	let text = &ed.drawn.as_ref()?.text;
 	let bytes = utf16_to_byte(text, typo.range.start)..utf16_to_byte(text, typo.range.end);
@@ -2729,9 +2787,13 @@ pub fn replace(m: &mut Mounted, typo: &Misspelling, with: &str) -> Option<Value>
 /// Editor `m`'s text and caret (UTF-16) as native editing works on them
 /// ([`Ed::state`]), for a host to edit elsewhere ([`crate::View::draft`]).
 ///
-/// `None` before its first draw, and while native editing steps aside from
-/// it: a modal or `readonly` field, a `secret`, typing kept for its program.
+/// `None` before its first draw, while native editing steps aside from it (a
+/// modal or `readonly` field, a `secret`, typing kept for its program), while
+/// a message is on its way, and while the text may lack typing the program has
+/// not shown ([`editing::Predict::open`]).
 pub fn content(ui: &Document, m: &Mounted) -> Option<(String, usize)> {
+	m.get::<Ed>()
+		.filter(|ed| ed.outgoing.is_none() && !ed.open())?;
 	editable(ui, m).map(|(text, cursor)| (text.to_owned(), cursor))
 }
 
@@ -2764,7 +2826,9 @@ pub fn content_with_decor(ui: &Document, m: &Mounted) -> Option<(String, usize, 
 	Some((text.to_owned(), cursor, decor))
 }
 
-/// Whether editor `m` has [`content`] now, without copying its text.
+/// Whether editor `m` has [`content`] now, or will once its program took the
+/// message on its way and shows the typing that text may lack; without copying
+/// it.
 pub fn has_content(ui: &Document, m: &Mounted) -> bool {
 	editable(ui, m).is_some()
 }
@@ -2772,7 +2836,7 @@ pub fn has_content(ui: &Document, m: &Mounted) -> bool {
 /// [`content`], borrowed from editor `m`.
 fn editable<'m>(ui: &Document, m: &'m Mounted) -> Option<(&'m str, usize)> {
 	let ed = m.get::<Ed>()?;
-	if ed.aside() || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
+	if ed.modal || ed.secret.is_some() || !ed.ahead.kept.is_empty() {
 		return None;
 	}
 	ed.state(ui.now)

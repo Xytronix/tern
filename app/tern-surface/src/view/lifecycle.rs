@@ -248,8 +248,11 @@ impl View {
 				}
 			}
 		}
-		if st.editing.settle {
+		if std::mem::take(&mut st.editing.settle) {
 			stop_sending(ui, st);
+			if let Some(id) = st.editing.focus.clone() {
+				arm(ui, &rc, st, &id);
+			}
 		}
 		st.host.hibernated = hibernated;
 		st.host.plain_links = env.plain_links;
@@ -569,7 +572,7 @@ impl View {
 		}
 		// After the editors matched their expectations against the frame.
 		if drew.is_some() {
-			program_drew(&mut cx, surface.seq());
+			program_drew(&mut cx, surface.frames());
 		}
 		crate::transition::collect(&mut cx);
 		// After the regions drew the hosts; before `force` ends, which redraws

@@ -2068,6 +2068,23 @@ fn acks_coalesce_to_the_highest_rendered_frame_and_reach_mirrors() {
 	assert_eq!(s.surfaces().get(key).map(crate::Surface::state), Some(SurfaceState::Closed));
 }
 
+/// The frames a screen applied count one each, whatever their numbers; those
+/// that restore a screen from a snapshot count for nothing.
+#[test]
+fn applied_frames_count_whatever_their_numbers() {
+	let mut s = screen(10, 4, 100, crate::SURFACE_BUDGET);
+	s.feed(&msg("o", &json!({"id": "s1"})));
+	for seq in [7, 1_000_000, 3] {
+		s.feed(&msg("f", &json!({"sf": "s1", "s": seq, "ops": []})));
+	}
+	assert_eq!((surface_s1(&s).frames(), surface_s1(&s).seq()), (3, 3));
+	let config = Config { surfaces: true, ..Config::default() };
+	let mut s = Screen::restore(&s.save(), config).expect("restores");
+	assert_eq!((surface_s1(&s).frames(), surface_s1(&s).seq()), (0, 3));
+	s.feed(&msg("f", &json!({"sf": "s1", "s": 4, "ops": []})));
+	assert_eq!(surface_s1(&s).frames(), 1);
+}
+
 /// The stall of a window out of sight: no host draws its frames, which are
 /// acknowledged as they apply instead, so the program never runs out of
 /// credits.

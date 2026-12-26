@@ -1,3 +1,8 @@
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, Ordering},
+};
+
 use stencil_kit::Select;
 use stencil_platform::PowerEvent;
 use stencil_ui::{InputEvent, Key, KeyPress, Modifiers, Pointer, PointerButton};
@@ -999,11 +1004,6 @@ fn capture_terminal(
 /// once, when the link is back; a confirmation pressed meanwhile never does.
 #[test]
 fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
-	use std::sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
-	};
-
 	/// A link that is lost while its flag is set.
 	struct Lossy(flume::Sender<Vec<u8>>, Arc<AtomicBool>);
 	impl stencil_term::Link for Lossy {
@@ -1086,7 +1086,7 @@ fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
 /// and one Return, whatever the composer draws meanwhile and while the user
 /// types on; the program's answers write nothing more. The send button sends
 /// the text whole though a list is open at the caret, whose row Return would
-/// accept.
+/// accept. ⌃G reaches neither the program nor the draft editor meanwhile.
 #[test]
 fn a_draft_sent_to_a_busy_program_goes_exactly_once() {
 	for (send_button, list) in [(false, false), (true, false), (true, true)] {
@@ -1169,6 +1169,21 @@ fn a_draft_sent_to_a_busy_program_goes_exactly_once() {
 		type_text(&mut app, "next");
 		play(&mut app, 100);
 		assert_eq!(drawn(&app), ("hello\nnext".to_owned(), true), "button: {send_button}");
+		// ⌃G stays Tern's meanwhile and opens nothing: omp's would start $EDITOR.
+		let pc = stencil_termview::Keyboard::HOST.is_pc();
+		let ctrl = Modifiers { primary: pc, secondary: !pc, ..Modifiers::default() };
+		assert!(crate::view::keys::kept(&app, &KeyPress::new(Key::Char('g'), ctrl)));
+		app.stage.lend_terms(&mut app.session);
+		app.ui.handle_input(InputEvent::KeyDown {
+			key:      Key::Char('g'),
+			mods:     ctrl,
+			repeat:   false,
+			physical: Default::default(),
+		});
+		app.stage.reclaim_terms(&mut app.session);
+		deliver(&mut app);
+		crate::view::draft::toggle(&mut app);
+		assert!(!crate::view::draft::is_open(&app));
 		// The answers: the draft taken, then the typing after it.
 		for (s, text) in [(3, "hello"), (4, ""), (5, "next")] {
 			let frame = serde_json::json!({"sf": "s1", "s": s + i32::from(list), "ops": [
@@ -1330,7 +1345,7 @@ impl Composing {
 /// an `edit` event and never as the word a second time.
 #[test]
 fn a_keyboard_correction_the_program_cannot_take_as_an_edit_goes_as_keys() {
-	for (word, with, keys_sent) in [
+	for ((word, with, keys_sent), held) in [
 		((3, 6), "the", "\x7f\x7f\x7fhe "),
 		((6, 7), "", "\x7f"),
 		((3, 7), "a\nb", "\x7f\x7f\x7f\x7fa\nb"),
@@ -1338,7 +1353,10 @@ fn a_keyboard_correction_the_program_cannot_take_as_an_edit_goes_as_keys() {
 		((0, 3), "X", "X"),
 		((0, 3), "a\nb", "a\nb"),
 		((0, 3), "", ""),
-	] {
+	]
+	.into_iter()
+	.flat_map(|case| [(case, false), (case, true)])
+	{
 		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
 		app.ui.set_viewport(1280.0, 800.0, 1.0);
 		let pane = app.session.focus_id().unwrap();
@@ -1346,7 +1364,15 @@ fn a_keyboard_correction_the_program_cannot_take_as_an_edit_goes_as_keys() {
 		screen.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\",\"send\"]}\x1b\\");
 		let frame = serde_json::json!({"sf": "s1", "s": 2, "ops": [["set", "ed", {"text": "one", "cursor": 3}]]});
 		screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
-		let (term, rx) = capture_terminal(screen);
+		screen.feed(b"\x1b[?2004h");
+		// A lost link holds input: a paste must not overtake it.
+		let (term, rx) = if held {
+			let (tx, rx) = flume::unbounded();
+			let link = Holding(tx, Arc::new(AtomicBool::new(true)));
+			(stencil_term::Terminal::remote(screen, link, &stencil_term::Inbox::new()), rx)
+		} else {
+			capture_terminal(screen)
+		};
 		app.session.pane_mut(pane).unwrap().term = Some(term);
 		let mut t = 0.0;
 		let mut play = |app: &mut Tern| {
@@ -1398,7 +1424,70 @@ fn a_keyboard_correction_the_program_cannot_take_as_an_edit_goes_as_keys() {
 			let len = keys[from..].find("\x1b\\").expect("a whole event") + 2;
 			keys.replace_range(from..from + len, "");
 		}
-		assert_eq!(keys, format!("\x1bteh {keys_sent}"));
+		let mut keys_sent = keys_sent.to_owned();
+		if held && with.contains('\n') {
+			keys_sent = keys_sent.replace(with, &format!("\x1b[200~{with}\x1b[201~"));
+		}
+		assert_eq!(keys, format!("\x1bteh {keys_sent}"), "held: {held}");
+	}
+}
+
+/// A link that keeps what is written while its flag is set, as a remote
+/// host's does.
+struct Holding(flume::Sender<Vec<u8>>, Arc<AtomicBool>);
+
+impl stencil_term::Link for Holding {
+	fn write(&mut self, bytes: &[u8]) {
+		self.0.send(bytes.to_vec()).unwrap();
+	}
+
+	fn holds_input(&self) -> bool {
+		self.1.load(Ordering::Relaxed)
+	}
+
+	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		None
+	}
+
+	fn clear(&mut self) {}
+}
+
+/// The program: its composer's text and the messages it was sent.
+#[derive(Default)]
+struct Program {
+	text: String,
+	sent: Vec<String>,
+}
+
+impl Program {
+	/// Reads `input` in order, as docs/src/protocol/input.md has it.
+	fn read(&mut self, input: &str) {
+		let mut rest = input;
+		while let Some(c) = rest.chars().next() {
+			if rest.starts_with("\x1b_") {
+				let (event, after) = rest.split_once("\x1b\\").expect("a whole event");
+				rest = after;
+				if let Some(event) = event.strip_prefix("\x1b_tsp;e;") {
+					let event: serde_json::Value = serde_json::from_str(event).unwrap();
+					let at = |name: &str| event[name].as_u64().unwrap() as usize;
+					if event["ev"] == "edit" && at("len") == self.text.len() {
+						let with = event["text"].as_str().unwrap();
+						self.text.replace_range(at("from")..at("to"), with);
+					}
+				}
+				continue;
+			}
+			rest = &rest[c.len_utf8()..];
+			if c == '\r' {
+				self.sent.push(std::mem::take(&mut self.text));
+			} else if c != '\x1b' {
+				self.text.push(c);
+			}
+		}
 	}
 }
 
@@ -1409,68 +1498,6 @@ fn a_keyboard_correction_the_program_cannot_take_as_an_edit_goes_as_keys() {
 /// and before the program answers). No older text draws as sent.
 #[test]
 fn typing_around_a_lost_link_is_sent_exactly_once() {
-	use std::sync::{
-		Arc,
-		atomic::{AtomicBool, Ordering},
-	};
-
-	/// A link that keeps what is written while its flag is set, as a remote
-	/// host's does.
-	struct Holding(flume::Sender<Vec<u8>>, Arc<AtomicBool>);
-	impl stencil_term::Link for Holding {
-		fn write(&mut self, bytes: &[u8]) {
-			self.0.send(bytes.to_vec()).unwrap();
-		}
-
-		fn holds_input(&self) -> bool {
-			self.1.load(Ordering::Relaxed)
-		}
-
-		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
-
-		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
-
-		fn exit_status(&mut self) -> Option<i32> {
-			None
-		}
-
-		fn clear(&mut self) {}
-	}
-
-	/// The program: its composer's text and the messages it was sent.
-	#[derive(Default)]
-	struct Program {
-		text: String,
-		sent: Vec<String>,
-	}
-	impl Program {
-		/// Reads `input` in order, as docs/src/protocol/input.md has it.
-		fn read(&mut self, input: &str) {
-			let mut rest = input;
-			while let Some(c) = rest.chars().next() {
-				if rest.starts_with("\x1b_") {
-					let (event, after) = rest.split_once("\x1b\\").expect("a whole event");
-					rest = after;
-					if let Some(event) = event.strip_prefix("\x1b_tsp;e;") {
-						let event: serde_json::Value = serde_json::from_str(event).unwrap();
-						let at = |name: &str| event[name].as_u64().unwrap() as usize;
-						if event["ev"] == "edit" && at("len") == self.text.len() {
-							let with = event["text"].as_str().unwrap();
-							self.text.replace_range(at("from")..at("to"), with);
-						}
-					}
-					continue;
-				}
-				rest = &rest[c.len_utf8()..];
-				if c == '\r' {
-					self.sent.push(std::mem::take(&mut self.text));
-				} else {
-					self.text.push(c);
-				}
-			}
-		}
-	}
-
 	// The text shown first, the message sent before the typing, the typing.
 	let cases = [
 		("", Some("yes"), "yes"),
@@ -1586,6 +1613,92 @@ fn typing_around_a_lost_link_is_sent_exactly_once() {
 				}
 			}
 		}
+	}
+}
+
+/// Typing behind a key of unknown effect the lost link holds reaches the agent
+/// once and in order, though the link stays lost past every time limit.
+#[test]
+fn typing_behind_a_held_key_outlasts_a_long_outage() {
+	// With a frame after the key the limit is a minute, else five.
+	for (key_lost, outage) in [(true, 301_000.0), (false, 61_000.0)] {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let pane = app.session.focus_id().unwrap();
+		let mut screen = chat_screen(1);
+		screen.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\",\"send\"]}\x1b\\");
+		let show = |screen: &mut stencil_term::Screen, s: u32, text: &str| {
+			let frame = serde_json::json!({"sf": "s1", "s": s, "ops": [
+				["set", "ed", {"text": text, "cursor": text.len()}],
+			]});
+			screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		};
+		show(&mut screen, 2, "abc");
+		let (tx, rx) = flume::unbounded();
+		let lost = Arc::new(AtomicBool::new(false));
+		app.session.pane_mut(pane).unwrap().term = Some(stencil_term::Terminal::remote(
+			screen,
+			Holding(tx, Arc::clone(&lost)),
+			&stencil_term::Inbox::new(),
+		));
+		let mut t = 0.0;
+		// Five frames, the first after `ms`.
+		let mut play = |app: &mut Tern, ms: f64| {
+			t += ms;
+			for _ in 0..5 {
+				t += 100.0;
+				app.stage.reclaim_terms(&mut app.session);
+				deliver(app);
+				app.render();
+				frame_at(app, t);
+			}
+		};
+		let input = |app: &mut Tern, event: InputEvent| {
+			app.stage.lend_terms(&mut app.session);
+			app.ui.handle_input(event);
+			app.stage.reclaim_terms(&mut app.session);
+			deliver(app);
+		};
+		let escape = || InputEvent::KeyDown {
+			key:      Key::Escape,
+			mods:     Modifiers::default(),
+			repeat:   false,
+			physical: Default::default(),
+		};
+		play(&mut app, 0.0);
+		rx.drain().for_each(drop);
+		if !key_lost {
+			input(&mut app, escape());
+			input(&mut app, InputEvent::Text(" d".to_owned()));
+			let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+			show(term.screen_mut(), 3, "abc");
+			play(&mut app, 0.0);
+		}
+		lost.store(true, Ordering::Relaxed);
+		play(&mut app, 0.0);
+		if key_lost {
+			input(&mut app, escape());
+			input(&mut app, InputEvent::Text(" d".to_owned()));
+		}
+		input(&mut app, InputEvent::Text("ef".to_owned()));
+		play(&mut app, outage);
+		input(&mut app, InputEvent::Text("x".to_owned()));
+		play(&mut app, 0.0);
+		lost.store(false, Ordering::Relaxed);
+		play(&mut app, 0.0);
+
+		let mut program = Program { text: "abc".to_owned(), sent: Vec::new() };
+		let mut s = 4;
+		for _ in 0..20 {
+			for input in rx.drain() {
+				program.read(std::str::from_utf8(&input).unwrap());
+				let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+				show(term.screen_mut(), s, &program.text);
+				s += 1;
+			}
+			play(&mut app, 500.0);
+		}
+		assert_eq!(program.text, "abc defx", "key lost: {key_lost}");
 	}
 }
 
