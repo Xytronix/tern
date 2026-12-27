@@ -561,6 +561,86 @@ fn held_recording(opening: bool) -> ((Daemon, Wakeup), flume::Receiver<Vec<u8>>,
 	((daemon, wake), typed, owner)
 }
 
+/// [`held_recording`] with a second viewer, once the program asked to close
+/// it: its last samples are still on their way.
+fn draining_recording() -> ((Daemon, Wakeup), flume::Receiver<Vec<u8>>, Frames, Frames) {
+	let ((mut daemon, wake), typed, owner) = held_recording(false);
+	let other = viewer(&mut daemon, 3, wire::VERSION, &[7], true);
+	ask(&mut daemon, &json!({"q":"mic-close","stream":"one"}));
+	assert_eq!(mic_asks(&owner), [wire::MicAsk::Close]);
+	told(&typed);
+	((daemon, wake), typed, owner, other)
+}
+
+/// Client `from` types into pane `7`.
+fn types(daemon: &mut Daemon, from: u64) {
+	daemon.note(Note::Request(from, Request::Input { pane: 7, bytes: Bytes::from_static(b"x") }));
+}
+
+/// The viewer sends a packet of stream `one`.
+fn sends_audio(daemon: &mut Daemon) {
+	daemon.note(Note::Request(2, Request::MicEvent {
+		pane:   7,
+		stream: "one".into(),
+		event:  wire::MicEvent::Audio { pcm: Bytes::from_static(b"\x00\x40"), level: 0.5 },
+	}));
+}
+
+#[test]
+fn typing_in_another_viewer_leaves_a_closing_recording_its_last_samples() {
+	let ((mut daemon, _wake), typed, owner, other) = draining_recording();
+	types(&mut daemon, 3);
+	sends_audio(&mut daemon);
+	let heard = told(&typed);
+	assert!(events(&heard, "mic-ended").is_empty(), "{heard:?}");
+	assert_eq!(events(&heard, "mic-audio").len(), 1, "the tail");
+	// The pane's one microphone is busy until then.
+	let open = json!({"q":"mic-open","stream":"two","endpoint":"3"});
+	ask(&mut daemon, &open);
+	assert_eq!(answers(&told(&typed))[0]["error"], "a microphone is already open");
+	answers_mic(&mut daemon, wire::MicOp::Close);
+	assert_eq!(told(&typed), [("r".into(), json!({"r":"mic-close","stream":"one"}))]);
+	sends_audio(&mut daemon);
+	assert!(told(&typed).is_empty(), "nothing after the answer");
+	assert!(mic_asks(&owner).is_empty(), "asked to close once");
+	ask(&mut daemon, &open);
+	assert_eq!(mic_asks(&other), [wire::MicAsk::Open { rate: 16_000 }]);
+}
+
+#[test]
+fn typing_in_another_viewer_stops_an_open_recording_at_once() {
+	let ((mut daemon, _wake), typed, owner) = held_recording(false);
+	let _other = viewer(&mut daemon, 3, wire::VERSION, &[7], true);
+	types(&mut daemon, 3);
+	assert_eq!(mic_asks(&owner), [wire::MicAsk::Close]);
+	assert_eq!(events(&told(&typed), "mic-ended").len(), 1);
+	sends_audio(&mut daemon);
+	assert!(told(&typed).is_empty());
+}
+
+#[test]
+fn a_closing_recording_ends_when_its_viewer_hides_the_pane_leaves_or_stalls() {
+	for how in ["hides", "leaves", "stalls"] {
+		let ((mut daemon, _wake), typed, _owner, _other) = draining_recording();
+		types(&mut daemon, 3);
+		told(&typed);
+		match how {
+			"hides" => daemon.note(Note::Request(2, Request::Shown { panes: Vec::new() })),
+			"leaves" => daemon.note(Note::Gone(2)),
+			_ => {
+				daemon.mic_due(Instant::now() + Duration::from_secs(4));
+				assert!(told(&typed).is_empty(), "still in time");
+				daemon.mic_due(Instant::now() + Duration::from_secs(5));
+			},
+		}
+		let heard = told(&typed);
+		assert_eq!(events(&heard, "mic-ended").len(), 1, "{how}");
+		assert_eq!(answers(&heard), [json!({"r":"mic-close","stream":"one"})], "{how}");
+		sends_audio(&mut daemon);
+		assert!(told(&typed).is_empty(), "{how}: no audio after");
+	}
+}
+
 /// Pane `7`'s program sends TSP message `verb`.
 fn draws(daemon: &mut Daemon, verb: &str, body: &Value) {
 	written(daemon, 7, format!("\x1b_tsp;{verb};{body}\x1b\\").as_bytes());

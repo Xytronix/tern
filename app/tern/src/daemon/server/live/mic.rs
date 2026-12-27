@@ -11,6 +11,9 @@ use crate::daemon::wire::{MicAsk, MicEvent, MicOp};
 /// Why a recording ended whose program can't have read the user's release.
 const RELEASED: &str = "the push-to-talk key or button was released";
 
+/// How long the viewer has to send the last samples after a close.
+const DRAIN: Duration = Duration::from_secs(5);
+
 /// One recording per pane. A close can arrive while opening, for instance
 /// when the user releases push-to-talk during a permission prompt.
 pub(super) struct Recording {
@@ -18,6 +21,9 @@ pub(super) struct Recording {
 	stream:   String,
 	opening:  bool,
 	closes:   usize,
+	/// When its first close was asked: it ends [`DRAIN`] later without the
+	/// viewer's answer.
+	closed:   Option<Instant>,
 	/// The viewer's input that ended it: a key released or the button tapped.
 	released: Option<Bytes>,
 }
@@ -26,11 +32,16 @@ impl Daemon {
 	/// True only for the remote microphone whose user last typed here.
 	fn mic_active(&self, pane: u64, owner: u64) -> bool {
 		self.live.panes.get(&pane).and_then(|p| p.typist) == Some(owner)
-			&& self.clients.get(&owner).is_some_and(|client| {
-				hosts_audio(client)
-					&& client.conn.version >= wire::MIC_STREAM_LEVEL
-					&& client.view.shown.contains(&pane)
-			})
+			&& self.mic_present(pane, owner)
+	}
+
+	/// Whether `owner` is attached with a microphone and shows pane `pane`.
+	fn mic_present(&self, pane: u64, owner: u64) -> bool {
+		self.clients.get(&owner).is_some_and(|client| {
+			hosts_audio(client)
+				&& client.conn.version >= wire::MIC_STREAM_LEVEL
+				&& client.view.shown.contains(&pane)
+		})
 	}
 
 	/// Bind a fresh recording to a visible, microphone-capable endpoint.
@@ -54,6 +65,7 @@ impl Daemon {
 					stream: stream.clone(),
 					opening: true,
 					closes: 0,
+					closed: None,
 					released: None,
 				});
 				self.send(owner, &Reply::MicCall { pane, stream, ask: MicAsk::Open { rate } });
@@ -80,6 +92,7 @@ impl Daemon {
 		};
 		mic.closes += 1;
 		if mic.closes == 1 {
+			mic.closed = Some(Instant::now());
 			let owner = mic.owner;
 			let opening = mic.opening;
 			self.send(owner, &Reply::MicCall { pane, stream, ask: MicAsk::Close });
@@ -235,12 +248,39 @@ impl Daemon {
 		}
 	}
 
-	/// An endpoint hidden, disconnected or no longer active must stop.
+	/// An endpoint hidden, disconnected or no longer active must stop. One
+	/// asked to close records no more: another viewer's typing leaves it to
+	/// send its last samples.
 	pub(super) fn mic_check(&mut self, pane: u64) {
-		if let Some(mic) = self.live.panes.get(&pane).and_then(|p| p.mic.as_ref())
-			&& !self.mic_active(pane, mic.owner)
-		{
+		let Some(mic) = self.live.panes.get(&pane).and_then(|p| p.mic.as_ref()) else {
+			return;
+		};
+		let stays = if mic.closed.is_some() {
+			self.mic_present(pane, mic.owner)
+		} else {
+			self.mic_active(pane, mic.owner)
+		};
+		if !stays {
 			self.mic_end(pane, Some("the microphone viewer is no longer active"), true);
+		}
+	}
+
+	/// Ends the recordings whose viewer has not answered their close in time.
+	pub(in crate::daemon::server) fn mic_due(&mut self, now: Instant) {
+		let late: Vec<u64> = self
+			.live
+			.panes
+			.iter()
+			.filter(|(_, p)| {
+				p.mic
+					.as_ref()
+					.and_then(|mic| mic.closed)
+					.is_some_and(|at| now.saturating_duration_since(at) >= DRAIN)
+			})
+			.map(|(&pane, _)| pane)
+			.collect();
+		for pane in late {
+			self.mic_end(pane, Some("the microphone viewer did not finish sending"), false);
 		}
 	}
 

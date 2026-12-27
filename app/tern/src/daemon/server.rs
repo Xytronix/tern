@@ -1590,6 +1590,7 @@ impl Daemon {
 			}
 			self.answer_waits();
 			self.attention_due(Instant::now());
+			self.mic_due(Instant::now());
 			#[cfg(hosts)]
 			self.push_due(Instant::now());
 			self.autosave();

@@ -93,6 +93,9 @@ A missing or empty `stream` gets an `error` event rather than a reply.
 Close on release, even if the open is unanswered. Losing the endpoint,
 hiding its pane, another viewer taking the keys, revoking permission, or
 the device failing ends the recording. A pending open fails instead of
-sending `mic-ended`. A clean close needs no `mic-ended`. Tern also stops
-when your program exits, says `hello` again, drops the feature, returns to
-the shell or loses its pane.
+sending `mic-ended`. A clean close needs no `mic-ended`. After your
+`mic-close`, another viewer taking the keys no longer cuts off the final
+samples; a viewer that hides the pane, disconnects or takes over five
+seconds still does. Until the reply, a new `mic-open` is refused. Tern
+also stops when your program exits, says `hello` again, drops the
+feature, returns to the shell or loses its pane.
