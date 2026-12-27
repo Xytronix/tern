@@ -225,9 +225,9 @@ use super::*;
 /// (`crate::files::wire::Request::Recover`, [`RECOVER_LEVEL`]).
 /// 102: windows tell the file hub what they renamed, and its buffers follow
 /// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
-/// 103: the file hub runs every save asked and says which it answers, and
-/// keeps text another window shows when one leaves it unsaved
-/// ([`SAVE_ANSWERS_LEVEL`]).
+/// 103: the file hub runs every save asked and says which it answers, keeps
+/// text another window shows when one leaves it unsaved, and takes back any
+/// file's text, not only a note's ([`SAVE_ANSWERS_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
@@ -330,9 +330,11 @@ pub const LARGE_UI_LEVEL: u32 = 86;
 /// [`crate::files::wire::Request::Thumbnail`].
 pub const THUMBNAIL_LEVEL: u32 = 79;
 
-/// First level whose file hub answers each
-/// [`crate::files::wire::Request::Save`] under its number, and reads
-/// [`crate::files::wire::Request::Revert`]'s `leaving`.
+/// First level whose file hub says which save it answers.
+///
+/// It also reads [`crate::files::wire::Request::Revert`]'s `leaving` and
+/// weighs any file's text a window gives back
+/// ([`crate::files::wire::Request::Recover`]).
 pub const SAVE_ANSWERS_LEVEL: u32 = 103;
 
 /// First level whose catalogs carry named UI entries and whose daemons

@@ -390,7 +390,7 @@ fn step(app: &mut Tern, redo: bool) {
 }
 
 /// Done: the keyboard goes down and the pill comes back; with auto-save on
-/// the edits save now.
+/// this window's edits save now.
 fn done(app: &mut Tern) {
 	let Some(id) = app.session.focus_id() else {
 		return;
@@ -400,7 +400,8 @@ fn done(app: &mut Tern) {
 		.session
 		.pane(id)
 		.and_then(Pane::file)
-		.is_some_and(|b| b.dirty);
+		.is_some_and(|b| b.dirty)
+		&& edited_here(app, id);
 	if dirty && matches!(app.session.settings.files.auto_save, AutoSave::AfterDelay(_)) {
 		super::save(app, id);
 	}
@@ -524,13 +525,19 @@ pub fn phone_pop(app: &mut Tern, pane: u64, levels: usize) {
 	}
 }
 
+/// Whether the unsaved text of file page `id` has edits made in this window:
+/// auto-save writes those, never what only another window typed.
+fn edited_here(app: &Tern, id: u64) -> bool {
+	app.files.doc_of_block(id).is_some_and(|d| d.edited)
+}
+
 /// Closes file page `id`, its caller back as it stood ([`Return`], once it
-/// went: [`sweep`]): at once when nothing would be lost; with unsaved text,
-/// once it saved when auto-save is on, else after asking
+/// went: [`sweep`]): at once when nothing would be lost; with this window's
+/// edits unsaved, once they saved when auto-save is on; else after asking
 /// ([`super::sheets::ask_leave`]). False unless it went at once.
 fn leave(app: &mut Tern, id: u64) -> bool {
 	if super::loses_text(app, id) {
-		if matches!(app.session.settings.files.auto_save, AutoSave::Off) {
+		if matches!(app.session.settings.files.auto_save, AutoSave::Off) || !edited_here(app, id) {
 			super::sheets::ask_leave(app, id);
 		} else {
 			super::save_then(app, id, super::Leave::Close);

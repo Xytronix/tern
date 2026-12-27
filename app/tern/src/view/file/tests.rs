@@ -1896,6 +1896,123 @@ enum Way {
 	Table,
 }
 
+/// A desktop window on `a.md`, and a phone's file page on it, open before
+/// "theirs " was typed in the desktop's; the phone's auto-save is `auto`.
+fn phone_page(auto: crate::settings::AutoSave) -> (tempfile::TempDir, FileRef, [(Tern, u64); 2]) {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut desk, _) = window_on(&hub, dir.path());
+	let (mut phone, _) = window_on(&hub, dir.path());
+	phone.ui.set_viewport(390.0, 844.0, 1.0);
+	phone.session.settings.files.auto_save = auto;
+	let on = crate::view::phone::Script::Phone(None);
+	on.run(&mut phone).expect("the phone shell");
+	assert!(crate::view::phone::on(&phone));
+	let file = file_in(dir.path(), "a.md", "alpha\n");
+	let show = |app: &mut Tern, how| {
+		let block = open(app, Open::new(file.clone(), how)).expect("a file block");
+		until(app, "the load", |app| {
+			app.files
+				.doc_of_block(block)
+				.is_some_and(|d| d.load == Load::Ready)
+		});
+		block
+	};
+	let edited = show(&mut desk, Where::Beside);
+	let page = show(&mut phone, Where::Default);
+	assert!(phone.session.covered(page).is_some(), "a page over the pane");
+	type_before(&mut desk, edited, "theirs ");
+	acknowledged(&mut desk);
+	until(&mut phone, "the edit", |app| shows(app, page).as_deref() == Some("theirs alpha\n"));
+	(dir, file, [(desk, edited), (phone, page)])
+}
+
+/// The text file block `block` shows.
+fn shows(app: &Tern, block: u64) -> Option<String> {
+	let text = app.files.doc_of_block(block)?.text.clone()?;
+	let text = text.borrow().text.to_string();
+	Some(text)
+}
+
+/// Whether the phone's sheet asks about leaving.
+fn asks_to_leave(app: &Tern) -> bool {
+	let rows = app
+		.ui
+		.query_all("[data-key=leave-discard]")
+		.expect("selector");
+	!rows.is_empty()
+}
+
+/// Back on the phone, auto-save on, over text only another window typed: it
+/// asks, and nothing is written.
+#[test]
+fn back_never_saves_another_windows_text() {
+	let auto = crate::settings::AutoSave::AfterDelay(1000);
+	let (_dir, file, [_desk, (mut phone, page)]) = phone_page(auto);
+	phone_pop(&mut phone, page, 1);
+	for _ in 0..20 {
+		thread::sleep(Duration::from_millis(5));
+		poll(&mut phone);
+	}
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "alpha\n");
+	assert!(asks_to_leave(&phone) && phone.session.pane(page).is_some());
+}
+
+/// Discard on the phone's leaving sheet leaves another window its text.
+#[test]
+fn back_discard_keeps_another_windows_text() {
+	let (_dir, file, [(mut desk, edited), (mut phone, page)]) =
+		phone_page(crate::settings::AutoSave::Off);
+	phone_pop(&mut phone, page, 1);
+	let row = phone
+		.ui
+		.query_all("[data-key=leave-discard]")
+		.expect("selector")[0];
+	phone.ui.click(row);
+	phone.drain_deferred();
+	assert!(app_left(&phone, page));
+	// Long enough for the hub to have dropped the text.
+	thread::sleep(Duration::from_millis(100));
+	poll(&mut desk);
+	assert_eq!(shows(&desk, edited).as_deref(), Some("theirs alpha\n"));
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "alpha\n");
+}
+
+/// Back on the phone still saves the page's own edits when auto-save is on.
+#[test]
+fn back_still_saves_own_edits() {
+	let auto = crate::settings::AutoSave::AfterDelay(1000);
+	let (_dir, file, [_desk, (mut phone, page)]) = phone_page(auto);
+	type_before(&mut phone, page, "mine ");
+	let doc = phone.files.doc_of_block(page).map(|d| d.id).expect("bound");
+	saves::edited_for_auto_save(&mut phone, doc, true);
+	phone_pop(&mut phone, page, 1);
+	assert!(!asks_to_leave(&phone));
+	until(&mut phone, "the page leaving", |app| app_left(app, page));
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "mine theirs alpha\n");
+}
+
+/// Edits of this window dropped in another are not its own any more: Back
+/// does not save what is typed there next.
+#[test]
+fn back_asks_about_text_typed_after_its_own_was_dropped() {
+	let auto = crate::settings::AutoSave::AfterDelay(1000);
+	let (_dir, _file, [(mut desk, edited), (mut phone, page)]) = phone_page(auto);
+	type_before(&mut phone, page, "mine ");
+	let doc = phone.files.doc_of_block(page).map(|d| d.id).expect("bound");
+	saves::edited_for_auto_save(&mut phone, doc, true);
+	acknowledged(&mut phone);
+	until(&mut desk, "the phone's edit", |app| {
+		shows(app, edited).as_deref() == Some("mine theirs alpha\n")
+	});
+	action(&mut desk, edited, FileAction::Revert);
+	until(&mut desk, "the revert", |app| shows(app, edited).as_deref() == Some("alpha\n"));
+	type_before(&mut desk, edited, "again ");
+	until(&mut phone, "the new text", |app| shows(app, page).as_deref() == Some("again alpha\n"));
+	phone_pop(&mut phone, page, 1);
+	assert!(asks_to_leave(&phone));
+}
+
 /// Whether file block `block` left.
 fn app_left(app: &Tern, block: u64) -> bool {
 	app.session.pane(block).and_then(Pane::file).is_none()

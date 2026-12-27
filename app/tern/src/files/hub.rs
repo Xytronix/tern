@@ -155,8 +155,8 @@ use super::{
 	disk::{self, Blocks},
 	journal,
 	wire::{
-		CHUNK, DISK, Disk, DiskChange, EntryKind, Error, GitBases, Meta, NOTE_PREFIX, REPLACE,
-		ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, note_id,
+		CHUNK, DISK, Disk, DiskChange, EntryKind, Error, GitBases, HUB_BITS, Meta, NOTE_PREFIX,
+		REPLACE, ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, note_id,
 	},
 };
 use crate::{daemon::outbox::Outbox, pb};
@@ -224,10 +224,6 @@ const WORKERS: usize = 4;
 /// The first connection id [`Hub::attach`] hands out (daemon connections
 /// count up from 1).
 const IN_PROCESS: u64 = 1 << 62;
-
-/// Where the part of a handle that names its hub starts
-/// ([`first_handle`]).
-const HUB_BITS: u32 = 32;
 
 /// The first handle of a hub: its upper half is the hub's own, so a handle
 /// a window had from a hub before never names a buffer of this one, and
@@ -959,8 +955,8 @@ enum Msg {
 		version: u64,
 		/// The connection that saved.
 		conn:    u64,
-		/// Its number for the save.
-		save:    u64,
+		/// Its window's numbers for it ([`SaveRequest::saves`]).
+		saves:   Vec<u64>,
 		/// It wrote the buffer's own file (not Save As).
 		own:     bool,
 		/// Save As: the new path.
@@ -1163,11 +1159,13 @@ impl Outside {
 /// A window's copy of a buffer.
 struct Replica {
 	/// Its id: the origin of its changes.
-	id:   u64,
+	id:      u64,
 	/// The connection showing it (`None` while it is away).
-	conn: Option<u64>,
+	conn:    Option<u64>,
+	/// The connection its text is on the way to ([`State::attach`]).
+	opening: Option<u64>,
 	/// The last sequence number applied.
-	seq:  u64,
+	seq:     u64,
 }
 
 /// A logged change.
@@ -1198,8 +1196,9 @@ struct Waiter {
 struct SaveRequest {
 	/// The connection saving ([`AUTO`]: the hub itself, saving a note).
 	conn:        u64,
-	/// Its window's number for it.
-	save:        u64,
+	/// Its window's numbers for it, and for the ones it stands for
+	/// ([`Entry::queue_save`]).
+	saves:       Vec<u64>,
 	/// Save As.
 	to:          Option<String>,
 	/// Overwrite this disk content.
@@ -1218,7 +1217,7 @@ struct Closed {
 	past: Vec<Disk>,
 }
 
-/// A note's text a window gives back ([`Request::Recover`]).
+/// A text a window gives back ([`Request::Recover`]).
 struct Given {
 	/// The connection.
 	conn:    u64,
@@ -1250,7 +1249,15 @@ struct Settled {
 	at:      Option<u64>,
 }
 
-/// What a text given back ([`Given`]) is to its note ([`Entry::weigh`]).
+impl Settled {
+	/// Whether it is `given`, given back before.
+	fn is(&self, given: &Given) -> bool {
+		(self.was, self.replica, self.version) == (given.was, given.replica, given.version)
+	}
+}
+
+/// What a text given back ([`Given`]) is to its buffer ([`Entry::weigh`],
+/// [`Entry::weigh_file`]).
 enum Verdict {
 	/// The buffer has all of it.
 	Held,
@@ -1266,10 +1273,10 @@ const AUTO: u64 = 0;
 
 impl SaveRequest {
 	/// A note's own save.
-	const fn auto() -> Self {
+	fn auto() -> Self {
 		Self {
 			conn:        AUTO,
-			save:        0,
+			saves:       vec![0],
 			to:          None,
 			over:        None,
 			create_dirs: true,
@@ -1285,8 +1292,16 @@ struct Entry {
 	note:        Option<String>,
 	/// When a note's own save is due.
 	save_at:     Option<Instant>,
-	/// A note's texts windows gave back.
+	/// Texts windows gave back that are settled.
 	settled:     Vec<Settled>,
+	/// Texts given back by windows its own is still on the way to.
+	early:       Vec<Given>,
+	/// The version its unsaved text was last dropped at (Revert, Don't Save):
+	/// a window that saw only what came before may hold text it lacks.
+	dropped:     u64,
+	/// Whose the last changes are, all in a row, and the version before them:
+	/// nobody else changed it since.
+	tail:        (u64, u64),
 	/// Its last window closed it: it goes once its save is written.
 	closing:     bool,
 	/// A note deleted while loading or saving: it goes (with its file)
@@ -1318,10 +1333,11 @@ struct Entry {
 	replicas:    Vec<Replica>,
 	/// A save runs.
 	saving:      bool,
-	/// The saves to run after it, in order.
+	/// Saves to run after it, in order.
 	save_next:   VecDeque<SaveRequest>,
-	/// It was saved while a rename was under way: its windows are told once
-	/// the text is where the file is.
+	/// The connections, with their numbers for it, that asked for a save
+	/// made while a rename was under way: they and its other windows are told
+	/// once the text is where the file is.
 	unsaid:      Vec<(u64, u64)>,
 	/// Windows its text is on the way to ([`State::attach`]).
 	attaching:   usize,
@@ -1373,6 +1389,9 @@ impl Entry {
 			note: None,
 			save_at: None,
 			settled: Vec::new(),
+			early: Vec::new(),
+			dropped: 0,
+			tail: (0, 0),
 			closing: false,
 			delete: false,
 			loading: None,
@@ -1471,6 +1490,28 @@ impl Entry {
 		self.note.is_some() && matches!(self.seen, Some(Outside::Modified(_)))
 	}
 
+	/// What `given` is to this file, open as `handle`: put back when the
+	/// buffer has no unsaved text, or none but what the window had itself.
+	fn weigh_file(&self, handle: u64, given: &Given) -> Verdict {
+		// What the window saw of this very buffer is still in it.
+		let same = given.was == handle && given.version >= self.dropped;
+		// The same text once more, its answer lost. One of another copy says
+		// nothing of this one: the text may have been dropped between them.
+		let again = self.settled.iter().any(|s| s.is(given));
+		if again || given.text == self.rope || same && !given.pending {
+			return Verdict::Held;
+		}
+		// Changes of its own whose answer it missed are its own still.
+		let (origin, before) = self.tail;
+		let alone =
+			given.version == self.version() || origin == given.replica && before <= given.version;
+		if self.is_clean() || same && alone {
+			Verdict::Newer
+		} else {
+			Verdict::Unknown
+		}
+	}
+
 	/// What `given` is to this note, open as `handle`.
 	fn weigh(&self, handle: u64, given: &Given) -> Verdict {
 		// Revisions compare only within one buffer.
@@ -1493,6 +1534,22 @@ impl Entry {
 		} else {
 			Verdict::Unknown
 		}
+	}
+
+	/// Has `save` run after the ones asked before. The last of those goes
+	/// when it is to the same file, as it writes nothing `save` does not: its
+	/// numbers are answered with `save`'s. One further back stays, a Save As
+	/// between them changing which file it is.
+	fn queue_save(&mut self, mut save: SaveRequest) {
+		if let Some(before) = self
+			.save_next
+			.pop_back_if(|last| (last.conn, &last.to) == (save.conn, &save.to))
+		{
+			save.saves.splice(0..0, before.saves);
+			// Older windows' saves all have the number 0: one answer.
+			save.saves.dedup();
+		}
+		self.save_next.push_back(save);
 	}
 
 	/// The save of its text as it is.
@@ -1549,6 +1606,9 @@ impl Entry {
 		changes.apply(&mut self.rope);
 		if let Some(before) = before {
 			lsp.did_change(&self.path, version, &before, &changes, self.rope.snapshot());
+		}
+		if origin != self.tail.0 {
+			self.tail = (origin, version - 1);
 		}
 		self.log.push_back(Logged { version, origin, seq, changes });
 		if self.log.len() > KEEP {
@@ -1932,8 +1992,8 @@ impl State {
 				self.attached(handle, conn, replica, version, &path);
 				self.next_rename();
 			},
-			Msg::Saved { handle, version, conn, save, own, to, result } => {
-				self.saved(handle, version, (conn, save), own, to, result);
+			Msg::Saved { handle, version, conn, saves, own, to, result } => {
+				self.saved(handle, version, (conn, saves), own, to, result);
 				self.next_rename();
 				self.end_flushes();
 			},
@@ -1989,15 +2049,30 @@ impl State {
 				self.tell_stat(conn, id, &path);
 			},
 			Msg::Checked { handle, version, path, kind, check } => {
+				// Another window came for the text its last one left.
+				let kept = matches!(kind, CheckKind::Leave(conn) if self.shown_elsewhere(conn, handle));
 				if let Some(entry) = self.files.get_mut(&handle) {
-					if entry.path == path {
+					// Only a buffer with unsaved text has any to drop.
+					let asked = matches!(kind, CheckKind::Revert(_) | CheckKind::Leave(_)) && !kept;
+					let unsaved = !entry.is_clean();
+					if kept {
+						self.checked(handle, version, Check::Unchanged);
+					} else if entry.path == path {
 						self.checked(handle, version, check);
+						if asked
+							&& unsaved
+							&& let Some(entry) = self.files.get_mut(&handle)
+							&& entry.is_clean()
+						{
+							entry.dropped = entry.version();
+							entry.settled.clear();
+						}
 					} else {
 						// Of the path it had before: only what a window asked for
 						// is looked at again.
 						entry.checking = false;
 						let recheck = std::mem::take(&mut entry.recheck);
-						if matches!(kind, CheckKind::Revert(_)) {
+						if asked {
 							self.check(handle, kind);
 						} else if recheck {
 							self.check(handle, CheckKind::Watch);
@@ -2041,7 +2116,11 @@ impl State {
 				if replica.conn == Some(conn) {
 					replica.conn = None;
 				}
+				if replica.opening == Some(conn) {
+					replica.opening = None;
+				}
 			}
+			entry.early.retain(|given| given.conn != conn);
 			if let Some(waiters) = &mut entry.loading {
 				waiters.retain(|w| w.conn != conn);
 			}
@@ -2084,20 +2163,21 @@ impl State {
 
 	/// Sends `reply` to every window showing `handle`.
 	fn broadcast(&self, handle: u64, reply: &Reply) {
-		// No window's connection is `AUTO`.
-		self.broadcast_but(handle, AUTO, reply);
+		self.broadcast_but(handle, &[], reply);
 	}
 
-	/// Whether a window other than `conn`'s shows `handle` now.
+	/// Whether a window other than `conn`'s shows `handle` or is about to.
 	fn shown_elsewhere(&self, conn: u64, handle: u64) -> bool {
-		self
-			.files
-			.get(&handle)
-			.is_some_and(|e| e.replicas.iter().any(|r| r.conn.is_some_and(|c| c != conn)))
+		self.files.get(&handle).is_some_and(|e| {
+			e.replicas
+				.iter()
+				.any(|r| r.conn.or(r.opening).is_some_and(|c| c != conn))
+		})
 	}
 
-	/// Sends `reply` to every window showing `handle` but `conn`'s.
-	fn broadcast_but(&self, handle: u64, conn: u64, reply: &Reply) {
+	/// Sends `reply` to every window showing `handle` but the ones that
+	/// `asked` for a save.
+	fn broadcast_but(&self, handle: u64, asked: &[(u64, u64)], reply: &Reply) {
 		let Some(entry) = self.files.get(&handle) else {
 			return;
 		};
@@ -2105,10 +2185,19 @@ impl State {
 			.replicas
 			.iter()
 			.filter_map(|r| r.conn)
-			.filter(|&c| c != conn)
+			.filter(|conn| asked.iter().all(|(c, _)| c != conn))
 			.filter_map(|c| self.conns.get(&c))
 			.map(|c| &c.sink);
 		broadcast(sinks, reply);
+	}
+
+	/// Tells the windows of `handle` how a save ended: those that `asked`
+	/// under each of their numbers, the others under 0.
+	fn answer(&self, handle: u64, asked: &[(u64, u64)], reply: impl Fn(u64) -> Reply) {
+		self.broadcast_but(handle, asked, &reply(0));
+		for &(conn, save) in asked {
+			self.send(conn, reply(save));
+		}
 	}
 
 	/// Sends every window showing `handle` its metadata again.
@@ -2177,7 +2266,7 @@ impl State {
 					sink.send(Reply::Resumed { id, handle, version });
 					return;
 				}
-				self.take_back(handle, &Given { conn, id, base, was, replica, version, pending, text });
+				self.take_back(handle, Given { conn, id, base, was, replica, version, pending, text });
 			},
 			Request::Bytes { id, path, offset, len } => {
 				let note = note_id(&path).map(|id| self.notes.file(id));
@@ -2228,19 +2317,34 @@ impl State {
 					let failure = SaveFailure::Error(Error::NotFound);
 					return sink.send(Reply::SaveFailed { handle, failure, save });
 				};
-				let save = SaveRequest { conn, save, to, over, create_dirs };
+				let save = SaveRequest { conn, saves: vec![save], to, over, create_dirs };
 				// After a rename under way the file is elsewhere.
 				if entry.saving || entry.loading.is_some() || !self.renames.is_empty() {
-					entry.save_next.push_back(save);
+					entry.queue_save(save);
 				} else {
 					self.start_save(handle, save);
 				}
 			},
-			Request::Revert { handle, leaving } => {
-				let kept = leaving && self.shown_elsewhere(conn, handle);
-				if !kept && self.may_edit(conn, handle) {
+			Request::Revert { handle, leaving: false } => {
+				if self.may_edit(conn, handle) {
 					self.check(handle, CheckKind::Revert(None));
 				}
+			},
+			Request::Revert { handle, leaving: true } => {
+				if self.shown_elsewhere(conn, handle) || !self.may_edit(conn, handle) {
+					return;
+				}
+				if let Some(entry) = self.files.get_mut(&handle)
+					&& !entry.is_clean()
+				{
+					// A window that is away does not hold the text up: one that
+					// comes back opens the file again and gives back its own
+					// ([`Request::Recover`]).
+					entry
+						.replicas
+						.retain(|r| r.conn.is_some() || r.opening.is_some());
+				}
+				self.check(handle, CheckKind::Leave(conn));
 			},
 			Request::Reopen { handle, encoding } => {
 				if !self.may_edit(conn, handle) {
@@ -2789,9 +2893,12 @@ impl State {
 		let replica = self.replica();
 		if let Some(&handle) = self.paths.get(&path) {
 			let entry = self.files.get_mut(&handle).expect("paths name open files");
-			entry
-				.replicas
-				.push(Replica { id: replica, conn: None, seq: 0 });
+			entry.replicas.push(Replica {
+				id:      replica,
+				conn:    None,
+				opening: Some(conn),
+				seq:     0,
+			});
 			entry.idle_since = None;
 			// Reopened (Undo) before its deletion ran: it stays.
 			entry.delete = false;
@@ -2813,9 +2920,12 @@ impl State {
 			// A new file: an empty buffer that matches the missing file.
 			let mut entry = Entry::new(path.clone(), Rope::new(), TextMeta::default());
 			entry.read_only = !creatable(&path);
-			entry
-				.replicas
-				.push(Replica { id: replica, conn: Some(conn), seq: 0 });
+			entry.replicas.push(Replica {
+				id:      replica,
+				conn:    Some(conn),
+				opening: None,
+				seq:     0,
+			});
 			let meta = entry.meta(access);
 			self.files.insert(handle, entry);
 			self.send(conn, Reply::Meta { id, handle, replica, meta, version: 0, size: 0 });
@@ -2833,9 +2943,12 @@ impl State {
 		let mut entry = Entry::new(path.clone(), Rope::new(), TextMeta::default());
 		entry.note = note;
 		entry.loading = Some(vec![Waiter { conn, id, replica, opener: true }]);
-		entry
-			.replicas
-			.push(Replica { id: replica, conn: Some(conn), seq: 0 });
+		entry.replicas.push(Replica {
+			id:      replica,
+			conn:    Some(conn),
+			opening: None,
+			seq:     0,
+		});
 		let public = entry.public();
 		self.files.insert(handle, entry);
 		let Some(sink) = self.conns.get(&conn).map(|c| c.sink.clone()) else {
@@ -3054,6 +3167,7 @@ impl State {
 		}
 		if let Some(r) = entry.replicas.iter_mut().find(|r| r.id == replica) {
 			r.conn = Some(conn);
+			r.opening = None;
 		} else {
 			return;
 		}
@@ -3081,6 +3195,14 @@ impl State {
 			if let Some(reply) = self.lsp.status_for(handle, &entry.path) {
 				self.send(conn, reply);
 			}
+		}
+		// What the window gave back before it was live.
+		let early: Vec<Given> = self
+			.files
+			.get_mut(&handle)
+			.map_or_else(Vec::new, |e| e.early.extract_if(.., |g| g.conn == conn).collect());
+		for given in early {
+			self.take_back(handle, given);
 		}
 	}
 
@@ -3182,25 +3304,43 @@ impl State {
 		self.broadcast(handle, &Reply::Edited { handle, version, origin, seq, changes });
 	}
 
-	/// Puts the text a window gave back into note `handle` where the buffer
-	/// lacks it. One not known to be newer is refused, whatever other windows
-	/// show staying as it is: its window has it still.
-	fn take_back(&mut self, handle: u64, given: &Given) {
+	/// Puts the text a window gave back into buffer `handle` where it lacks
+	/// it. One not known to be newer is refused, whatever other windows show
+	/// staying as it is: its window has it still.
+	fn take_back(&mut self, handle: u64, given: Given) {
 		let origin = self.replica();
-		let entry = self.files.get_mut(&handle);
+		let mut entry = self.files.get_mut(&handle);
+		if let Some(e) = &mut entry
+			&& e.note.is_none()
+			&& e.replicas.iter().any(|r| r.opening == Some(given.conn))
+		{
+			// Weighed once its window hears what becomes of the buffer.
+			e.early.push(given);
+			return;
+		}
 		let taken = entry
-			.filter(|e| e.note.is_some() && e.loading.is_none())
-			.and_then(|e| match e.weigh(handle, given) {
-				Verdict::Held => Some((e, false)),
-				Verdict::Newer => Some((e, true)),
-				Verdict::Unknown => None,
+			.filter(|e| {
+				e.loading.is_none()
+					&& (e.note.is_some() || e.replicas.iter().any(|r| r.conn == Some(given.conn)))
+			})
+			.and_then(|e| {
+				let verdict = if e.note.is_some() {
+					e.weigh(handle, &given)
+				} else {
+					e.weigh_file(handle, &given)
+				};
+				match verdict {
+					Verdict::Held => Some((e, false)),
+					Verdict::Newer => Some((e, true)),
+					Verdict::Unknown => None,
+				}
 			});
 		let Some((entry, newer)) = taken else {
 			tracing::info!(
 				id = handle,
-				"a recovered note differs from the one here: left to its window"
+				"a recovered text differs from the one here: left to its window"
 			);
-			let error = Error::Io(String::from("the note holds another text"));
+			let error = Error::Io(String::from("the file holds another text"));
 			return self.send(given.conn, Reply::Failed { id: given.id, error });
 		};
 		let mut edited = None;
@@ -3212,6 +3352,7 @@ impl State {
 			edited = Some(Reply::Edited { handle, version, origin, seq: 0, changes });
 		}
 		let version = entry.version();
+		let again = entry.settled.iter().any(|s| s.is(&given));
 		if entry.settled.len() == SETTLED {
 			entry.settled.remove(0);
 		}
@@ -3221,9 +3362,22 @@ impl State {
 			version: given.version,
 			at:      (!given.pending && entry.rope == given.text).then_some(version),
 		});
+		// Its file is not the one the text grew from any more: the window that
+		// gave it back resolves that, asked again if it missed the answer.
+		let outside = match (given.base, entry.disk) {
+			_ if entry.note.is_some() || !(newer || again) || entry.is_clean() => None,
+			(Some(_), None) => Some(Outside::Deleted),
+			(base, Some(disk)) if base.is_none_or(|b| b.hash != disk.hash) => {
+				Some(Outside::Modified(disk))
+			},
+			_ => None,
+		};
 		if let Some(edited) = edited {
 			self.after_edit(handle);
 			self.broadcast(handle, &edited);
+		}
+		if let Some(outside) = outside {
+			self.send(given.conn, outside.reply(handle, version));
 		}
 		self.send(given.conn, Reply::Resumed { id: given.id, handle, version });
 	}
@@ -3314,7 +3468,8 @@ impl State {
 		entry.saving = true;
 		entry.save_at = None;
 		let job = entry.save_job(&save);
-		let (version, conn, number, tx) = (entry.version(), save.conn, save.save, self.tx.clone());
+		let (version, tx) = (entry.version(), self.tx.clone());
+		let SaveRequest { conn, saves, .. } = save;
 		self.pool.run(move || {
 			let (to, result) = match job.run() {
 				Ok((target, written)) => ((!job.same).then_some(target), Ok(written)),
@@ -3332,19 +3487,18 @@ impl State {
 					(None, Err(error))
 				},
 			};
-			let own = job.same;
-			let _ = tx.send(Msg::Saved { handle, version, conn, save: number, own, to, result });
+			let _ = tx.send(Msg::Saved { handle, version, conn, saves, own: job.same, to, result });
 		});
 	}
 
 	/// A save finished: the buffer is clean at `version` (moved to `to`
 	/// for Save As), or the saving window learns why not. `conn` asked for
-	/// it as `save`.
+	/// it as `saves`.
 	fn saved(
 		&mut self,
 		handle: u64,
 		version: u64,
-		(conn, save): (u64, u64),
+		(conn, saves): (u64, Vec<u64>),
 		own: bool,
 		to: Option<PathBuf>,
 		result: Result<disk::Written, SaveFailure>,
@@ -3352,6 +3506,7 @@ impl State {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
+		let asked: Vec<(u64, u64)> = saves.into_iter().map(|save| (conn, save)).collect();
 		entry.saving = false;
 		match result {
 			Ok(written) => {
@@ -3428,10 +3583,10 @@ impl State {
 				if own && !self.renames.is_empty() {
 					// It may have missed the file: said once that is known.
 					if let Some(entry) = self.files.get_mut(&handle) {
-						entry.unsaid.push((conn, save));
+						entry.unsaid.extend(asked);
 					}
 				} else {
-					self.say_written(handle, version, disk, &[(conn, save)]);
+					self.answer(handle, &asked, |save| Reply::Saved { handle, version, disk, save });
 				}
 				if let Some(entry) = self.files.get(&handle)
 					&& entry.note.is_none()
@@ -3447,7 +3602,11 @@ impl State {
 				}
 				self.broadcast(handle, &Reply::SaveFailed { handle, failure, save: 0 });
 			},
-			Err(failure) => self.send(conn, Reply::SaveFailed { handle, failure, save }),
+			Err(failure) => {
+				for (conn, save) in asked {
+					self.send(conn, Reply::SaveFailed { handle, failure: failure.clone(), save });
+				}
+			},
 		}
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
@@ -3521,30 +3680,11 @@ impl State {
 		if asked.is_empty() {
 			return;
 		}
-		if let Some((version, disk)) = entry.clean.zip(entry.disk) {
-			return self.say_written(handle, version, disk, &asked);
-		}
-		for (conn, save) in asked {
-			let failure = SaveFailure::Error(Error::NotFound);
-			self.send(conn, Reply::SaveFailed { handle, failure, save });
-		}
-	}
-
-	/// Tells the windows of `handle` that `version` is on disk: those that
-	/// `asked` under their saves' numbers.
-	fn say_written(&self, handle: u64, version: u64, disk: Disk, asked: &[(u64, u64)]) {
-		for r in self.files.get(&handle).iter().flat_map(|e| &e.replicas) {
-			let Some(conn) = r
-				.conn
-				.filter(|c| !asked.iter().any(|(asker, _)| asker == c))
-			else {
-				continue;
-			};
-			self.send(conn, Reply::Saved { handle, version, disk, save: 0 });
-		}
-		for &(conn, save) in asked {
-			self.send(conn, Reply::Saved { handle, version, disk, save });
-		}
+		let saved = entry.clean.zip(entry.disk);
+		self.answer(handle, &asked, |save| match saved {
+			Some((version, disk)) => Reply::Saved { handle, version, disk, save },
+			None => Reply::SaveFailed { handle, failure: SaveFailure::Error(Error::NotFound), save },
+		});
 	}
 
 	/// Answers every save asked of `handle`, which goes: one waiting is done
@@ -3555,17 +3695,18 @@ impl State {
 			return;
 		};
 		let saved = entry.clean.zip(entry.disk).filter(|_| holds);
-		for save in std::mem::take(&mut entry.save_next) {
-			let reply = match saved {
-				Some((version, disk)) if save.to.is_none() => {
-					Reply::Saved { handle, version, disk, save: save.save }
-				},
-				_ => {
-					let failure = SaveFailure::Error(Error::NotFound);
-					Reply::SaveFailed { handle, failure, save: save.save }
-				},
-			};
-			self.send(save.conn, reply);
+		for SaveRequest { conn, saves, to, .. } in std::mem::take(&mut entry.save_next) {
+			for save in saves {
+				let reply = match saved {
+					Some((version, disk)) if to.is_none() => {
+						Reply::Saved { handle, version, disk, save }
+					},
+					_ => {
+						Reply::SaveFailed { handle, failure: SaveFailure::Error(Error::NotFound), save }
+					},
+				};
+				self.send(conn, reply);
+			}
 		}
 	}
 
@@ -3808,15 +3949,11 @@ impl State {
 		self.rekey(handle, to, gives_way);
 		if let Some(failure) = failed {
 			// Said to be saved or about to be: it is not, there.
-			let told = |conn| asked.iter().any(|&(asker, _)| asker == conn);
-			for r in self.files.get(&handle).iter().flat_map(|e| &e.replicas) {
-				if let Some(conn) = r.conn.filter(|&c| !told(c)) {
-					self.send(conn, Reply::SaveFailed { handle, failure: failure.clone(), save: 0 });
-				}
-			}
-			for (conn, save) in asked {
-				self.send(conn, Reply::SaveFailed { handle, failure: failure.clone(), save });
-			}
+			self.answer(handle, &asked, |save| Reply::SaveFailed {
+				handle,
+				failure: failure.clone(),
+				save,
+			});
 		}
 		// The file may hold something else by now, and what was heard of the
 		// old path meant this rename.
@@ -4068,9 +4205,17 @@ impl State {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
-		entry.replicas.retain(|r| r.conn != Some(conn));
+		// Its oldest copy: the window may have asked for the file again since.
+		let of = |r: &Replica| r.conn.or(r.opening) == Some(conn);
+		if let Some(at) = entry.replicas.iter().position(of) {
+			entry.replicas.remove(at);
+		}
+		if !entry.replicas.iter().any(of) {
+			entry.early.retain(|given| given.conn != conn);
+		}
 		if let Some(waiters) = &mut entry.loading {
-			waiters.retain(|w| w.conn != conn);
+			let replicas = &entry.replicas;
+			waiters.retain(|w| w.conn != conn || replicas.iter().any(|r| r.id == w.replica));
 		}
 		// A note in conflict stays, in both texts, for the next window.
 		let last = entry.replicas.is_empty() && entry.loading.is_none() && !entry.disputed();
@@ -4187,9 +4332,15 @@ impl State {
 	/// Forgets `handle` (not its journal).
 	fn forget(&mut self, handle: u64) {
 		if let Some(entry) = self.files.remove(&handle) {
-			for next in entry.save_next {
-				let failure = SaveFailure::Error(Error::NotFound);
-				self.send(next.conn, Reply::SaveFailed { handle, failure, save: next.save });
+			for given in entry.early {
+				let error = Error::NotFound;
+				self.send(given.conn, Reply::Failed { id: given.id, error });
+			}
+			for SaveRequest { conn, saves, .. } in entry.save_next {
+				for save in saves {
+					let failure = SaveFailure::Error(Error::NotFound);
+					self.send(conn, Reply::SaveFailed { handle, failure, save });
+				}
 			}
 			if self.paths.get(&entry.path) == Some(&handle) {
 				self.paths.remove(&entry.path);
@@ -4646,6 +4797,9 @@ enum CheckKind {
 	/// Revert (or reopen in this encoding): follow the file whatever the
 	/// buffer holds.
 	Revert(Option<&'static Encoding>),
+	/// This connection leaves the file without saving: a revert, unless
+	/// another window shows the file by the time it is compared.
+	Leave(u64),
 }
 
 /// A comparison to run on a worker.
@@ -4677,6 +4831,7 @@ impl CheckJob {
 		};
 		match self.kind {
 			CheckKind::Revert(encoding) => self.reload(encoding.unwrap_or(self.text.encoding)),
+			CheckKind::Leave(_) => self.reload(self.text.encoding),
 			CheckKind::Restore => {
 				let (stat, hash) = match disk::hash(&self.path) {
 					Ok(value) => value,
@@ -4819,7 +4974,7 @@ mod tests {
 		entry.unsaid = vec![(1, 3)];
 		entry
 			.replicas
-			.push(Replica { id: 7, conn: Some(1), seq: 0 });
+			.push(Replica { id: 7, conn: Some(1), opening: None, seq: 0 });
 		state.files.insert(42, entry);
 		state.paths.insert(path.clone(), 42);
 		state.renames.push_back(Rename {
@@ -4871,9 +5026,9 @@ mod tests {
 		for holds in [true, false] {
 			let (mut state, replies) = renaming();
 			let entry = state.files.get_mut(&42).unwrap();
-			entry.save_next.push_back(SaveRequest {
+			entry.queue_save(SaveRequest {
 				conn:        1,
-				save:        4,
+				saves:       vec![4],
 				to:          None,
 				over:        None,
 				create_dirs: false,
@@ -4889,6 +5044,222 @@ mod tests {
 				})
 				.collect();
 			assert_eq!(answers, [true, holds]);
+		}
+	}
+
+	/// A save that replaces one waiting to the same file answers for it too; a
+	/// Save As between two keeps them apart.
+	#[test]
+	fn a_replaced_queued_save_is_answered() {
+		let (mut state, replies) = renaming();
+		let save = |save, to: Option<&str>| Request::Save {
+			handle: 42,
+			version: 0,
+			to: to.map(String::from),
+			over: None,
+			create_dirs: false,
+			save,
+		};
+		for (number, to) in [(4, None), (5, None), (6, Some("/gone/b.txt")), (7, None)] {
+			state.request(1, save(number, to));
+		}
+		assert_eq!(state.files[&42].save_next.len(), 3);
+		state.say_saves(42, true);
+		let answers: Vec<(u64, bool)> = replies
+			.try_iter()
+			.filter_map(|reply| match reply {
+				Reply::Saved { save, .. } => Some((save, true)),
+				Reply::SaveFailed { save, .. } => Some((save, false)),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(answers, [(3, true), (4, true), (5, true), (6, false), (7, true)]);
+	}
+
+	/// Buffer `HANDLE` of "base", shown by windows 1 (as replica 7) and 2 (as
+	/// replica 8), and what window 1 hears.
+	fn shared() -> (State, flume::Receiver<Reply>) {
+		let mut state =
+			State::new(flume::unbounded().0, Pool::start(1).unwrap(), None, None, Notes::new(None));
+		let (tx, replies) = flume::unbounded();
+		let sink = Sink::Values(Arc::new(move |r| {
+			let _ = tx.send(r);
+		}));
+		state.handle(Msg::Join(1, Access::Edit, sink));
+		state.handle(Msg::Join(2, Access::Edit, Sink::Values(Arc::new(|_| {}))));
+		let path = PathBuf::from("/gone/a.txt");
+		let mut entry = Entry::new(path.clone(), Rope::from("base"), TextMeta::default());
+		entry.disk = Some(at(1));
+		for (id, conn) in [(7, 1), (8, 2)] {
+			entry
+				.replicas
+				.push(Replica { id, conn: Some(conn), opening: None, seq: 0 });
+		}
+		state.files.insert(HANDLE, entry);
+		state.paths.insert(path, HANDLE);
+		(state, replies)
+	}
+
+	/// A handle of a hub that names its own.
+	const HANDLE: u64 = 5 << 32 | 0x2a;
+
+	/// Window `conn` types `text` in front as its change `seq`.
+	fn types(state: &mut State, conn: u64, seq: u64, text: &str) {
+		let entry = &state.files[&HANDLE];
+		let changes = stencil_textbuf::ChangeSet::insert(entry.rope.len(), 0, text);
+		let base = entry.version();
+		state.request(conn, Request::Edit { handle: HANDLE, base, seq, changes });
+	}
+
+	/// A window that opens the file shows its text before Don't Save drops it:
+	/// asked while it opens, or meeting it once the file was compared.
+	#[test]
+	fn dont_save_spares_a_window_still_opening() {
+		for compared in [false, true] {
+			let (mut state, _replies) = shared();
+			types(&mut state, 1, 1, "mine ");
+			let opening = Replica { id: 9, conn: None, opening: Some(2), seq: 0 };
+			state.files.get_mut(&HANDLE).unwrap().replicas.pop();
+			if compared {
+				state.request(1, Request::Revert { handle: HANDLE, leaving: true });
+				let entry = state.files.get_mut(&HANDLE).unwrap();
+				assert!(entry.checking);
+				entry.replicas.push(opening);
+				let base = Rope::from("base");
+				let changes = super::diff::line_changes(&entry.rope, &base);
+				let (version, path) = (entry.version(), entry.path.clone());
+				state.handle(Msg::Checked {
+					handle: HANDLE,
+					version,
+					path,
+					kind: CheckKind::Leave(1),
+					check: Check::Reload {
+						changes,
+						disk: at(1),
+						text: TextMeta::default(),
+						lossy: false,
+					},
+				});
+			} else {
+				state.files.get_mut(&HANDLE).unwrap().replicas.push(opening);
+				state.request(1, Request::Revert { handle: HANDLE, leaving: true });
+				assert!(!state.files[&HANDLE].checking, "nothing to compare");
+			}
+			assert_eq!(state.files[&HANDLE].rope.to_string(), "mine base", "compared {compared}");
+		}
+	}
+
+	/// What a window gives back goes in over its own older text, whether or
+	/// not it heard that the hub had it, and never over what another typed.
+	#[test]
+	fn a_text_given_back_replaces_no_one_elses() {
+		// Edits by window, what the window had seen of them, whether it comes
+		// from that very buffer, and what the buffer then holds.
+		let cases: [(&str, &[u64], u64, u64, bool, &str); 7] = [
+			("alone", &[1], 1, HANDLE, true, "new"),
+			("alone, an answer lost", &[1, 1], 1, HANDLE, true, "new"),
+			("another typed since", &[1, 2], 1, HANDLE, false, "x x base"),
+			("an answer lost, another typed", &[1, 1, 2], 1, HANDLE, false, "x x x base"),
+			("another typed before", &[2, 1], 2, HANDLE, true, "new"),
+			("a copy out of step", &[1], 1, 5 << 32, false, "x base"),
+			("nothing unsaved", &[], 0, 5 << 32 | 0x29, true, "new"),
+		];
+		for (what, typed, version, was, taken, text) in cases {
+			let (mut state, replies) = shared();
+			for (i, &conn) in typed.iter().enumerate() {
+				types(&mut state, conn, i as u64 + 1, "x ");
+			}
+			// The history a resume needs is gone.
+			state.files.get_mut(&HANDLE).unwrap().log.clear();
+			let back = || Request::Recover {
+				id: 90,
+				handle: HANDLE,
+				base: Some(at(1)),
+				was,
+				replica: 7,
+				version,
+				pending: true,
+				text: Rope::from("new"),
+			};
+			for round in 0..2 {
+				state.request(1, back());
+				let answers: Vec<bool> = replies
+					.try_iter()
+					.filter_map(|reply| match reply {
+						Reply::Resumed { id: 90, .. } => Some(true),
+						Reply::Failed { id: 90, .. } => Some(false),
+						_ => None,
+					})
+					.collect();
+				assert_eq!(answers, [taken], "{what}, round {round}");
+				assert_eq!(state.files[&HANDLE].rope.to_string(), text, "{what}, round {round}");
+			}
+		}
+	}
+
+	/// A window's text dropped by Don't Save is not taken for held because
+	/// another window gave back a later version of the same buffer.
+	#[test]
+	fn a_text_dropped_between_two_given_back_is_not_lost() {
+		let (mut state, replies) = shared();
+		let back = |state: &mut State, conn, replica, version, text| {
+			state.request(conn, Request::Recover {
+				id: 90,
+				handle: HANDLE,
+				base: Some(at(1)),
+				was: 5 << 32 | 0x29,
+				replica,
+				version,
+				pending: false,
+				text: Rope::from(text),
+			});
+		};
+		back(&mut state, 2, 3, 3, "later");
+		back(&mut state, 1, 2, 1, "dropped");
+		assert!(
+			replies
+				.try_iter()
+				.any(|r| matches!(r, Reply::Failed { id: 90, .. }))
+		);
+		assert_eq!(state.files[&HANDLE].rope.to_string(), "later");
+	}
+
+	/// The text the buffer holds already, typed by whomever, changes nothing;
+	/// neither does a viewer's, nor one of a window that does not show it.
+	#[test]
+	fn a_text_given_back_needs_a_difference_and_the_right_to_edit() {
+		for (access, shows, taken) in
+			[(Access::Edit, true, true), (Access::View, true, true), (Access::Edit, false, false)]
+		{
+			let (mut state, replies) = shared();
+			types(&mut state, 2, 1, "same ");
+			state.conns.get_mut(&1).unwrap().access = access;
+			let entry = state.files.get_mut(&HANDLE).unwrap();
+			if !shows {
+				entry.replicas.remove(0);
+			}
+			let version = entry.version();
+			let text = if access == Access::View {
+				"other"
+			} else {
+				"same base"
+			};
+			state.request(1, Request::Recover {
+				id:      90,
+				handle:  HANDLE,
+				base:    Some(at(1)),
+				was:     HANDLE,
+				replica: 7,
+				version: 0,
+				pending: true,
+				text:    Rope::from(text),
+			});
+			let answered = replies
+				.try_iter()
+				.any(|r| matches!(r, Reply::Resumed { id: 90, .. }));
+			assert_eq!(answered, taken);
+			let entry = &state.files[&HANDLE];
+			assert_eq!((entry.version(), entry.rope.to_string()), (version, "same base".into()));
 		}
 	}
 

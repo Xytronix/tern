@@ -212,13 +212,13 @@ message Request {
     // The hub version the window last saw.
     uint64 version = 5;
   }
-  // Give note `handle` back the text a window held when another buffer of
-  // the note (`was`) went away before writing it: `Reply.Resumed` with `id`
-  // once the buffer holds what it lacked of it, `Reply.Failed` when the note
-  // has another text and neither is known to be the newer one.
+  // Give file `handle` back the text a window held when it lost its buffer
+  // (`was`): `Reply.Resumed` with `id` once the buffer holds what it lacked
+  // of it, `Reply.Failed` when the file has another unsaved text and neither
+  // is known to be the newer one. For files other than notes from level 103.
   message Recover {
     uint64 id = 1;
-    // The note, as the window has it open now.
+    // The file, as the window has it open now.
     uint64 handle = 2;
     // The disk state the window's text grew from; unset when it was in
     // conflict with the disk.

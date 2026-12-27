@@ -203,7 +203,9 @@ pub(super) fn auto_save(app: &mut Tern, doc: u64) {
 		&& d.saving.is_none()
 		&& d.leaving.is_empty()
 		&& !asking
-		&& files.client.dirty(doc);
+		&& files.client.dirty(doc)
+		// The hub has yet to say what becomes of the text.
+		&& !files.client.keeps(doc);
 	let Some(&block) = blocks.first().filter(|_| safe) else {
 		return;
 	};

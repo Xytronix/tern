@@ -406,9 +406,11 @@ pub fn revert(app: &mut Tern, id: u64) {
 	});
 }
 
-/// Leaving file page `id` with unsaved text while auto-save is off: asks
-/// once, naming the scope: Save and go back · Discard N edits · Keep
-/// editing.
+/// Leaving file page `id` with unsaved text: asks once, naming the scope.
+///
+/// Save and go back · Discard N edits · Keep editing, while auto-save is off
+/// or the edits are not this window's. Discard leaves the text to another
+/// window that shows the file.
 pub fn ask_leave(app: &mut Tern, id: u64) {
 	let Some(name) = app
 		.session
@@ -425,11 +427,14 @@ pub fn ask_leave(app: &mut Tern, id: u64) {
 		stencil_i18n::tr!("files_carly.file_sheets.leave_with_n_unsaved_edits", n = n)
 	};
 	touch::haptic(app, Haptic::Warning);
+	let name = stencil_i18n::Arg::display(&name);
+	let sub = if matches!(app.session.settings.files.auto_save, AutoSave::Off) {
+		stencil_i18n::tr!("files_carly.file_sheets.name_auto_save_is_off", name = name)
+	} else {
+		stencil_i18n::tr!("files_carly.file_sheets.name_edits_made_elsewhere", name = name)
+	};
 	let spec = Spec::new(title)
-		.sub(stencil_i18n::tr!(
-			"files_carly.file_sheets.name_auto_save_is_off",
-			name = stencil_i18n::Arg::display(&name)
-		))
+		.sub(sub)
 		.dismiss(Dismiss::Cancel)
 		.class("fp-leave")
 		.at(Detent::Medium);
@@ -456,7 +461,7 @@ pub fn ask_leave(app: &mut Tern, id: u64) {
 				crate::view::defer(doc, move |app| {
 					phone_sheet::close(app);
 					touch::haptic(app, Haptic::Medium);
-					super::action(app, id, FileAction::Revert);
+					super::close::discard_text(app, id);
 					app.session.close_pane(id);
 					app.render();
 				});

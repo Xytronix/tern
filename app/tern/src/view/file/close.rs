@@ -257,6 +257,14 @@ pub(super) fn save_then(app: &mut Tern, block: u64, leave: Leave) {
 	}
 }
 
+/// Drops the unsaved text of block `block`'s file, which the block leaves,
+/// unless another window shows it.
+pub(super) fn discard_text(app: &mut Tern, block: u64) {
+	if let Some(doc) = app.files.doc_of_block(block).map(|d| d.id) {
+		app.files.client.discard(doc);
+	}
+}
+
 /// The question about closing `target` answered `button` for `blocks`:
 /// Save writes them and the close goes on once they are written
 /// ([`poll_close`]); Don't Save drops their text, but for what another
@@ -277,9 +285,7 @@ pub(super) fn answer_close(app: &mut Tern, blocks: &[u64], target: guard::Target
 		},
 		1 => {
 			for &id in blocks {
-				if let Some(doc) = app.files.doc_of_block(id).map(|d| d.id) {
-					app.files.client.discard(doc);
-				}
+				discard_text(app, id);
 			}
 			app.files.settling.discarded.extend_from_slice(blocks);
 			go_on(app, target);
@@ -358,11 +364,8 @@ pub(super) fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			save_then(app, block, Leave::Close);
 		},
 		(Ask::Close(block), DialogResult::Message { button: 1, .. }) => {
-			// Don't Save: the unsaved text goes with the block, unless
-			// another window shows it.
-			if let Some(doc) = app.files.doc_of_block(block).map(|d| d.id) {
-				app.files.client.discard(doc);
-			}
+			// Don't Save: the unsaved text goes with the block.
+			discard_text(app, block);
 			app.session.close_pane(block);
 		},
 		// Save, then the table once it is written.
@@ -370,9 +373,7 @@ pub(super) fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			save_then(app, block, Leave::Table);
 		},
 		(Ask::Table(block), DialogResult::Message { button: 1, .. }) => {
-			if let Some(doc) = app.files.doc_of_block(block).map(|d| d.id) {
-				app.files.client.discard(doc);
-			}
+			discard_text(app, block);
 			swap_to_table(app, block);
 		},
 		(Ask::Overwrite(block, hash), DialogResult::Message { button: 0, .. }) => {

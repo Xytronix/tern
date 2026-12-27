@@ -153,6 +153,27 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			});
 			true
 		},
+		FileEvent::Returned { doc, held } => {
+			let Some(d) = app.files.doc_mut(doc) else {
+				return false;
+			};
+			if !held {
+				// What the blocks show is another window's text.
+				d.edited = false;
+				d.auto_at = None;
+			}
+			let ready = d.load == Load::Ready;
+			let later = d.edited && d.auto_at.is_none();
+			let dirty = app.files.client.dirty(doc);
+			mark_dirty(app, doc, dirty);
+			if ready {
+				settle(app, doc, now);
+			}
+			if later && let AutoSave::AfterDelay(ms) = app.session.settings.files.auto_save {
+				auto_save_later(app, doc, ms);
+			}
+			true
+		},
 		FileEvent::Draft { host, text } => {
 			app.files.drafts.push((host, text));
 			false
@@ -492,8 +513,6 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				return false;
 			};
 			match failure {
-				// An older hub's answer to a save given up with another.
-				wire::SaveFailure::Changed(_) if saves.is_empty() => {},
 				// An auto-save never writes over a change it did not see, and
 				// never asks: the conflict bar offers Compare / Keep mine.
 				wire::SaveFailure::Changed(disk) if auto => {
@@ -582,6 +601,12 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			};
 			if kind == wire::DiskChange::Reloaded {
 				d.updated = Some(now);
+				if clean {
+					// Dropped, here or in another window: what is typed there next
+					// is not this window's to write.
+					d.edited = false;
+					d.auto_at = None;
+				}
 			}
 			true
 		},

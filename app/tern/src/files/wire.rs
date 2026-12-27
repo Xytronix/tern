@@ -45,8 +45,8 @@
 //! - After a dropped link, [`Request::Resume`] asks for the changes since the
 //!   version the window last saw ([`Reply::Edited`]s, then [`Reply::Resumed`]);
 //!   a hub that no longer holds that history answers as it answers an open,
-//!   with a new replica. A window that held text of a note the lost buffer had
-//!   not written gives it back with [`Request::Recover`].
+//!   with a new replica. A window that held text the lost buffer had not
+//!   written gives it back with [`Request::Recover`].
 //! - The window that renamed or moved a file or folder says so with
 //!   [`Request::Moved`]: the hub's buffers follow, each window showing one gets
 //!   its [`Reply::Meta`] with the new path, then the asker [`Reply::Moved`].
@@ -89,6 +89,10 @@ pub const DISK: u64 = 0;
 /// The origin of changes applied by a project-wide replace on an open buffer
 /// (applied as an undoable edit in open editors while staying OT-synced).
 pub const REPLACE: u64 = u64::MAX;
+
+/// Where the part of a handle that names its hub starts: its upper half is
+/// the hub's own (0 from hubs of older builds).
+pub(super) const HUB_BITS: u32 = 32;
 
 /// Bytes of text per [`Reply::Chunk`] and of file per [`Reply::Bytes`].
 pub const CHUNK: usize = 1 << 20;
@@ -343,14 +347,16 @@ pub enum Request {
 		/// The hub version the window last saw.
 		version: u64,
 	},
-	/// Give note `handle` back the text a window held when another buffer of
-	/// the note went away before writing it (its hub was replaced):
-	/// [`Reply::Resumed`] with `id` once the buffer holds what it lacked of
-	/// it, or [`Reply::Failed`] when the buffer has another text neither is
-	/// known to be newer than: the window keeps its own. Sent to hubs from
-	/// [`RECOVER_LEVEL`] on.
+	/// Give file `handle` back the text a window held when it lost its buffer
+	/// (its hub was replaced, the history it needed is gone, or another window
+	/// dropped the text meanwhile): [`Reply::Resumed`] with `id` once the
+	/// buffer holds what it lacked of it, or [`Reply::Failed`] when the buffer
+	/// has another unsaved text neither is known to be newer than: the window
+	/// keeps its own. Sent to hubs from [`RECOVER_LEVEL`] on for notes, and
+	/// from [`SAVE_ANSWERS_LEVEL`] on for other files.
 	///
 	/// [`RECOVER_LEVEL`]: crate::daemon::wire::RECOVER_LEVEL
+	/// [`SAVE_ANSWERS_LEVEL`]: crate::daemon::wire::SAVE_ANSWERS_LEVEL
 	Recover {
 		/// The window's id for the answer.
 		id:      u64,

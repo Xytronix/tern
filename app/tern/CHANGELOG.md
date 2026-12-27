@@ -37,7 +37,9 @@ versions (`src/changelog.rs`).
 
 - Unsaved text could be lost without asking when you closed a file's last pane or opened another file in it, if that pane was opened after the edit
 - Closing a file with Save could lose your newest text when an earlier save, such as an auto-save, was still running
-- Choosing Don't Save on a file also open in another window dropped that window's unsaved text
+- Choosing Don't Save on a file also open in another window dropped that window's unsaved text, even if it was only disconnected
+- Coming back to a file after losing the connection could overwrite unsaved text typed there meanwhile; yours now opens as a note
+- Save As on a host running an older Tern could report the wrong result
 - Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
 - A malformed TIFF image could crash Tern by running it out of memory
 
@@ -50,6 +52,10 @@ versions (`src/changelog.rs`).
 #### Plugins
 
 - Overlapping `tern.secrets.set` calls for one name could fail or store a mix of both values when the system keychain was unavailable
+
+#### iOS & Android
+
+- Back on a file page could save or discard unsaved text typed in another window without asking
 
 ## 1.0.5
 
