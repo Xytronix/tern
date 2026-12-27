@@ -126,7 +126,9 @@ struct Mounted {
 	/// Hidden while a screen surface stands in for it
 	/// ([`stencil_term::Surfaces::stand_in`]), its DOM kept for its return.
 	under:     bool,
-	/// The last frame drawn (and acknowledged).
+	/// The last frame drawn. The program may count from 1 again (an adopted
+	/// surface), so [`stencil_term::Surface::unacked`] says what to
+	/// acknowledge.
 	seq:       u64,
 	/// The last `reveal` request handled.
 	reveal:    u64,
@@ -1466,6 +1468,7 @@ impl Views {
 				continue;
 			};
 			let (open, seq, hibernated) = (surface.is_open(), surface.seq(), surface.is_hibernated());
+			let unacked = surface.unacked();
 			// A command block's program has exited (or never listened): its
 			// view's events go to the plugin whose lens shows it, if any.
 			let block = surface.mode() == SurfaceMode::Block;
@@ -1496,12 +1499,10 @@ impl Views {
 					asks.push(Ask::EndTyping { pane });
 				}
 			}
-			if seq > m.seq {
-				m.seq = seq;
-				if open {
-					let key = m.key;
-					term.respond(|s| s.surface_rendered(key, seq));
-				}
+			m.seq = seq;
+			if unacked {
+				let key = m.key;
+				term.respond(|s| s.surface_rendered(key, seq));
 			}
 			// The link to the program is lost: a click now acts on a frame it
 			// may no longer show (a confirmation it already withdrew), and it
@@ -2685,7 +2686,8 @@ impl Views {
 				!m.held.is_empty()
 					|| (m.send.is_some() && !term.input_held())
 					|| surfaces.get(m.key).is_none_or(|s| {
-						m.seq < s.seq()
+						m.seq != s.seq()
+							|| s.unacked()
 							|| s.reveal().is_some_and(|r| r.serial > m.reveal)
 							|| !m.view.fit_settled(ui, s)
 							|| (s.is_open()

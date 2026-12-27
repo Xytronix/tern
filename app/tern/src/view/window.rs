@@ -44,8 +44,12 @@ use stencil_window::{
 };
 
 use super::{
-	Tern, commands::Command, menus, palette, peek, services::Capability, stage, tabbar,
-	windows::Quit,
+	Tern,
+	commands::Command,
+	menus, palette, peek,
+	services::Capability,
+	stage, tabbar,
+	windows::{Quit, quit::Turn},
 };
 use crate::{
 	session::{attach::MIN_WINDOW, hosts},
@@ -1696,6 +1700,10 @@ impl Doc for Tern {
 		if matches!(event, Event::CloseRequested) {
 			return super::guard::window_requested(self);
 		}
+		if matches!(event, Event::QuitRequested) {
+			super::windows::quit::requested(self);
+			return true;
+		}
 		false
 	}
 
@@ -2211,9 +2219,16 @@ impl Tern {
 			// The pointer lock of a grab, the full screen of a screen block.
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			super::screen::host_sync(self, host);
+			let turn = super::windows::quit::turn(self);
+			#[cfg(target_os = "macos")]
+			if turn == Turn::Declined {
+				host.cancel_quit();
+			}
 			// A click on an agent's notification brings this window, the one
-			// holding its pane, in front of Tern's others.
-			let raise = super::notices::take_raise(self);
+			// holding its pane, in front of Tern's others, as its question
+			// about quitting does.
+			let raise =
+				super::notices::take_raise(self) | (turn == Turn::Asks && !self.ui.window_focused());
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			if raise && self.is_quick() {
 				super::quick::reveal(self);
@@ -2225,9 +2240,7 @@ impl Tern {
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			super::clawdi::sync(self, host);
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-			if super::quick::sync(self, host) {
-				return;
-			}
+			super::quick::sync(self, host);
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			if !self.is_quick() && super::csd::apply(self, host) {
 				return;

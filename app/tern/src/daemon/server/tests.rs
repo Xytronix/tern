@@ -78,6 +78,66 @@ fn received(rx: &Frames) -> impl Iterator<Item = Reply> {
 	})
 }
 
+/// Text only the file hub has, which it cannot write anywhere: a window's
+/// Stop, as accepting a restart sends it, waits until it can.
+#[test]
+fn a_stop_waits_for_text_only_the_file_hub_has() {
+	use files::{
+		hub::Sink,
+		wire::{Reply as Said, Request as Ask},
+	};
+
+	let dir = tempfile::tempdir().expect("temp dir");
+	let journals = dir.path().join("buffers");
+	std::fs::write(&journals, "no folder").expect("in the way");
+	let hub = Hub::start(Some(journals.clone())).expect("hub");
+	let (tx, rx) = flume::unbounded();
+	let sink = Sink::Values(Arc::new(move |reply| {
+		let _ = tx.send(reply);
+	}));
+	let conn = hub.attach(files::hub::Access::Edit, sink);
+	let hear = |what: &dyn Fn(&Said) -> Option<u64>| loop {
+		let reply = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
+		if let Some(handle) = what(&reply) {
+			break handle;
+		}
+	};
+	hub.request(conn, Ask::Open { id: 1, path: String::from("note:0a1b2c"), create: true });
+	let handle = hear(&|reply| match reply {
+		Said::Chunk { handle, last: true, .. } => Some(*handle),
+		_ => None,
+	});
+	let note = files::hub::notes_dir(&journals).join("0a1b2c.md");
+	std::fs::remove_file(&note).expect("removed");
+	std::fs::create_dir(&note).expect("in the way");
+	std::fs::write(note.join("in-the-way"), "").expect("in the way");
+	let changes = stencil_textbuf::ChangeSet::insert(0, 0, "only here\n");
+	hub.request(conn, Ask::Edit { handle, base: 0, seq: 1, changes });
+	hear(&|reply| match reply {
+		Said::Edited { handle, .. } => Some(*handle),
+		_ => None,
+	});
+
+	let (_, notes) = channel().unwrap();
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	daemon.hubs.files = Some(hub);
+	let _window = join(&mut daemon, 1);
+	daemon.request(1, Request::Hello {
+		version:  wire::VERSION,
+		identity: None,
+		kind:     ClientKind::Window,
+		window:   String::from("1"),
+		fresh:    false,
+		every:    false,
+		native:   false,
+	});
+	daemon.request(1, Request::Stop);
+	assert!(!daemon.life.stopping, "the text would be gone");
+	std::fs::remove_file(&journals).expect("removed");
+	daemon.request(1, Request::Stop);
+	assert!(daemon.life.stopping, "journaled now");
+}
+
 #[cfg(hosts)]
 #[test]
 fn only_windows_that_own_host_looks_change_the_plugin_locale() {
@@ -3930,6 +3990,63 @@ fn run_until(
 	panic!("timed out; heard {seen:?}");
 }
 
+#[test]
+fn a_stalled_writer_leaves_changes_in_the_daemon_until_the_next_snapshot() {
+	let dir = tempfile::tempdir().expect("run dir");
+	let (_wakeup, notes) = channel().expect("channel");
+	let path = dir.path().join("daemon.state");
+	let mut daemon =
+		Daemon::new(&dir.path().join("daemon.sock"), Store::new(Some(path.clone())), notes);
+	let writer = daemon.saves.store.connect_writer();
+	daemon
+		.windows
+		.layouts
+		.insert(String::new(), "initial".into());
+	daemon.saves.relaid = true;
+	daemon.autosave();
+
+	let retired = dir.path().join("old.snap");
+	std::fs::write(&retired, b"cold").expect("snapshot");
+	daemon.saves.retire_snapshots.push(retired.clone());
+	fed_pane(&mut daemon, 1, "");
+	fed_pane(&mut daemon, 2, "");
+	fed_pane(&mut daemon, 3, "");
+	written(&mut daemon, 2, b"only once");
+	for n in 0..1000 {
+		written(&mut daemon, 1, format!("\r{n}").as_bytes());
+		daemon.windows.layouts.insert(String::new(), n.to_string());
+		daemon.saves.relaid = true;
+		daemon.saves.resume_dirty = true;
+		daemon.autosave();
+	}
+	assert!(retired.exists());
+	let (_, first) = writer.try_recv().expect("first snapshot");
+	let state::StateUpdateKind::Delta(first) = first.kind else {
+		panic!("expected the original layout");
+	};
+	assert_eq!(first.layouts[""], "initial");
+	daemon.panes.remove(&3);
+	let expected = daemon.state().expect("live panes");
+	daemon.autosave();
+	let (_, deferred) = writer.try_recv().expect("deferred changes");
+	drop(writer);
+	daemon.saves.store.close();
+	daemon.saves.store.save(deferred);
+	daemon.saves.store.close();
+	let latest = state::read_state(&path).expect("deferred changes saved");
+	assert_eq!(latest.layouts[""], "999");
+	assert_eq!(latest.panes.len(), 2);
+	for pane in &expected.panes {
+		let saved = latest
+			.panes
+			.iter()
+			.find(|p| p.pane == pane.pane)
+			.expect("saved");
+		assert_eq!(saved.screen, pane.screen);
+	}
+	assert!(!retired.exists());
+}
+
 /// A spawn of a running pane's id (a window that took the running pane
 /// for one never started) fails and leaves its program running, still
 /// reading its input; once killed, the id starts a fresh program.
@@ -7162,6 +7279,58 @@ fn idle_chat_hibernation_preserves_work_prompts_and_recent_activity() {
 		daemon.scan_idle_with(daemon.defaults.hibernate.clone());
 		assert!(daemon.panes[&7].sleep.is_awake() && job.alive(), "{case} was put to sleep");
 	}
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn automatic_sleep_waits_for_background_jobs_after_the_turn() {
+	let dir = tempfile::tempdir().unwrap();
+	let (wakeup, mut daemon, _window, _) = sleepy_daemon(dir.path(), "exit 0");
+	let pane = daemon.panes.get_mut(&7).unwrap();
+	pane.term.screen_mut().feed(b"\x1b]7501;state=done\x07");
+	answer(7, pane);
+	let job = idle_job(&mut daemon);
+	let feed = |daemon: &mut Daemon, seq, ops: serde_json::Value| {
+		let frame = serde_json::json!({"sf": "s1", "s": seq, "ops": ops});
+		let pane = daemon.panes.get_mut(&7).unwrap();
+		pane
+			.term
+			.screen_mut()
+			.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		answer(7, pane);
+	};
+	feed(
+		&mut daemon,
+		2,
+		serde_json::json!([
+			["add", "jobs", "dock", null, {"id": "jobs", "k": "col", "p": {"role": "omp.hud.jobs"}, "c": [
+				{"id": "job", "k": "row", "p": {"role": "omp.hud.job", "status": "running"}},
+			]}],
+		]),
+	);
+
+	daemon.scan_idle_with(daemon.defaults.hibernate.clone());
+	settle_sleep(&mut daemon, &wakeup);
+	assert!(
+		daemon.panes[&7].sleep.is_awake() && job.alive(),
+		"the running job keeps the pane awake"
+	);
+	assert!(daemon.can_sleep(7), "an explicit Hibernate pane is still allowed");
+
+	for (seq, status) in [(3, serde_json::json!("queued")), (4, serde_json::Value::Null)] {
+		feed(&mut daemon, seq, serde_json::json!([["set", "job", {"status": status}]]));
+		assert!(daemon.sleep_candidate(7, false).is_err(), "active job status: {status}");
+	}
+	feed(&mut daemon, 5, serde_json::json!([["set", "job", {"status": "done"}]]));
+	assert!(daemon.sleep_candidate(7, false).is_ok(), "a finished row does not keep it awake");
+	feed(&mut daemon, 6, serde_json::json!([["del", "job"]]));
+	idle_job(&mut daemon);
+	daemon.scan_idle_with(daemon.defaults.hibernate.clone());
+	settle_sleep(&mut daemon, &wakeup);
+	assert!(
+		daemon.panes[&7].is_hibernated() && !job.alive(),
+		"the pane can sleep when the job goes away"
+	);
 }
 
 /// A program put to sleep while it works is heard working again once it

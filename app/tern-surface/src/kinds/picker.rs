@@ -129,6 +129,8 @@ const SKELETON_ROWS: usize = 8;
 /// The longest list a `window` lays out (an entry per row): a longer
 /// `size` from the program is cut there.
 const WINDOW_MAX: usize = 1 << 20;
+/// Maximum indent guides per tree row; each guide mounts a DOM node.
+const TREE_DEPTH_MAX: usize = 32;
 /// Rows that stagger in when the row set changes.
 const STAGGER_MAX: usize = 8;
 /// Sheet widths (px) below which the side preview moves below the list,
@@ -1907,7 +1909,8 @@ fn draw_entry(
 	if tree {
 		let guides = parts.next().expect("tree guides");
 		ui.set_attr(guides, "aria-hidden", "true");
-		for (g, _) in view::slots(ui, guides, std::iter::repeat_n((Tag::Span, "pk-g"), item.depth)) {
+		let depth = item.depth.min(TREE_DEPTH_MAX);
+		for (g, _) in view::slots(ui, guides, std::iter::repeat_n((Tag::Span, "pk-g"), depth)) {
 			ui.toggle_class(g, "on", item.dot.as_deref() == Some("accent"));
 		}
 		let chev = parts.next().expect("tree disclosure");

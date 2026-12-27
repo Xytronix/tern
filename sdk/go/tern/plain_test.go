@@ -408,3 +408,13 @@ func TestPlainNewKinds(t *testing.T) {
 		t.Errorf("rule %q, want %q", rule, want)
 	}
 }
+
+func TestPlainBoundsShellDepth(t *testing.T) {
+	for depth, want := range map[any]int{1e300: 128, 65: 128, 2: 4, -1: 0} {
+		row := map[string]any{"depth": depth, "segments": []any{map[string]any{"text": "x"}}}
+		view := View{Main: Node{Kind: KindShell, Props: map[string]any{"presentation": map[string]any{"rows": []any{row}}}}}
+		if got := Plain(view, 80); got != strings.Repeat(" ", want)+"x\n" {
+			t.Errorf("depth %v: %d bytes", depth, len(got))
+		}
+	}
+}

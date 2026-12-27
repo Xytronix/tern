@@ -928,6 +928,11 @@ impl From<MessageBox> for Question {
 	}
 }
 
+/// Whether a question of [`message_box_once`] is open in window `app`.
+pub fn any_open(app: &Tern) -> bool {
+	!app.asks.once.is_empty()
+}
+
 /// Asks `question` about `blocks` (none: about the window) unless the same
 /// one about them is open. Returns whether it opened one.
 ///
@@ -1145,7 +1150,7 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			super::procs::confirmed(app, host, targets, signal);
 		},
 		Ask::Limit { tab, limits } if button == 0 => app.session.limit_tab(tab, limits),
-		Ask::QuitTern if button == 0 => app.quit = true,
+		Ask::QuitTern if button == 0 => super::windows::quit::confirmed(app),
 		Ask::ClearWebData(profile) if button == 0 => app.ui.clear_web_data(&profile),
 		Ask::DeleteProfile(name) if button == 0 => super::webdata::delete_profile(app, &name),
 		#[cfg(desktop)]

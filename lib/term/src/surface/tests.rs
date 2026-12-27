@@ -2132,6 +2132,38 @@ fn acks_coalesce_to_the_highest_rendered_frame_and_reach_mirrors() {
 	assert_eq!(s.surfaces().get(key).map(crate::Surface::state), Some(SurfaceState::Closed));
 }
 
+/// A program that adopts its surface over a new connection counts its frames
+/// from 1 again: they are acknowledged although the last connection's went
+/// further, and an ack that connection was still owed doesn't go out late.
+#[test]
+fn an_adopted_surfaces_frames_are_acknowledged_from_one_again() {
+	let frame = |seq: u64| msg("f", &json!({"sf": "s1", "s": seq, "ops": []}));
+	let ack = |seq: u64| (String::from("e"), json!({"ev": "ack", "sf": "s1", "s": seq}));
+	let mut s = screen(10, 4, 100, crate::SURFACE_BUDGET);
+	s.feed(&msg("o", &json!({"id": "s1"})));
+	let key = key_of(&s);
+	for seq in 1..=5 {
+		s.feed(&frame(seq));
+	}
+	s.surface_rendered(key, 4);
+	assert_eq!(messages(&s.take_surface_input()), vec![ack(4)]);
+	s.surface_rendered(key, 5);
+	s.feed(&msg("x", &json!({"id": "s1", "keep": true})));
+	s.feed(&msg("o", &json!({"id": "s1", "adopt": true})));
+	assert_eq!(key_of(&s), key, "the same surface");
+	assert!(s.take_surface_input().is_empty(), "frame 5 was the last connection's");
+	assert!(!s.surfaces().get(key).expect("s1").unacked(), "no frame yet");
+
+	s.feed(&frame(1));
+	assert!(s.surfaces().get(key).expect("s1").unacked());
+	s.surface_rendered(key, 1);
+	assert_eq!(messages(&s.take_surface_input()), vec![ack(1)], "drawn");
+	assert!(!s.surfaces().get(key).expect("s1").unacked());
+	s.feed(&frame(2));
+	s.set_visibility(false);
+	assert_eq!(messages(&s.take_surface_input()), vec![ack(2)], "hidden");
+}
+
 /// The stall of a window out of sight: no host draws its frames, which are
 /// acknowledged as they apply instead, so the program never runs out of
 /// credits.

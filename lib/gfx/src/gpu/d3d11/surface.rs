@@ -632,7 +632,7 @@ mod tests {
 				D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 				ID3D11Texture2D,
 			},
-			System::Threading::CreateEventW,
+			System::{RemoteDesktop::ProcessIdToSessionId, Threading::CreateEventW},
 			UI::WindowsAndMessaging::{
 				CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
 			},
@@ -686,6 +686,14 @@ mod tests {
 
 	#[test]
 	fn switching_vsync_replaces_an_opaque_chain_and_keeps_its_frames_opaque() {
+		let mut session = 0;
+		// SAFETY: `session` outlives the call that fills it in.
+		unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session) }.unwrap();
+		if session == 0 {
+			// The services' session, where CI runs: Windows makes no swapchains
+			// there (`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`).
+			return;
+		}
 		let device = pollster::block_on(async {
 			for adapter in Adapter::<Direct3D11>::list(InstanceDesc::default()).await {
 				if let Ok(device) = adapter.open().await {
