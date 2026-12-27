@@ -1035,6 +1035,15 @@ vi = "Chuyển cửa sổ máy chủ…"
 zh-Hans = "切换主机窗口…"
 zh-Hant = "切換主機視窗…"
 
+[core.commands.try_demo]
+en = "Try a demo"
+
+[core.commands.could_not_open_the_demo]
+en = "Could not open the demo"
+
+[core.palette.a_pretend_computer_inside_the_app]
+en = "a pretend computer inside the app"
+
 [core.commands.add_remote_host]
 en = "Add remote host…"
 ar = "إضافة مضيف بعيد…"

@@ -395,7 +395,7 @@ pub(super) fn moved(doc: &mut Document, mut hit: Option<NodeId>, mut p: PointerI
 			_ => {},
 		}
 		if doc.input.press.is_none() {
-			let bar = scrollbar::at(doc, hit, p.pos).map(|(node, ..)| node);
+			let bar = scrollbar::at(doc, hit, p.pos).map(|(node, axis, ..)| (node, axis));
 			scrollbar::hold(doc, bar);
 		}
 	}
@@ -471,7 +471,7 @@ pub(super) fn up(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput) -
 	{
 		doc.input.press = None;
 		doc.input.drag = None;
-		let bar = scrollbar::at(doc, hit, p.pos).map(|(node, ..)| node);
+		let bar = scrollbar::at(doc, hit, p.pos).map(|(node, axis, ..)| (node, axis));
 		scrollbar::hold(doc, bar);
 		update_cursor(doc, p.pos);
 		return true;

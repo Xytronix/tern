@@ -814,7 +814,7 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 	// From step 8 on they are wider than Tern draws.
 	let result = |step: u64| {
 		let path = dir.path().join(format!("media_{step}.png"));
-		let width = if step < 8 { 1 } else { 5_000 };
+		let width = if step < 8 { 1 } else { 20_000 };
 		let mut png = Vec::new();
 		stencil_image::encode_png(width, 1, &vec![Default::default(); width as usize], &mut png)
 			.expect("a PNG");

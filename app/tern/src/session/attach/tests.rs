@@ -814,6 +814,93 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	assert!(!saved(&s).1.window_zoomed);
 }
 
+/// A window keeps its chrome across launches; older saves use settings
+/// defaults.
+#[cfg(desktop)]
+#[test]
+fn a_window_reopens_with_its_own_chrome() {
+	use crate::{
+		daemon::{
+			client::{self, Welcome},
+			identity::Identity,
+			wire::VERSION,
+		},
+		filetree::FilesTab,
+		settings::{FilesLayout, FilesSort, Settings, WindowChrome},
+	};
+
+	let window = |settings| Session::new(settings, PathBuf::from("/tmp"), true);
+	let relaunched = |saved: &Structure, settings| {
+		let mut s = window(settings);
+		s.attach(client::recording(VERSION, None).0, Welcome {
+			ids:      1 << 20,
+			layout:   Some(serde_json::to_string(saved).expect("structure serializes")),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		s
+	};
+
+	let mut settings = Settings::default();
+	settings.file_tree.open = false;
+	settings.file_tree.width = 280;
+	let old = settings.window_chrome();
+	let own = WindowChrome {
+		files:           FilesLayout {
+			open:       true,
+			width:      352,
+			sort:       FilesSort::Modified,
+			descending: true,
+		},
+		files_tab:       Some(FilesTab::Refs),
+		refs_folded:     vec!["tags".to_owned(), "remotes".to_owned()],
+		sidebar_hidden:  true,
+		tabs_width:      Some(320),
+		widgets_hidden:  true,
+		agent_inspector: true,
+		inspector_width: 400,
+		park_pile:       0.75,
+		park_pile_size:  1.5,
+	};
+	let mut s = window(settings.clone());
+	s.set_window_chrome(own.clone());
+	let mut saved = s.structure(LOCAL);
+
+	let mut restored = relaunched(&saved, settings.clone());
+	assert_eq!(restored.window_chrome(), &own);
+	assert_eq!(restored.files.tab, FilesTab::Refs);
+	assert!(restored.take_files_landing(), "restores the Files pane without a slide");
+	assert!(!restored.take_files_landing(), "the landing is consumed once");
+
+	let mut matching_files = settings.clone();
+	matching_files.file_tree.set_layout(own.files);
+	let mut restored = relaunched(&saved, matching_files);
+	assert_eq!(restored.window_chrome(), &own);
+	assert!(!restored.take_files_landing(), "other chrome does not affect Files landing");
+
+	saved.chrome = None;
+	let mut fallback = relaunched(&saved, settings);
+	assert_eq!(fallback.window_chrome(), &old);
+	assert_eq!(fallback.files.tab, FilesTab::Files);
+	assert!(!fallback.take_files_landing());
+
+	let mut new = old.clone();
+	new.files.width = 360;
+	new.widgets_hidden = true;
+	let mut changed = own.clone();
+	assert!(changed.apply_diff(&old, &new));
+	assert!(!changed.apply_diff(&old, &new), "already matches the changed defaults");
+	let mut expected = own;
+	expected.files.width = 360;
+	assert_eq!(changed, expected, "only changed leaves follow preferences");
+	restored.apply_settings_chrome(&old, &new);
+	assert_eq!(restored.window_chrome(), &expected);
+}
+
 #[test]
 fn session_and_block_notes_round_trip_and_are_named() {
 	let new = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);

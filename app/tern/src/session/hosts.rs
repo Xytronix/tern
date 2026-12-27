@@ -1501,6 +1501,17 @@ impl Session {
 		self.add_named(&offered.address, Some(offered.name.clone()))
 	}
 
+	/// Shows the demo computer ([`HostSpec::demo`]), adding it the first
+	/// time.
+	///
+	/// # Errors
+	/// When every host slot is taken.
+	#[cfg(unix)]
+	pub fn open_demo(&mut self) -> Result<HostId, String> {
+		let name = stencil_i18n::tr!("cli.session_hosts.demo_computer").into_owned();
+		self.add_named(&HostSpec::demo().to_string(), Some(name))
+	}
+
 	/// [`Self::add_host`], called `name` unless the hosts file names it.
 	fn add_named(&mut self, address: &str, name: Option<String>) -> Result<HostId, String> {
 		let spec = parse(address)?;

@@ -590,6 +590,8 @@
 			opacity: 0;
 			pointer-events: none;
 		}
+		&.t-changes .ft-main > .kit-bar-host,
+		&.t-refs .ft-main > .kit-bar-host,
 		&.t-changes .ft-filter,
 		&.t-refs .ft-filter,
 		&.t-changes .ft-rv:not(.ft-plugin),

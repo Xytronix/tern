@@ -52,8 +52,8 @@ const TYPING: &str = "input,textarea,[contenteditable],[role=textbox],[role=sear
 /// A pane's surface content over or under its cells: a covering view, a
 /// chat's dock, overlays.
 const SURFACE: &str = ".tv-cover,.tv-dock,.tv-layer";
-/// A pane's scrollbar: a grid's, an editor's (inside its text field).
-const SCROLLBAR: &str = ".tv-bar,.ed-sbar";
+/// A pane's scrollbar: any shared `.kit-bar` (grid, editor, PDF, diff, …).
+const SCROLLBAR: &str = ".kit-bar,.tv-bar,.ed-sbar";
 
 /// The pane's input policy. The capture phase reads it on the hit grid,
 /// including for panes other than the focused one.

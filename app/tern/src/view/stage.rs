@@ -227,9 +227,10 @@ const LAG_MS: f64 = 16.0;
 /// [`Warming`]): the window takes input and draws between them.
 const WARM_GAP_MS: f64 = 100.0;
 
-/// How long (ms) a sleeping pane keeps its terminal and views after it left
-/// sight ([`let_go`]): coming back to its tab sooner shows them as they were,
-/// where rebuilding a long transcript holds up a frame.
+/// How long (ms) a sleeping pane, or any on a phone, keeps its terminal and
+/// views after it left sight ([`let_go`]): coming back to its tab sooner
+/// shows them as they were, where rebuilding a long transcript holds up a
+/// frame.
 const LINGER_MS: f64 = 30_000.0;
 /// The most frames a warm-up takes ([`Warming`]): its views fill their
 /// windows a few blocks a frame ([`tern_surface::View::pace`]); views
@@ -734,8 +735,8 @@ struct PaneView {
 	/// pane not placed lets go of its views when memory runs short
 	/// ([`shed`]).
 	placed:    bool,
-	/// When (document ms) it lets go of its terminal and views, for a
-	/// sleeping pane out of sight that holds any ([`LINGER_MS`]).
+	/// When (document ms) it lets go of its terminal and views, for a pane
+	/// out of sight that can ([`LINGER_MS`], [`PaneView::can_let_go`]).
 	lets_go:   Option<f64>,
 	/// Coalesces writes to the grid and the program's surface views.
 	pace:      PanePace,
@@ -747,6 +748,37 @@ struct PaneView {
 }
 
 impl PaneView {
+	/// Whether, out of sight, it holds a terminal or views its daemon brings
+	/// back as it shows: a sleeping pane's, or on a phone any pane's that
+	/// nothing else reads ([`Session::can_outline`]).
+	fn can_let_go(&self, session: &Session) -> bool {
+		let Some(pane) = session.pane(self.id) else {
+			return false;
+		};
+		if pane.hibernated {
+			return pane.term.is_some() || !self.surfaces.is_empty();
+		}
+		if self.surfaces.holds_input() {
+			return false;
+		}
+		session.can_outline(self.id) || (!self.surfaces.is_empty() && pane.outlined())
+	}
+
+	/// Whether it holds input its program does not have: in its views
+	/// ([`super::surface::Views::holds_input`]), or typing its grid keeps until
+	/// the program is ready ([`super::composer::hold`]).
+	fn holds_input(&self, ui: &Document) -> bool {
+		self.surfaces.holds_input()
+			|| self.tmux.holds_input()
+			|| self.body.grid(ui).is_some_and(Grid::holds)
+	}
+
+	/// Whether the user scrolled back in its grid, away from the end it
+	/// follows.
+	fn scrolled_back(&self, ui: &Document) -> bool {
+		self.body.grid(ui).is_some_and(|grid| !grid.follows())
+	}
+
 	/// The live surface owns key dispatch and, while a sheet covers it,
 	/// the touch area at the top of the pane.
 	fn bind_grid(&self, ui: &mut Document, grid: &Grid, term: Option<&Terminal>) {
@@ -1282,12 +1314,12 @@ fn window_corners(doc: &mut Document, stage: NodeId, size: gfx::Size) {
 const EDGE_BAR_REACH: f32 = 16.0;
 
 /// What [`edge_bar`] reads during the press, on the body: the window's, the
-/// panel's and the stage's own nodes, and each mounted pane's root with its
-/// grid. [`publish_edge_bars`] keeps it in step with the stage's panes.
+/// panel's and the stage's own nodes, and each mounted pane's root.
+/// [`publish_edge_bars`] keeps it in step with the stage's panes.
 #[derive(Default)]
 struct EdgeBars {
 	bare:  [NodeId; 3],
-	panes: Vec<(NodeId, Option<GridHandle>)>,
+	panes: Vec<NodeId>,
 }
 
 /// Publishes the stage's panes for [`edge_bar`] once [`sync`] mounted and
@@ -1297,21 +1329,15 @@ fn publish_edge_bars(app: &mut Tern) {
 	let mut bars = app.ui.take_state::<EdgeBars>(body).unwrap_or_default();
 	bars.bare = [body, app.regions.panel, app.stage.root];
 	bars.panes.clear();
-	bars.panes.extend(
-		app.stage
-			.panes
-			.iter()
-			.map(|v| (v.root, v.body.grid_handle())),
-	);
+	bars.panes.extend(app.stage.panes.iter().map(|v| v.root));
 	app.ui.set_state(body, bars);
 }
 
-/// A mouse press between a pane's scrollbar and the window's right edge
-/// (the pointer flung to the screen's edge, past the panel) presses the bar
-/// at its height, as in a browser filling the screen: the drag holds the
-/// thumb, a press beside it pages. Right of the bar there is only the pane's
-/// edge and the window's. Decided during the press, so the bar claims it
-/// before the pane under it sees it.
+/// A mouse press between a pane's `.kit-bar` scrollbar and the window's
+/// right edge (the pointer flung to the screen's edge, past the panel)
+/// presses the bar at its height, as in a browser filling the screen: works
+/// uniformly for every scrollbar built on [`stencil_kit::Scrollbar`]
+/// (chat/terminal, PDF, git diff, code, hex, markdown, notebook, disasm).
 fn edge_bar(doc: &mut Document, ev: &mut Event) {
 	if ev.button != stencil_ui::PointerButton::Primary
 		|| ev.pointer.kind != stencil_ui::PointerType::Mouse
@@ -1322,29 +1348,42 @@ fn edge_bar(doc: &mut Document, ev: &mut Event) {
 	if ev.x < edge - EDGE_BAR_REACH {
 		return;
 	}
-	let Some(bars) = doc.state::<EdgeBars>(doc.body()) else {
+	let Some((bare_ok, visible_panes)) = doc.state::<EdgeBars>(doc.body()).map(|bars| {
+		let bare = bars.bare.contains(&ev.target)
+			|| doc
+				.inclusive_ancestors(ev.target)
+				.any(|a| bars.panes.contains(&a));
+		let panes: Vec<NodeId> = bars
+			.panes
+			.iter()
+			.copied()
+			.filter(|&root| doc.contains(root) && !doc.has_class(root, "off"))
+			.collect();
+		(bare, panes)
+	}) else {
 		return;
 	};
 	// On the window's or the stage's own edge, or a pane's: not on what
 	// floats over them (a toast, a sheet).
-	let bare = bars.bare.contains(&ev.target)
-		|| doc
-			.inclusive_ancestors(ev.target)
-			.any(|a| bars.panes.iter().any(|&(root, _)| root == a));
-	if !bare {
+	if !bare_ok {
 		return;
 	}
-	let grid_root = bars.panes.iter().find_map(|&(_, handle)| {
-		let handle = handle?;
-		let bar = handle.get(doc)?.bar();
-		let r = doc.rect_now(bar).raw();
-		(doc.has_class(bar, "has")
-			&& (edge - EDGE_BAR_REACH..=ev.x).contains(&r.right())
-			&& (r.y..r.bottom()).contains(&ev.y))
-		.then_some(handle.root())
+	let hit_bar = doc.query_all(".kit-bar").ok().and_then(|nodes| {
+		nodes.into_iter().find(|&bar| {
+			let in_visible_pane = doc
+				.inclusive_ancestors(bar)
+				.any(|a| visible_panes.contains(&a));
+			if !in_visible_pane {
+				return false;
+			}
+			let r = doc.rect_now(bar).raw();
+			r.h > 0.0
+				&& (edge - EDGE_BAR_REACH..=ev.x).contains(&r.right())
+				&& (r.y..r.bottom()).contains(&ev.y)
+		})
 	});
-	if let Some(root) = grid_root {
-		stencil_termview::bar_down(doc, root, ev);
+	if let Some(bar) = hit_bar {
+		stencil_kit::Scrollbar::edge_press(doc, bar, ev);
 	}
 }
 
@@ -1751,7 +1790,8 @@ fn mount_pane(app: &mut Tern, id: u64) {
 /// mirror go ([`crate::session::Session::evict_hibernated_pane`]); its
 /// draft rides its wake ([`super::composer::keep_draft`]). An awake one
 /// keeps its terminal, its program's screen, from which its views mount
-/// again as it shows.
+/// again as it shows; on a phone only that screen's outline
+/// ([`crate::session::Session::outline_pane`]), the rest loading again then.
 fn drop_views(app: &mut Tern, panes: &[u64]) {
 	let mut asks = Vec::new();
 	for &me in panes {
@@ -1766,27 +1806,91 @@ fn drop_views(app: &mut Tern, panes: &[u64]) {
 			view.surfaces.take_parted(&mut asks);
 		}
 		app.session.evict_hibernated_pane(me);
+		app.session.outline_pane(me);
 	}
 	if !asks.is_empty() {
 		super::surface::answer(app, asks);
 	}
 }
 
-/// Drops the views of the sleeping panes out of sight for [`LINGER_MS`]
-/// ([`drop_views`]).
+/// Gives each pane the last sync did not lay out [`LINGER_MS`] before it
+/// lets go ([`let_go`]) of what comes back with sight: its views, their DOM
+/// and its mirror's documents. After [`keep_whole`], which says what else
+/// reads them.
+fn linger(app: &mut Tern) {
+	let Tern { ui, session, stage, .. } = app;
+	for view in stage.panes.iter_mut().filter(|view| !view.placed) {
+		if !view.can_let_go(session) {
+			view.lets_go = None;
+		} else if view.lets_go.is_none() {
+			let due = ui.now + LINGER_MS;
+			view.lets_go = Some(due);
+			ui.wake_at(due);
+		}
+	}
+}
+
+/// Drops the views of the panes that can let go ([`PaneView::can_let_go`])
+/// and are out of sight for [`LINGER_MS`] ([`drop_views`]).
 fn let_go(app: &mut Tern) {
 	let now = app.ui.now;
 	let Tern { session, stage, .. } = app;
 	let due: Vec<u64> = stage
 		.panes
 		.iter_mut()
-		.filter_map(|view| view.lets_go.take_if(|at| now >= *at).map(|_| view.id))
-		// It may have woken since the last sync.
-		.filter(|&id| session.pane(id).is_some_and(|p| p.hibernated))
+		.filter_map(|view| {
+			view.lets_go.take_if(|at| now >= *at)?;
+			// It may have woken, or be read again, since the last sync.
+			view.can_let_go(session).then_some(view.id)
+		})
 		.collect();
 	if !due.is_empty() {
 		drop_views(app, &due);
 	}
+}
+
+/// Tells the session which panes a phone keeps whole besides the current
+/// tab's ([`Session::keep_whole`]): those the stage lays out, the one the
+/// Watch card draws, those holding input their programs do not have, those
+/// waiting for the user, whose answers come from what they show, those the
+/// user scrolled back in, whose place no fresh screen has ([`shed`] lets it
+/// go), the parked ones whose faces show, and in the overview those of the
+/// cards in view. Nothing off a phone, where every pane stays whole.
+pub(super) fn keep_whole(app: &mut Tern) {
+	if !super::phone::client(app) {
+		return;
+	}
+	let pictured: Vec<u64> = if super::peek::is_open(app) {
+		super::peek::candidates(app)
+			.1
+			.into_iter()
+			.filter(|&(_, visible)| visible)
+			.filter_map(|(tab, _)| app.session.tabs.iter().find(|t| t.id == tab))
+			.flat_map(crate::session::Tab::visible)
+			.collect()
+	} else {
+		Vec::new()
+	};
+	let watched = super::phone_watch::watching(app);
+	let drafting = super::draft::owner(app);
+	let kept = app
+		.stage
+		.panes
+		.iter()
+		.filter(|view| {
+			let id = Some(view.id);
+			view.placed
+				|| watched == id
+				|| drafting == id
+				|| pictured.contains(&view.id)
+				|| super::park::shows_face(app, view.id)
+				|| app.needs.model.waiting_since(view.id).is_some()
+				|| view.holds_input(&app.ui)
+				|| view.scrolled_back(&app.ui)
+		})
+		.map(|view| view.id)
+		.collect();
+	app.session.keep_whole(kept);
 }
 
 /// What a memory warning reads of a mounted pane ([`sheddable`]).
@@ -1796,22 +1900,21 @@ struct Held {
 	id:      u64,
 	/// Laid out by the last sync: shown, or warming up out of sight.
 	placed:  bool,
-	/// It has surface views to let go of.
+	/// It has surface views, or on a phone a whole screen, to let go of.
 	mounted: bool,
 	/// Asleep: its daemon keeps its program, and its draft rides its wake.
 	asleep:  bool,
-	/// Its composer holds text, which an awake program may not have taken
-	/// yet (its host unreachable, its edits on their way).
-	draft:   bool,
+	/// It holds input its program does not have ([`PaneView::holds_input`]).
+	unsent:  bool,
 }
 
 /// The panes a memory warning lets go of their views: those with views
-/// that the last sync did not lay out, but an awake pane whose composer
-/// holds text, which keeps its views so no keystroke is lost.
+/// that the last sync did not lay out, but an awake pane with unsent
+/// input, which keeps its views so no keystroke is lost.
 fn sheddable(panes: impl IntoIterator<Item = Held>) -> Vec<u64> {
 	panes
 		.into_iter()
-		.filter(|p| !p.placed && p.mounted && (p.asleep || !p.draft))
+		.filter(|p| !p.placed && p.mounted && (p.asleep || !p.unsent))
 		.map(|p| p.id)
 		.collect()
 }
@@ -1821,6 +1924,7 @@ fn sheddable(panes: impl IntoIterator<Item = Held>) -> Vec<u64> {
 /// in sight of the pictures scrolled out of them; all come back as they
 /// show. The window then lets go of what it no longer draws.
 pub(super) fn shed(app: &mut Tern) {
+	let phone = super::phone::client(app);
 	let held: Vec<Held> = app
 		.stage
 		.panes
@@ -1828,19 +1932,46 @@ pub(super) fn shed(app: &mut Tern) {
 		.map(|view| Held {
 			id:      view.id,
 			placed:  view.placed,
-			mounted: !view.surfaces.is_empty(),
+			mounted: !view.surfaces.is_empty()
+				|| app.session.can_outline(view.id)
+				|| phone && view.scrolled_back(&app.ui),
 			asleep:  app.session.pane(view.id).is_some_and(|p| p.hibernated),
-			draft:   view.surfaces.has_draft(&app.ui),
+			unsent:  view.holds_input(&app.ui),
 		})
 		.collect();
 	let dropped = sheddable(held);
 	tracing::info!(panes = dropped.len(), "memory short: dropping the views out of sight");
 	drop_views(app, &dropped);
+	if phone {
+		let_places_go(app, &dropped);
+	}
 	let Tern { ui, stage, .. } = app;
 	for view in &stage.panes {
 		view.surfaces.release_idle_images(ui);
 	}
 	app.render();
+}
+
+/// Takes the grids of `panes` back to their ends, so the places the user
+/// scrolled back to no longer keep their screens whole ([`keep_whole`]), and
+/// cuts those down to outlines.
+fn let_places_go(app: &mut Tern, panes: &[u64]) {
+	for &id in panes {
+		let Tern { ui, session, stage, .. } = app;
+		if let Some(handle) = stage.grid_handle(id)
+			&& let Some(term) = session.pane_mut(id).and_then(|p| p.term.as_mut())
+		{
+			handle.with_term(ui, Some(term), |grid, ui, term| {
+				if let Some(term) = term {
+					grid.scroll_to_end(ui, term);
+				}
+			});
+		}
+	}
+	keep_whole(app);
+	for &id in panes {
+		app.session.outline_pane(id);
+	}
 }
 
 /// Lays the theme each pane's omp profile shows over its body.
@@ -2785,28 +2916,15 @@ fn sync(app: &mut Tern, change: Change) {
 		retime_still(ui, view.root);
 		let Some(r) = rect else {
 			view.surfaces.leave();
-			let evict = if let Some(pane) = session.pane_mut(view.id) {
+			if let Some(pane) = session.pane_mut(view.id) {
 				watch_chat_startup(ui, stage.root, pane);
 				// A turn that ends out of sight marks the tab, not the
 				// pane's edge once its tab shows.
 				view.turns = pane.signals.turns;
 				if let Some(term) = pane.term.as_mut() {
-					super::surface::hide(&mut view.surfaces, term);
+					super::surface::hide(&mut view.surfaces, term, ui.now);
 				}
-				super::tmux::hide(&mut view.tmux, pane);
-				pane.hibernated && (pane.term.is_some() || !view.surfaces.is_empty())
-			} else {
-				false
-			};
-			// A sleeping pane out of sight soon keeps nothing alive: its
-			// views, their DOM and its mirror go, its tail comes back with
-			// sight.
-			if !evict {
-				view.lets_go = None;
-			} else if view.lets_go.is_none() {
-				let due = ui.now + LINGER_MS;
-				view.lets_go = Some(due);
-				ui.wake_at(due);
+				super::tmux::hide(&mut view.tmux, pane, ui.now);
 			}
 			continue;
 		};
@@ -2999,6 +3117,8 @@ fn sync(app: &mut Tern, change: Change) {
 		// A recording's red edge (over the agent's glow) and its control.
 		super::record::sync_pane(ui, view.root, &mut view.rec, me, session, recorder);
 	}
+	keep_whole(app);
+	linger(app);
 	reactive::through(app, Phase::Documents);
 	super::quicklook::sync(app);
 	if full {
@@ -4508,7 +4628,10 @@ fn wait_of(session: &Session, id: u64) -> Option<Wait> {
 	let pane = session
 		.pane(id)
 		.filter(|p| p.body.is_program() && p.alive())?;
-	let screen = pane.term.is_none();
+	// An outline's cells are a shell's screen, but no chat's.
+	let screen = pane.term.as_ref().is_none_or(|term| {
+		term.with_screen_summary(|s| s.outline && (s.live || s.chat_doc.is_some()))
+	});
 	let link = matches!(host.link.state, HostState::Stalled | HostState::Reconnecting { .. });
 	(screen || link).then(|| Wait { host: host.name.clone(), screen, link })
 }

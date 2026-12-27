@@ -124,15 +124,9 @@ pub fn patch_under(repo: &Repo, scope: &Scope, path: &str) -> Result<Vec<u8>, Gi
 }
 
 /// Runs a `git diff --no-index`, which exits 1 when the files differ.
-fn no_index(mut command: Command, program: &str, args: &[&str]) -> Result<Vec<u8>, GitError> {
-	let _span = tracing::debug_span!("git", cmd = "diff --no-index").entered();
-	let started = std::time::Instant::now();
-	let output = command.output().map_err(|source| {
-		tracing::warn!(program, error = %source, "cannot start git");
-		GitError::Spawn { program: program.to_owned(), source }
-	})?;
-	crate::log_exit(args, output.status.code(), output.stdout.len(), started);
-	match output.status.code() {
+fn no_index(command: Command, program: &str, args: &[&str]) -> Result<Vec<u8>, GitError> {
+	let output = crate::output(command, program, args, None)?;
+	match output.code {
 		Some(0 | 1) => Ok(output.stdout),
 		code => Err(GitError::Failed {
 			args: args.join(" "),

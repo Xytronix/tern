@@ -1123,9 +1123,9 @@ pub struct InputState {
 	/// Document time of the last selection drag autoscroll step, while the
 	/// pointer is past a scrollable edge ([`autoscroll`]).
 	autoscroll_at: Option<f64>,
-	/// The scroll container whose overlay scrollbar the pointer is over or
-	/// drags ([`scrollbar`]).
-	bar: Option<NodeId>,
+	/// The scroll container and axis (`0` horizontal, `1` vertical) whose
+	/// overlay scrollbar the pointer is over or drags ([`scrollbar`]).
+	bar: Option<(NodeId, usize)>,
 	/// Last pointer position in the window.
 	pointer: Option<gfx::Vec2>,
 	/// Changes that can affect a still pointer's target since the last hit
@@ -1350,6 +1350,15 @@ impl InputState {
 	/// The scroll container whose overlay scrollbar the pointer is over or
 	/// drags; paint shows it fully meanwhile.
 	pub const fn bar(&self) -> Option<NodeId> {
+		match self.bar {
+			Some((node, _)) => Some(node),
+			None => None,
+		}
+	}
+
+	/// The scroll container and axis (`0` horizontal, `1` vertical) whose
+	/// overlay scrollbar the pointer holds.
+	pub const fn bar_axis(&self) -> Option<(NodeId, usize)> {
 		self.bar
 	}
 

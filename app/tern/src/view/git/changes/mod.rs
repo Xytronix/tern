@@ -140,6 +140,7 @@ pub fn mount(app: &mut Tern) {
 			<div ref={&mut foot} class="ki-foot"/>
 		</div>
 	);
+	let _ = stencil_kit::Scrollbar::attach(&mut app.ui, root, scroll);
 	app.ui.attach_component_sheets(root, "tn-git-changes", &[
 		git::GRAPH,
 		git::INSPECTOR,

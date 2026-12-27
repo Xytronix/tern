@@ -439,6 +439,7 @@ fn sheet(
 ) -> (NodeId, NodeId) {
 	let mut head = NodeId::default();
 	let mut scroll = NodeId::default();
+	let mut bar_host = NodeId::default();
 	ui!(retain doc, host =>
 		<div class="ki gr" role="region" aria-label={tr!("git.review.files_to_review")}>
 			<div class="gr-srcs">
@@ -456,8 +457,10 @@ fn sheet(
 			</div>
 			<div ref={&mut head} class="ki-head"/>
 			<div ref={&mut scroll} class="ki-scroll"/>
+			<div ref={&mut bar_host} class="kit-bar-host"/>
 		</div>
 	);
+	let _ = stencil_kit::Scrollbar::attach(doc, bar_host, scroll);
 	(head, scroll)
 }
 

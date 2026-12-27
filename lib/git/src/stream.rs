@@ -309,6 +309,20 @@ fn read_blob(
 	max_bytes: u64,
 	cancel: &AtomicBool,
 ) -> std::io::Result<Read> {
+	if crate::builtin::selected(&repo.config.program) {
+		let args = ["cat-file", "blob", spec];
+		let answer = repo
+			.command(&args)
+			.and_then(|command| crate::output(command, &repo.config.program, &args, None))
+			.map_err(std::io::Error::other)?;
+		let whole = read_chunks(stream, side, answer.stdout.as_slice(), max_bytes, cancel)?;
+		stream.finish_side(side);
+		return Ok(match (whole, answer.code == Some(0)) {
+			(false, _) => Read::Nothing,
+			(true, true) => Read::Blob,
+			(true, false) => Read::Missing,
+		});
+	}
 	let started = Instant::now();
 	let mut child = repo
 		.command(&["cat-file", "blob", spec])
