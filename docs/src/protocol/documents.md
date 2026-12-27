@@ -96,11 +96,12 @@ Tern that lists the `topics` [feature](handshake.md#reply). Neighboring prompts
 with the same `topic` share one scrollbar mark, at the first of them, which
 shows the name; the replies between them don't split it, and the same name
 further down is a mark of its own. A prompt without a `topic` (or with a blank
-one) goes with the topic before it. Those after the last topic, which you have
-not grouped yet, share one mark that shows the first one's text. While no prompt
-has a `topic`, each is a mark. The name shows on one line, cut at 140
-characters. Change it any time with `set`, or with `del` and `add` under the same
-id for a block you settled: the reading position, selection and folds stay.
+one) goes with the topic before it. Those before the first topic share one mark,
+and so do those after the last one, which you have not grouped yet; each shows
+its first prompt's text. While no prompt has a `topic`, each is a mark. The name
+shows on one line, cut at 140 characters. Change it any time with `set`, or with
+`del` and `add` under the same id for a block you settled: the reading position,
+selection and folds stay.
 
 Boolean `interrupted` on a reply says it stopped short, such as when the user
 interrupted it: it answers nothing, so the work fold leaves the work before it
