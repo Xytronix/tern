@@ -180,17 +180,6 @@ impl Marker {
 			Kind::Fold { hidden, .. } => *hidden,
 		}
 	}
-
-	/// Lines it holds that count against the scrollback cap.
-	fn folded(&self) -> usize {
-		match &self.kind {
-			Kind::Overflow { .. } => 0,
-			Kind::Fold { store, open, nested, .. } => {
-				let own = if *open { 0 } else { store.len };
-				own + nested.iter().map(|(_, m)| m.folded()).sum::<usize>()
-			},
-		}
-	}
 }
 
 /// What a marker stands for.
@@ -1100,29 +1089,14 @@ impl Screen {
 		self.touch();
 	}
 
-	/// The absolute line the scrollback starts at once trimmed to its newest
-	/// `keep` lines, folded ones counted as if they were shown; `oldest` is
-	/// the one it starts at now. A fold goes only when `keep` lines are left
-	/// without all of it.
-	pub(super) fn elide_trim_start(&self, oldest: u64, keep: usize) -> u64 {
-		let kept = self.history_len() + self.shell.elided.folded();
-		let mut excess = kept.saturating_sub(keep) as u64;
-		let mut start = oldest;
-		for m in &self.shell.elided.markers {
-			let above = m.abs.saturating_sub(start);
-			if excess <= above {
-				break;
-			}
-			start += above;
-			excess -= above;
-			let held = 1 + m.folded() as u64;
-			if held > excess {
-				return start;
-			}
-			start += 1;
-			excess -= held;
-		}
-		start + excess
+	/// Whether a marker is on absolute line `start` or after it.
+	pub(super) fn elides_from(&self, start: u64) -> bool {
+		self
+			.shell
+			.elided
+			.markers
+			.back()
+			.is_some_and(|m| m.abs >= start)
 	}
 
 	/// Lines left either end of the scrollback: the markers on them go,
@@ -1429,16 +1403,28 @@ mod tests {
 		assert!(s.scrollback_text().contains("early 5\n$ seq 1 30000\n1\n"));
 	}
 
-	/// A trim takes a fold whole or not at all, and one that stays unfolds.
+	/// A trim takes folds whole, and nothing while one would stay: a copy of
+	/// the trimmed screen could not unfold it.
 	#[test]
-	fn trimming_the_scrollback_keeps_the_fold_it_would_cut() {
+	fn trimming_the_scrollback_waits_until_every_fold_can_go_whole() {
 		let mut s = screen(20_000);
 		run(&mut s, "echo early", (1..=50).map(|n| format!("early {n}")));
 		run(&mut s, "seq 1 1000", (1..=1000).map(|n| n.to_string()));
 		run(&mut s, "echo late", (1..=50).map(|n| format!("late {n}")));
 		let fold = s.shell.elided.markers.back().expect("the fold").abs;
-		assert!(s.trim_scrollback(500) > 0);
-		assert_eq!(s.scroll.pushed - s.history_len() as u64, fold, "it starts at the fold");
+		let whole = s.history_len();
+		assert_eq!(s.trim_scrollback(500), 0, "the limit falls inside the fold");
+		assert_eq!(s.trim_scrollback(1050), 0, "the fold is within the limit");
+		assert_eq!(s.history_len(), whole);
+
+		let mut past = screen(20_000);
+		run(&mut past, "seq 1 1000", (1..=1000).map(|n| n.to_string()));
+		run(&mut past, "seq 1 90", (1..=90).map(|n| n.to_string()));
+		assert!(past.trim_scrollback(50) > 0);
+		assert_eq!(past.history_len(), 50);
+		assert!(past.shell.elided.markers.is_empty());
+		assert_eq!(past.shell.elided.folded(), 0);
+
 		let row = show(&mut s, fold);
 		assert_eq!(s.click_marker(row), Some(MarkerClick::Unfolded));
 		assert!(s.scrollback_text().contains("\n500\n501\n"));

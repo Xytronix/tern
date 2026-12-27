@@ -293,9 +293,11 @@ impl Screen {
 	/// [`Screen::set_scrollback_lines`] the cap stays, so the scrollback grows
 	/// again as output comes. Absolute line numbers stay as they were.
 	///
-	/// It keeps more where dropping would take more than was asked: a folded
-	/// output goes only whole, and lines from the anchor of a surface that is
-	/// not closed on stay, since dropping the anchor would end the surface.
+	/// Lines from the anchor of a surface that is not closed on stay, since
+	/// dropping the anchor would end the surface. Folded output goes only
+	/// whole, and nothing goes while a fold or an overflow marker would stay:
+	/// mirrors follow a trim from a snapshot, which leaves out what markers
+	/// hold ([`Screen::click_marker`] on theirs would do nothing).
 	/// Returns how many lines went.
 	pub fn trim_scrollback(&mut self, lines: usize) -> usize {
 		let oldest = self.scroll.pushed - self.history_len() as u64;
@@ -311,11 +313,10 @@ impl Screen {
 					.is_some_and(|s| s.state() != SurfaceState::Closed)
 			})
 			.map_or(self.scroll.pushed, |&(abs, _)| abs);
-		let start = self
-			.elide_trim_start(oldest, lines.max(self.rows))
-			.min(in_use);
+		let past = self.history_len().saturating_sub(lines.max(self.rows));
+		let start = (oldest + past as u64).min(in_use);
 		let dropped = start.saturating_sub(oldest) as usize;
-		if dropped == 0 {
+		if dropped == 0 || self.elides_from(start) {
 			return 0;
 		}
 		for _ in 0..dropped {

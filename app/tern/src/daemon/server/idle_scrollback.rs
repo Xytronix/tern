@@ -13,6 +13,11 @@
 //!   ([`super::Request::Held`]),
 //! - the setting last changed.
 //!
+//! A pane that would still hold folded output, or lines set aside past a
+//! command's budget, after the trim stays whole: the fresh screen its mirrors
+//! take shows a fold's marker without what it holds, so no window could unfold
+//! what the daemon kept ([`stencil_term::Screen::trim_scrollback`]).
+//!
 //! A program that runs without a word does not keep its pane busy, unless it
 //! says that it works or waits on its user. The usual limit
 //! (`scrollback_lines`) stays in force throughout, so a trimmed pane grows
@@ -148,7 +153,7 @@ impl Daemon {
 
 #[cfg(all(test, desktop))]
 mod tests {
-	use std::path::Path;
+	use std::{fmt::Write as _, path::Path};
 
 	use super::{
 		super::{
@@ -355,6 +360,78 @@ mod tests {
 		daemon.limit_idle(IdleScrollback { lines: 200, after: AFTER });
 		assert_eq!(daemon.defaults.idle_since, since, "read again, not changed");
 		daemon.defaults.idle_since = since.checked_sub(AFTER * 2).unwrap();
+		daemon.trim_idle();
+		assert_eq!(kept(&daemon), 200);
+	}
+
+	/// A config that folds long output.
+	fn folding() -> stencil_term::Config {
+		stencil_term::Config {
+			scrollback_lines: 20_000,
+			fold_long_output: true,
+			..stencil_term::Config::default()
+		}
+	}
+
+	/// A blank 40×4 screen that folds output longer than 100 lines.
+	fn folding_screen() -> stencil_term::Screen {
+		let mut screen = stencil_term::Screen::with_config(40, 4, folding());
+		screen.set_surface_env(stencil_term::SurfaceEnv {
+			fold_lines: std::num::NonZeroU32::new(100),
+			..screen.surface_env()
+		});
+		screen
+	}
+
+	/// Pane 7's shell runs a command printing `lines` lines.
+	fn command(daemon: &mut Daemon, lines: usize) {
+		let mut run = String::from("\x1b]133;A\x07$ \x1b]133;B\x07seq\r\n\x1b]133;C\x07");
+		for n in 0..lines {
+			let _ = write!(run, "line {n}\r\n");
+		}
+		run.push_str("\x1b]133;D;0\x07");
+		written(daemon, 7, run.as_bytes());
+	}
+
+	/// Applies `replies` to `mirror` as a window does.
+	fn mirrored(mirror: &mut stencil_term::Screen, replies: Vec<Reply>) {
+		for reply in replies {
+			match reply {
+				Reply::Output { bytes, .. } => mirror.feed(&bytes),
+				Reply::Snapshot { screen, .. } => {
+					*mirror = stencil_term::Screen::restore(&screen, folding()).expect("restores");
+				},
+				_ => {},
+			}
+		}
+	}
+
+	/// Folded output the daemon keeps still unfolds in a window: a fresh
+	/// screen would show its marker as text that does nothing. Once all of it
+	/// is past the limit, it goes.
+	#[test]
+	fn a_fold_that_outlives_the_limit_still_unfolds_in_a_window() {
+		let (mut daemon, window) = idle(200);
+		let p = daemon.panes.get_mut(&7).expect("the pane");
+		*p.term.screen_mut() = folding_screen();
+		let epoch = daemon.epoch;
+		synced(&mut daemon, &window, 1, 7, epoch, None);
+		// As blank as the pane it mirrors.
+		let mut mirror = folding_screen();
+		command(&mut daemon, 90);
+		command(&mut daemon, 500);
+		mirrored(&mut mirror, applied(&mut daemon, &window, 1));
+		rest(&mut daemon);
+		daemon.trim_idle();
+		mirrored(&mut mirror, applied(&mut daemon, &window, 1));
+		assert!(!mirror.scrollback_text().contains("\nline 250\n"), "it is folded");
+		assert!(mirror.toggle_fold_in_view(), "the fold opens");
+		assert!(mirror.scrollback_text().contains("\nline 250\n"));
+
+		command(&mut daemon, 90);
+		command(&mut daemon, 90);
+		command(&mut daemon, 90);
+		rest(&mut daemon);
 		daemon.trim_idle();
 		assert_eq!(kept(&daemon), 200);
 	}

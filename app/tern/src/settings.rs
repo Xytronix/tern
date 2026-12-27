@@ -946,7 +946,8 @@ pub struct Settings {
 	/// (0, the default: all of [`Self::scrollback_lines`]). Its oldest lines
 	/// past that are dropped for good, in the session daemon and every window;
 	/// with new output it grows up to the usual limit again. No effect from
-	/// [`Self::scrollback_lines`] up.
+	/// [`Self::scrollback_lines`] up, nor while folded output is among the
+	/// lines it would keep.
 	#[side(host)]
 	pub idle_scrollback_lines:   usize,
 	/// Minutes a pane goes without output, input and being on screen before
