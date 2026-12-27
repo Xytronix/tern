@@ -546,7 +546,12 @@
 //! - No push starts a surface while the host's own user is at the machine (as
 //!   above): it would light their phone up for what the host tells them itself.
 //!   A surface that runs is posted as ever. Once they are gone, a pane that
-//!   still waits starts one; work alone does not.
+//!   still waits starts one; work alone does not. That goes too when they come
+//!   back before the gateway answers a state that tells of a wait: the wait is
+//!   held back anew, by a surface or a notification.
+//! - A wait the gateway did not take and that the grant asks no notification
+//!   for stays the surface's to tell: the state posted again carries it, and
+//!   with the phone gone a push starts one for it.
 //! - `410`: that surface is gone for good. Nothing more is posted for the grant
 //!   until the client that gave it hands it over again, which a phone does when
 //!   it has a new surface; the grant itself stays, and notifications go on.

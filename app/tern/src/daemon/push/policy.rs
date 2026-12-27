@@ -98,6 +98,26 @@ pub(in crate::daemon) enum Watch {
 	},
 }
 
+impl Watch {
+	/// Whether a wait held back until `at` is held no longer at `now`.
+	pub(in crate::daemon) fn over(self, at: Instant, now: Instant) -> bool {
+		match self {
+			Self::Nobody => true,
+			Self::Maybe => at <= now,
+			Self::Here { .. } => false,
+		}
+	}
+
+	/// When to look again at a wait held back until `at`: nothing goes while
+	/// the host's user stays, so when they may be gone.
+	pub(in crate::daemon) const fn next(self, at: Instant) -> Instant {
+		match self {
+			Self::Here { until } => until,
+			Self::Nobody | Self::Maybe => at,
+		}
+	}
+}
+
 /// Who watches: of the attached clients that show panes (`lookers`) and the
 /// host's user at `desk`.
 pub(in crate::daemon) fn watch(lookers: &[Looker], desk: Desk) -> Watch {
@@ -194,7 +214,8 @@ pub(in crate::daemon) struct Decision {
 	/// in order and not numbered: each grant's surface tells it with its
 	/// next state, which alerts for some of them ([`Kind::alerts`]), and the
 	/// caller makes the push after all ([`falls_back`]) when the gateway does
-	/// not take that state.
+	/// not take that state. A wait its grant asks no notification for is here
+	/// even while its surface takes no state.
 	pub(in crate::daemon) announced: Vec<Push>,
 	/// When to look again though no pane changed: the earliest held-back
 	/// push, or when the host's user who holds them back may be gone
@@ -267,12 +288,6 @@ pub(in crate::daemon) fn decide(
 	now: Instant,
 ) -> Decision {
 	let active = watch != Watch::Nobody;
-	// Whether a wait held back until `at` is held no longer.
-	let over = |at: Instant| match watch {
-		Watch::Nobody => true,
-		Watch::Maybe => at <= now,
-		Watch::Here { .. } => false,
-	};
 	let mut seqs: Vec<u64> = grants.iter().map(|g| g.seq).collect();
 	let mut decision = Decision::default();
 	for fact in facts {
@@ -288,7 +303,7 @@ pub(in crate::daemon) fn decide(
 			due = None;
 		} else if changed && active {
 			due = Some(now + DEFER);
-		} else if changed || due.is_some_and(over) {
+		} else if changed || due.is_some_and(|at| watch.over(at, now)) {
 			// Nobody watches, its time came, or whoever watched left:
 			// somebody who is back by now leaves its time as it was.
 			due = None;
@@ -307,7 +322,9 @@ pub(in crate::daemon) fn decide(
 			let shown = grant.pushed.get(&fact.pane).copied();
 			let waited = shown == Some(Kind::NeedsYou);
 			let live = surfaces.contains(&grant.grant.as_str());
-			// A surface alerts for every wait, asked for as a push or not.
+			// A surface alerts for every wait, asked for as a push or not. One no
+			// notification tells is its to tell though it takes no state now.
+			let left = waits && !grant.needs && !live && grant.activity;
 			let waits = waits && (grant.needs || live);
 			let turns = [(Kind::Failed, failed), (Kind::Finished, finished.filter(|_| !waits))];
 			let calls = turns
@@ -324,6 +341,10 @@ pub(in crate::daemon) fn decide(
 					decision.pushes.push(push(grant, fact, kind, *seq, message));
 					pushed = true;
 				}
+			}
+			if left {
+				let wait = push(grant, fact, Kind::NeedsYou, 0, &fact.message);
+				decision.announced.push(wait);
 			}
 			if pushed {
 				continue;
@@ -342,13 +363,7 @@ pub(in crate::daemon) fn decide(
 			}
 		}
 		if let Some(at) = due {
-			// Nothing goes while the host's user stays: the next look is
-			// when they may be gone.
-			let at = if let Watch::Here { until } = watch {
-				until
-			} else {
-				at
-			};
+			let at = watch.next(at);
 			decision.next = Some(decision.next.map_or(at, |next| next.min(at)));
 		}
 		decision.watched.insert(fact.pane, Watched { due });

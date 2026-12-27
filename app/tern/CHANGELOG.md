@@ -53,6 +53,7 @@ versions (`src/changelog.rs`).
 
 - The Live Activity alerted each time an agent finished its turn, and again for an approval you had just answered
 - With Tern closed on the phone, a Live Activity started with an alert when no agent was waiting for you
+- The Live Activity still showed an agent as waiting after you had answered it there
 - A failed turn could go untold when its agent quit, asked you something or started many jobs right after it
 
 #### Linux

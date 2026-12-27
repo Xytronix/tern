@@ -34,7 +34,7 @@ use crate::{
 	daemon::{
 		identity::{self, Actor},
 		push::{
-			self, ALERT_LIFE, Asks, Call, Desk, End, Event, Fact, Heard, Kind, Looker, Outcome,
+			self, ALERT_LIFE, Asks, Call, DEFER, Desk, End, Event, Fact, Heard, Kind, Looker, Outcome,
 			Polled, Poller, Post, Push, Seen, Sender, Step, Store, Surface, Told, Watch, Watched,
 		},
 		wire::PushGrant,
@@ -58,8 +58,8 @@ struct Live {
 	/// The connection that handed the grant over last: its phone, while it
 	/// is attached.
 	conn:    Option<u64>,
-	/// Its phone's app was in front at the last look.
-	front:   bool,
+	/// Its phone was attached at the last look, and its app in front.
+	phone:   (bool, bool),
 }
 
 /// A call the policy left to a live surface.
@@ -74,13 +74,32 @@ struct Owed {
 	/// pane's calls before it are told, and only when the gateway took none of
 	/// the states already `posted` with it ([`Live::due`]).
 	held:   bool,
+	/// When a wait is told though somebody may be watching
+	/// ([`Watch::over`]).
+	due:    Instant,
+	/// A wait the gateway did not take while somebody watches: no state or
+	/// notification tells it until they left or `due` came.
+	back:   bool,
+}
+
+impl Owed {
+	/// Whether it is a wait that nothing sent so far may have told.
+	fn untold(&self) -> bool {
+		self.push.kind == Kind::NeedsYou && self.posted.is_none()
+	}
 }
 
 impl Live {
 	/// The surface of a grant handed over on connection `conn`, running
 	/// (`runs`) or not as far as the host knows.
 	const fn new(runs: bool, conn: Option<u64>) -> Self {
-		Self { surface: Surface::new(runs), owed: Vec::new(), asked: Vec::new(), conn, front: false }
+		Self {
+			surface: Surface::new(runs),
+			owed: Vec::new(),
+			asked: Vec::new(),
+			conn,
+			phone: (false, false),
+		}
 	}
 
 	/// Takes the held calls that no unanswered state carries, with no call of
@@ -100,15 +119,19 @@ impl Live {
 	}
 }
 
-/// Whether `owed` holds a wait nobody answered yet for a surface to tell,
-/// `panes` standing as they do.
-fn waits(owed: &[Owed], panes: &BTreeMap<u64, Pane>) -> bool {
-	owed.iter().any(|Owed { push, held, .. }| {
-		!held
-			&& push.kind == Kind::NeedsYou
-			&& panes
-				.get(&push.pane)
-				.is_some_and(|p| p.attention.calling() == AttentionState::Waiting)
+/// Whether pane `pane` of `panes` still waits as at the last look, nobody
+/// having answered it. A wait that began since is the next look's to tell.
+fn lasts(panes: &BTreeMap<u64, Pane>, pane: u64) -> bool {
+	panes
+		.get(&pane)
+		.is_some_and(|p| p.attention.calling() == AttentionState::Waiting && !p.attention.turned())
+}
+
+/// Whether `owed` holds a wait nobody answered yet for a surface to tell at
+/// `now`, `panes` standing as they do and `watch` holding none of it back.
+fn waits(owed: &[Owed], panes: &BTreeMap<u64, Pane>, watch: Watch, now: Instant) -> bool {
+	owed.iter().any(|Owed { push, held, due, .. }| {
+		!held && push.kind == Kind::NeedsYou && watch.over(*due, now) && lasts(panes, push.pane)
 	})
 }
 
@@ -117,7 +140,7 @@ fn waits(owed: &[Owed], panes: &BTreeMap<u64, Pane>) -> bool {
 fn call(owed: &[Owed], panes: &BTreeMap<u64, Pane>, now: Instant) -> Call {
 	owed
 		.iter()
-		.filter(|owed| !owed.held)
+		.filter(|owed| !owed.held && !owed.back)
 		.map(|Owed { push, posted, .. }| {
 			let state = panes
 				.get(&push.pane)
@@ -141,7 +164,8 @@ pub(super) struct Pushes {
 	sender:   Sender,
 	/// How the panes stood at the last look.
 	watched:  BTreeMap<u64, Watched>,
-	/// When a push held back while somebody looked is due.
+	/// When a push held back while somebody looked is due, or a wait a live
+	/// surface's post did not tell ([`Owed::back`]).
 	next:     Option<Instant>,
 	/// The panes of the last look: how many, their ids' sum and the sum of
 	/// their question numbers. A pane that went since changes it, as ids
@@ -478,7 +502,7 @@ impl Daemon {
 		let live = self.push.stale
 			|| self.push.ask_due.is_some_and(|at| at <= now)
 			|| self.push.surfaces.values().any(|live| {
-				live.surface.next().is_some_and(|at| at <= now) || live.front != self.phone(live.conn).1
+				live.surface.next().is_some_and(|at| at <= now) || live.phone != self.phone(live.conn)
 			});
 		if !turned && !due && !live && self.push.panes == Some(panes) {
 			return;
@@ -497,21 +521,44 @@ impl Daemon {
 			})
 			.collect();
 		let watch = watch.unwrap_or_else(|| self.watch(now));
-		let fronts: Vec<bool> = self
+		let phones: Vec<(bool, bool)> = self
 			.push
 			.surfaces
 			.values()
-			.map(|live| self.phone(live.conn).1)
+			.map(|live| self.phone(live.conn))
 			.collect();
-		for (live, front) in self.push.surfaces.values_mut().zip(fronts) {
-			live.front = front;
+		let mut announced = Vec::new();
+		for ((grant, live), phone) in self.push.surfaces.iter_mut().zip(phones) {
+			// A wait that ended or gave way to another is told no more: the
+			// policy tells the next.
+			live.owed.retain(|Owed { push, .. }| {
+				push.kind != Kind::NeedsYou
+					|| facts
+						.binary_search_by_key(&push.pane, |fact| fact.pane)
+						.is_ok_and(|at| {
+							facts[at].entered.is_empty() && facts[at].state == AttentionState::Waiting
+						})
+			});
+			let left = live.phone.0 && !phone.0;
+			live.phone = phone;
+			// A wait nothing told yet goes once whoever watched left, and is
+			// tried again once its phone did: a push may start a surface then.
+			let mut again = false;
+			for owed in live.owed.iter_mut().filter(|owed| owed.untold()) {
+				let back = !watch.over(owed.due, now);
+				again |= !back && (owed.back || left);
+				owed.back = back;
+			}
+			if again {
+				announced.push(grant.clone());
+			}
 		}
 		// The surfaces that tell their phones what the panes ask.
 		let telling: Vec<&str> = self
 			.push
 			.surfaces
 			.iter()
-			.filter(|(_, live)| live.surface.announces(live.front))
+			.filter(|(_, live)| live.surface.announces(live.phone.1))
 			.map(|(grant, _)| grant.as_str())
 			.collect();
 		let decision =
@@ -523,7 +570,13 @@ impl Daemon {
 		for (grant, pane) in &decision.forgotten {
 			self.push.store.forget(grant, *pane);
 		}
-		let mut announced = Vec::new();
+		// Whoever comes back before it is told holds a wait back as long as one
+		// that begins then; one they had their time for goes.
+		let due = if watch == Watch::Nobody {
+			now + DEFER
+		} else {
+			now
+		};
 		for call in decision.announced {
 			if let Some(live) = self.push.surfaces.get_mut(&call.grant) {
 				announced.push(call.grant.clone());
@@ -534,13 +587,13 @@ impl Daemon {
 				});
 				live
 					.owed
-					.push(Owed { push: call, posted: None, held: false });
+					.push(Owed { push: call, posted: None, held: false, due, back: false });
 			}
 		}
-		self.surfaces_due(&announced, at, now);
+		self.push.next = decision.next;
+		self.surfaces_due(&announced, watch, at, now);
 		self.push.store.flush();
 		self.push.watched = decision.watched;
-		self.push.next = decision.next;
 		self.push.panes = Some(panes);
 	}
 
@@ -563,8 +616,9 @@ impl Daemon {
 
 	/// Posts each live surface what the panes amount to at `now` (`at` in
 	/// Unix seconds) when that changed, when the policy left it a call
-	/// (the grants in `announced`) or when its time came.
-	fn surfaces_due(&mut self, announced: &[String], at: u64, now: Instant) {
+	/// (the grants in `announced`) or when its time came, `watch` holding waits
+	/// back.
+	fn surfaces_due(&mut self, announced: &[String], watch: Watch, at: u64, now: Instant) {
 		if self.push.surfaces.is_empty() {
 			return;
 		}
@@ -574,9 +628,14 @@ impl Daemon {
 			.iter()
 			.filter(|(_, p)| p.shadow.is_none())
 			.map(|(&pane, p)| {
-				let state = p.attention.state();
+				let state = p.attention.calling();
 				let label = p.label();
-				let message = p.attention.message().to_owned();
+				// An answered question is asked no more.
+				let message = if state == p.attention.state() {
+					p.attention.message().to_owned()
+				} else {
+					String::new()
+				};
 				let since = since_epoch(p.attention.began()).as_secs();
 				let elapsed_s = u32::try_from(at.saturating_sub(since)).unwrap_or(u32::MAX);
 				let snap = crate::agent_snapshot::snapshot(
@@ -655,24 +714,21 @@ impl Daemon {
 		let shown = activity::shown(&panes);
 		let grants: Vec<String> = self.push.surfaces.keys().cloned().collect();
 		for grant in grants {
-			let Some(conn) = self.push.surfaces.get(&grant).map(|live| live.conn) else {
-				continue;
-			};
-			let (attached, _) = self.phone(conn);
 			let Some(live) = self.push.surfaces.get_mut(&grant) else {
 				continue;
 			};
-			if live.front {
+			let (attached, front) = live.phone;
+			if front {
 				// Its app shows the panes and what they ask by itself.
 				live.owed.clear();
 			}
 			let seen = Seen {
 				shown: shown.as_ref(),
-				front: live.front,
+				front,
 				attached,
 				announced: announced.contains(&grant),
 				call: call(&live.owed, &self.panes, now),
-				waits: waits(&live.owed, &self.panes),
+				waits: waits(&live.owed, &self.panes, watch, now),
 				now,
 			};
 			let post = live.surface.look(&seen);
@@ -680,8 +736,12 @@ impl Daemon {
 			// an end carries none.
 			if post.as_ref().is_none_or(|post| post.event == Event::End) {
 				for owed in &mut live.owed {
-					owed.held |= owed.posted.is_none();
+					owed.held |= owed.posted.is_none() && !owed.back;
 				}
+			}
+			let back = live.owed.iter().filter(|owed| owed.back);
+			if let Some(next) = back.map(|owed| watch.next(owed.due)).min() {
+				self.push.next = Some(self.push.next.map_or(next, |at| at.min(next)));
 			}
 			if let Some(post) = post {
 				self.post_surface(&grant, &post, at, now);
@@ -702,6 +762,8 @@ impl Daemon {
 		{
 			for owed in &mut live.owed {
 				owed.held |= owed.push.kind != Kind::NeedsYou;
+				// It shows every wait, also one held back.
+				owed.back = false;
 			}
 			self.held_due(grant, at, now);
 		}
@@ -716,7 +778,7 @@ impl Daemon {
 				self.push.sender.post(message);
 				self.push.store.posted(grant, seq, at);
 				if let Some(live) = self.push.surfaces.get_mut(grant) {
-					for owed in live.owed.iter_mut().filter(|owed| !owed.held) {
+					for owed in live.owed.iter_mut().filter(|owed| !owed.held && !owed.back) {
 						owed.posted.get_or_insert((seq, now + ALERT_LIFE));
 					}
 					// What its phone may answer: the questions still open
@@ -765,19 +827,38 @@ impl Daemon {
 	/// The gateway took no state with the calls `owed`, which were left to
 	/// grant `grant`'s live surface: those its grant asks to be pushed go as
 	/// notifications at `now` (`at` in Unix seconds) after all, a wait only
-	/// while its pane still waits unanswered.
+	/// while its pane still waits unanswered. A wait that none tells, as its
+	/// grant asks for none or somebody watches, stays left to the surface.
 	fn fall_back(&mut self, grant: &str, owed: Vec<Owed>, at: u64, now: Instant) {
-		for Owed { push: mut call, .. } in owed {
+		if owed.is_empty() {
+			return;
+		}
+		let watch = self.watch(now);
+		for mut owed in owed {
 			let Some(given) = self.push.store.get(grant) else {
 				return;
 			};
-			let waits = self
-				.panes
-				.get(&call.pane)
-				.is_some_and(|p| p.attention.calling() == AttentionState::Waiting);
-			if !push::falls_back(given, call.kind) || (call.kind == Kind::NeedsYou && !waits) {
+			let asked = push::falls_back(given, owed.push.kind);
+			if owed.push.kind == Kind::NeedsYou {
+				if !lasts(&self.panes, owed.push.pane) {
+					continue;
+				}
+				owed.back = !watch.over(owed.due, now);
+				if (owed.back || !asked)
+					&& let Some(live) = self.push.surfaces.get_mut(grant)
+				{
+					if owed.back {
+						let next = watch.next(owed.due);
+						self.push.next = Some(self.push.next.map_or(next, |at| at.min(next)));
+					}
+					live.owed.push(Owed { posted: None, held: false, ..owed });
+					continue;
+				}
+			}
+			if !asked {
 				continue;
 			}
+			let mut call = owed.push;
 			call.seq = given.seq + 1;
 			self.notify(&call, at, now);
 		}
@@ -847,7 +928,8 @@ impl Daemon {
 	/// answer to its newest post says. The calls a post it took carried are
 	/// told, and an end carries none; the others wait for a newer post's
 	/// answer, are pushed as notifications instead, or are carried by the push
-	/// that starts a surface on a phone that runs none. The calls held for one
+	/// that starts a surface on a phone that runs none. A wait goes neither way
+	/// while somebody watches ([`Daemon::fall_back`]). The calls held for one
 	/// that is told go after it, and so do those a start left out once the
 	/// answer to the end before it says that no state told them.
 	fn surface_answered(&mut self, grant: &str, event: Event, seq: u64, end: End) {
@@ -862,6 +944,13 @@ impl Daemon {
 			return;
 		};
 		let (attached, _) = self.phone(conn);
+		// The host's user may have come back since the post: that they were
+		// gone a moment ago is not enough to light up their phone.
+		self
+			.push
+			.desk
+			.take_if(|(desk, _)| !matches!(desk, Desk::Here { .. }));
+		let watch = self.watch(now);
 		let Some(live) = self.push.surfaces.get_mut(grant) else {
 			return;
 		};
@@ -877,7 +966,7 @@ impl Daemon {
 				owed.posted = owed.posted.filter(|&(first, _)| first > seq);
 			}
 		}
-		let waits = waits(&live.owed, &self.panes);
+		let waits = waits(&live.owed, &self.panes, watch, now);
 		match live
 			.surface
 			.answered(event, end, latest, attached, waits, now)
@@ -894,9 +983,10 @@ impl Daemon {
 						owed.posted = None;
 					}
 				}
-				if let Some(shown) = live.surface.posted().cloned() {
-					self.post_surface(grant, &Post::start(shown, now), at, now);
-				}
+				// The look finds the panes, and who watches them, as they are now.
+				self.push.stale = true;
+				self.push_due(now);
+				return;
 			},
 		}
 		self.held_due(grant, at, now);
@@ -989,7 +1079,7 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
-	use std::{cell::Cell, io::BufReader, net::TcpListener};
+	use std::{io::BufReader, net::TcpListener};
 
 	use flume::Receiver;
 	use parking_lot::Mutex;
@@ -1001,8 +1091,9 @@ mod tests {
 			tests::{
 				fed_pane, heard,
 				push::{
-					BLOCKED, DONE, WAIT, WORKING, daemon, grant, heard_as, live, live_gateway,
-					next_post, nothing_more, outcome, phone, request_of, respond, surface_post,
+					ASKS, BLOCKED, DONE, IDLE, WAIT, WORKING, daemon, grant, heard_as, idle, live,
+					live_gateway, next_post, nothing_more, outcome, phone, request_of, respond, said,
+					surface_post, surfaced,
 				},
 				welcomed, written,
 			},
@@ -1010,16 +1101,6 @@ mod tests {
 		*,
 	};
 	use crate::daemon::wire::Request;
-
-	/// A pane's program opens surface `s1` whose node `n1` asks a
-	/// structured approval.
-	const ASKS: &str = concat!(
-		"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"screen\"}\x1b\\",
-		"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"main\",\"s1\",null,",
-		"{\"id\":\"main\",\"k\":\"col\",\"c\":[",
-		"{\"id\":\"n1\",\"k\":\"text\",\"p\":{\"text\":\"Allow edit?\",\"status\":\"ask\"}}",
-		"]}]]}\x1b\\",
-	);
 
 	/// A gateway on this machine answering each post with the next of
 	/// `statuses`: its URL, and what it was asked (the request line, the
@@ -1055,48 +1136,6 @@ mod tests {
 				return;
 			}
 		}
-	}
-
-	/// What the sealed part of content state `state` says to the phone
-	/// that gave `given`: the words and the state a view believes, whatever
-	/// the clear members beside it say.
-	fn said(given: &PushGrant, state: &serde_json::Value) -> serde_json::Value {
-		let sealed = state["sealed"].as_str().expect("a sealed part");
-		let id = format!("{}.activity", given.grant);
-		let plain = crate::sealed::open(&given.key, &given.grant, &id, "activity", sealed)
-			.expect("it opens under the phone's key");
-		serde_json::from_slice(&plain).expect("JSON")
-	}
-
-	/// A link recording what a pane's program is written.
-	struct Typed(flume::Sender<Vec<u8>>);
-
-	impl stencil_term::Link for Typed {
-		fn write(&mut self, bytes: &[u8]) {
-			let _ = self.0.send(bytes.to_vec());
-		}
-
-		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
-
-		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
-
-		fn exit_status(&mut self) -> Option<i32> {
-			None
-		}
-
-		fn clear(&mut self) {}
-	}
-
-	/// Gives pane `pane` a terminal that takes surfaces and records what
-	/// its program is written, on the receiver.
-	fn surfaced(daemon: &mut Daemon, pane: u64) -> Receiver<Vec<u8>> {
-		let (tx, rx) = flume::unbounded();
-		let p = daemon.panes.get_mut(&pane).expect("the pane");
-		let inbox = p.inbox.clone().expect("its inbox");
-		let config = stencil_term::Config { surfaces: true, ..stencil_term::Config::default() };
-		let screen = stencil_term::Screen::with_config(80, 24, config);
-		p.term = stencil_term::Terminal::remote(screen, Typed(tx), &inbox);
-		rx
 	}
 
 	/// The `action` events written to a pane's program since the last call.
@@ -1212,16 +1251,6 @@ mod tests {
 		assert!(body.contains(r#""kind":"clear""#), "{body}");
 		outcome(&mut daemon, &wakeup);
 		assert!(daemon.push.store.grants().is_empty());
-	}
-
-	thread_local! {
-		/// How long ago this test's host was last touched, as [`idle`] says.
-		static IDLE: Cell<Option<Duration>> = const { Cell::new(None) };
-	}
-
-	/// The system's idle time, as the test sets it.
-	fn idle() -> Option<Duration> {
-		IDLE.get()
 	}
 
 	#[test]
