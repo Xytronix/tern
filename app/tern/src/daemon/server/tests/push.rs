@@ -708,7 +708,8 @@ fn a_finished_turn_its_surface_cannot_show_within_half_a_minute_is_pushed_at_onc
 	outcome(&mut daemon, &wakeup);
 }
 
-/// What the phone hears up to pane 8's next wait, but for silent states.
+/// What the phone hears up to pane 8's next wait, but for silent states: as
+/// [`heard_as`] says, an alert whose state says a turn finished apart.
 fn heard_before_a_wait(
 	daemon: &mut Daemon,
 	posts: &Receiver<(String, serde_json::Value)>,
@@ -722,8 +723,12 @@ fn heard_before_a_wait(
 		if post.0 == "activity" && post.1["priority"] == "high" && surface_post(&post.1).1 {
 			return told;
 		}
-		if heard_as(&post) != "silent" {
-			told.push(heard_as(&post).to_owned());
+		match heard_as(&post) {
+			"silent" => {},
+			"alert" if post.1["state"]["state"] == "finished" => {
+				told.push(String::from("an alert that says finished"));
+			},
+			heard => told.push(heard.to_owned()),
 		}
 	}
 }
@@ -1154,19 +1159,12 @@ fn a_failure_before_a_finished_turn_is_told_by_no_state_that_says_finished() {
 		written(&mut daemon, 7, DONE);
 		daemon.push_due(now);
 		drop(go);
-		let until = Instant::now() + Duration::from_secs(3);
-		while Instant::now() < until {
-			if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
-				daemon.note(note);
-			}
-			for post in posts.try_iter().filter(|post| heard_as(post) != "silent") {
-				if post.1["state"]["state"] == "finished" {
-					told.push(String::from("a finished turn"));
-				} else {
-					told.push(heard_as(&post).to_owned());
-				}
-			}
+		// The gateway takes the finished state last, after the failure's if it
+		// takes that one.
+		for _ in 0..if first == Some(202) { 2 } else { 1 } {
+			surface_answered(&mut daemon, &wakeup, Event::Update, End::Sent);
 		}
+		told.extend(heard_before_a_wait(&mut daemon, &posts));
 		if told != expected {
 			wrong.push((first, told));
 		}
