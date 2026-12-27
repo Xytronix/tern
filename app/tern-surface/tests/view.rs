@@ -21082,6 +21082,50 @@ fn a_past_moment_shows_its_age_with_the_exact_time_on_hover_and_nothing_without_
 }
 
 #[test]
+fn a_past_moment_is_current_and_wakes_again_in_the_frame_that_shows_its_pane_again() {
+	let mut pane = Pane::new();
+	pane.main(&[json!({"id": "a", "k": "elapsed", "p": {"age": 58_500, "format": "ago"}})]);
+	let text = |pane: &Pane| pane.app.ui.text_content(pane.el("a").expect("drawn"));
+	assert_eq!(text(&pane), "just now");
+	pane.view.tick(&mut pane.app.ui, pane.now);
+	pane.away(true);
+	assert_eq!(pane.view.tick(&mut pane.app.ui, pane.now), None, "nothing to wake for unseen");
+	std::thread::sleep(std::time::Duration::from_millis(2500));
+	pane.now += 2500.0;
+	pane.away(false);
+	pane.sync();
+	let due = pane.view.tick(&mut pane.app.ui, pane.now);
+	assert_eq!(text(&pane), "1m ago");
+	let wait = due.expect("a wakeup for the next minute") - pane.now;
+	assert!((1.0..=60_000.0).contains(&wait), "{wait}");
+}
+
+#[test]
+fn a_timer_that_becomes_a_past_moment_is_no_timer_any_more() {
+	let mut pane = Pane::new();
+	pane.main(&[json!({"id": "a", "k": "elapsed", "p": {"age": 1000}})]);
+	let el = pane.el("a").expect("drawn");
+	let records = |pane: &Pane| {
+		let roots = pane.app.ui.fragment_roots();
+		roots.iter().any(|&(node, ..)| node == el)
+	};
+	let timer = |pane: &Pane| {
+		let ui = &pane.app.ui;
+		(ui.attr(el, "role").is_some(), ui.has_class(el, "sf-fast"), records(pane))
+	};
+	assert_eq!(timer(&pane), (true, true, true));
+	pane.frame(json!([["set", "a", {"age": 301_000, "format": "ago"}]]));
+	pane.sync();
+	assert_eq!(pane.el("a"), Some(el), "the same element");
+	assert_eq!(pane.app.ui.text_content(el), "5m ago");
+	assert_eq!(timer(&pane), (false, false, false));
+	pane.frame(json!([["set", "a", {"age": 1000, "format": "short"}]]));
+	pane.sync();
+	assert_eq!(timer(&pane), (true, true, true), "and a timer again");
+	assert!(pane.app.ui.attr(el, "title").is_none(), "without the moment's date");
+}
+
+#[test]
 fn a_held_prompts_menu_tells_its_time_and_none_when_its_row_shows_none() {
 	let head = |time: Value| {
 		let mut pane = Pane::new();

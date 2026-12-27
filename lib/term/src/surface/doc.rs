@@ -239,7 +239,7 @@ pub struct Node {
 	arrived:  u64,
 	/// Unix ms on this machine's clock that an `elapsed` node's `age` counts
 	/// from ([`Node::since`]).
-	since:    i64,
+	since:    Option<i64>,
 	/// Its `age` came with the node: a snapshot's may carry `since`, for
 	/// [`Document::thaw_ages`].
 	added:    bool,
@@ -390,10 +390,11 @@ impl Node {
 	}
 
 	/// When an `elapsed` node's time began, in Unix ms on this machine's clock:
-	/// its `age` before it arrived. The wall clock, unlike the surface clock,
-	/// also counts while the machine sleeps.
+	/// its `age` before it arrived; `None` until the host said the time
+	/// ([`crate::Screen::set_surface_wall`]). The wall clock, unlike the surface
+	/// clock, also counts while the machine sleeps.
 	#[must_use]
-	pub const fn since(&self) -> i64 {
+	pub const fn since(&self) -> Option<i64> {
 		self.since
 	}
 
@@ -424,14 +425,17 @@ impl Node {
 		Some(advance(age, received, now_ms))
 	}
 
-	/// A clocked age as a snapshot carries it at surface clock `now`: the
+	/// A clocked age as a snapshot carries it at `now`: the
 	/// node's own `age` (`key` `None`) or the one in object prop `key`,
 	/// advanced, a countdown that ended staying one (at most -1) instead of
 	/// replaying as a count-up. `None` without a numeric age there.
-	fn snapshot_age(&self, key: Option<&str>, now: u64) -> Option<i64> {
-		if self.is_ago() {
-			return Some(wall_ms().saturating_sub(self.since).max(0));
+	fn snapshot_age(&self, key: Option<&str>, now: SurfaceNow) -> Option<i64> {
+		if self.is_ago()
+			&& let (Some(wall), Some(since)) = (now.wall, self.since)
+		{
+			return Some(wall.saturating_sub(since).max(0));
 		}
+		let now = now.clock;
 		let (sent, age) = match key {
 			None => (self.props.get("age")?.as_f64()?, self.age_at(now)?),
 			Some(key) => (self.props.get(key)?.get("age")?.as_f64()?, self.nested_age_at(key, now)?),
@@ -440,13 +444,12 @@ impl Node {
 	}
 
 	/// Records that prop `key` was just set (`old` its previous value) or
-	/// deleted at surface clock `now`: `age` re-anchors on every arrival, an
-	/// object prop's nested `age` only when its value changes. `sent` is as
-	/// for [`began`].
-	fn stamp(&mut self, key: &str, old: Option<&Value>, now: u64, sent: Option<i64>) {
+	/// deleted at `now`: `age` re-anchors on every arrival, an
+	/// object prop's nested `age` only when its value changes.
+	fn stamp(&mut self, key: &str, old: Option<&Value>, now: SurfaceNow) {
 		if key == "age" {
-			self.received = now;
-			self.since = began(&self.props, sent);
+			self.received = now.clock;
+			self.since = began(&self.props, now.wall);
 			self.added = false;
 			return;
 		}
@@ -456,27 +459,18 @@ impl Node {
 			(None, Some(i)) => {
 				self.nested.swap_remove(i);
 			},
-			(Some(_), Some(i)) if new != nested_age(old) => self.nested[i].1 = now,
-			(Some(_), None) => self.nested.push((key.to_owned(), now)),
+			(Some(_), Some(i)) if new != nested_age(old) => self.nested[i].1 = now.clock,
+			(Some(_), None) => self.nested.push((key.to_owned(), now.clock)),
 			_ => {},
 		}
 	}
 }
 
-/// Now in Unix ms.
-fn wall_ms() -> i64 {
-	stencil_time::clock::now().as_millisecond()
-}
-
-/// When the `age` in `props` began ([`Node::since`]): that long before it was
-/// `sent` (Unix ms on this machine's clock; `None`, or a time ahead: now). An
-/// age from the future is no age.
-fn began(props: &Map<String, Value>, sent: Option<i64>) -> i64 {
+/// When the `age` in `props` began ([`Node::since`]): that long before the
+/// time `wall` it arrived at. An age from the future is no age.
+fn began(props: &Map<String, Value>, wall: Option<i64>) -> Option<i64> {
 	let age = props.get("age").and_then(Value::as_f64).unwrap_or(0.0);
-	let now = wall_ms();
-	sent
-		.map_or(now, |sent| sent.min(now))
-		.saturating_sub(advance(age.max(0.0), 0, 0))
+	Some(wall?.saturating_sub(advance(age.max(0.0), 0, 0)))
 }
 
 /// Age `age` (ms, as sent) advanced from surface clock `received` to `now`.
@@ -682,6 +676,16 @@ impl<C> Derived<C> {
 	}
 }
 
+/// The host's clocks as something happens to a document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceNow {
+	/// The surface clock (monotonic ms, [`crate::Screen::set_surface_clock`]).
+	pub clock: u64,
+	/// The wall clock (Unix ms, [`crate::Screen::set_surface_wall`]); `None`
+	/// until the host said it.
+	pub wall:  Option<i64>,
+}
+
 /// A surface document: the root (id = the surface's wire id, kind `col`)
 /// plus an id index.
 #[derive(Clone, Debug)]
@@ -723,8 +727,6 @@ pub struct Document {
 	reveal:    Option<Reveal>,
 	/// The latest scroll request.
 	scroll:    Option<ScrollRequest>,
-	/// When the frame being applied was sent ([`Document::apply_sent`]).
-	sent:      Option<i64>,
 }
 
 impl Document {
@@ -744,7 +746,7 @@ impl Document {
 			settled:  false,
 			received: 0,
 			arrived:  0,
-			since:    0,
+			since:    None,
 			added:    false,
 			nested:   Vec::new(),
 			weight:   0,
@@ -775,7 +777,6 @@ impl Document {
 			weight,
 			reveal: None,
 			scroll: None,
-			sent: None,
 		}
 	}
 
@@ -1036,7 +1037,7 @@ impl Document {
 	/// One subtree in wire form with its clocked ages advanced to `now`,
 	/// `None` for an unknown id.
 	#[must_use]
-	pub fn subtree_wire_at(&self, id: &str, now: u64) -> Option<Value> {
+	pub fn subtree_wire_at(&self, id: &str, now: SurfaceNow) -> Option<Value> {
 		let node = self.nodes.get(id)?;
 		let mut written = Written::new(self.subtree_epoch(node));
 		self.write_subtree(node, &mut written);
@@ -1067,11 +1068,17 @@ impl Document {
 
 	/// Writes `node`'s subtree in wire form (what [`Document::subtree_wire`]
 	/// gives, serialized) to `out` for a snapshot, its clocked ages
-	/// advanced to surface clock `now` ([`Node::snapshot_age`]). Each
+	/// advanced to `now` ([`Node::snapshot_age`]). Each
 	/// child's subtree is copied from `memo` when its stamp has not moved
 	/// since `memo` took it there: a snapshot of a long transcript
 	/// serializes only the blocks that changed since the last one.
-	pub(crate) fn write_wire(&self, node: &Node, now: u64, memo: &mut WireMemo, out: &mut Vec<u8>) {
+	pub(crate) fn write_wire(
+		&self,
+		node: &Node,
+		now: SurfaceNow,
+		memo: &mut WireMemo,
+		out: &mut Vec<u8>,
+	) {
 		let mut head = Written::new(self.subtree_epoch(node));
 		self.write_head(node, &mut head);
 		self.emit(&head, now, out);
@@ -1099,14 +1106,14 @@ impl Document {
 
 	/// Writes `node`'s props in wire form to `out` for a snapshot, as
 	/// [`Document::write_wire`] does.
-	pub(crate) fn write_props_wire(&self, node: &Node, now: u64, out: &mut Vec<u8>) {
+	pub(crate) fn write_props_wire(&self, node: &Node, now: SurfaceNow, out: &mut Vec<u8>) {
 		let mut written = Written::new(self.subtree_epoch(node));
 		self.write_props(node, &mut written);
 		self.emit(&written, now, out);
 	}
 
 	/// [`Document::write_props_wire`] as a value.
-	pub(crate) fn props_wire_at(&self, node: &Node, now: u64) -> Option<Value> {
+	pub(crate) fn props_wire_at(&self, node: &Node, now: SurfaceNow) -> Option<Value> {
 		let mut out = Vec::new();
 		self.write_props_wire(node, now, &mut out);
 		serde_json::from_slice(&out).ok()
@@ -1276,8 +1283,8 @@ impl Document {
 	}
 
 	/// Appends `w`'s text to `out` with its clocked ages filled in at
-	/// surface clock `now`.
-	fn emit(&self, w: &Written, now: u64, out: &mut Vec<u8>) {
+	/// `now`.
+	fn emit(&self, w: &Written, now: SurfaceNow, out: &mut Vec<u8>) {
 		let mut from = 0;
 		for hole in &w.ages {
 			out.extend_from_slice(&w.text[from..hole.at]);
@@ -1287,9 +1294,11 @@ impl Document {
 			debug_assert!(age.is_some(), "a written subtree keeps its clocked ages");
 			let age = age.unwrap_or_default();
 			out.extend_from_slice(age.format_into(&mut std::fmt::NumBuffer::new()).as_bytes());
-			if let Some(node) = node.filter(|node| node.is_ago()) {
+			if let Some(since) = node
+				.filter(|node| node.is_ago())
+				.and_then(|node| node.saved_since().or(node.since))
+			{
 				out.extend_from_slice(b",\"since\":");
-				let since = node.saved_since().unwrap_or(node.since);
 				out.extend_from_slice(
 					since
 						.format_into(&mut std::fmt::NumBuffer::new())
@@ -1329,10 +1338,10 @@ impl Document {
 
 	/// Counts the past moments a snapshot kept on disk brought from the time it
 	/// says they began, `now` being the present (Unix ms) on the clock of the
-	/// machine that wrote it: their ages stood still meanwhile. A moment still
-	/// ahead is now; one without a time (nothing says how old it is) loses its
-	/// age and shows nothing.
-	pub(crate) fn thaw_ages(&mut self, now: i64) {
+	/// machine that wrote it and `wall` on this one's: their ages stood still
+	/// meanwhile. A moment still ahead is now; one without a time (nothing says
+	/// how old it is) loses its age and shows nothing.
+	pub(crate) fn thaw_ages(&mut self, wall: i64, now: i64) {
 		for node in self
 			.nodes
 			.values_mut()
@@ -1340,24 +1349,23 @@ impl Document {
 			.filter(|node| node.added && node.is_ago())
 		{
 			match node.saved_since() {
-				Some(since) => node.since = wall_ms().saturating_sub(now.saturating_sub(since).max(0)),
+				Some(since) => node.since = Some(wall.saturating_sub(now.saturating_sub(since).max(0))),
 				None => drop(node.props.shift_remove("age")),
 			}
 			node.added = false;
 		}
 	}
 
-	/// Counts the `elapsed` ages a snapshot taken at `at` (Unix ms on this
-	/// machine's clock) brought from then, however long it waited to be read.
-	pub(crate) fn age_from(&mut self, at: i64) {
-		let waited = wall_ms().saturating_sub(at).max(0);
+	/// Makes the `elapsed` ages that came before the host said the time arrive
+	/// at `wall` (Unix ms).
+	pub(crate) fn rebase_wall(&mut self, wall: i64) {
 		for node in self
 			.nodes
 			.values_mut()
 			.chain(self.cards.values_mut())
-			.filter(|node| node.kind == Kind::Elapsed)
+			.filter(|node| node.kind == Kind::Elapsed && node.since.is_none())
 		{
-			node.since = node.since.saturating_sub(waited);
+			node.since = began(&node.props, Some(wall));
 		}
 	}
 
@@ -1524,8 +1532,8 @@ impl Document {
 	}
 
 	/// Applies a frame's ops one by one; returns the rejected ones as
-	/// `(op index, message)`. `now` is the surface clock (for `age` props).
-	pub(crate) fn apply_frame(&mut self, ops: &[Value], now: u64) -> Vec<(usize, String)> {
+	/// `(op index, message)`. `now` is when they arrive (for `age` props).
+	pub(crate) fn apply_frame(&mut self, ops: &[Value], now: SurfaceNow) -> Vec<(usize, String)> {
 		let mut errors = Vec::new();
 		for (i, op) in ops.iter().enumerate() {
 			if let Err(msg) = self.apply(op, now) {
@@ -1535,23 +1543,8 @@ impl Document {
 		errors
 	}
 
-	/// [`Document::apply_frame`] of ops sent at `sent` (Unix ms on this
-	/// machine's clock; `None`: now), which their `elapsed` ages count from
-	/// ([`Node::since`]) however late they come.
-	pub(crate) fn apply_sent(
-		&mut self,
-		ops: &[Value],
-		now: u64,
-		sent: Option<i64>,
-	) -> Vec<(usize, String)> {
-		self.sent = sent;
-		let errors = self.apply_frame(ops, now);
-		self.sent = None;
-		errors
-	}
-
 	/// Applies one op.
-	fn apply(&mut self, op: &Value, now: u64) -> Result<(), String> {
+	fn apply(&mut self, op: &Value, now: SurfaceNow) -> Result<(), String> {
 		let args: &[Value] = op.as_array().map_or_default(Vec::as_slice);
 		let arg = |i: usize| args.get(i);
 		let name = match op {
@@ -1573,8 +1566,8 @@ impl Document {
 					} else {
 						node.props.insert(key.clone(), value.clone())
 					};
-					node.stamp(key, old.as_ref(), now, self.sent);
-					node.arrived = now;
+					node.stamp(key, old.as_ref(), now);
+					node.arrived = now.clock;
 					chat_changed = chat_changed || part::ChatProps::changed(key, old.as_ref(), value);
 					if key == "role" {
 						let blocks = |v: Option<&Value>| {
@@ -1631,7 +1624,7 @@ impl Document {
 						return Err(format!("unknown text mode {mode}", mode = js_str(arg(2))));
 					},
 				}
-				node.arrived = now;
+				node.arrived = now.clock;
 				self.reweigh(&id);
 				self.unsettle(&id);
 				self.touch(&id);
@@ -1677,7 +1670,7 @@ impl Document {
 				next.push_str(&insert);
 				next.push_str(&current[end..]);
 				node.props.insert("text".into(), Value::String(next));
-				node.arrived = now;
+				node.arrived = now.clock;
 				self.reweigh(&id);
 				self.unsettle(&id);
 				self.touch(&id);
@@ -1790,7 +1783,7 @@ impl Document {
 		parent: Option<&Value>,
 		before: Option<&Value>,
 		wire: Option<&Value>,
-		now: u64,
+		now: SurfaceNow,
 	) -> Result<(), String> {
 		let wire_id = wire.and_then(Value::as_object).and_then(|o| o.get("id"));
 		if !js_strict_eq(wire_id, id) {
@@ -1917,7 +1910,7 @@ impl Document {
 		depth: usize,
 		seen: &mut std::collections::HashSet<Arc<str>>,
 		out: &mut Vec<Node>,
-		now: u64,
+		now: SurfaceNow,
 	) -> Result<(), String> {
 		let object = wire.as_object();
 		let field = |key: &str| object.and_then(|o| o.get(key));
@@ -1950,12 +1943,12 @@ impl Document {
 		let nested = props
 			.iter()
 			.filter(|(_, v)| v.get("age").is_some_and(Value::is_number))
-			.map(|(k, _)| (k.clone(), now))
+			.map(|(k, _)| (k.clone(), now.clock))
 			.collect();
 		let since = if kind == Kind::Elapsed {
-			began(&props, self.sent)
+			began(&props, now.wall)
 		} else {
-			0
+			None
 		};
 		let slot = out.len();
 		let node = out.push_mut(Node {
@@ -1969,8 +1962,8 @@ impl Document {
 			version: 0,
 			subtree: 0,
 			settled: false,
-			received: now,
-			arrived: now,
+			received: now.clock,
+			arrived: now.clock,
 			since,
 			added: true,
 			nested,
@@ -2002,7 +1995,7 @@ impl Document {
 	/// card node equal to the one before under its id (kind, props and
 	/// children) is kept with its stamps and clocks; the others get `stamp`,
 	/// as does every node above a change.
-	fn sync_card(&mut self, host: &Arc<str>, stamp: u64, now: u64) {
+	fn sync_card(&mut self, host: &Arc<str>, stamp: u64, now: SurfaceNow) {
 		let mut old = HashMap::new();
 		let node = self.nodes.get_mut(host).expect("looked up");
 		let (card, parts) = (node.card.take(), std::mem::take(&mut node.parts));
@@ -2015,14 +2008,14 @@ impl Document {
 		let card = node.props.get(CARD).and_then(|wire| {
 			let id = card_id(host, None);
 			let at = built.len();
-			card_nodes(wire, host, Arc::clone(&id), depth, (now, self.sent), &mut built);
+			card_nodes(wire, host, Arc::clone(&id), depth, now, &mut built);
 			(built.len() > at).then_some(id)
 		});
 		let mut parts = Vec::new();
 		for (part, wire) in part_cards(node.kind, &node.props) {
 			let id = card_id(host, Some(&part));
 			let at = built.len();
-			card_nodes(wire, host, Arc::clone(&id), depth, (now, self.sent), &mut built);
+			card_nodes(wire, host, Arc::clone(&id), depth, now, &mut built);
 			if built.len() > at {
 				parts.push((part.into_boxed_str(), id));
 			}
@@ -2374,14 +2367,13 @@ const fn part_array(kind: Kind) -> Option<&'static str> {
 /// as node `id` under `parent`, its descendants after it, to `out`. What
 /// is no node (no known kind, not an object), too deep or past
 /// [`MAX_CARD_NODES`] is left out with its subtree; a left-out child keeps
-/// its index in its siblings' ids. It arrives at surface clock `now`, `sent`
-/// as for [`began`].
+/// its index in its siblings' ids. It arrives at `now`.
 fn card_nodes(
 	wire: &Value,
 	parent: &Arc<str>,
 	id: Arc<str>,
 	depth: usize,
-	(now, sent): (u64, Option<i64>),
+	now: SurfaceNow,
 	out: &mut Vec<Node>,
 ) {
 	if depth > MAX_DEPTH || out.len() >= MAX_CARD_NODES {
@@ -2408,12 +2400,12 @@ fn card_nodes(
 	let nested = props
 		.iter()
 		.filter(|(_, v)| v.get("age").is_some_and(Value::is_number))
-		.map(|(k, _)| (k.clone(), now))
+		.map(|(k, _)| (k.clone(), now.clock))
 		.collect();
 	let since = if kind == Kind::Elapsed {
-		began(&props, sent)
+		began(&props, now.wall)
 	} else {
-		0
+		None
 	};
 	let slot = out.len();
 	let node = out.push_mut(Node {
@@ -2427,8 +2419,8 @@ fn card_nodes(
 		version: 0,
 		subtree: 0,
 		settled: false,
-		received: now,
-		arrived: now,
+		received: now.clock,
+		arrived: now.clock,
 		since,
 		added: true,
 		nested,
@@ -2444,7 +2436,7 @@ fn card_nodes(
 	for (i, child) in children.iter().enumerate() {
 		let child_id: Arc<str> = Arc::from(format!("{id}/{i}"));
 		let at = out.len();
-		card_nodes(child, &id, Arc::clone(&child_id), depth + 1, (now, sent), out);
+		card_nodes(child, &id, Arc::clone(&child_id), depth + 1, now, out);
 		if out.len() > at {
 			out[slot].children.push(child_id);
 		}

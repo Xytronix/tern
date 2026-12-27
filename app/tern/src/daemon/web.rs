@@ -1237,15 +1237,7 @@ async fn forward(
 			.map(|_| frame.slice(4..))
 			.ok_or_else(|| broken("a message is one length-prefixed frame"))?;
 		match compute(move || Request::decode(payload)).await? {
-			Ok(Request::Hello {
-				version,
-				kind: ClientKind::Window,
-				window,
-				fresh,
-				every,
-				ago,
-				..
-			}) => {
+			Ok(Request::Hello { version, kind: ClientKind::Window, window, fresh, every, .. }) => {
 				greeted = true;
 				let hello = Request::Hello {
 					version,
@@ -1254,7 +1246,6 @@ async fn forward(
 					window,
 					fresh,
 					every,
-					ago,
 				};
 				wire::write_frame_async(daemon, &hello.frame()?).await?;
 			},

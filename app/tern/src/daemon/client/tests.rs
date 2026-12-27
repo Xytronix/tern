@@ -2563,7 +2563,8 @@ fn a_welcome_tells_the_daemons_clock_and_an_older_one_leaves_the_windows_own() {
 }
 
 /// Replayed output counts its moments from when the program wrote it, by the
-/// daemon's clock, whatever that one's error.
+/// daemon's clock, whatever that one's error; an older daemon's, which does not
+/// say, from when it arrives.
 #[test]
 fn a_replayed_moment_is_as_old_as_its_output_though_the_hosts_clock_is_ahead() {
 	let (client, _sent) = recording(wire::VERSION, None);
@@ -2596,7 +2597,7 @@ fn a_replayed_moment_is_as_old_as_its_output_though_the_hosts_clock_is_ahead() {
 	});
 	let minute = 60_000;
 	// `id`, `age` minutes old when written `ago` minutes ago.
-	let output = |seq: u64, id: &str, age: i64, ago: i64| {
+	let output = |seq: u64, id: &str, age: i64, ago: Option<i64>| {
 		let node = serde_json::json!({"id": id, "k": "elapsed", "p": {
 			"age": age * minute, "format": "ago",
 		}});
@@ -2606,14 +2607,22 @@ fn a_replayed_moment_is_as_old_as_its_output_though_the_hosts_clock_is_ahead() {
 			bytes: Bytes::from(format!("\x1b_tsp;f;{frame}\x1b\\")),
 			seq,
 			credit: 0,
-			at_ms: Some(now + ahead - ago * minute),
+			at_ms: ago.map(|ago| now + ahead - ago * minute),
 		}
 	};
-	client.shared.apply(output(2, "a", 0, 40));
-	client.shared.apply(output(3, "b", 1, 5));
+	client.shared.apply(output(2, "a", 0, Some(40)));
+	client.shared.apply(output(3, "b", 1, Some(5)));
+	client.shared.apply(output(4, "c", 2, None));
 	term.pump();
 	let doc = term.screen().surfaces().live().expect("the surface").doc();
-	let age = |id| now - doc.get(id).expect("the moment").since();
+	let age = |id| {
+		now - doc
+			.get(id)
+			.expect("the moment")
+			.since()
+			.expect("a known time")
+	};
 	assert!((age("a") - 40 * minute).abs() < 5000, "{}", age("a"));
 	assert!((age("b") - 6 * minute).abs() < 5000, "{}", age("b"));
+	assert!((age("c") - 2 * minute).abs() < 5000, "{}", age("c"));
 }

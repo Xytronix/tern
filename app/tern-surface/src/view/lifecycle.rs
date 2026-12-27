@@ -931,8 +931,10 @@ impl View {
 		if !hibernated && let Some(t) = st.clocks.timers.tick(ui, now) {
 			due(t);
 		}
-		// A past moment ages while its program sleeps too.
-		if !st.out_of_sight()
+		// A past moment ages while its program sleeps too, and is current in
+		// the frame that shows the view again.
+		if st.host.visible
+			&& !st.host.away
 			&& let Some(t) = st.clocks.agos.tick(ui, now)
 		{
 			due(t);

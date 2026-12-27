@@ -1755,9 +1755,9 @@ impl Daemon {
 	}
 
 	/// The surface clock sample (ms since [`Self::started`], with the
-	/// instant used to measure them).
+	/// instant used to measure them) and of the wall clock.
 	fn clock(&self) -> SurfaceClock {
-		SurfaceClock::realtime_since(self.started)
+		SurfaceClock::realtime_since(self.started, stencil_time::clock::now().as_millisecond())
 	}
 
 	/// Parses what pane `id`'s program wrote (queued in its terminal), tees
@@ -2430,7 +2430,6 @@ impl Daemon {
 					window:   String::new(),
 					fresh:    false,
 					every:    false,
-					ago:      false,
 				};
 				self.request(id, hello);
 			},
@@ -2539,10 +2538,7 @@ impl Daemon {
 		#[cfg(hosts)]
 		self.push_heard(from, Instant::now());
 		match request {
-			Request::Hello { version, identity, kind, window, fresh, every, ago } => {
-				if let Some(client) = self.clients.get_mut(&from) {
-					client.conn.ago = ago;
-				}
+			Request::Hello { version, identity, kind, window, fresh, every } => {
 				// Only a window shows every window, its own key where what it
 				// starts begins (a window's: its panes show there).
 				let every = every && kind.is_window();
@@ -2944,6 +2940,10 @@ impl Daemon {
 				self.send(from, &reply);
 			},
 			Request::PaneSave { id, pane } => {
+				let clock = self.clock();
+				if let Some(p) = self.panes.get_mut(&pane) {
+					p.term.set_surface_clock(clock);
+				}
 				let reply = match self.panes.get(&pane) {
 					Some(p) if p.frozen().is_some() => match self.cold_screen(pane, true, true) {
 						Ok(screen) => Reply::PaneSaved {
@@ -3298,26 +3298,22 @@ impl Daemon {
 	/// place of the inline one (as a page over the pane); below
 	/// [`wire::HOLD_LEVEL`], a held key (as its auto-repeat); below
 	/// [`wire::LINKS_LEVEL`], an `md`'s claimed links (as their text);
-	/// below [`wire::PICKER_TAP_LEVEL`], a select-only phone tap. A window whose
-	/// hello lacks `ago` draws no past moments, whatever its level.
+	/// below [`wire::PICKER_TAP_LEVEL`], a select-only phone tap;
+	/// below [`wire::AGO_LEVEL`], past moments (as running timers).
 	fn blind(&self) -> SurfaceBlind {
-		let windows = || {
-			self
-				.clients
-				.values()
-				.filter(|c| c.conn.ready && c.conn.kind.is_window())
-		};
-		let ago = windows().any(|c| !c.conn.ago);
-		windows()
+		self
+			.clients
+			.values()
+			.filter(|c| c.conn.ready && c.conn.kind.is_window())
 			.map(|c| c.conn.version)
 			.min()
 			.map_or_default(|level| SurfaceBlind {
-				jobs: level < wire::JOB_LINES_LEVEL,
-				inline: level < wire::INLINE_SCREEN_LEVEL,
-				hold: level < wire::HOLD_LEVEL,
-				links: level < wire::LINKS_LEVEL,
+				jobs:       level < wire::JOB_LINES_LEVEL,
+				inline:     level < wire::INLINE_SCREEN_LEVEL,
+				hold:       level < wire::HOLD_LEVEL,
+				links:      level < wire::LINKS_LEVEL,
 				picker_tap: level < wire::PICKER_TAP_LEVEL,
-				ago,
+				ago:        level < wire::AGO_LEVEL,
 			})
 	}
 
@@ -3732,9 +3728,11 @@ impl Daemon {
 		level: impl Fn(u32) -> bool,
 		restart_id: u64,
 	) {
-		let Some(p) = self.panes.get(&pane) else {
+		let clock = self.clock();
+		let Some(p) = self.panes.get_mut(&pane) else {
 			return;
 		};
+		p.term.set_surface_clock(clock);
 		let window = p.window.clone();
 		for client in self.clients.values_mut() {
 			if client.conn.ready

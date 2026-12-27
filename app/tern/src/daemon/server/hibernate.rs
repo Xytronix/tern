@@ -686,7 +686,7 @@ pub(super) struct Freezing {
 }
 
 /// `screen` frozen: its session surface chunked apart from the rest at
-/// `screen.surface_clock()`. Returns `None` if an active inline surface could
+/// `screen.surface_now()`. Returns `None` if an active inline surface could
 /// not be archived (e.g. a chunk or dock exceeded `MAX_UNPACKED`).
 pub(super) fn freeze(screen: &Screen) -> Option<Freezing> {
 	let archived = match screen.surfaces().active_inline() {
@@ -695,7 +695,7 @@ pub(super) fn freeze(screen: &Screen) -> Option<Freezing> {
 				surface,
 				&HashMap::<String, f32>::new(),
 				DEFAULT_BLOCKS_PER_CHUNK,
-				screen.surface_clock(),
+				screen.surface_now(),
 			)?;
 			Some((surface.key(), archive))
 		},
@@ -2181,7 +2181,8 @@ impl Daemon {
 		if let Some(seed) = seed {
 			let screen = staging.screen_mut();
 			screen.seed_surfaces(seed.surfaces.0, &seed.surfaces.1);
-			screen.thaw_ages(stencil_time::clock::now().as_millisecond());
+			let now = stencil_time::clock::now().as_millisecond();
+			screen.thaw_ages(now, now);
 			if let Err(error) = screen.restore_history(&seed.history) {
 				tracing::warn!(pane, %error, "cannot restore a waking pane's history");
 			}
@@ -2195,7 +2196,8 @@ impl Daemon {
 		if let Some((header, chunks)) = adopt_chunks {
 			let screen = staging.screen_mut();
 			screen.load_hibernated_surface(&header, &chunks);
-			screen.thaw_ages(stencil_time::clock::now().as_millisecond());
+			let now = stencil_time::clock::now().as_millisecond();
+			screen.thaw_ages(now, now);
 		}
 		if let Some(line) = typed_now {
 			// Re-verify the retained shell's identity and prompt state right

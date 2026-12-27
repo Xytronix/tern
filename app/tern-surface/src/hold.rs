@@ -484,10 +484,10 @@ fn turn(cx: &Cx<'_>, doc: &Document, node: &Node, user: bool) -> Menu {
 		if role == "omp.user.time" {
 			time = if n.kind() == Kind::Elapsed {
 				// Without an age its row shows no time either.
-				p.num("age").map(|_| {
+				p.num("age").and_then(|_| n.since()).map(|then| {
 					let now = stencil_time::clock::now().as_millisecond();
 					crate::ago::text(
-						n.since(),
+						then,
 						now,
 						&stencil_time::clock::zone(),
 						cx.env.surfaces.env().hour12,

@@ -79,11 +79,11 @@ const WORKER_IDLE: Duration = Duration::from_secs(5);
 pub(super) struct Parsed {
 	/// The screen model.
 	pub(super) screen: Screen,
-	/// The host's latest surface-clock sample and when it was taken. The
+	/// The host's latest real-time surface-clock sample. The
 	/// background parser advances it before stamping incoming node ages;
 	/// an idle owner's last poll is not the time new output arrived.
 	#[cfg(native)]
-	surface_clock:     Option<(u64, Instant)>,
+	surface_clock:     Option<SurfaceClock>,
 	/// The summary last published by the holder of this screen.
 	#[cfg(native)]
 	published:         PublishedSummary,
@@ -99,10 +99,15 @@ impl Parsed {
 	/// when its owner must do the parsing. A virtual sample is untouched.
 	#[cfg(native)]
 	fn advance_surface_clock(&mut self) {
-		if let Some((clock, at)) = self.surface_clock {
-			let elapsed = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
-			self.screen.set_surface_clock(clock.saturating_add(elapsed));
+		if let Some(clock) = self.surface_clock {
+			self.set_screen_clock(clock, clock.now_ms());
 		}
+	}
+
+	/// Sets the screen's clocks to `clock` as it reads `now` ms.
+	fn set_screen_clock(&mut self, clock: SurfaceClock, now: u64) {
+		self.screen.set_surface_clock(now);
+		self.screen.set_surface_wall(clock.wall_at(now));
 	}
 
 	/// Whether output taken from the inbox waits to be parsed.
@@ -327,13 +332,10 @@ impl Lease {
 	/// Like [`Self::set_surface_clock`], using a pre-resolved `now_ms`.
 	pub(super) fn set_surface_clock_ms(&mut self, clock: SurfaceClock, now: u64) {
 		let state = self.get_mut();
-		state.screen.set_surface_clock(now);
+		state.set_screen_clock(clock, now);
 		#[cfg(native)]
 		{
-			state.surface_clock = match clock {
-				SurfaceClock::Realtime { ms, at } => Some((ms, at)),
-				SurfaceClock::Fixed(_) => None,
-			};
+			state.surface_clock = Some(clock).filter(|c| matches!(c, SurfaceClock::Realtime { .. }));
 		}
 	}
 
@@ -1243,7 +1245,7 @@ mod tests {
 		let inbox = Inbox::new();
 		let mut term = Terminal::remote(screen, Silent, &inbox);
 		let started = Instant::now();
-		term.set_surface_clock(SurfaceClock::Realtime { ms: 1000, at: started });
+		term.set_surface_clock(SurfaceClock::Realtime { ms: 1000, wall: 0, at: started });
 		term.parse_in_background(Wake::Noop);
 		let job = term
 			.state
@@ -1273,7 +1275,7 @@ mod tests {
 		// The window's next poll samples its own clock before drawing.
 		let at = Instant::now();
 		let ms = 1000 + u64::try_from(at.duration_since(started).as_millis()).expect("short test");
-		term.set_surface_clock(SurfaceClock::Realtime { ms, at });
+		term.set_surface_clock(SurfaceClock::Realtime { ms, wall: 0, at });
 		assert!(term.pump());
 		let clock = term.screen().surfaces().clock();
 		let surface = term.screen().surfaces().live().expect("surface opened");
@@ -1301,7 +1303,7 @@ mod tests {
 		let at = Instant::now()
 			.checked_sub(Duration::from_millis(500))
 			.expect("a past instant");
-		let sample = SurfaceClock::Realtime { ms: 1000, at };
+		let sample = SurfaceClock::Realtime { ms: 1000, wall: 0, at };
 		term.set_surface_clock(sample);
 		let applied = term.screen().surfaces().clock();
 		assert!(applied >= 1500, "delayed sample applied as {applied}");
@@ -1327,9 +1329,9 @@ mod tests {
 		for background in [false, true] {
 			let clock = |ms| {
 				if background {
-					SurfaceClock::Fixed(ms)
+					SurfaceClock::Fixed { ms, wall: 0 }
 				} else {
-					SurfaceClock::Realtime { ms, at: Instant::now() }
+					SurfaceClock::Realtime { ms, wall: 0, at: Instant::now() }
 				}
 			};
 			let inbox = Inbox::new();

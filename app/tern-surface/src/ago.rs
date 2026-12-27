@@ -28,7 +28,7 @@ pub fn text(then: i64, now: i64, zone: &TimeZone, hour12: bool) -> String {
 		return stencil_time::ago(0, 0, Format::PROSE);
 	}
 	if age < HOUR {
-		return tr!("clock.mins_ago", n = age / MINUTE);
+		return stencil_time::minutes_ago(age / MINUTE);
 	}
 	let then = at(then).to_zoned(zone.clone());
 	let time = then

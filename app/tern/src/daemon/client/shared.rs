@@ -937,7 +937,11 @@ impl Shared {
 				};
 				if let Some(inbox) = inbox {
 					let ahead = self.meta.ahead.load(Ordering::Relaxed);
-					inbox.push_output_sent(bytes, credit, at_ms.map(|ms| ms.saturating_sub(ahead)));
+					let now = stencil_time::clock::now().as_millisecond();
+					// An older daemon does not say when: as it arrives, not as of
+					// the window's last poll, perhaps before the machine slept.
+					let at = at_ms.map_or(now, |ms| ms.saturating_sub(ahead).min(now));
+					inbox.push_output_sent(bytes, credit, Some(at));
 					// Its terminal's job wakes the window once it parsed it.
 					if inbox.parses_in_background() {
 						return;

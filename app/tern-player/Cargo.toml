@@ -25,6 +25,7 @@ tern-surface.workspace = true
 stencil-term.workspace = true
 stencil-termview.workspace = true
 stencil-theme-geist.workspace = true
+stencil-time.workspace = true
 stencil-ui.workspace = true
 stencil-window.workspace = true
 

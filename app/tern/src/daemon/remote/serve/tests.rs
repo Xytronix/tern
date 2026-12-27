@@ -691,7 +691,6 @@ async fn closing_panes_finish_remote_streams_while_connection_stays_open() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}
 	.encode();
 	write_frame(&mut req_tx, &hello).await.expect("hello");
@@ -802,15 +801,16 @@ fn remote_clients_must_say_hello_before_anything_else() {
 	let whoami = Bytes::from(Request::Whoami { pane: 1 }.encode());
 	assert!(stamp(&whoami).is_err(), "no requests before the hello");
 	let cli = wire::ClientKind::Cli;
+	// The daemon hears the client's own level, not this build's.
+	let older = wire::AGO_LEVEL - 1;
 	let claimed = Bytes::from(
 		Request::Hello {
-			version:  wire::VERSION,
+			version:  older,
 			identity: Some(Identity::local()),
 			kind:     cli,
 			window:   String::from("2"),
 			fresh:    false,
 			every:    false,
-			ago:      true,
 		}
 		.encode(),
 	);
@@ -818,13 +818,12 @@ fn remote_clients_must_say_hello_before_anything_else() {
 	assert_eq!(
 		Request::decode(heard),
 		Ok(Request::Hello {
-			version:  wire::VERSION,
+			version:  older,
 			identity: Some(identity.clone()),
 			kind:     cli,
 			window:   String::from("2"),
 			fresh:    false,
 			every:    false,
-			ago:      true,
 		})
 	);
 	assert_eq!(stamp(&whoami).expect("after the hello"), whoami);
@@ -1633,7 +1632,6 @@ fn a_bound_hello_whose_first_key_is_not_let_in_has_the_next_challenged() {
 		window:   String::from("1"),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}
 	.encode();
 	let runtime = tokio::runtime::Builder::new_current_thread()

@@ -45,7 +45,7 @@ pub use self::{
 	},
 	doc::{
 		Derived, Document, EpochId, InstanceUid, Kind, Node, Reveal, RevealAt, ScrollBy,
-		ScrollRequest,
+		ScrollRequest, SurfaceNow,
 	},
 };
 
@@ -446,7 +446,10 @@ impl Surface {
 			changes["decor"] = decor;
 		}
 		let op = Value::Array(vec![Value::from("set"), Value::from(node_id), changes]);
-		self.doc.apply_frame(&[op], 0).is_empty()
+		self
+			.doc
+			.apply_frame(&[op], SurfaceNow::default())
+			.is_empty()
 	}
 
 	/// The title `o` gave.
@@ -933,6 +936,8 @@ pub struct Surfaces {
 	pub(crate) clock:       u64,
 	/// Whether the host set the clock yet.
 	pub(crate) clock_set:   bool,
+	/// Host wall clock (Unix ms), once the host said it.
+	pub(crate) wall:        Option<i64>,
 	/// When the output being parsed was sent ([`crate::Screen::set_sent_at`]).
 	pub(crate) sent_at:     Option<i64>,
 	/// The host's hello inputs.
@@ -1182,6 +1187,11 @@ impl Surfaces {
 	#[must_use]
 	pub const fn clock(&self) -> u64 {
 		self.clock
+	}
+
+	/// The host's clocks as last set.
+	pub(crate) const fn now(&self) -> SurfaceNow {
+		SurfaceNow { clock: self.clock, wall: self.wall }
 	}
 
 	/// The host's hello inputs.

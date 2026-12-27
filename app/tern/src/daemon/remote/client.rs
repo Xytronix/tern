@@ -1952,7 +1952,6 @@ impl Link {
 				window:   self.window.lock().clone(),
 				fresh:    false,
 				every:    self.options.every,
-				ago:      true,
 			}
 			.encode();
 			let Login { conn, mut send, recv, greeted, service, codec, timing, .. } = self

@@ -96,9 +96,15 @@ pub struct Pane {
 	measured: Option<(Size, f32)>,
 }
 
+/// Now in Unix ms: a recording's past moments are as old as when recorded.
+fn wall_ms() -> i64 {
+	stencil_time::clock::now().as_millisecond()
+}
+
 impl Pane {
 	/// Mounts a pane showing `screen` into `stage`.
-	pub fn mount(doc: &mut Document, stage: NodeId, screen: Screen, dark: bool) -> Self {
+	pub fn mount(doc: &mut Document, stage: NodeId, mut screen: Screen, dark: bool) -> Self {
+		screen.set_surface_wall(wall_ms());
 		let inbox = Inbox::new();
 		let term = Rc::new(RefCell::new(Terminal::remote(screen, Silent, &inbox)));
 		let source = Rc::clone(&term);
@@ -113,7 +119,8 @@ impl Pane {
 	/// what the grid drew start over (nothing of the last screen's scroll
 	/// position or surface blocks carries over); the grid keeps its element
 	/// and measured cell, so the next frame draws at once.
-	pub fn replace(&mut self, doc: &mut Document, screen: Screen) {
+	pub fn replace(&mut self, doc: &mut Document, mut screen: Screen) {
+		screen.set_surface_wall(wall_ms());
 		for m in std::mem::take(&mut self.views.mounted) {
 			drop(m.view.unmount(doc));
 			if !m.cover {
@@ -132,7 +139,7 @@ impl Pane {
 	/// TSP surface clock).
 	pub fn feed(&mut self, bytes: &[u8], at: u64) {
 		let mut term = self.term.borrow_mut();
-		term.set_surface_clock(SurfaceClock::Fixed(at));
+		term.set_surface_clock(SurfaceClock::Fixed { ms: at, wall: wall_ms() });
 		self.inbox.push(bytes);
 		term.pump();
 		while term.backlogged() {

@@ -91,7 +91,6 @@ fn only_windows_that_own_host_looks_change_the_plugin_locale() {
 			window: id.to_string(),
 			fresh: false,
 			every: false,
-			ago: true,
 		});
 		frames
 	};
@@ -125,7 +124,6 @@ fn a_cap_call_is_answered_only_to_a_current_window_that_sees_the_pane_and_never_
 			window: id.to_string(),
 			fresh: false,
 			every: false,
-			ago: true,
 		});
 		frames
 	};
@@ -173,7 +171,6 @@ fn viewer_settings_keep_only_a_windows_allowed_keys_until_it_leaves() {
 			window: id.to_string(),
 			fresh: false,
 			every: false,
-			ago: true,
 		});
 	}
 	daemon.request(1, Request::ViewerSettings(String::from("{\"font_size\":30}")));
@@ -573,7 +570,6 @@ async fn a_stalled_window_disconnects_mid_frame_while_its_peer_keeps_receiving_o
 			window: String::new(),
 			fresh: false,
 			every: false,
-			ago: true,
 		};
 		wire::write_frame_async(&mut stalled, &hello.frame().expect("hello"))
 			.await
@@ -753,7 +749,6 @@ fn omp_posts_answer_by_ticket_out_of_order_and_cancels_closes_and_caps_hold() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	let request = |daemon: &mut Daemon, from, id, request: &OmpRequest| {
 		let json = serde_json::to_string(request).unwrap();
@@ -847,7 +842,6 @@ esac
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	let mut ask_from = |from, ticket, fresh| {
 		let json = serde_json::to_string(&OmpRequest::Usage { ticket, fresh }).unwrap();
@@ -916,7 +910,6 @@ fn hosted_carly_parks_per_actor_and_key_and_a_swept_park_starts_over() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	let open = |take, seen| {
 		OmpRequest::Agent(CarlyRequest::Open(Open {
@@ -998,7 +991,6 @@ pub(super) fn welcomed(daemon: &mut Daemon, id: u64) -> Frames {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&rx);
 	rx
@@ -1158,7 +1150,6 @@ fn every_protocol_level_is_welcomed_and_only_the_network_service_names_a_remote_
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	// Another protocol level, newer or older, is served; the welcome
 	// says the daemon's own.
@@ -1236,7 +1227,6 @@ fn a_script_that_used_no_ids_hands_its_block_back() {
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let ids = |replies: &[Reply]| match replies {
 		[Reply::Welcome { ids, .. }, ..] => *ids,
@@ -1280,7 +1270,6 @@ fn a_launch_mirrors_the_first_window_of_another_machine_and_not_of_its_own() {
 		window: String::new(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -1319,7 +1308,6 @@ fn each_window_key_keeps_and_relays_its_own_structure() {
 		window:   window.to_owned(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	let layout_of = |replies: &[Reply]| match replies {
 		[Reply::Welcome { layout, .. }, ..] => layout.clone(),
@@ -1371,7 +1359,6 @@ fn sessions_kept_without_blocks_survive_an_idle_stop_and_a_cold_restore() {
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let (_wakeup, notes) = channel().expect("channel");
 	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
@@ -1556,7 +1543,6 @@ fn a_script_edit_goes_in_only_over_the_structure_it_was_made_from() {
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let inspect = |daemon: &mut Daemon, id: u64, rx: &Frames| {
 		daemon.note(Note::Request(id, Request::Inspect { id: 1 }));
@@ -1627,7 +1613,6 @@ fn a_window_edit_goes_in_over_its_own_last_and_not_over_one_it_has_not_heard() {
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let swap = |id, base, json: &str| Request::SwapLayout { id, base, json: json.to_owned() };
 	let window = join(&mut daemon, 1);
@@ -1676,7 +1661,6 @@ fn a_window_whose_last_block_a_script_closed_keeps_what_it_opens_next() {
 		window: String::from("2"),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let swap = |id, base, json: &str| Request::SwapLayout { id, base, json: json.to_owned() };
 	let script = join(&mut daemon, 1);
@@ -1723,7 +1707,6 @@ fn an_emptied_window_keys_revision_goes_with_its_last_client() {
 		window: window.to_owned(),
 		fresh: false,
 		every,
-		ago: true,
 	};
 	let one = r#"{"spaces":[{"id":1,"name":"s"}],"space":1,"tabs":[{"id":11,"space":1,"name":null,"root":{"Leaf":7},"focus":7,"zoomed":false}],"active":11,"panes":[{"id":7,"cwd":"/","command":null}],"recent":[]}"#;
 	let emptied = r#"{"spaces":[],"space":0,"tabs":[],"active":null,"panes":[],"recent":[]}"#;
@@ -1772,7 +1755,6 @@ fn another_machines_window_takes_the_sessions_no_window_shows() {
 		window: window.to_owned(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -1830,7 +1812,6 @@ fn a_remote_window_lists_and_shows_any_window_and_a_closed_key_comes_back() {
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -1900,7 +1881,6 @@ fn a_window_closes_for_good_past_a_mirror_and_a_mirror_closing_ends_nothing_show
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -1986,7 +1966,6 @@ fn a_viewed_mirror_keeps_a_closed_windows_programs_and_the_window_hears_who_view
 		window: String::new(),
 		fresh: false,
 		every,
-		ago: true,
 	};
 	let viewers = |rx: &Frames| {
 		heard(rx)
@@ -2046,7 +2025,6 @@ fn a_mirror_of_a_forgotten_first_window_edits_on() {
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	fed_pane(&mut daemon, 8, "2");
 	for (id, key, structure) in
@@ -2114,7 +2092,6 @@ fn a_phone_shows_every_window_and_its_edits_go_back_to_each() {
 		window: window.to_owned(),
 		fresh: false,
 		every,
-		ago: true,
 	};
 	let structure = |space: u64, tab: u64, pane: u64| {
 		format!(
@@ -2219,7 +2196,6 @@ fn a_relaunched_phone_opens_on_the_tab_it_showed_last() {
 		window:   String::new(),
 		fresh:    false,
 		every:    phone.is_some(),
-		ago:      true,
 	};
 	let welcomed = |rx: &Frames| {
 		heard(rx)
@@ -2299,7 +2275,6 @@ fn a_relaunched_phone_opens_on_the_tab_it_showed_last() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	let focused = desktop(&every_tab[..2]).replacen(
 		r#""space":1,"active":11,"#,
@@ -2324,7 +2299,6 @@ fn a_browser_op_of_a_closed_first_window_goes_to_another_browsing_window() {
 		window:   window.to_owned(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	let second = join(&mut daemon, 1);
 	daemon.note(Note::Request(1, hello("2")));
@@ -2359,7 +2333,6 @@ fn remote_hello(version: u32, window: &str) -> Request {
 		window: window.to_owned(),
 		fresh: false,
 		every: false,
-		ago: true,
 	}
 }
 
@@ -2425,7 +2398,6 @@ fn with_no_local_window_a_browser_op_goes_to_a_remote_client_showing_its_session
 		window:   String::from("5"),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	daemon.note(Note::Request(5, Request::Browsers));
 	heard(&local);
@@ -2444,7 +2416,6 @@ fn a_remote_clients_browser_answer_reaches_the_hosts_script_and_an_older_client_
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&cli);
 	let ask = |daemon: &mut Daemon, id, op: serde_json::Value| {
@@ -2519,7 +2490,6 @@ fn a_launch_whose_first_window_closed_for_good_takes_a_kept_window() {
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -2579,7 +2549,6 @@ fn a_launch_whose_first_window_holds_nothing_takes_a_kept_window() {
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -2647,7 +2616,6 @@ fn a_launch_taking_a_kept_window_tells_the_windows_showing_every_window() {
 		window: window.to_owned(),
 		fresh,
 		every,
-		ago: true,
 	};
 	let first = join(&mut daemon, 1);
 	daemon.note(Note::Request(1, hello("", true, false)));
@@ -2702,7 +2670,6 @@ fn the_quick_terminal_keeps_its_sessions_and_no_launch_reopens_it() {
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -2765,7 +2732,6 @@ fn a_launch_beside_a_window_takes_the_sessions_a_killed_window_left() {
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -2844,7 +2810,6 @@ fn a_restart_reopens_every_kept_window_whichever_key_it_showed() {
 		window: window.to_owned(),
 		fresh,
 		every: false,
-		ago: true,
 	};
 	let welcome = |replies: &[Reply]| match replies {
 		[Reply::Welcome { window, layout, .. }, ..] => (window.clone(), layout.clone()),
@@ -2937,7 +2902,6 @@ fn a_daemon_idles_out_with_only_its_tray_attached_unless_a_program_runs() {
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let start = Instant::now();
 	let at = |secs| start + Duration::from_secs(secs);
@@ -2974,7 +2938,6 @@ fn a_client_keeps_at_most_eight_file_trees_until_it_closes_them_or_leaves() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	daemon.note(Note::Request(1, hello));
 	heard(&rx);
@@ -3116,7 +3079,6 @@ fn a_git_session_finds_and_opens_a_repository_on_the_daemons_machine() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	daemon.note(Note::Request(1, hello));
 	heard(&rx);
@@ -3275,7 +3237,6 @@ fn git_daemon() -> (Daemon, Wakeup, Frames) {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	daemon.note(Note::Request(1, hello));
 	heard(&rx);
@@ -3474,7 +3435,6 @@ fn a_client_keeps_at_most_four_screens_until_it_closes_them_or_leaves() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	daemon.note(Note::Request(1, hello));
 	heard(&rx);
@@ -3599,7 +3559,6 @@ fn a_screen_shares_the_graphical_session_a_window_on_this_machine_names() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&rx);
 	daemon.note(Note::Request(1, Request::Screen { id: 1, request: named() }));
@@ -3666,7 +3625,6 @@ fn the_socket_is_private_and_requests_wait_for_the_hello() {
 			window:   String::new(),
 			fresh:    false,
 			every:    false,
-			ago:      true,
 		}
 		.frame()
 		.expect("frame"),
@@ -3722,7 +3680,6 @@ fn a_spawn_never_replaces_a_running_pane() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&window);
 	let pane = 5;
@@ -3790,7 +3747,6 @@ fn a_reopened_agent_block_resumes_its_chat_and_else_starts_afresh() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&window);
 	let agent = |pane: u64, reopens: Option<u64>| Spawn {
@@ -3869,7 +3825,6 @@ fn windows_get_the_images_they_take_apart_and_older_ones_the_raw_output() {
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let (new, old) = (join(&mut daemon, 1), join(&mut daemon, 2));
 	let blobbed = join(&mut daemon, 3);
@@ -4032,7 +3987,6 @@ fn a_password_prompt_at_the_end_of_a_long_burst_reaches_the_windows() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&window);
 	// Two queues' worth of output, then a password prompt.
@@ -4077,7 +4031,6 @@ fn a_window_attaching_gets_a_quiet_programs_timers_as_they_are_now() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	let first = join(&mut daemon, 1);
 	daemon.note(Note::Request(1, hello()));
@@ -4169,7 +4122,6 @@ fn an_older_network_window_gets_a_large_screen_bare_first_then_whole() {
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let first = join(&mut daemon, 1);
 	daemon.note(Note::Request(1, hello(wire::VERSION)));
@@ -4301,7 +4253,6 @@ fn a_preset_panes_bar_is_computed_by_the_daemon_and_reaches_every_window_and_new
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	let (spawner, mirror) = (join(&mut daemon, 1), join(&mut daemon, 2));
 	daemon.note(Note::Request(1, hello.clone()));
@@ -4452,7 +4403,6 @@ fn a_network_window_leaves_the_looks_to_this_machines_window() {
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	};
 	let (_local, _phone) = (join(&mut daemon, 1), join(&mut daemon, 2));
 	daemon.note(Note::Request(1, hello(None)));
@@ -4598,7 +4548,6 @@ fn a_pane_two_windows_show_takes_one_windows_size_and_its_surface_hears_only_tha
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	let (_one, _two) = (join(&mut daemon, 1), join(&mut daemon, 2));
 	daemon.note(Note::Request(1, hello.clone()));
@@ -4850,7 +4799,6 @@ fn a_window_too_old_for_the_agents_tray_takes_it_from_programs_while_attached() 
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&phone);
 	assert!(!tray(&daemon), "an old window is attached");
@@ -4937,7 +4885,6 @@ fn a_window_too_old_for_a_feature_takes_it_from_programs_while_attached() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&phone);
 	assert!(!features(&daemon).contains(&"jobs"), "an old window is attached");
@@ -4966,7 +4913,6 @@ fn a_window_too_old_for_a_feature_takes_it_from_programs_while_attached() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&phone);
 	let told = features_told(&typed);
@@ -4990,7 +4936,6 @@ fn a_window_too_old_for_a_feature_takes_it_from_programs_while_attached() {
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	}));
 	heard(&phone);
 	let told = features_told(&typed);
@@ -5265,7 +5210,6 @@ fn hello_at(daemon: &mut Daemon, id: u64, version: u32) -> Frames {
 		window: String::new(),
 		fresh: false,
 		every: false,
-		ago: true,
 	}));
 	rx
 }
@@ -5775,7 +5719,6 @@ fn a_structure_naming_another_keys_pane_takes_it_with_its_screen() {
 		window:   window.to_owned(),
 		fresh:    false,
 		every:    false,
-		ago:      true,
 	};
 	let listed = |replies: Vec<Reply>| -> Vec<Vec<u64>> {
 		replies
@@ -7422,7 +7365,6 @@ mod hibernation {
 			window:   String::new(),
 			fresh:    false,
 			every:    false,
-			ago:      true,
 		});
 		heard(&frames);
 		frames
@@ -8201,9 +8143,9 @@ fn an_older_window_hears_a_large_ui_entry_failed() {
 	}
 }
 
-/// A window whose hello lacks `ago` takes the feature from programs while it
-/// is attached, whatever its level; the rows sent before stay as they are and
-/// reach it in its snapshot.
+/// A window below [`wire::AGO_LEVEL`] takes the feature `ago` from programs
+/// while it is attached; the rows sent before stay as they are and reach it in
+/// its snapshot.
 #[test]
 fn a_window_that_draws_no_past_moments_takes_ago_from_programs_and_keeps_their_rows() {
 	let (_wakeup, notes) = channel().expect("channel");
@@ -8235,16 +8177,10 @@ fn a_window_that_draws_no_past_moments_takes_ago_from_programs_and_keeps_their_r
 			.contains(&"ago")
 	};
 	assert!(tells(&daemon));
-	let old = join(&mut daemon, 2);
-	daemon.note(Note::Request(2, Request::Hello {
-		version:  wire::VERSION,
-		identity: None,
-		kind:     ClientKind::Window,
-		window:   String::new(),
-		fresh:    false,
-		every:    false,
-		ago:      false,
-	}));
+	let first = hello_at(&mut daemon, 3, wire::AGO_LEVEL);
+	assert!(tells(&daemon), "a window from the level on draws them");
+	drop(first);
+	let old = hello_at(&mut daemon, 2, wire::AGO_LEVEL - 1);
 	assert!(!tells(&daemon), "an older window is attached");
 	heard(&old);
 	let epoch = daemon.epoch;
@@ -8263,6 +8199,48 @@ fn a_window_that_draws_no_past_moments_takes_ago_from_programs_and_keeps_their_r
 	assert!(daemon.clients.contains_key(&2), "and it stays connected");
 	daemon.note(Note::Gone(2));
 	assert!(tells(&daemon), "it left");
+}
+
+/// A pane quiet since long before its daemon starts again or a window attaches
+/// has its moments as old as they are, not as of its last output.
+#[test]
+fn a_quiet_panes_moments_stay_as_old_as_they_are_through_a_handoff_and_a_late_window() {
+	const HOUR: i64 = 3_600_000;
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let config = stencil_term::Config { surfaces: true, ..stencil_term::Config::default() };
+	let now = stencil_time::clock::now().as_millisecond();
+	let mut quiet = stencil_term::Screen::with_config(20, 4, config.clone());
+	quiet.set_surface_wall(now - HOUR);
+	quiet.feed(
+		b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\"}\x1b\\\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"main\",\"s1\",null,{\"id\":\"main\",\"k\":\"col\",\"c\":[{\"id\":\"n\",\"k\":\"elapsed\",\"p\":{\"age\":0,\"format\":\"ago\"}}]}]]}\x1b\\",
+	);
+	fed_pane(&mut daemon, 7, "");
+	let inbox = Inbox::new();
+	daemon.panes.get_mut(&7).expect("the pane").term = Terminal::remote(quiet, Quiet, &inbox);
+	let age = |screen: &stencil_term::Screen| {
+		let surface = screen.surfaces().iter().next().expect("the surface");
+		let node = surface.doc().get("n").expect("the moment");
+		now - node.since().expect("a known time")
+	};
+	let saved = Daemon::snapshot_pane(7, &daemon.panes[&7], 0);
+	let handed = daemon.screen_of(&saved, daemon.lenses_for(7));
+	assert!((age(&handed) - HOUR).abs() < 5000, "handed over: {}", age(&handed));
+
+	let window = hello_at(&mut daemon, 1, wire::VERSION);
+	heard(&window);
+	let epoch = daemon.epoch;
+	let sent = synced(&mut daemon, &window, 1, 7, epoch, None);
+	let screen = sent
+		.iter()
+		.find_map(|reply| match reply {
+			Reply::Snapshot { pane: 7, screen, .. } => Some(screen),
+			_ => None,
+		})
+		.expect("its snapshot");
+	let mut mirror = stencil_term::Screen::restore(screen, config).expect("restores");
+	mirror.set_surface_wall(now);
+	assert!((age(&mirror) - HOUR).abs() < 5000, "in a window: {}", age(&mirror));
 }
 
 /// A window coming back takes the output it missed as it was sent, with the
@@ -8320,6 +8298,11 @@ fn a_moment_sent_while_a_window_was_away_is_no_newer_once_it_resumes() {
 	}
 	mirror.pump();
 	let surface = mirror.screen().surfaces().live().expect("the surface");
-	let since = surface.doc().get("n").expect("the moment").since();
+	let since = surface
+		.doc()
+		.get("n")
+		.expect("the moment")
+		.since()
+		.expect("a known time");
 	assert!(since <= sent, "{} ms newer than it is", since - sent);
 }

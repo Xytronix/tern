@@ -376,7 +376,7 @@ shape (2 s, linear, infinite) and `sk-pulse` breathes the `pulse` variant (2 s, 
 ## `elapsed`
 
 A live timer that counts up from an age, or down to zero. The text uses tabular figures, doesn't wrap, and is drawn
-in `--t3`. It has `role="timer"`.
+in `--t3`. It has `role="timer"`, except in the format `ago`.
 
 **Build it:** `tern.ui.node("elapsed", { age = ms })`.
 

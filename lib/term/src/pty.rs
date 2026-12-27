@@ -474,9 +474,9 @@ impl Inbox {
 	}
 
 	/// [`Self::push_output`] of output sent at `at` (Unix ms on this machine's
-	/// clock; `None`: just now), however late it comes or is parsed: past
-	/// moments in it count from then. Frames coalesce only within a second,
-	/// under the first one's time.
+	/// clock, not ahead of it; `None`: just now), however late it comes or is
+	/// parsed: past moments in it count from then. Frames coalesce only within a
+	/// second, under the first one's time.
 	pub fn push_output_sent(&self, bytes: Bytes, credit: u64, at: Option<i64>) {
 		const SMALL: usize = 256;
 		if bytes.is_empty() && credit == 0 {
@@ -615,7 +615,8 @@ pub(crate) struct Spawn<'a> {
 	pub(crate) rows:    u16,
 }
 
-/// A host's surface-clock sample, in monotonic milliseconds.
+/// A host's surface-clock sample, in monotonic milliseconds, and its wall
+/// clock (Unix ms) then.
 ///
 /// [`Terminal::set_surface_clock`] uses its timebase when output is parsed
 /// between the host's turns.
@@ -625,31 +626,47 @@ pub enum SurfaceClock {
 	/// when applying it waits behind another pane or the parser's lock.
 	Realtime {
 		/// Host-clock milliseconds measured at `at`.
-		ms: u64,
+		ms:   u64,
+		/// The wall clock at `at`.
+		wall: i64,
 		/// The instant used to measure `ms`, not when a terminal receives it.
-		at: Instant,
+		at:   Instant,
 	},
 	/// Advances only when the host sets it, including during headless replay.
-	Fixed(u64),
+	Fixed {
+		/// Host-clock milliseconds.
+		ms:   u64,
+		/// The wall clock.
+		wall: i64,
+	},
 }
 
 impl SurfaceClock {
 	/// Samples milliseconds since `origin` together with the exact instant
-	/// used to measure them, preserving the timebase through delayed use.
-	pub fn realtime_since(origin: Instant) -> Self {
+	/// used to measure them, preserving the timebase through delayed use;
+	/// `wall` is the wall clock now.
+	pub fn realtime_since(origin: Instant, wall: i64) -> Self {
 		let at = Instant::now();
 		let ms = u64::try_from(at.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX);
-		Self::Realtime { ms, at }
+		Self::Realtime { ms, wall, at }
 	}
 
 	/// Resolves the host-clock milliseconds at the current instant.
 	pub fn now_ms(self) -> u64 {
 		match self {
-			Self::Realtime { ms, at } => {
+			Self::Realtime { ms, at, .. } => {
 				let elapsed = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
 				ms.saturating_add(elapsed)
 			},
-			Self::Fixed(ms) => ms,
+			Self::Fixed { ms, .. } => ms,
+		}
+	}
+
+	/// The wall clock (Unix ms) when the host clock reads `now_ms`.
+	pub(crate) const fn wall_at(self, now_ms: u64) -> i64 {
+		match self {
+			Self::Realtime { ms, wall, .. } => wall.saturating_add_unsigned(now_ms.saturating_sub(ms)),
+			Self::Fixed { wall, .. } => wall,
 		}
 	}
 }

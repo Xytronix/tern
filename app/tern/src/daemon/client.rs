@@ -1328,7 +1328,6 @@ impl Client {
 				window: window.to_owned(),
 				fresh: attach == Attach::Fresh,
 				every: false,
-				ago: true,
 			}
 			.frame()?,
 		)?;
@@ -1680,7 +1679,7 @@ impl Client {
 		} else {
 			let mut screen = Screen::restore(&screen, config.clone())
 				.unwrap_or_else(|_| Screen::with_config(size.0, size.1, config));
-			screen.age_from(at);
+			screen.set_surface_wall(at);
 			screen
 		};
 		let surfaces = self.shared.session.lock().looks.surfaces;
@@ -1714,7 +1713,7 @@ impl Client {
 					pane,
 					std::panic::AssertUnwindSafe(|| {
 						let mut screen = Screen::restore(&bytes, config.clone()).ok()?;
-						screen.age_from(at);
+						screen.set_surface_wall(at);
 						Some(screen)
 					}),
 				)

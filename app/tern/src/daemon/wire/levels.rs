@@ -217,13 +217,25 @@ use super::*;
 /// ([`super::super::omp::OmpFailure`], [`OMP_FAILURE_LEVEL`]).
 /// 99: the web server's scripts say whom they act for
 /// ([`Request::ActFor`]).
+/// 100: windows draw past moments (the surface feature `ago`), which
+/// daemons leave out while a window below [`AGO_LEVEL`] is attached, and
+/// daemons say what their clock reads ([`Reply::Welcome`]'s `now_ms`) and
+/// when output was written ([`Reply::Output`]'s `at_ms`).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 99;
+pub const VERSION: u32 = 100;
+
+/// The first level whose windows draw past moments (the surface feature
+/// `ago`).
+///
+/// An older one draws them as running timers, so while one is attached
+/// daemons leave `ago` out of what they tell programs, which then send the
+/// time as text.
+pub const AGO_LEVEL: u32 = 100;
 
 /// The first level whose windows read
 /// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and

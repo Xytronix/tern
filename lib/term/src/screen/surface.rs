@@ -43,8 +43,8 @@ use crate::{
 	surface::{
 		Buffer, DecodedChunk, Document, FrozenSurfaceHeader, Hello, Kind, LiveQuery, MAX_BLOB,
 		MAX_SHEETS, NamedMedia, Program, ProgramFeatures, ProgramSheet, RelayedBlob, Surface,
-		SurfaceBlind, SurfaceEnv, SurfaceFont, SurfaceId, SurfaceMode, SurfaceState, Surfaces,
-		blob_cache, decor_blobs,
+		SurfaceBlind, SurfaceEnv, SurfaceFont, SurfaceId, SurfaceMode, SurfaceNow, SurfaceState,
+		Surfaces, blob_cache, decor_blobs,
 		wire::{self, APC_LIMIT, Joined, Message},
 	},
 };
@@ -374,10 +374,10 @@ impl Screen {
 
 	/// Advances the host clock (monotonic milliseconds) that times nodes'
 	/// ages; chunk reassembly never looks at it, so every copy parsing the
-	/// same bytes joins the same messages. The crate never reads wall time; call
-	/// this before feeding output. Until the first call time stands still,
-	/// and the first call makes whatever arrived before it (a restored
-	/// snapshot included) arrive at `now_ms`.
+	/// same bytes joins the same messages. The crate never reads the wall clock
+	/// ([`Self::set_surface_wall`]); call this before feeding output. Until the
+	/// first call time stands still, and the first call makes whatever arrived
+	/// before it (a restored snapshot included) arrive at `now_ms`.
 	pub fn set_surface_clock(&mut self, now_ms: u64) {
 		if !self.tsp.surfaces.clock_set {
 			self.tsp.surfaces.clock_set = true;
@@ -389,6 +389,18 @@ impl Screen {
 		self.tsp.surfaces.clock = now_ms;
 	}
 
+	/// Tells the wall clock (Unix ms) that times when past moments (`elapsed`
+	/// `format:"ago"`) were; set it with [`Self::set_surface_clock`]. The first
+	/// call makes whatever arrived before it (a restored snapshot included)
+	/// arrive at `now_ms`.
+	pub fn set_surface_wall(&mut self, now_ms: i64) {
+		if self.tsp.surfaces.wall.replace(now_ms).is_none() {
+			for surface in &mut self.tsp.surfaces.list {
+				surface.doc.rebase_wall(now_ms);
+			}
+		}
+	}
+
 	/// Sets when the output fed next was sent (Unix ms on this machine's
 	/// clock; `None`: now), which the past moments in it count from: a mirror
 	/// may be fed output long after, when it was away or asleep.
@@ -398,27 +410,21 @@ impl Screen {
 
 	/// Counts the past moments (`elapsed` `format:"ago"`) of a snapshot read
 	/// from disk from when they were, `now` being the present in Unix ms on
-	/// the clock of the machine that wrote it. A live screen's snapshot needs
-	/// none of it: its ages are current.
-	pub fn thaw_ages(&mut self, now: i64) {
+	/// this machine's clock ([`Self::set_surface_wall`]) and `there` on the
+	/// clock of the machine that wrote it. A live screen's snapshot needs none
+	/// of it: its ages are current.
+	pub fn thaw_ages(&mut self, now: i64, there: i64) {
+		self.set_surface_wall(now);
 		for surface in &mut self.tsp.surfaces.list {
-			surface.doc.thaw_ages(now);
+			surface.doc.thaw_ages(now, there);
 		}
 	}
 
-	/// Counts the past moments of a live screen's snapshot from `at`, when it
-	/// arrived (Unix ms), however long it waited to be read.
-	pub fn age_from(&mut self, at: i64) {
-		for surface in &mut self.tsp.surfaces.list {
-			surface.doc.age_from(at);
-		}
-	}
-
-	/// The host clock (monotonic milliseconds) last passed to
-	/// [`Self::set_surface_clock`].
+	/// The host clocks last passed to [`Self::set_surface_clock`] and
+	/// [`Self::set_surface_wall`].
 	#[must_use]
-	pub const fn surface_clock(&self) -> u64 {
-		self.tsp.surfaces.clock
+	pub const fn surface_now(&self) -> SurfaceNow {
+		self.tsp.surfaces.now()
 	}
 
 	/// Every anchor row of the active buffer whose surface exists, oldest
@@ -699,8 +705,8 @@ impl Screen {
 		if existing.is_none() || self.tsp.surfaces.awaiting.contains(&key) {
 			self.anchor_hibernated(key);
 		}
-		let clock = self.tsp.surfaces.clock;
-		let mut surface = Surface::from_frozen_tail_at(key, header, initial_chunks, clock);
+		let now = self.tsp.surfaces.now();
+		let mut surface = Surface::from_frozen_tail_at(key, header, initial_chunks, now);
 		if !surface.sheets.is_empty() {
 			self.tsp.surfaces.sheets += 1;
 			surface.sheets_version = self.tsp.surfaces.sheets;
@@ -777,11 +783,11 @@ impl Screen {
 		}
 		let blobs: Vec<String> = named.blobs.iter().map(|&id| id.to_owned()).collect();
 		let media_ids: Vec<String> = named.media.iter().map(|&id| id.to_owned()).collect();
-		let clock = self.tsp.surfaces.clock;
+		let now = self.tsp.surfaces.now();
 		let Some(surface) = self.tsp.surfaces.get_mut(key) else {
 			return false;
 		};
-		if !surface.splice_chunk_at(chunk, clock) {
+		if !surface.splice_chunk_at(chunk, now) {
 			return false;
 		}
 		let media_ids: Vec<&str> = media_ids.iter().map(String::as_str).collect();
@@ -1344,11 +1350,11 @@ impl Screen {
 			self.surface_error(Some(sf), Some(seq), "frame ops must be an array".to_owned());
 			return;
 		};
-		let clock = self.tsp.surfaces.clock;
-		let sent = self.tsp.surfaces.sent_at;
+		let mut now = self.tsp.surfaces.now();
+		now.wall = self.tsp.surfaces.sent_at.or(now.wall);
 		let restoring = self.tsp.surfaces_restoring;
 		let surface = self.tsp.surfaces.get_mut(key).expect("open surface");
-		let errors = surface.doc.apply_sent(ops, clock, sent);
+		let errors = surface.doc.apply_frame(ops, now);
 		surface.seq = seq;
 		let stands_in = surface.stands_in;
 		let named = named(ops, &surface.doc);
@@ -2097,7 +2103,7 @@ impl Screen {
 			if !root.props().is_empty() {
 				next_op(&mut frame);
 				frame.extend_from_slice(format!("[\"set\",{root_id},").as_bytes());
-				doc.write_props_wire(root, self.tsp.surfaces.clock, &mut frame);
+				doc.write_props_wire(root, self.tsp.surfaces.now(), &mut frame);
 				frame.push(b']');
 			}
 			let mut memo = surface.wire.0.lock();
@@ -2105,7 +2111,7 @@ impl Screen {
 				next_op(&mut frame);
 				let head = format!("[\"add\",{},{root_id},null,", json!(child.id()));
 				frame.extend_from_slice(head.as_bytes());
-				doc.write_wire(child, self.tsp.surfaces.clock, &mut memo, &mut frame);
+				doc.write_wire(child, self.tsp.surfaces.now(), &mut memo, &mut frame);
 				frame.push(b']');
 			}
 			memo.finish();

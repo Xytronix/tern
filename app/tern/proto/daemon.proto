@@ -275,9 +275,6 @@ message Request {
     // every window key's panes, and its edits go back into each key's
     // structure. An older daemon skips it and shows the window `window`.
     bool every = 6;
-    // It draws past moments (the surface feature `ago`); unset from an older
-    // window: daemons leave `ago` out while it is attached.
-    bool ago = 7;
   }
   // Input for a pane's program.
   message Input {

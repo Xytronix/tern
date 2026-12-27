@@ -126,9 +126,13 @@ struct Drawn {
 fn elapsed(cx: &mut Cx<'_>, node: &Node, el: NodeId) {
 	let p = Props(node.props());
 	if p.str("format") == Some("ago") {
+		// It may have been a running timer until now.
 		cx.st.clocks.timers.remove(node.id());
+		cx.ui.remove_attr(el, "role");
+		cx.ui.toggle_class(el, "sf-fast", false);
+		cx.ui.set_retention(el, Retention::NONE);
 		let hour12 = cx.env.surfaces.env().hour12;
-		let then = p.num("age").map(|_| node.since());
+		let then = p.num("age").and_then(|_| node.since());
 		cx.st.clocks.agos.show(cx.ui, node.id(), el, then, hour12);
 		return;
 	}
