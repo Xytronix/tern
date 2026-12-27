@@ -132,7 +132,9 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			}
 			true
 		},
-		FileEvent::Moved { doc, to } => doc_moved(app, doc, &to),
+		FileEvent::Moved { doc, to } => {
+			!crate::view::surface_read::moved(app, doc) && doc_moved(app, doc, &to)
+		},
 		FileEvent::Uncarried { error } => {
 			app.session.out.toast(crate::session::Toast {
 				level: stencil_kit::ToastLevel::Error,

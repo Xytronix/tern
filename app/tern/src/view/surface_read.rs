@@ -10,7 +10,8 @@
 //! ([`View::file_read`]). A stat asks the hub what a link's path is, for the
 //! icon the link wears and to dim one that leads nowhere
 //! ([`View::file_stat`]). The hub then follows the path, so the view hears of
-//! a file that goes or comes back, until it drops the stat ([`unstat`]).
+//! a file that goes (also by a rename) or comes back, until it drops the stat
+//! ([`unstat`]).
 //!
 //! [`Output::ReadFile`]: tern_surface::Output::ReadFile
 //! [`Output::StatFile`]: tern_surface::Output::StatFile
@@ -288,6 +289,25 @@ pub fn followed(
 	Some(true)
 }
 
+/// The hub went on from the path followed under `ticket` to where a rename
+/// put its file: follows the path anew, for the link still names it. False
+/// when nothing of a surface follows it.
+pub fn moved(app: &mut Tern, ticket: u64) -> bool {
+	let stats = &mut app.surface_reads.stats;
+	let Some(stated) = stats.iter_mut().find(|s| s.follow == Some(ticket)) else {
+		return false;
+	};
+	stated.follow = None;
+	let (id, told) = (stated.id, stated.told);
+	file::unfollow_path(app, ticket);
+	if told == Some(FileKind::Missing) {
+		check_folder(app, id);
+	} else {
+		follow(app, id);
+	}
+	true
+}
+
 /// Hands stat `id`'s answer to surface `surface` of pane `pane`, when its
 /// view is still there.
 fn give_stat(
@@ -476,26 +496,16 @@ mod tests {
 		assert_eq!(read("missing/../a"), b"here");
 	}
 
-	/// A chat links two files that are not there: one in a folder that is, one
-	/// in a folder that is not.
+	/// A window whose chat says `text`, working in the folder.
 	#[cfg(unix)]
-	#[test]
-	fn a_missing_path_is_followed_only_while_its_folder_is_there() {
-		use std::time::{Duration, Instant};
-
-		use stencil_window::Doc;
-
-		use super::{FileKind, Tern};
-		use crate::view::{file, lost::tests::tern};
-
-		let (dir, mut app) = tern();
+	fn chat(text: &str) -> (tempfile::TempDir, super::Tern) {
+		let (dir, mut app) = crate::view::lost::tests::tern();
 		app.session.set_wake(stencil_thread::Wake::Noop);
 		app.render();
 		let pane = app.session.focus_id().expect("a pane");
 		let (_inbox, _written) = crate::session::tests::heard_pane(&mut app.session, pane);
-		let ops = r#"[["add","main","s1",null,{"id":"main","k":"col","c":[
-			{"id":"a","k":"md","p":{"text":"[near](src/gone.rs) and [far](none/gone.rs)"}}]}]]"#
-			.replace(['\n', '\t'], "");
+		let ops = serde_json::json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "a", "k": "md", "p": {"text": text}}]}]]);
 		let frame = format!(
 			"\x1b_tsp;o;{{\"id\":\"s1\",\"mode\":\"inline\"}}\x1b\\\x1b_tsp;f;{{\"sf\":\"s1\",\"s\":\
 			 1,\"ops\":{ops}}}\x1b\\"
@@ -506,34 +516,56 @@ mod tests {
 			.expect("a terminal")
 			.screen_mut()
 			.feed(frame.as_bytes());
-		let until = |app: &mut Tern, what: &str, done: &dyn Fn(&Tern) -> bool| {
-			let deadline = Instant::now() + Duration::from_secs(10);
-			while !done(app) || app.files.stats_waiting() > 0 {
-				assert!(Instant::now() < deadline, "waited for {what}");
-				app.render();
-				// A window's frame: its fit has the views ask about their links.
-				app.ui.begin_layout_batch();
-				app.ui.update(app.ui.now + 16.0);
-				stencil_ui::finish_layout_with(
-					app,
-					|app| &mut app.ui,
-					|app| {
-						let now = app.ui.now;
-						app.fit(now);
-					},
-				);
-				app.drain_deferred();
-				file::poll(app);
-				std::thread::sleep(Duration::from_millis(2));
-			}
-		};
-		let told = |app: &Tern, name: &str| {
-			let stats = &app.surface_reads.stats;
-			let stated = stats
-				.iter()
-				.find(|s| s.file.as_ref().is_some_and(|f| f.path.ends_with(name)));
-			stated.and_then(|s| Some((s.told?, s.follow.is_some())))
-		};
+		(dir, app)
+	}
+
+	/// Runs `app`'s frames until `done`.
+	#[cfg(unix)]
+	fn until(app: &mut super::Tern, what: &str, done: &dyn Fn(&super::Tern) -> bool) {
+		use std::time::{Duration, Instant};
+
+		use stencil_window::Doc;
+
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !done(app) || app.files.stats_waiting() > 0 {
+			assert!(Instant::now() < deadline, "waited for {what}");
+			app.render();
+			// A window's frame: its fit has the views ask about their links.
+			app.ui.begin_layout_batch();
+			app.ui.update(app.ui.now + 16.0);
+			stencil_ui::finish_layout_with(
+				app,
+				|app| &mut app.ui,
+				|app| {
+					let now = app.ui.now;
+					app.fit(now);
+				},
+			);
+			app.drain_deferred();
+			super::file::poll(app);
+			std::thread::sleep(Duration::from_millis(2));
+		}
+	}
+
+	/// What the chat was told of the link to `name`, and whether the hub
+	/// follows it.
+	#[cfg(unix)]
+	fn told(app: &super::Tern, name: &str) -> Option<(super::FileKind, bool)> {
+		let stats = &app.surface_reads.stats;
+		let stated = stats
+			.iter()
+			.find(|s| s.file.as_ref().is_some_and(|f| f.path.ends_with(name)));
+		stated.and_then(|s| Some((s.told?, s.follow.is_some())))
+	}
+
+	/// A chat links two files that are not there: one in a folder that is, one
+	/// in a folder that is not.
+	#[cfg(unix)]
+	#[test]
+	fn a_missing_path_is_followed_only_while_its_folder_is_there() {
+		use super::FileKind;
+
+		let (dir, mut app) = chat("[near](src/gone.rs) and [far](none/gone.rs)");
 		until(&mut app, "both answers", &|app| {
 			["src/gone.rs", "none/gone.rs"]
 				.iter()
@@ -552,6 +584,30 @@ mod tests {
 		std::fs::remove_dir_all(dir.path().join("src")).expect("the folder");
 		until(&mut app, "the file to go", &|app| {
 			told(app, "src/gone.rs") == Some((FileKind::Missing, false))
+		});
+	}
+
+	/// Buffers go along with a file Tern renames; a link still names the old
+	/// path.
+	#[cfg(unix)]
+	#[test]
+	fn a_link_to_a_file_renamed_in_tern_leads_nowhere() {
+		use super::FileKind;
+
+		let (dir, mut app) = chat("[old](src/old.rs)");
+		let [old, new] = ["src/old.rs", "src/new.rs"].map(|name| dir.path().join(name));
+		std::fs::write(&old, "x").expect("the file");
+		until(&mut app, "the file", &|app| told(app, "old.rs") == Some((FileKind::File, true)));
+		std::fs::rename(&old, &new).expect("a rename");
+		super::file::moved(&mut app, &FileRef::local(&old), &FileRef::local(&new));
+		until(&mut app, "the file to go", &|app| {
+			told(app, "old.rs") == Some((FileKind::Missing, true))
+		});
+		// The hub follows the old path, not the new one.
+		std::fs::remove_file(&new).expect("the file");
+		std::fs::write(&old, "y").expect("a file");
+		until(&mut app, "a file at the old path", &|app| {
+			told(app, "old.rs") == Some((FileKind::File, true))
 		});
 	}
 

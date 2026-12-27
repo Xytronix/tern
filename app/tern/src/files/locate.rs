@@ -57,9 +57,17 @@ pub fn find(
 		.map(|n| wire::Near { path: path_string(&n.path), root: path_string(&n.root) })
 		.collect();
 	if let Some(to) = &renamed {
-		let first = wire::Near { path: path_string(to), root: path_string(&project_root(to)) };
-		near.retain(|n| n.path != first.path);
-		near.insert(0, first);
+		// Spelled as what was found in the same checkout is.
+		let (path, root) = roots
+			.iter()
+			.filter_map(|root| Some((to.strip_prefix(real(root)).ok()?, root)))
+			.min_by_key(|(rel, _)| rel.components().count())
+			.map_or_else(
+				|| (to.clone(), project_root(to)),
+				|(rel, root)| (root.join(rel), root.clone()),
+			);
+		near.retain(|n| !same(Path::new(&n.path), to));
+		near.insert(0, wire::Near { path: path_string(&path), root: path_string(&root) });
 	}
 	Located {
 		root: roots
@@ -71,8 +79,8 @@ pub fn find(
 	}
 }
 
-/// Where `renames` put the file at `path`, or at `written` below `root`, if
-/// it is still there.
+/// Where `renames`, their folders' symlinks resolved, put the file at `path`,
+/// or at `written` below `root`, if it is still there.
 fn renamed(
 	root: &Path,
 	path: &Path,
@@ -80,7 +88,7 @@ fn renamed(
 	renames: &[(PathBuf, PathBuf)],
 ) -> Option<PathBuf> {
 	// An absolute `written` replaces `root`.
-	[path.to_owned(), root.join(written)]
+	[real(path), real(&root.join(written))]
 		.into_iter()
 		.find_map(|was| {
 			let now = renames
@@ -97,6 +105,18 @@ fn existing(dir: &Path) -> &Path {
 	} else {
 		locate::nearest_dir(dir).unwrap_or(dir)
 	}
+}
+
+/// `path` with the symlinks of its nearest folder still there resolved.
+fn real(path: &Path) -> PathBuf {
+	let base = existing(path);
+	let rest = path.strip_prefix(base).unwrap_or_else(|_| Path::new(""));
+	dunce::canonicalize(base).map_or_else(|_| path.to_path_buf(), |base| base.join(rest))
+}
+
+/// Whether `a` and `b` are the same place, symlinks followed.
+fn same(a: &Path, b: &Path) -> bool {
+	a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// What git tells of the missing file; phones run no git.
@@ -119,7 +139,7 @@ mod history {
 		read,
 	};
 
-	use super::{super::wire::LastVersion, existing};
+	use super::{super::wire::LastVersion, real, same};
 
 	/// How long git is asked what became of the file.
 	const GIT_FOR: Duration = Duration::from_secs(3);
@@ -201,11 +221,6 @@ mod history {
 	/// What the file may be called from the repository at `root`: `path` below
 	/// it, and `written`, which agents often start at the project's root.
 	fn names(root: &Path, path: &Path, written: &str) -> Vec<String> {
-		let real = |p: &Path| -> PathBuf {
-			let base = existing(p);
-			let rest = p.strip_prefix(base).unwrap_or_else(|_| Path::new(""));
-			dunce::canonicalize(base).map_or_else(|_| p.to_path_buf(), |b| b.join(rest))
-		};
 		let below = real(path)
 			.strip_prefix(real(root))
 			.ok()
@@ -223,11 +238,6 @@ mod history {
 			names.push(own);
 		}
 		names
-	}
-
-	/// Whether `a` and `b` are the same place, symlinks followed.
-	fn same(a: &Path, b: &Path) -> bool {
-		a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 	}
 }
 
@@ -326,6 +336,33 @@ mod tests {
 		let found = look(&root, "src/gone.rs");
 		assert_eq!(paths(&found), [root.join("new/gone.rs"), root.join("lib/src/gone.rs")]);
 		assert_eq!(found.deleted, None);
+	}
+
+	/// The hub keeps renames with their folders' symlinks resolved.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_renamed_in_tern_leads_in_a_chat_that_works_through_a_symlink() {
+		let (_dir, root) = shop(&["old.txt"]);
+		let link = root.with_file_name("link");
+		std::os::unix::fs::symlink(&root, &link).expect("a symlink");
+		fs::create_dir(root.join("docs")).expect("a folder");
+		// Renamed, then moved keeping its name, which the search finds too.
+		for to in ["new.txt", "docs/old.txt"] {
+			let renames = [(root.join("old.txt"), root.join(to))];
+			fs::rename(&renames[0].0, &renames[0].1).expect("a rename");
+			// Git tells of it as well once it is staged.
+			for staged in [false, true] {
+				if staged {
+					git(&root, &["add", "-A"]);
+				}
+				let stop = AtomicBool::new(false);
+				let found = find(&link, &link.join("old.txt"), "old.txt", &renames, &stop);
+				assert_eq!(paths(&found), [link.join(to)], "{to}, staged: {staged}");
+				assert_eq!(found.near[0].root, found.root);
+				assert_eq!(found.deleted, None);
+			}
+			git(&root, &["reset", "-q", "--hard"]);
+		}
 	}
 
 	#[test]

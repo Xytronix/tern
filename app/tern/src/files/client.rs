@@ -486,6 +486,9 @@ enum Ticket {
 	/// A binary document's file followed on a host ([`Files::watch`]), by
 	/// the path the hub is asked, and the one it last named.
 	Watch(HostId, String, Option<String>),
+	/// A path followed on a host ([`Files::follow`]) as [`Self::Watch`], but
+	/// through no rename.
+	Follow(HostId, String, Option<String>),
 	/// A project search on a host ([`Files::search`]).
 	Search(HostId),
 	/// An LSP code-intelligence request on a host ([`Files::lsp_request`]).
@@ -516,7 +519,9 @@ impl Ticket {
 			| Self::Format(host)
 			| Self::WorkspaceSymbols(host)
 			| Self::Locate(host) => Some(*host),
-			Self::Open | Self::Resume(_) | Self::Recover(..) | Self::Watch(..) => None,
+			Self::Open | Self::Resume(_) | Self::Recover(..) | Self::Watch(..) | Self::Follow(..) => {
+				None
+			},
 		}
 	}
 }
@@ -962,26 +967,35 @@ impl Files {
 	/// [`FileEvent::Watched`] now and after every change, until `doc`
 	/// closes ([`Self::close`]).
 	pub fn watch(&mut self, doc: u64, file: &FileRef) {
-		if self.tickets.contains_key(&doc) {
-			return;
+		if !self.tickets.contains_key(&doc) {
+			self.ask_watch(doc, file, Ticket::Watch);
 		}
+	}
+
+	/// Follows the path of `file` on disk, whichever file is there:
+	/// [`FileEvent::Watched`] under the ticket now and after every change,
+	/// until [`Self::close`] ends it. [`FileEvent::Moved`] when the hub went
+	/// on to where a rename put the file: nothing more is heard of the path
+	/// under this ticket. An old daemon never answers.
+	pub fn follow(&mut self, file: &FileRef) -> u64 {
+		let ticket = self.ticket();
+		self.ask_watch(ticket, file, Ticket::Follow);
+		ticket
+	}
+
+	/// Has the hub of `file` watch it under `id`, kept as `ticket`.
+	fn ask_watch(
+		&mut self,
+		id: u64,
+		file: &FileRef,
+		ticket: fn(HostId, String, Option<String>) -> Ticket,
+	) {
 		let path = path_string(&file.path);
 		// Without a link now, its next one sends it ([`Self::resume`]).
 		if let Some(link) = self.links.get(&file.host) {
-			link.send(Request::Watch { id: doc, path: path.clone() });
+			link.send(Request::Watch { id, path: path.clone() });
 		}
-		self
-			.tickets
-			.insert(doc, Ticket::Watch(file.host, path, None));
-	}
-
-	/// Follows `file` on disk for someone who is no document:
-	/// [`FileEvent::Watched`] under the ticket now and after every change,
-	/// until [`Self::close`] ends it. An old daemon never answers.
-	pub fn follow(&mut self, file: &FileRef) -> u64 {
-		let ticket = self.ticket();
-		self.watch(ticket, file);
-		ticket
+		self.tickets.insert(id, ticket(file.host, path, None));
 	}
 
 	/// Looks for the file at `path` on `host`, which is not there and which a
@@ -1565,7 +1579,7 @@ impl Files {
 	/// The window no longer shows `doc`: the last window closing a file
 	/// drops its buffer, saved or not (ask before closing a dirty one).
 	pub fn close(&mut self, doc: u64) {
-		if let Some(Ticket::Watch(host, ..)) = self.tickets.get(&doc) {
+		if let Some(Ticket::Watch(host, ..) | Ticket::Follow(host, ..)) = self.tickets.get(&doc) {
 			if let Some(link) = self.links.get(host) {
 				link.send(Request::Unwatch { id: doc });
 			}
@@ -1704,7 +1718,7 @@ impl Files {
 				!here
 			});
 			for (&id, ticket) in &self.tickets {
-				if let Ticket::Watch(h, path, _) = ticket
+				if let Ticket::Watch(h, path, _) | Ticket::Follow(h, path, _) = ticket
 					&& *h == host
 				{
 					link.send(Request::Watch { id, path: path.clone() });
@@ -1988,7 +2002,7 @@ impl Files {
 					.events
 					.push(FileEvent::Bytes { ticket: id, offset, bytes, size, last });
 			},
-			Reply::Stat { id, path, stat } => match self.tickets.get(&id) {
+			Reply::Stat { id, path, stat } => match self.tickets.get_mut(&id) {
 				Some(Ticket::Stat(_)) => {
 					self.tickets.remove(&id);
 					self.events.push(FileEvent::Stat { ticket: id, path, stat });
@@ -2003,6 +2017,14 @@ impl Files {
 						self.events.push(FileEvent::Moved { doc: id, to: path });
 					}
 					self.events.push(FileEvent::Watched { doc: id, stat });
+				},
+				Some(Ticket::Follow(_, _, named)) => {
+					let event = if *named.get_or_insert_with(|| path.clone()) == path {
+						FileEvent::Watched { doc: id, stat }
+					} else {
+						FileEvent::Moved { doc: id, to: path }
+					};
+					self.events.push(event);
 				},
 				_ => {},
 			},
