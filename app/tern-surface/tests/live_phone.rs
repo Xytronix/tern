@@ -552,3 +552,19 @@ fn a_finger_scrolls_a_sheets_long_title_or_note_and_drags_the_sheet_by_a_short_o
 		assert_eq!((scrolled, dragged), (long, !long), "{part}, {lines} lines");
 	}
 }
+
+/// omp's answer to an earlier tap swaps the microphone's glyph; the finger
+/// down on it then still taps the button.
+#[test]
+fn a_tap_on_the_microphone_outlives_a_change_of_its_glyph() {
+	let mut pane = call(Tree::Grouped);
+	pane.events();
+	let at = area(&mut pane, "mute").center();
+	pane.touch_down(at);
+	say(&mut pane, "\u{d7}");
+	assert_eq!(microphone(&pane), Some(true), "omp's answer is drawn");
+	pane.lift(at);
+	pane.sync();
+	let sent = pane.events();
+	assert_eq!(sent.iter().filter(|e| e["act"] == "mute").count(), 1, "{sent:?}");
+}

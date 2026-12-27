@@ -1132,7 +1132,6 @@ impl Tern {
 	/// Publishes window and session inputs, then commits the mounted views'
 	/// effects before returning to the caller.
 	pub fn render(&mut self) {
-		let _span = tracing::trace_span!("view_render").entered();
 		reactive::render(self, Change::Full);
 	}
 

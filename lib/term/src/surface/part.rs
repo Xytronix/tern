@@ -68,23 +68,30 @@ pub fn composer(node: &Node) -> Option<&str> {
 	})
 }
 
-/// Whether composer container `node` of `doc` takes its draft now as the
-/// action `submit`: it [`steers`], and its editor accepts a send.
+/// The field composer container `node` of `doc` keeps its draft in: its
+/// first `editor`, else its first `input`.
 #[must_use]
-pub fn takes_submit(doc: &Document, node: &Node) -> bool {
-	fn editor<'d>(doc: &'d Document, node: &'d Node) -> Option<&'d Node> {
-		if node.kind() == Kind::Editor {
+pub fn field<'d>(doc: &'d Document, node: &'d Node) -> Option<&'d Node> {
+	fn first<'d>(doc: &'d Document, node: &'d Node, kind: Kind) -> Option<&'d Node> {
+		if node.kind() == kind {
 			return Some(node);
 		}
-		doc.children(node).find_map(|child| editor(doc, child))
+		doc.children(node).find_map(|child| first(doc, child, kind))
 	}
+	first(doc, node, Kind::Editor).or_else(|| first(doc, node, Kind::Input))
+}
+
+/// Whether composer container `node` of `doc` takes its draft now as the
+/// action `submit`: it [`steers`], and its [`field`] accepts a send.
+#[must_use]
+pub fn takes_submit(doc: &Document, node: &Node) -> bool {
 	let on = |node: &Node, key| node.prop(key).and_then(Value::as_bool) == Some(true);
 	steers(node)
-		&& editor(doc, node).is_some_and(|editor| {
-			on(editor, "sendable")
+		&& field(doc, node).is_some_and(|field| {
+			on(field, "sendable")
 				&& !["readonly", "disabled", "hidden"]
 					.into_iter()
-					.any(|key| on(editor, key))
+					.any(|key| on(field, key))
 		})
 }
 

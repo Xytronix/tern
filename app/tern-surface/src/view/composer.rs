@@ -206,6 +206,7 @@ fn composer_rows(cx: &Cx<'_>) -> Vec<NodeId> {
 		.copied()
 		.filter(|&c| {
 			cx.ui.has_class(c, "sf-editor")
+				|| (cx.env.phone && cx.ui.has_class(c, "sf-input"))
 				|| cx
 					.ui
 					.attr(c, "data-composer-part")
@@ -432,13 +433,14 @@ pub(super) fn sync_fold(cx: &mut Cx<'_>) {
 /// the bar long before.
 const DRAFT_CHARS: usize = 160;
 
-/// What composer `col` holds unsent, as the folded caption previews it: its
-/// editor's text on one line (whitespace runs as one space, at most
-/// [`DRAFT_CHARS`]), else how many attachments wait. Empty: nothing.
-pub(super) fn draft(doc: &Document, col: &Node) -> String {
+/// What composer `col` holds unsent, as the folded caption previews it: the
+/// text of its `field` on one line (whitespace runs as one space, at most
+/// [`DRAFT_CHARS`]; never a `secret`), else how many attachments wait. Empty:
+/// nothing.
+pub(super) fn draft(doc: &Document, col: &Node, field: Option<&Node>) -> String {
 	let mut out = String::new();
-	if let Some(editor) = find(doc, col, |n| n.kind() == Kind::Editor) {
-		for word in editor.text().split_whitespace() {
+	if let Some(field) = field.filter(|n| !Props(n.props()).flag("secret")) {
+		for word in field.text().split_whitespace() {
 			if out.len() >= DRAFT_CHARS {
 				break;
 			}
@@ -493,13 +495,19 @@ pub(super) fn sync_caption(cx: &mut Cx<'_>) -> bool {
 	} else {
 		turn
 	};
-	let draft = col.map_or_default(|col| draft(cx.doc(), col));
+	// On a phone the row stands for a composer's `input` too.
+	let field = col.and_then(|col| {
+		if cx.env.phone {
+			part::field(cx.doc(), col)
+		} else {
+			find(cx.doc(), col, |n| n.kind() == Kind::Editor)
+		}
+	});
+	let draft = col.map_or_default(|col| draft(cx.doc(), col, field));
 	let host = col
 		.filter(|_| !name.is_empty() || !draft.is_empty())
 		.and_then(|_| bar_el(cx));
-	let editor = col
-		.and_then(|col| find(cx.doc(), col, |n| n.kind() == Kind::Editor))
-		.map(|n| n.id().to_owned());
+	let editor = field.map(|n| n.id().to_owned());
 	let old = cx
 		.st
 		.composer
@@ -687,8 +695,12 @@ pub(super) fn sync_attach(cx: &mut Cx<'_>) -> bool {
 		// The keys stay in the prompt: its keyboard, and the composer on
 		// it, stay put under the menu.
 		cx.on(el, EventKind::PointerDown, |_, _, ev| ev.keep_focus());
-		cx.on(el, EventKind::Click, move |st, _, ev| {
+		cx.on(el, EventKind::Click, move |st, ui, ev| {
 			ev.stop();
+			// A phone's sheet takes the focus, and with it what is composed.
+			if st.host.phone {
+				commit_composition(st, ui);
+			}
 			st.out.push(Output::Attach { anchor: el });
 		});
 		el
