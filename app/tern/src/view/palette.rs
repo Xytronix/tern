@@ -1910,7 +1910,11 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 	out.extend(block_items(app));
 	#[cfg(desktop)]
 	out.extend(agent_items(app));
+	let shared_name = s.shared_name_tab(s.space).is_some();
 	for command in Command::ALL.into_iter().filter(|c| c.available(app)) {
+		if shared_name && command == Command::RenameSession {
+			continue;
+		}
 		let sub = match command {
 			Command::Theme => s
 				.themes
@@ -2070,6 +2074,7 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 					stencil_i18n::tr!("core.palette.show_widget_bar")
 				},
 				Command::WidgetBar => stencil_i18n::tr!("core.palette.hide_widget_bar"),
+				Command::Rename if shared_name => Command::RenameSession.label_in(app),
 				_ => command.label_in(app),
 			}
 			.into_owned(),

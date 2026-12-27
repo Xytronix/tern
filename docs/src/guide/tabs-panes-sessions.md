@@ -132,6 +132,13 @@ they say. While Files has focus, ⇧⌘N makes a new folder there instead.
 **Lock session** keeps a session from being closed. With tabs down the side,
 drag a tab onto another session on the same computer to move it there.
 
+A new session and its first tab share a name. While that tab is alone,
+**Rename session…** (also available from the tab) names the window,
+session and tab together. With other tabs open, you can rename the session
+and tabs separately. To give even a one-tab session an independent name,
+use `tern rename session SESSION NAME`. Clear the tab name to go back to
+its pane's title.
+
 With **New tabs start in** set to **Current directory**, an empty session
 remembers its last directory for new tabs until you close the window. In a
 session on this computer, a folder you pick with **Files: Open folder…**

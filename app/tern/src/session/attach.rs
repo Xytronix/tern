@@ -638,28 +638,31 @@ pub struct Structure {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedSpace {
 	/// Id.
-	pub(crate) id:        u64,
+	pub(crate) id:         u64,
 	/// Name.
-	pub(crate) name:      String,
+	pub(crate) name:       String,
+	/// The first tab that inherits the name, absent for independent names.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) shared_tab: Option<u64>,
 	/// Its website data key ([`Space::key`]; older structures have none,
 	/// and get one as a window adopts them).
 	#[serde(default, skip_serializing_if = "String::is_empty")]
-	pub(crate) key:       String,
+	pub(crate) key:        String,
 	/// Locked against closing ([`Space::locked`]).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub(crate) locked:    bool,
+	pub(crate) locked:     bool,
 	/// Native IDs in the lock snapshot. Absent for pre-snapshot locks.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) protected: Option<Vec<u64>>,
+	pub(crate) protected:  Option<Vec<u64>>,
 	/// Folded in the vertical tab list ([`Space::folded`]).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub(crate) folded:    bool,
+	pub(crate) folded:     bool,
 	/// Its note (`note:<id>`; older structures have none).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) note:      Option<String>,
+	pub(crate) note:       Option<String>,
 	/// Its parked panes ([`Space::park`]; older structures have none).
 	#[serde(default, skip_serializing_if = "Park::is_empty")]
-	pub(crate) park:      Park,
+	pub(crate) park:       Park,
 }
 
 /// A saved [`Tab`].
@@ -1876,6 +1879,7 @@ impl Session {
 		self.spaces.push(Space {
 			id,
 			name,
+			shared_tab: None,
 			key: super::webdata::space_key(),
 			locked: false,
 			protected: Vec::new(),
@@ -1893,6 +1897,7 @@ impl Session {
 		for (cwd, command) in launch {
 			self.open_launch(id, cwd, command);
 		}
+		self.share_first_tab_name(id);
 		if matches!(mode, Adopt::Show(_)) || self.space_of(current).is_none() {
 			self.switch_space(id);
 		} else {
@@ -2112,16 +2117,17 @@ impl Session {
 				.iter()
 				.filter(|s| on(s.id))
 				.map(|s| SavedSpace {
-					id:        native(s.id),
-					name:      s.name.clone(),
-					key:       s.key.clone(),
-					locked:    s.locked,
-					protected: s
+					id:         native(s.id),
+					name:       s.name.clone(),
+					shared_tab: s.shared_tab.map(native),
+					key:        s.key.clone(),
+					locked:     s.locked,
+					protected:  s
 						.locked
 						.then(|| s.protected.iter().copied().map(native).collect()),
-					folded:    s.folded,
-					note:      s.note.clone(),
-					park:      s.park.filter_map(|id| on(id).then_some(native(id))),
+					folded:     s.folded,
+					note:       s.note.clone(),
+					park:       s.park.filter_map(|id| on(id).then_some(native(id))),
 				})
 				.collect(),
 			space: space.map_or_default(native),
@@ -2368,25 +2374,26 @@ impl Session {
 			.spaces
 			.into_iter()
 			.map(|x| Space {
-				id:        tag(x.id),
-				name:      x.name,
-				key:       if x.key.is_empty() {
+				id:         tag(x.id),
+				name:       x.name,
+				shared_tab: x.shared_tab.map(tag),
+				key:        if x.key.is_empty() {
 					keys
 						.remove(&tag(x.id))
 						.unwrap_or_else(super::webdata::space_key)
 				} else {
 					x.key
 				},
-				locked:    x.locked,
-				protected: x
+				locked:     x.locked,
+				protected:  x
 					.protected
 					.unwrap_or_default()
 					.into_iter()
 					.map(tag)
 					.collect(),
-				folded:    x.folded,
-				note:      x.note,
-				park:      x.park.filter_map(|id| Some(tag(id))),
+				folded:     x.folded,
+				note:       x.note,
+				park:       x.park.filter_map(|id| Some(tag(id))),
 			})
 			.collect();
 		self.spaces.splice(at..at, spaces);

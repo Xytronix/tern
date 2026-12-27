@@ -970,14 +970,15 @@ fn panes_move_into_other_sessions_on_their_host_only() {
 	// Another host's session and tabs refuse it, with a toast.
 	let remote = hosts::tagged(1, 50);
 	s.spaces.push(Space {
-		id:        remote,
-		name:      String::from("far"),
-		key:       webdata::space_key(),
-		locked:    false,
-		protected: Vec::new(),
-		folded:    false,
-		note:      None,
-		park:      Park::default(),
+		id:         remote,
+		name:       String::from("far"),
+		shared_tab: None,
+		key:        webdata::space_key(),
+		locked:     false,
+		protected:  Vec::new(),
+		folded:     false,
+		note:       None,
+		park:       Park::default(),
 	});
 	s.tabs
 		.push(Tab::alone(hosts::tagged(1, 51), remote, hosts::tagged(1, 52)));
@@ -1153,14 +1154,15 @@ fn moving_a_tab_rejects_missing_same_and_cross_host_destinations() {
 	let id = s.tab().unwrap().id;
 	let remote = hosts::tagged(1, 50);
 	s.spaces.push(Space {
-		id:        remote,
-		name:      String::from("remote"),
-		key:       webdata::space_key(),
-		locked:    false,
-		protected: Vec::new(),
-		folded:    false,
-		note:      None,
-		park:      Park::default(),
+		id:         remote,
+		name:       String::from("remote"),
+		shared_tab: None,
+		key:        webdata::space_key(),
+		locked:     false,
+		protected:  Vec::new(),
+		folded:     false,
+		note:       None,
+		park:       Park::default(),
 	});
 	let before = s.tabs.clone();
 	assert!(!s.move_tab_to_space(id, s.space));
@@ -1176,6 +1178,8 @@ fn tab_titles_prefer_the_name_then_the_pane() {
 	let mut s = session();
 	let id = s.focus_id().expect("a pane");
 	let title = |s: &Session| s.tab().map_or_default(|t| s.tab_title(t));
+	assert_eq!(title(&s), DEFAULT_SPACE);
+	s.rename_tab(None);
 	assert_eq!(title(&s), "tmp");
 	if let Some(p) = s.pane_mut(id) {
 		p.title = String::from("vim notes.md");
@@ -1185,6 +1189,82 @@ fn tab_titles_prefer_the_name_then_the_pane() {
 	assert_eq!(title(&s), "build");
 	s.rename_tab(Some(" "));
 	assert_eq!(title(&s), "vim notes.md");
+}
+
+#[test]
+fn first_tab_names_the_project_until_the_session_gets_an_independent_name() {
+	let mut s = session();
+	let tab = s.tab().unwrap().id;
+	let space = s.space;
+	let title = |s: &Session| s.tab_title(s.tab_by_id(tab).unwrap());
+	s.name_tab(tab, Some("  🦞 Lobster  "));
+	assert_eq!(s.current_space().name, "🦞 Lobster");
+	assert_eq!(title(&s), "🦞 Lobster");
+
+	s.rename_space(space, "Projects".into());
+	assert_eq!(title(&s), "🦞 Lobster", "the override keeps the old tab title");
+	s.name_tab(tab, Some("Build"));
+	assert_eq!(s.current_space().name, "Projects");
+	assert_eq!(title(&s), "Build");
+}
+
+#[test]
+fn first_tab_shares_its_initial_name_but_renames_independently_with_siblings() {
+	let mut s = session();
+	let space = s.new_space(Some("Expenses".into()));
+	let first = s.tab().unwrap().id;
+	s.new_tab();
+	let second = s.tab().unwrap().id;
+	s.name_tab(second, Some("Receipts"));
+	assert_eq!(s.tab_title(s.tab_by_id(first).unwrap()), "Expenses");
+	assert_eq!(s.space_of(space).unwrap().name, "Expenses");
+	s.name_tab(first, Some("Ledger"));
+	assert_eq!(s.space_of(space).unwrap().name, "Expenses");
+
+	s.close_tab(s.tab_index(second).unwrap());
+	s.name_tab(first, Some("Review"));
+	assert_eq!(s.space_of(space).unwrap().name, "Expenses");
+	assert_eq!(s.tab_title(s.tab_by_id(first).unwrap()), "Review");
+}
+
+#[test]
+fn a_renamed_shared_first_tab_keeps_its_name_when_it_moves_or_reopens() {
+	let mut s = session();
+	let home = s.space;
+	let title = |s: &Session, id: u64| s.tab_title(s.tab_by_id(id).unwrap());
+	let moved_from = s.new_space(Some("Expenses".into()));
+	let moved = s.tab().unwrap().id;
+	s.name_tab(moved, Some("Receipts"));
+	s.name_tab(moved, Some("Ledger"));
+	assert_eq!(s.space_of(moved_from).unwrap().name, "Ledger");
+	assert!(s.move_tab_to_space(moved, home));
+	assert_eq!(title(&s, moved), "Ledger");
+	s.name_tab(moved, Some("Review"));
+	assert_eq!(s.space_of(moved_from).unwrap().name, "Ledger");
+
+	let project = s.new_space(Some("Projects".into()));
+	let closed = s.tab().unwrap().id;
+	s.name_tab(closed, Some("Lobster"));
+	s.close_tab(s.tab_index(closed).unwrap());
+	assert!(s.reopen_closed_tab(None));
+	let reopened = s.tab().unwrap().id;
+	assert_eq!(s.space, project);
+	assert_eq!(title(&s, reopened), "Lobster");
+}
+
+#[test]
+fn a_linked_tab_goes_by_its_sessions_name_whatever_it_has_stored() {
+	let mut s = session();
+	let tab = s.tab().unwrap().id;
+	let space = s.space;
+	let title = |s: &Session| s.tab_title(s.tab_by_id(tab).unwrap());
+	s.name_tab(tab, Some("Lobster"));
+	// As a script that edits only the session's name leaves it.
+	s.spaces[0].name = "Harbor".into();
+	assert_eq!(title(&s), "Harbor");
+	assert_eq!(s.shared_name_tab(space), Some(tab));
+	s.rename_space(space, "Projects".into());
+	assert_eq!(title(&s), "Harbor", "the override keeps the title it showed");
 }
 
 #[test]
@@ -1400,6 +1480,7 @@ fn a_surface_program_is_not_named_after_the_command_line_that_started_it() {
 fn a_chats_tab_is_offered_its_whole_title() {
 	const TITLE: &str = "PI: Launch pilot and recon of the parser";
 	let mut s = session();
+	s.rename_tab(None);
 	let id = s.focus_id().expect("a pane");
 	let tidy = |s: &Session| s.tidy_name(s.tab().expect("a tab").id);
 

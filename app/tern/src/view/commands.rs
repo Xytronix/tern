@@ -808,7 +808,7 @@ pub enum Command {
 		keywords = "core.command_keywords.open_syntaxes_folder",
 	)]
 	OpenSyntaxesFolder,
-	/// Close the focused pane, or the window when no tab is open.
+	/// Close the focused pane, taking the desktop window with its final tab.
 	#[key(label = "core.commands.close_pane", icon = Icon::X)]
 	ClosePane,
 	/// Close the active tab (with the tabs picked with it,
@@ -2225,8 +2225,7 @@ impl Command {
 			Self::SplitRight => s.split(Axis::Row),
 			Self::SplitDown => s.split(Axis::Column),
 			Self::ClosePane => {
-				let pane = s.focus_id().map(super::guard::Target::Pane);
-				super::guard::close_or_window(app, pane);
+				super::guard::close_focused(app);
 				return;
 			},
 			Self::CloseTab => {

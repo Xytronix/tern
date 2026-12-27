@@ -1381,10 +1381,12 @@ pub(super) fn width_share(app: &Tern, id: u64) -> Option<f32> {
 }
 
 /// The font settings [`sync_face`] applies: Font and its bold, italic and
-/// bold italic variants (in [`FontStyle::ALL`] order), Font weight, Thicken
-/// text, UI font and Code font.
+/// bold italic variants (in [`FontStyle::ALL`] order) with which of them are
+/// on, Synthetic italics, Font weight, Thicken text, UI font and Code font.
 struct Faces {
 	grid:           [String; 4],
+	drawn:          [bool; 4],
+	synthetic:      bool,
 	weight:         u16,
 	thicken:        Option<u8>,
 	editor_thicken: u8,
@@ -1397,6 +1399,8 @@ impl Faces {
 	fn of(s: &Settings) -> Self {
 		Self {
 			grid:           FontStyle::ALL.map(|style| style.typed(s).to_owned()),
+			drawn:          FontStyle::ALL.map(|style| style.drawn(s)),
+			synthetic:      s.font_synthetic_style,
 			weight:         s.font_weight,
 			thicken:        Self::thickening(s),
 			editor_thicken: s.files.font_thicken,
@@ -1418,6 +1422,8 @@ impl Faces {
 			&& self.editor_thicken == s.files.font_thicken
 			&& self.ui == s.ui_font
 			&& self.code == s.code_font
+			&& self.synthetic == s.font_synthetic_style
+			&& self.drawn == FontStyle::ALL.map(|style| style.drawn(s))
 			&& FontStyle::ALL
 				.into_iter()
 				.zip(&self.grid)
@@ -1428,9 +1434,10 @@ impl Faces {
 /// Sets the grid face (`--tv-font`: the Font setting's families, then the
 /// built-in ones), the bold, italic and bold italic fonts' families
 /// (`--tv-font-bold` and so on, which the grid tries ahead of `--tv-font`;
-/// unset while empty), weight (`--tv-weight`) and thickening
-/// (`--tv-thicken`, unset while off) on the stage, the tab overview and the
-/// parked panes' hand, and the interface's faces
+/// unset while empty, `none` while the style is off), synthetic italics
+/// (`--tv-font-synthesis`, `none` while off), weight (`--tv-weight`) and
+/// thickening (`--tv-thicken`, unset while off) on the stage, the tab overview
+/// and the parked panes' hand, and the interface's faces
 /// (`--sans`, the UI font; `--mono`, the Code font, else the built-in
 /// face) on the document, with
 /// `--code-font` ahead of `--tv-font` in embedded code views. File editors
@@ -1443,6 +1450,7 @@ fn sync_face(app: &mut Tern) {
 	let faces = Faces::of(s);
 	let css = FontStyle::ALL.map(|face| match face {
 		FontStyle::Regular => profile::font_family(face.typed(s)),
+		_ if !face.drawn(s) => String::from("none"),
 		_ => quoted_families(face.typed(s)),
 	});
 	let mono = profile::font_list(&faces.code, profile::MONO_FAMILY);
@@ -1455,6 +1463,11 @@ fn sync_face(app: &mut Tern) {
 			} else {
 				style.var(face.var(), css);
 			}
+		}
+		if faces.synthetic {
+			style.clear_var("--tv-font-synthesis");
+		} else {
+			style.var("--tv-font-synthesis", "none");
 		}
 		style.var("--tv-weight", u32::from(faces.weight));
 		if let Some(strength) = faces.thicken {

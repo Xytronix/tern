@@ -935,6 +935,32 @@ fn session_locks_round_trip_and_older_sessions_read_unlocked() {
 }
 
 #[test]
+fn project_name_remains_shared_after_reopen_but_legacy_names_stay_independent() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	let tab = s.tab().expect("initial tab").id;
+	s.name_tab(tab, Some("Lobster"));
+	let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
+	let saved: Structure = serde_json::from_str(&json).expect("structure parses");
+	s.rename_space(s.space, "Temporary".into());
+	s.adopt(LOCAL, saved, Adopt::Update);
+	assert_eq!(s.current_space().name, "Lobster");
+	s.name_tab(tab, Some("Expenses"));
+	assert_eq!(s.current_space().name, "Expenses");
+	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Expenses");
+
+	let mut legacy = s.structure(LOCAL);
+	legacy.spaces[0] = serde_json::from_value(serde_json::json!({
+		"id": native(s.space), "name": "Old projects",
+	}))
+	.expect("an older session parses");
+	s.adopt(LOCAL, legacy, Adopt::Update);
+	s.name_tab(tab, Some("Books"));
+	assert_eq!(s.current_space().name, "Old projects");
+	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Books");
+}
+
+#[test]
 fn session_folds_round_trip_and_older_sessions_read_unfolded() {
 	let mut s = Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
 	let first = s.space;
@@ -1781,14 +1807,15 @@ fn a_window_that_showed_a_remote_session_gets_one_here_only_if_that_host_fails()
 	// stays here.
 	let remote = tagged(host, 1);
 	s.spaces.push(Space {
-		id:        remote,
-		name:      String::from("work"),
-		key:       String::new(),
-		locked:    false,
-		folded:    false,
-		note:      None,
-		park:      Park::default(),
-		protected: Vec::new(),
+		id:         remote,
+		name:       String::from("work"),
+		shared_tab: None,
+		key:        String::new(),
+		locked:     false,
+		folded:     false,
+		note:       None,
+		park:       Park::default(),
+		protected:  Vec::new(),
 	});
 	s.switch_space(remote);
 	s.set_host_state(host, HostState::Connected);

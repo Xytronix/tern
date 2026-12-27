@@ -253,7 +253,10 @@ pub fn read_units(repo: &Repo, tracked: &[String], untracked: &[String]) -> Resu
 	let hunks = lines::unstaged_hunks(repo, tracked).map_err(|e| e.to_string())?;
 	let heads = untracked
 		.iter()
-		.map(|path| (path.clone(), read_head(&repo.root.join(path))))
+		.map(|path| {
+			let head = repo.abs(path).ok().and_then(|abs| read_head(&abs));
+			(path.clone(), head)
+		})
 		.collect();
 	let (units, paths) = units(hunks, heads);
 	Ok(Units { units, paths })

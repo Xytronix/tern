@@ -453,7 +453,7 @@ pub fn tab_name(
 		.tab
 		.then(|| plugins.tab_title(&crate::plugins::TabInput::of(s, t)))
 		.flatten()
-		.or_else(|| t.name.clone())
+		.or_else(|| s.tab_name(t).map(str::to_owned))
 }
 
 type Buttons = SmallVec<[(u64, NodeId); 16]>;
