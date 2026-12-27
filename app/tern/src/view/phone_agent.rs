@@ -278,7 +278,7 @@ fn has_hub(app: &Tern) -> bool {
 /// then the red Kill and Cancel.
 fn kill_page(app: &mut Tern, agent: String) {
 	touch::haptic(app, Haptic::Warning);
-	phone_sheet::push(
+	phone_sheet::push_destructive(
 		app,
 		tr!("phone.agent.kill_agent_question", agent = &agent),
 		move |app, page| {
@@ -312,4 +312,28 @@ fn kill_page(app: &mut Tern, agent: String) {
 				.mount(ui, group);
 		},
 	);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{session::Session, settings::Settings};
+
+	#[test]
+	fn killing_an_agent_names_it_whole() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		phone_sheet::open(&mut app, phone_sheet::Spec::new("Agent"), |_, _| {});
+		kill_page(&mut app, "Release-checker-".repeat(6));
+		app.render();
+		app.ui.update(5000.0);
+		let ui = &app.ui;
+		let title = ui.query_all(".ps-title").expect("a selector")[0];
+		let (whole, room) = (ui.scroll_size(title), ui.client_size(title));
+		assert!(room.h > 40.0, "it wraps: {room:?}");
+		assert!(whole.w <= room.w + 1.0 && whole.h <= room.h + 4.0, "cut: {whole:?} in {room:?}");
+	}
 }

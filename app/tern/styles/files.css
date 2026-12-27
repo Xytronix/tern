@@ -2511,6 +2511,8 @@
 			padding: 0 14px 6px;
 			color: var(--t3);
 			font: 400 13px/1 var(--sans);
+			/* a folder's name wraps in the row, one long word too */
+			overflow-wrap: anywhere;
 			.fb-c {
 				display: flex;
 				align-items: center;
@@ -2569,6 +2571,7 @@
 			font: 400 16px/1 var(--sans);
 		}
 		.fb-pk-in {
+			min-width: 0;
 			margin-left: auto;
 			color: var(--t4);
 			font: 400 12px/1 var(--sans);

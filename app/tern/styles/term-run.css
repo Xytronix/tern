@@ -190,6 +190,8 @@
 		/* ---------- the confirm sheet (alertdialog): the question over the
 	   red action, Cancel apart below; a scrim behind */
 		.ta-cf {
+			/* what hides in a name it asks about shows as a marker */
+			-stencil-hidden-text: mark;
 			position: fixed;
 			inset: 0;
 			z-index: 200;
@@ -223,16 +225,33 @@
 			backdrop-filter: var(--modal-filter);
 			box-shadow: var(--pop-shadow);
 		}
+		/* a long question scrolls over its action, fading where it goes on; where larger text leaves no
+		   room for that, the card scrolls as a whole */
 		.ta-cf-card {
-			overflow: hidden;
+			display: flex;
+			flex-direction: column;
+			max-height: 80vh;
+			overflow: hidden auto;
+			scrollbar-width: none;
+			animation: phMore linear both;
+			animation-timeline: scroll(self block);
+			overflow-wrap: anywhere;
 		}
 		.ta-cf-head {
 			display: flex;
 			flex-direction: column;
 			gap: 6px;
+			min-height: 54px;
+			overflow-y: auto;
+			scrollbar-width: none;
+			animation: phMore linear both;
+			animation-timeline: scroll(self block);
 			padding: 16px 20px 14px;
 			text-align: center;
 			box-shadow: inset 0 -1px 0 var(--l2);
+			> * {
+				flex: none;
+			}
 		}
 		.ta-cf-t {
 			font: 600 var(--tp-meta) / 18px var(--sans);
@@ -251,13 +270,15 @@
 			align-items: center;
 			justify-content: center;
 			width: 100%;
-			height: var(--tp-row-lg);
+			min-height: var(--tp-row-lg);
+			padding: 10px 16px;
 			border: 0;
 			text-align: center;
-			font: 400 18px/1 var(--sans);
+			font: 400 18px/1.25 var(--sans);
 			letter-spacing: -0.015em;
 		}
 		.ta-cf-act {
+			flex: none;
 			color: var(--bad-ink);
 			background-color: transparent;
 			--tp-tint: var(--bad-tint-strong);

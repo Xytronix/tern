@@ -1171,7 +1171,7 @@ pub fn move_picker(app: &mut Tern, rels: Vec<Vec<u8>>) {
 		stencil_i18n::tr!("files_carly.files_phone_acts.move_from", folder = super::leaf(app, &from));
 	let spec = Spec::new(title)
 		.sub(from_label)
-		.dismiss(Dismiss::Cancel)
+		.pick()
 		.large_only()
 		.class("fb-pick")
 		.skins(&[super::super::FILES])
@@ -1731,7 +1731,7 @@ fn fill_dest(app: &mut Tern, host: NodeId, dir: Vec<u8>) {
 					</button>
 				}
 			</div>
-			<div class="ps-group" role="group"
+			<div class="ps-group ps-browse" role="group"
 				aria-label={stencil_i18n::tr!("files_carly.files_phone_acts.in_this_folder")}>
 				for (name, rel) in &folders, key = rel.clone() {
 					<button class="ps-row" type="button"
@@ -1744,4 +1744,122 @@ fn fill_dest(app: &mut Tern, host: NodeId, dir: Vec<u8>) {
 			</div>
 		</div>
 	);
+}
+
+#[cfg(test)]
+mod tests {
+	use std::time::Duration;
+
+	use super::*;
+	use crate::{
+		filetree::{self, RootKey},
+		session::{Session, hosts::LOCAL},
+		settings::Settings,
+		view::phone,
+	};
+
+	#[test]
+	fn where_a_new_file_goes_wraps_its_answer_and_keeps_folders_on_one_line() {
+		let dir = tempfile::tempdir().expect("a directory");
+		let root = dir.path().join("a-project-".repeat(12));
+		std::fs::create_dir_all(root.join("a-folder-".repeat(14))).expect("a folder");
+		let mut app = Tern::new(Session::new(Settings::default(), root.clone(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		filetree::set_shown(&mut app.session, true);
+		filetree::show_root(&mut app.session, RootKey { host: LOCAL, path: root });
+		new_sheet(&mut app, true);
+		app.render();
+		app.ui.update(1000.0);
+		let dest = app.ui.query_all(".fb-new-p").expect("a selector")[0];
+		let h = app.ui.rect_now(dest).raw().h;
+		assert!(h > 0.0 && h < 30.0, "the form's own row keeps one line: {h}");
+		choose_dest(&mut app);
+		let rows = |app: &Tern| {
+			app.ui
+				.query_all(".fb-dest-body .ps-lbl")
+				.expect("a selector")
+		};
+		let deadline = web_time::Instant::now() + Duration::from_secs(20);
+		while rows(&app).len() < 2 {
+			assert!(web_time::Instant::now() < deadline, "the folder is not listed");
+			std::thread::sleep(Duration::from_millis(5));
+			super::super::super::poll(&mut app);
+			sync(&mut app);
+			app.render();
+		}
+		app.ui.update(5000.0);
+		let h: Vec<f32> = rows(&app)
+			.into_iter()
+			.map(|row| app.ui.rect_now(row).raw().h)
+			.collect();
+		assert!(h[0] > 40.0, "the answer names the whole folder: {h:?}");
+		assert!(h[1] > 0.0 && h[1] < 30.0, "a folder to browse keeps one line: {h:?}");
+	}
+
+	#[test]
+	fn a_long_folder_name_keeps_new_folder_whole_beside_it() {
+		use stencil_ui::TextPos;
+
+		let dir = tempfile::tempdir().expect("a directory");
+		let root = dir.path().to_path_buf();
+		let mut app = Tern::new(Session::new(Settings::default(), root.clone(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		filetree::set_shown(&mut app.session, true);
+		filetree::show_root(&mut app.session, RootKey { host: LOCAL, path: root });
+		move_picker(&mut app, vec![b"notes.txt".to_vec()]);
+		picker_to(&mut app, "customers_export_final_version_".repeat(2).into_bytes());
+		app.render();
+		app.ui.update(5000.0);
+		let ui = &app.ui;
+		let row = ui.query_all(".fb-pk-new").expect("a selector")[0];
+		let into = ui.query_all(".fb-pk-in").expect("a selector")[0];
+		let (outer, inner) = (ui.rect_now(row).raw(), ui.rect_now(into).raw());
+		assert!(inner.x + inner.w <= outer.x + outer.w, "it runs out: {inner:?} {outer:?}");
+		let crumb = ui.query_all(".fb-pk-crumbs .cur").expect("a selector")[0];
+		let crumb = ui.rect_now(crumb).raw();
+		assert!(crumb.x + crumb.w <= outer.x + outer.w, "it runs out: {crumb:?} {outer:?}");
+		let label = ui.query_all(".fb-pk-new > span").expect("a selector")[0];
+		let text = ui.children(label)[0];
+		let said = ui.text_content(text);
+		let word = said.rfind(' ').map_or(0, |space| space + 1);
+		let ends = (TextPos::new(ui, text, word), TextPos::new(ui, text, said.len()));
+		let tops: Vec<f32> = ui
+			.char_rects(ends.0, ends.1)
+			.into_iter()
+			.map(|(_, _, r)| r.y)
+			.collect();
+		assert!(!tops.is_empty(), "{said} is not drawn");
+		assert!(
+			tops.iter().all(|top| (top - tops[0]).abs() < 1.0),
+			"{said} breaks inside a word: {tops:?}"
+		);
+	}
+
+	#[test]
+	fn a_long_file_name_leaves_the_move_picker_its_room() {
+		let dir = tempfile::tempdir().expect("a directory");
+		let root = dir.path().to_path_buf();
+		let mut app = Tern::new(Session::new(Settings::default(), root.clone(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		filetree::set_shown(&mut app.session, true);
+		filetree::show_root(&mut app.session, RootKey { host: LOCAL, path: root });
+		move_picker(&mut app, vec!["a-file-".repeat(34).into_bytes()]);
+		app.render();
+		app.ui.update(5000.0);
+		let head = app.ui.query_all(".fb-pick .ps-head").expect("a selector")[0];
+		let h = app.ui.rect_now(head).raw().h;
+		assert!(h > 0.0 && h < 60.0, "the header takes the folders' room: {h}");
+	}
 }

@@ -1382,6 +1382,73 @@ mod tests {
 		app.drain_deferred();
 	}
 
+	/// Deleting a branch or tag from its chip in the phone's History names it
+	/// whole, what hides in it marked, and deletes only once told to.
+	#[test]
+	fn a_chips_delete_on_the_phone_names_the_whole_ref() {
+		let dir = tempfile::tempdir().expect("a directory");
+		let work = dir.path().join("work");
+		std::fs::create_dir(&work).expect("a folder");
+		// A right-to-left override hides in it.
+		let name = "release/build-east-continuous-integration-04-and-\u{202e}everything-under-it";
+		run_git(&work, &["init", "-q", "-b", "main"]);
+		run_git(&work, &["config", "user.name", "Test"]);
+		run_git(&work, &["config", "user.email", "test@example.com"]);
+		run_git(&work, &["config", "commit.gpgsign", "false"]);
+		run_git(&work, &["commit", "-q", "--allow-empty", "-m", "first"]);
+		run_git(&work, &["branch", name]);
+		run_git(&work, &["tag", name]);
+
+		let mut app = Tern::new(Session::new(Settings::default(), work.clone(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		crate::view::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		let id = app.session.open_git(Place::local(work));
+		app.render();
+		settle(&mut app, |app| git::repo(app, id).is_some_and(|r| r.ready));
+		let origin = Origin::block(&app, id).expect("a repository");
+		// The git block takes the keys whenever a render lets it.
+		crate::view::softkeys::resume(&mut app, true);
+		let left = |app: &Tern| {
+			let snap = &git::repo(app, id).expect("a repository").snap;
+			(snap.branches.len(), snap.tags.len())
+		};
+		assert_eq!(left(&app), (2, 1));
+
+		for (is_tag, after) in [(false, (1, 1)), (true, (1, 0))] {
+			let before = left(&app);
+			if is_tag {
+				super::tag(&mut app, &origin, name, 20.0, 200.0);
+			} else {
+				super::branch(&mut app, &origin, name, None, 20.0, 200.0);
+			}
+			click_last(&mut app, &tr!("git.menus.delete_ellipsis"));
+			app.ui.update(5000.0);
+			assert!(all(&app, "#dlg").is_empty(), "no form's card, which cuts its title");
+			let ui = &app.ui;
+			let focused = ui.focused().map(|f| ui.text_content(f));
+			assert_eq!(focused.as_deref(), Some("Cancel"), "the block behind has the keys");
+			let title = all(&app, ".gp-confirm .gp-ct")[0];
+			assert!(ui.text_content(title).contains(name));
+			let (scroll, client) = (ui.scroll_size(title), ui.client_size(title));
+			assert!(scroll.w <= client.w + 1.0, "cut across: {scroll:?} in {client:?}");
+			assert!(client.h > 40.0, "it wraps: {client:?}");
+			let label = ui
+				.attr(all(&app, ".gp-confirm")[0], "aria-label")
+				.and_then(|label| label.text())
+				.expect("a label");
+			assert!(label.contains("<U+202E>"), "{label}");
+			assert_eq!(left(&app), before, "it only asked");
+
+			let go = all(&app, ".gp-confirm .gp-ca.bad")[0];
+			assert!(app.ui.click(go));
+			app.drain_deferred();
+			settle(&mut app, |app| left(app) == after);
+		}
+	}
+
 	/// What the plugin of the test below was last called with.
 	fn heard(app: &Tern) -> &str {
 		&app.plugins.git_entries(GitSpot::Toolbar)[0].title

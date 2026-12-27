@@ -64,7 +64,7 @@ use crate::{
 			self, model,
 			rows::{self, ADVANCE, Hl, HlSource, Look, Rows, Runs, ScrollData},
 		},
-		git::{self, Origin, dialog, editor, fmt, menus},
+		git::{self, Origin, editor, fmt, menus},
 		touch::{self, Haptic},
 	},
 };
@@ -2205,11 +2205,7 @@ fn apply_hunk(app: &mut Tern, id: u64, revision: u64, header: usize, action: Row
 		}
 	});
 	if action == RowAction::Discard {
-		if crate::view::phone::on(app) {
-			git::changes::confirm_rows(app, id);
-		} else if let Some(origin) = Origin::block(app, id) {
-			dialog::open(app, &origin, dialog::Form::DiscardRows);
-		}
+		git::changes::confirm_rows(app, id);
 	} else if crate::view::phone::on(app) {
 		touch::haptic(app, Haptic::Light);
 	}

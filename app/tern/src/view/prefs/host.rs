@@ -939,7 +939,11 @@ fn tabs_of(app: &Tern, id: HostId) -> usize {
 /// Disconnect…: confirms, then detaches host `id` (it stays saved, with
 /// Connect) and goes back to the list.
 fn confirm_disconnect(app: &mut Tern, id: HostId) {
-	let Some(name) = app.session.host(id).map(|h| h.name.clone()) else {
+	let Some(name) = app
+		.session
+		.host(id)
+		.map(|h| marked_name(&h.name).into_owned())
+	else {
 		return;
 	};
 	let tabs = tabs_of(app, id);
@@ -1007,17 +1011,15 @@ pub fn confirm_retrust(app: &mut Tern, id: HostId) {
 /// confirms, then removes it and its pinned keys, offering Undo.
 #[cfg(native)]
 pub fn confirm_forget_saved(app: &mut Tern, spec: crate::daemon::remote::HostSpec, name: String) {
+	let shown = marked_name(&name).into_owned();
 	confirm(
 		app,
-		&tr!("prefs.host.forget_name_question", name = name.as_str()),
+		&tr!("prefs.host.forget_name_question", name = shown.as_str()),
 		&stencil_i18n::tr!(
 			"prefs.host.removes_name_and_its_pinned_host_key",
-			name = stencil_i18n::Arg::display(&name)
+			name = stencil_i18n::Arg::display(&shown)
 		),
-		stencil_i18n::tr!(
-			"prefs.host.forget_name_action",
-			name = stencil_i18n::Arg::display(&(name))
-		),
+		stencil_i18n::tr!("prefs.host.forget_name_action", name = stencil_i18n::Arg::display(&shown)),
 		move |app| hostview::forget_now(app, &spec, &name),
 	);
 }
@@ -1025,7 +1027,11 @@ pub fn confirm_forget_saved(app: &mut Tern, spec: crate::daemon::remote::HostSpe
 /// Forget…: confirms its exact scope, then removes host `id` and its
 /// pinned key, goes back to the list and offers Undo.
 pub fn confirm_forget(app: &mut Tern, id: HostId) {
-	let Some(name) = app.session.host(id).map(|h| h.name.clone()) else {
+	let Some(name) = app
+		.session
+		.host(id)
+		.map(|h| marked_name(&h.name).into_owned())
+	else {
 		return;
 	};
 	let sessions = app.session.host_spaces(id).len();
@@ -1139,6 +1145,8 @@ fn unpin(app: &mut Tern, item: &Item) -> Vec<(String, String)> {
 mod tests {
 	use std::path::PathBuf;
 
+	use stencil_ui::TextPos;
+
 	use super::*;
 	use crate::{session::Session, settings::Settings, view::prefs};
 
@@ -1190,5 +1198,156 @@ mod tests {
 			rows.array_windows().all(|[a, b]| b.y >= a.max().y - 0.5),
 			"rows stack without overlap: {rows:?}"
 		);
+	}
+
+	/// `text` without its spaces, which a line's end may swallow.
+	fn ink(text: &str) -> String {
+		text.split_whitespace().collect()
+	}
+
+	/// The text under `el` that is drawn inside its box: what an ellipsis
+	/// stands for or the box clips is missing.
+	fn drawn(ui: &Document, el: NodeId) -> String {
+		let room = ui.rect_now(el).raw();
+		let (mut stack, mut seen) = (vec![el], String::new());
+		while let Some(n) = stack.pop() {
+			if !ui.node(n).is_text() {
+				stack.extend(ui.children(n).iter().rev());
+				continue;
+			}
+			let text = ui.text_content(n);
+			let ends = (TextPos::new(ui, n, 0), TextPos::new(ui, n, text.len()));
+			for (_, range, r) in ui.char_rects(ends.0, ends.1) {
+				if r.x + r.w <= room.x + room.w + 1.0 && r.y + r.h <= room.y + room.h + 1.0 {
+					seen.push_str(&text[range]);
+				}
+			}
+		}
+		ink(&seen)
+	}
+
+	/// Polls `app` until its SQLite blocks settled and `done` holds.
+	fn until(app: &mut Tern, done: impl Fn(&Tern) -> bool) {
+		let start = std::time::Instant::now();
+		while !(crate::view::sqlite::settled(app) && done(app)) {
+			assert!(start.elapsed().as_secs() < 20, "gave up waiting for the database");
+			std::thread::sleep(std::time::Duration::from_millis(5));
+			app.poll();
+			app.render();
+		}
+	}
+
+	/// Edits a table with a column named `name` and taps Save, up to the sheet
+	/// that says how the table is rebuilt.
+	fn ask_rebuild(app: &mut Tern, name: &str) {
+		use crate::view::sqlite::{dialogs, world::Script};
+
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		let exec = format!("CREATE TABLE \"{name}\" (id INTEGER, \"{name}\" TEXT)");
+		for step in [
+			Script::Memory,
+			Script::Exec(exec),
+			Script::Write,
+			Script::Dialogs(dialogs::Script::EditTable(name.to_owned())),
+		] {
+			step.run(app).expect("a database");
+			until(app, |_| true);
+		}
+		let save = app
+			.ui
+			.query_all(".sqq-et [data-key=save]")
+			.expect("a selector");
+		assert!(app.ui.click(save[0]), "Save");
+		app.drain_deferred();
+		let asks = |app: &Tern| {
+			!app
+				.ui
+				.query_all(".sqq-plan")
+				.expect("a selector")
+				.is_empty()
+		};
+		until(app, asks);
+	}
+
+	/// Tern's own sheets that ask show whole what they act on, what follows
+	/// and what each row does, as sentences and as one long word.
+	#[test]
+	fn every_sheet_that_asks_before_it_acts_shows_all_of_it() {
+		use crate::view::{git, phone_sheet as sheet, procs, term_run};
+
+		let word = "build_east_continuous_integration_04_and_everything_under_it";
+		let sentence = "Delete every release older than a week from the build host for good";
+		for (width, ui_font) in [(320.0, 13), (390.0, 13), (320.0, 20)] {
+			for text in [word, sentence] {
+				for place in ["confirm", "question", "action sheet", "alert", "quit", "rebuild"] {
+					let settings = Settings { ui_font_size: Some(ui_font), ..Settings::default() };
+					let mut app = Tern::new(Session::new(settings, PathBuf::from("/tmp"), true));
+					app.ui.set_viewport(width, 700.0, 1.0);
+					crate::view::phone::Script::Phone(None)
+						.run(&mut app)
+						.expect("the phone shell");
+					let parts: &[&str] = match place {
+						"confirm" => {
+							git::changes::sheets::confirm(&mut app, text, text, text, |_| {});
+							&[".ps-title", ".kp-confirm-s", ".ps-lbl"]
+						},
+						"action sheet" => {
+							let c = term_run::Confirm::new(text, text, |_: &mut Tern| {}).prose(text);
+							term_run::confirm(&mut app, c);
+							&[".ta-cf-t", ".ta-cf-m", ".ta-cf-act"]
+						},
+						"alert" => {
+							let panel = app.regions.panel;
+							stencil_kit::Dialog::new(text)
+								.alert()
+								.subtitle(text)
+								.open(&mut app.ui, panel);
+							&[".mdl-t", ".mdl-sub"]
+						},
+						"quit" => {
+							let target = procs::Target { pid: u32::MAX, name: text.to_owned(), born: 0 };
+							procs::ask_quit(&mut app, 0, vec![target], Vec::new(), false);
+							&[".ps-title", ".pr-qmsg"]
+						},
+						"rebuild" => {
+							ask_rebuild(&mut app, text);
+							&[".ps-sub", ".sqq-plan .sqq-note", ".sqq-et-sql"]
+						},
+						_ => {
+							let spec = sheet::Spec::new(text)
+								.sub(text)
+								.dismiss(sheet::Dismiss::Cancel);
+							sheet::open(&mut app, spec, move |app, parts| {
+								let ui = &mut app.ui;
+								let group = sheet::group(ui, parts.page, "");
+								sheet::Row::new(text).destructive().mount(ui, group);
+							});
+							&[".ps-title", ".ps-sub", ".ps-lbl"]
+						},
+					};
+					app.render();
+					app.ui.update(5000.0);
+					let ui = &app.ui;
+					for part in parts {
+						// The shell keeps its closed sheets, which have no box.
+						let shown: Vec<_> = ui
+							.query_all(part)
+							.expect("a selector")
+							.into_iter()
+							.map(|el| (el, ui.rect_now(el).raw()))
+							.filter(|(_, r)| r.w > 0.0)
+							.collect();
+						assert!(!shown.is_empty(), "{place}: {part}");
+						for (el, r) in shown {
+							let at = format!("{place} {part} at {width}, {ui_font}");
+							assert!(r.x >= -0.5 && r.x + r.w <= width + 0.5, "{at} runs out: {r:?}");
+							let said = ink(&ui.text_content(el));
+							assert!(said.contains(&ink(text)), "{at} says {said}");
+							assert_eq!(drawn(ui, el), said, "{at} is cut");
+						}
+					}
+				}
+			}
+		}
 	}
 }

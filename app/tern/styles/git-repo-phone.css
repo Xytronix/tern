@@ -1160,6 +1160,10 @@
 		}
 
 		/* ---------- a destructive confirm: a bottom action sheet naming its scope */
+		.gp-confirm {
+			/* what hides in a name it asks about shows as a marker */
+			-stencil-hidden-text: mark;
+		}
 		.gp-confirm .gp-sheet {
 			position: absolute;
 			left: 10px;
@@ -1178,9 +1182,29 @@
 			box-shadow: var(--pop-shadow);
 			overflow: hidden;
 		}
+		/* a long question scrolls over its actions, fading where it goes on; where larger text leaves no
+		   room for that, the card scrolls as a whole */
+		.gp-cgroup {
+			display: flex;
+			flex-direction: column;
+			max-height: 80vh;
+			overflow-y: auto;
+			scrollbar-width: none;
+			animation: phMore linear both;
+			animation-timeline: scroll(self block);
+			overflow-wrap: anywhere;
+			> :not(.gp-cq) {
+				flex: none;
+			}
+		}
 		.gp-cq {
+			min-height: 54px;
 			padding: 18px 20px 16px;
 			text-align: center;
+			overflow-y: auto;
+			scrollbar-width: none;
+			animation: phMore linear both;
+			animation-timeline: scroll(self block);
 		}
 		.gp-ct {
 			margin: 0;
@@ -1200,8 +1224,7 @@
 			align-items: flex-start;
 			gap: 6px;
 			margin-top: 12px;
-			max-height: 30vh;
-			overflow-y: auto;
+			text-align: left;
 		}
 		.gp-sl {
 			display: flex;
@@ -1210,6 +1233,10 @@
 			font-size: 14px;
 			line-height: 20px;
 			color: var(--t1);
+			/* only the path wraps */
+			> :not(.p) {
+				flex: none;
+			}
 			.gp-st {
 				width: 22px;
 				height: 22px;
@@ -1242,7 +1269,8 @@
 			display: block;
 			width: 100%;
 			text-align: center;
-			height: 56px;
+			min-height: 56px;
+			padding: 10px 16px;
 			font: 500 17px/22px var(--sans);
 			color: var(--t1);
 			box-shadow: inset 0 1px 0 var(--l2);

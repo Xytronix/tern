@@ -1962,6 +1962,140 @@ fn trusting_a_host_key_shows_all_of_the_name_and_the_key() {
 	}
 }
 
+/// Tern's questions about a host name it with what hides, reorders or pushes
+/// down text as markers.
+#[test]
+fn questions_about_a_host_mark_what_its_name_hides() {
+	use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton};
+	use stencil_window::system::{DialogResult, answer_dialog};
+	use tern::view::{ask, procs};
+
+	let (_tmp, dir) = scratch();
+	let frames = |app: &mut Tern| {
+		for _ in 0..3 {
+			let now = app.ui.now + 1000.0;
+			Doc::tick(app, now);
+			stencil_window::update(app, now);
+		}
+	};
+	let said = |app: &Tern, part: &str| -> String {
+		let found = app.ui.query_all(part).expect("a selector");
+		found
+			.into_iter()
+			.map(|el| app.ui.text_content(el))
+			.collect()
+	};
+	let name = format!("build\u{202e}01{}x", "\u{2028}".repeat(20));
+	let marked = format!("build<U+202E>01{}x", "<U+2028>".repeat(20));
+	for question in ["Disconnect", "Forget", "quit"] {
+		let mut app = Tern::new(Session::new(Settings::default(), dir.clone(), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		view::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		let id = app.session.stage_host("can@build.example").expect("a host");
+		app.session.rename_host(id, &name);
+		let shown = if question == "quit" {
+			let target = procs::Target { pid: 7, name: String::from("make"), born: 0 };
+			ask::quit(&mut app, id, procs::Targets::Known(vec![target]), false);
+			let open: Vec<_> = app.system.dialogs().collect();
+			assert_eq!(open.len(), 1, "one question");
+			answer_dialog(&mut app, open[0], DialogResult::Unshown);
+			frames(&mut app);
+			said(&app, ".tn-ask")
+		} else {
+			view::prefs::open(&mut app, Some(view::prefs::Page::Hosts));
+			frames(&mut app);
+			let row = app
+				.ui
+				.query_all(".tn-hr")
+				.expect("a selector")
+				.into_iter()
+				.find(|&row| app.ui.text_content(row).contains("build"))
+				.expect("the host's row");
+			let at = app.ui.rect_now(row).raw().center();
+			app.ui.handle_input(InputEvent::PointerDown {
+				x:       at.x,
+				y:       at.y,
+				button:  PointerButton::Secondary,
+				clicks:  1,
+				pointer: Pointer::MOUSE,
+				mods:    Modifiers::default(),
+			});
+			frames(&mut app);
+			let item = app
+				.ui
+				.query_all(".pop .mi")
+				.expect("a selector")
+				.into_iter()
+				.find(|&item| app.ui.text_content(item).contains(question))
+				.expect("in the host's menu");
+			assert!(app.ui.click(item), "{question}");
+			frames(&mut app);
+			said(&app, ".tn-hc")
+		};
+		assert!(shown.contains("build"), "{question} asks about the host: {shown:?}");
+		assert!(shown.contains(&marked), "{question}: {shown:?}");
+		assert!(!shown.contains(['\u{202e}', '\u{2028}']), "{question}: {shown:?}");
+	}
+}
+
+/// The questions the system's own box asks about a computer name it that way
+/// too, since Tern does not draw them.
+#[test]
+fn system_boxes_mark_what_a_computers_name_hides() {
+	use stencil_window::system::{DialogResult, answer_dialog};
+	use tern::{
+		daemon::remote::SavedHost,
+		view::{ask, hosts},
+	};
+
+	let (_tmp, dir) = scratch();
+	let name = "build\u{202e}01\u{2028}x";
+	let mut raw = Vec::new();
+	for question in ["forget", "discard", "stop", "discovery", "resume"] {
+		let mut app = Tern::new(Session::new(Settings::default(), dir.clone(), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		view::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		let id = app.session.stage_host("can@other.example").expect("a host");
+		match question {
+			"forget" => {
+				hosts::open_pick(&mut app, hosts::Pick::Forget);
+				let spec = "can@build.example".parse().expect("a spec");
+				app.hosts.saved = vec![SavedHost { spec, name: Some(name.to_owned()) }];
+				hosts::pick_saved(&mut app, 0);
+			},
+			"discard" => ask::discard(&mut app, id, String::from("m"), name),
+			"stop" => ask::stop_cloud(&mut app, name),
+			"discovery" => ask::discard_discovery(&mut app, String::from("m"), name),
+			_ => ask::resume_session(&mut app, id, String::from("/a.jsonl"), name),
+		}
+		let open: Vec<_> = app.system.dialogs().collect();
+		assert_eq!(open.len(), 1, "{question}");
+		// Where the system shows none, Tern draws what the box says.
+		answer_dialog(&mut app, open[0], DialogResult::Unshown);
+		for _ in 0..3 {
+			let now = app.ui.now + 1000.0;
+			Doc::tick(&mut app, now);
+			stencil_window::update(&mut app, now);
+		}
+		let said: String = app
+			.ui
+			.query_all(".tn-ask")
+			.expect("a selector")
+			.into_iter()
+			.map(|el| app.ui.text_content(el))
+			.collect();
+		assert!(said.contains("build"), "{question} names the computer: {said:?}");
+		if !said.contains("build<U+202E>01<U+2028>x") || said.contains(['\u{202e}', '\u{2028}']) {
+			raw.push(question);
+		}
+	}
+	assert!(raw.is_empty(), "unmarked: {raw:?}");
+}
+
 #[test]
 fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() {
 	use stencil_ui::{InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton};

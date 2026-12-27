@@ -65,7 +65,7 @@ pub fn confirm(
 		app,
 		Spec::new(title)
 			.skins(super::super::PHONE_SKINS)
-			.dismiss(Dismiss::Cancel)
+			.destructive()
 			.at(Detent::Medium)
 			.class("kp-confirm"),
 		move |app, parts| {
@@ -109,9 +109,11 @@ pub fn discard_files(app: &mut Tern, origin: &Origin, paths: &[String]) {
 	);
 }
 
-/// Asks before discarding the lines picked in git block `id`'s diff.
-pub fn discard_rows(app: &mut Tern, id: u64) {
-	let Some(open) = git::repo(app, id).and_then(|r| r.open.as_ref()) else {
+/// Asks before discarding the lines picked in the diff open in `origin`'s
+/// repository.
+pub fn discard_rows(app: &mut Tern, origin: &Origin) {
+	let repo = app.session.repos.get(&origin.root);
+	let Some(open) = repo.and_then(|r| r.open.as_ref()) else {
 		return;
 	};
 	let Some(doc) = open.doc.as_ref().map(Arc::downgrade) else {
@@ -124,13 +126,14 @@ pub fn discard_rows(app: &mut Tern, id: u64) {
 	let request = open.request.clone();
 	let rows = open.rows.clone();
 	let name = fmt::split_path(&request.path).1.to_owned();
+	let root = origin.root.clone();
 	confirm(
 		app,
 		&tr!("git.changes_sheets.discard_count_in_name", count = n, name = &name),
 		&tr!("git.changes_sheets.discard_lines_warning"),
 		&tr!("git.changes_sheets.discard_count", count = n),
 		move |app| {
-			git::with_repo(app, id, |repo, notes| {
+			app.session.repos.with(&root, |repo, notes| {
 				// The confirmation is for these lines of this exact diff,
 				// never a selection made while the sheet was open.
 				if let Some(open) = &repo.open

@@ -162,6 +162,8 @@ pub struct Spec {
 	dismiss:  Dismiss,
 	/// Whether it asks before something is lost.
 	danger:   bool,
+	/// Whether it lists places to pick from.
+	pick:     bool,
 	/// Where it opens.
 	detent:   Detent,
 	/// Whether it offers Medium.
@@ -182,6 +184,7 @@ impl Spec {
 			sub:      None,
 			dismiss:  Dismiss::Done,
 			danger:   false,
+			pick:     false,
 			detent:   Detent::Large,
 			medium:   true,
 			class:    None,
@@ -203,6 +206,14 @@ impl Spec {
 	/// Done or Cancel.
 	pub const fn dismiss(mut self, dismiss: Dismiss) -> Self {
 		self.dismiss = dismiss;
+		self
+	}
+
+	/// It lists places to pick from: Cancel leads, and the header keeps to one
+	/// line each, leaving the list its room.
+	pub const fn pick(mut self) -> Self {
+		self.dismiss = Dismiss::Cancel;
+		self.pick = true;
 		self
 	}
 
@@ -608,7 +619,7 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 	super::phone::close(app);
 	let prev = app.ui.focused();
 	let typing = softkeys::engaged(app);
-	let Spec { title, sub, dismiss, danger, detent, medium, class, skins, on_close } = spec;
+	let Spec { title, sub, dismiss, danger, pick, detent, medium, class, skins, on_close } = spec;
 	let ui = &mut app.ui;
 	let body = ui.body();
 	let scrim = scrim_node(ui);
@@ -709,6 +720,8 @@ pub fn open(app: &mut Tern, spec: Spec, build: impl FnOnce(&mut Tern, Parts)) {
 	if let Some(class) = class {
 		ui.add_class(root, class);
 	}
+	ui.toggle_class(root, "ps-ask", dismiss == Dismiss::Cancel);
+	ui.toggle_class(root, "ps-pick", pick);
 	ui.attach_component_sheets(
 		root,
 		"tn-phone-sheet",
@@ -822,6 +835,20 @@ pub fn set_detent(app: &mut Tern, detent: Detent) {
 /// Pushes a page titled `title` over the shown one, `build` filling it; the
 /// header's Back names the page under it, and the sheet grows to Large.
 pub fn push(app: &mut Tern, title: impl Into<String>, build: impl FnOnce(&mut Tern, NodeId)) {
+	push_page(app, title.into(), false, build);
+}
+
+/// [`push`]es a page whose title asks before something is lost for good
+/// ([`Spec::destructive`]).
+pub fn push_destructive(
+	app: &mut Tern,
+	title: impl Into<String>,
+	build: impl FnOnce(&mut Tern, NodeId),
+) {
+	push_page(app, title.into(), true, build);
+}
+
+fn push_page(app: &mut Tern, title: String, danger: bool, build: impl FnOnce(&mut Tern, NodeId)) {
 	let Some(o) = app.phone_ui.sheet.open.as_mut() else {
 		return;
 	};
@@ -837,13 +864,8 @@ pub fn push(app: &mut Tern, title: impl Into<String>, build: impl FnOnce(&mut Te
 	ui.append(body, page);
 	ui!(patch ui, page => <div class="ps-page"/>);
 	ui.set_scroll(body, 0.0, 0.0);
-	o.pages.push(Page {
-		title:  title.into(),
-		sub:    None,
-		danger: false,
-		scroll: 0.0,
-		leave:  None,
-	});
+	o.pages
+		.push(Page { title, sub: None, danger, scroll: 0.0, leave: None });
 	let root = o.root;
 	show_head(ui, o);
 	slide(ui, page, PUSH);
@@ -1008,7 +1030,9 @@ fn show_head(ui: &mut Document, o: &Open) {
 	ui.set_text(title, &top.title);
 	// A question is heard as it is drawn, what hides in it marked.
 	match marked(&top.title, HiddenText::Mark) {
-		Cow::Owned(spoken) if top.danger => ui.set_attr(title, "aria-label", spoken),
+		Cow::Owned(spoken) if top.danger || o.dismiss == Dismiss::Cancel => {
+			ui.set_attr(title, "aria-label", spoken);
+		},
 		_ => ui.remove_attr(title, "aria-label"),
 	}
 	ui.set_text(sub, top.sub.as_deref().unwrap_or_default());
@@ -1396,7 +1420,9 @@ pub fn section(ui: &mut Document, parent: NodeId, label: &str) -> NodeId {
 pub fn group(ui: &mut Document, parent: NodeId, label: &str) -> NodeId {
 	let node = ui.create(Tag::Div);
 	ui.append(parent, node);
-	ui!(patch ui, node => <div class="ps-group" role="group" aria-label={label}/>)
+	ui!(patch ui, node =>
+		<div class="ps-group" role="group" aria-label={&*marked(label, HiddenText::Mark)}/>
+	)
 }
 
 /// A row's trailing part.
@@ -1757,7 +1783,318 @@ fn clear_of(app: &mut Tern) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
-	use super::{Detent, Geom};
+	use std::path::PathBuf;
+
+	use stencil_git::{ops::Op, repos::Place};
+	use stencil_ui::{InputEvent, Modifiers, Pointer, PointerType, TextPos};
+
+	use super::*;
+	use crate::{
+		session::Session,
+		settings::Settings,
+		view::{git, phone, term_run},
+	};
+
+	/// A finger.
+	const FINGER: Pointer =
+		Pointer { kind: PointerType::Touch, id: 1, pressure: 0.5, primary: true, ..Pointer::MOUSE };
+
+	/// The phone shell on the smallest phone.
+	fn small_phone() -> Tern {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		app
+	}
+
+	/// Lets what `app` opened land.
+	fn land(app: &mut Tern) {
+		app.render();
+		app.ui.update(1000.0);
+		app.ui.update(5000.0);
+	}
+
+	/// The element `selector` matches that has a box.
+	fn shown(ui: &Document, selector: &str) -> NodeId {
+		ui.query_all(selector)
+			.expect("a selector")
+			.into_iter()
+			.find(|&n| ui.rect_now(n).raw().w > 0.0)
+			.expect(selector)
+	}
+
+	/// Tern's sheets and alert that ask `text` before something is lost, by
+	/// name.
+	fn ask(app: &mut Tern, sheet: &str, text: &str) {
+		match sheet {
+			"sheet" => git::changes::sheets::confirm(app, text, "It is lost.", text, |_| {}),
+			"git" => git::pages::confirm(app, git::pages::Confirm {
+				title:  text.to_owned(),
+				body:   String::from("It is lost."),
+				lines:  Vec::new(),
+				action: text.to_owned(),
+				op:     (
+					git::Origin::repo(Place::local(PathBuf::from("/tmp"))),
+					Op::DeleteTag(String::from("v1")),
+				),
+				safer:  None,
+			}),
+			"alert" => {
+				let panel = app.regions.panel;
+				stencil_kit::Dialog::new(text)
+					.alert()
+					.primary("Close", |_| {})
+					.open(&mut app.ui, panel);
+			},
+			_ => {
+				let c = term_run::Confirm::new(text, text, |_: &mut Tern| {}).prose("It is lost.");
+				term_run::confirm(app, c);
+			},
+		}
+		land(app);
+	}
+
+	/// Drags a finger from `from` by `dy` in steps, and lifts it.
+	fn drag(app: &mut Tern, from: stencil_math::Vec2, dy: f32) {
+		let (x, y, pointer) = (from.x, from.y, FINGER);
+		let (button, mods) = (PointerButton::Primary, Modifiers::default());
+		app.ui
+			.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		app.drain_deferred();
+		for step in [0.25, 0.5, 0.75, 1.0] {
+			app.ui
+				.handle_input(InputEvent::PointerMove { x, y: y + dy * step, pointer, mods });
+			app.drain_deferred();
+		}
+		app.ui
+			.handle_input(InputEvent::PointerUp { x, y: y + dy, button, pointer, mods });
+		app.drain_deferred();
+	}
+
+	#[test]
+	fn a_finger_scrolls_a_long_question_to_its_end() {
+		let mut app = small_phone();
+		let title = format!("Discard changes to {}main.rs?", "crates/".repeat(43));
+		ask(&mut app, "sheet", &title);
+		let titles = shown(&app.ui, ".ps-titles");
+		let end = app.ui.max_scroll(titles)[1];
+		assert!(end > 0.0, "longer than its room");
+		let sheet = shown(&app.ui, ".ps-sheet");
+		let stood = app.ui.rect_now(sheet).raw().y;
+		let at = app.ui.rect_now(titles).raw().center();
+		for i in 1..=20_u32 {
+			drag(&mut app, at, -60.0);
+			app.ui.update(5000.0 + f64::from(i) * 1000.0);
+		}
+		assert!(app.ui.node(titles).scroll[1] >= end - 1.0, "its end is in view");
+		assert_eq!(app.ui.rect_now(sheet).raw().y, stood, "the sheet stays");
+	}
+
+	#[test]
+	fn names_in_a_question_mark_what_hides() {
+		for (sheet, spoken, parts) in [
+			("sheet", ".ps-title", [".ps-title", ".ps-lbl"]),
+			("git", ".gp-confirm", [".gp-ct", ".gp-ca.bad"]),
+			("term", ".ta-cf", [".ta-cf-t", ".ta-cf-act"]),
+		] {
+			let mut app = small_phone();
+			ask(&mut app, sheet, "a\u{202e}fdp");
+			let ui = &app.ui;
+			for part in parts {
+				let text = ui.children(shown(ui, part))[0];
+				assert!(ui.node(text).is_text(), "{part}");
+				let said = ui.text_content(text);
+				let ends = (TextPos::new(ui, text, 0), TextPos::new(ui, text, said.len()));
+				let drawn = ui.char_rects(ends.0, ends.1);
+				let at = |c: &str| {
+					let found = drawn.iter().find(|(_, range, _)| said[range.clone()] == *c);
+					found.expect("a drawn character").2.x
+				};
+				assert!(at("f") < at("d") && at("d") < at("p"), "{part} is reordered: {drawn:?}");
+				assert!(at("f") - at("a") > 30.0, "{part} has no marker: {drawn:?}");
+			}
+			let label = ui
+				.attr(shown(ui, spoken), "aria-label")
+				.and_then(|label| label.text());
+			assert_eq!(label.as_deref(), Some("a<U+202E>fdp"), "{sheet}");
+		}
+	}
+
+	#[test]
+	fn a_long_question_scrolls_without_a_scrollbar() {
+		let text = "crates/".repeat(500);
+		for (sheet, scrollers) in [
+			("sheet", [".ps-titles", ".ps-titles"]),
+			("git", [".gp-cgroup", ".gp-cq"]),
+			("term", [".ta-cf-card", ".ta-cf-head"]),
+			("alert", [".mdl-alert", ".mdl-alert"]),
+		] {
+			let mut app = small_phone();
+			ask(&mut app, sheet, &text);
+			let found = scrollers.map(|s| shown(&app.ui, s));
+			assert!(found.iter().any(|&n| app.ui.user_scrollable(n)[1]), "{sheet} scrolls");
+			for n in found {
+				assert_eq!(app.ui.node(n).scroll[1], 0.0, "{sheet} opens where its question starts");
+			}
+			// Where a bar would take a press.
+			let r = app.ui.rect_now(found[0]).raw();
+			app.ui.handle_input(InputEvent::PointerDown {
+				x:       r.x + r.w - 5.0,
+				y:       r.y + r.h * 0.7,
+				button:  PointerButton::Primary,
+				clicks:  1,
+				pointer: Pointer::MOUSE,
+				mods:    Modifiers::default(),
+			});
+			for n in found {
+				assert_eq!(app.ui.node(n).scroll[1], 0.0, "{sheet} has a scrollbar");
+			}
+		}
+	}
+
+	/// A name with line separators can push its rest out of sight, with
+	/// nothing at the fold for a fade to show: what scrolls has a thumb too.
+	#[test]
+	fn a_question_with_more_under_empty_lines_says_so() {
+		let long = format!("Delete notes.txt{}and the rest?", "\u{2028}".repeat(120));
+		for (sheet, scrollers) in [
+			("sheet", [".ps-titles", ".ps-titles"]),
+			("git", [".gp-cgroup", ".gp-cq"]),
+			("term", [".ta-cf-card", ".ta-cf-head"]),
+			("alert", [".mdl-alert", ".mdl-alert"]),
+		] {
+			for (text, goes_on) in [("Delete it?", false), (long.as_str(), true)] {
+				let mut app = small_phone();
+				ask(&mut app, sheet, text);
+				let ui = &app.ui;
+				let more: Vec<_> = scrollers
+					.iter()
+					.map(|s| shown(ui, s))
+					.filter(|&n| ui.user_scrollable(n)[1] && ui.max_scroll(n)[1] > 1.0)
+					.collect();
+				assert_eq!(!more.is_empty(), goes_on, "{sheet}");
+				for n in more {
+					let style = &ui.node(n).style().computed;
+					let thumb = style.get(P::BackgroundImage).to_string();
+					assert_ne!(thumb, "none", "{sheet} hides that it goes on");
+				}
+			}
+		}
+	}
+
+	/// The git question that deletes 30 files, on a phone 390 wide.
+	fn ask_about_files() -> Tern {
+		let mut app = small_phone();
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		let line = |i| git::pages::ScopeLine {
+			letter: "A",
+			path:   format!("app/tern/src/view/sqlite/dialogs/import_csv_{i}.rs"),
+			stat:   Some((120, 4)),
+			note:   Some("untracked".into()),
+		};
+		git::pages::confirm(&mut app, git::pages::Confirm {
+			title:  String::from("Reset main and discard 30 files?"),
+			body:   String::from("They are deleted."),
+			lines:  (0..30).map(line).collect(),
+			action: String::from("Discard 30 files and reset"),
+			op:     (
+				git::Origin::repo(Place::local(PathBuf::from("/tmp"))),
+				Op::DeleteTag(String::from("v1")),
+			),
+			safer:  None,
+		});
+		land(&mut app);
+		app
+	}
+
+	#[test]
+	fn a_long_path_wraps_beside_its_whole_counts_and_note() {
+		let app = ask_about_files();
+		let ui = &app.ui;
+		let card = ui.rect_now(shown(ui, ".gp-cgroup")).raw();
+		for part in [".gp-sl .add", ".gp-sl .del", ".gp-sl .nt"] {
+			let r = ui.rect_now(shown(ui, part)).raw();
+			assert!(r.h < 30.0, "{part} breaks: {r:?}");
+			assert!(r.x + r.w <= card.x + card.w, "{part} leaves the sheet: {r:?} {card:?}");
+		}
+		let path = ui.rect_now(shown(ui, ".gp-sl .p")).raw();
+		assert!(path.h > 30.0, "the path wraps: {path:?}");
+	}
+
+	#[test]
+	fn a_long_list_of_files_to_delete_says_that_it_goes_on() {
+		let app = ask_about_files();
+		let ui = &app.ui;
+		let scrollers: Vec<_> = ui
+			.ancestors(shown(ui, ".gp-sl"))
+			.filter(|&n| ui.user_scrollable(n)[1] && ui.max_scroll(n)[1] > 1.0)
+			.collect();
+		assert!(!scrollers.is_empty(), "30 files scroll");
+		for n in scrollers {
+			let thumb = ui.node(n).style().computed.get(P::BackgroundImage);
+			assert_ne!(thumb.to_string(), "none", "a list hides that it goes on");
+		}
+	}
+
+	#[test]
+	fn rows_under_cancel_wrap_unless_they_are_a_list_to_browse() {
+		for browse in [false, true] {
+			let mut app = small_phone();
+			let spec = Spec::new("Move into").dismiss(Dismiss::Cancel);
+			open(&mut app, spec, |app, parts| {
+				let group = group(&mut app.ui, parts.page, "");
+				app.ui.toggle_class(group, "ps-browse", browse);
+				Row::new("a-folder-".repeat(14)).mount(&mut app.ui, group);
+			});
+			land(&mut app);
+			let h = app.ui.rect_now(shown(&app.ui, ".ps-lbl")).raw().h;
+			assert_eq!(h < 30.0, browse, "{h}");
+		}
+	}
+
+	#[test]
+	fn a_long_title_under_cancel_scrolls_within_a_limit() {
+		let mut app = small_phone();
+		let spec = Spec::new("Save table")
+			.sub("a-table-".repeat(120))
+			.dismiss(Dismiss::Cancel);
+		open(&mut app, spec, |_, _| {});
+		land(&mut app);
+		let titles = shown(&app.ui, ".ps-titles");
+		let h = app.ui.rect_now(titles).raw().h;
+		assert!(h > 60.0 && h < 0.31 * 568.0, "{h}");
+		assert!(app.ui.user_scrollable(titles)[1], "its end is out of reach");
+	}
+
+	#[test]
+	fn a_question_wraps_but_no_menu_or_undo_toast() {
+		let mut app = small_phone();
+		let name = "build-east-continuous-integration-04 and everything under it";
+		ask(&mut app, "sheet", name);
+		for part in [".ps-title", ".ps-lbl"] {
+			let h = app.ui.rect_now(shown(&app.ui, part)).raw().h;
+			assert!(h > 30.0, "{part} is cut: {h}");
+		}
+
+		let mut app = small_phone();
+		open(&mut app, Spec::new(name), move |app, parts| {
+			let group = group(&mut app.ui, parts.page, "");
+			Row::new(name).destructive().mount(&mut app.ui, group);
+		});
+		land(&mut app);
+		for part in [".ps-title", ".ps-lbl"] {
+			let h = app.ui.rect_now(shown(&app.ui, part)).raw().h;
+			assert!(h < 30.0, "{part} wraps: {h}");
+		}
+
+		let mut app = small_phone();
+		undo_toast(&mut app, &"cargo test ".repeat(140), |_| {});
+		land(&mut app);
+		let h = app.ui.rect_now(shown(&app.ui, ".toast.ps-undo")).raw().h;
+		assert!(h < 60.0, "the toast is one row: {h}");
+	}
 
 	/// An iPhone's window: 390 × 844 px, the sheet 778 px at Large, its page
 	/// filling it.

@@ -892,6 +892,8 @@ pub fn apply(app: &mut Tern) {
 		end_drag(app);
 		super::phone_nav::cancel(app);
 		set_open(app, false);
+		// Git's menus and questions are drawn by the shell alone.
+		super::git::pages::close_layer(app);
 	}
 	app.phone_ui.bar.on = on;
 	let menu = slot(&app.ui, "tn-ph-menu");

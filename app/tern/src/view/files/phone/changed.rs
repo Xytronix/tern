@@ -29,7 +29,7 @@ use super::{
 use crate::view::{
 	Tern,
 	git::{self, Origin},
-	phone_sheet::{self, Detent, Dismiss, Spec},
+	phone_sheet::{self, Detent, Spec},
 	touch::{self, Haptic},
 };
 
@@ -296,7 +296,7 @@ pub fn confirm_discard(app: &mut Tern, path: &str) {
 		"files_carly.files_phone_changed.discard_changes_to_path",
 		path = stencil_i18n::Arg::display(&path)
 	))
-	.dismiss(Dismiss::Cancel)
+	.destructive()
 	.at(Detent::Medium)
 	.class("fb-confirm")
 	.skins(&[super::super::FILES]);

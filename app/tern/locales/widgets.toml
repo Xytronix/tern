@@ -26462,7 +26462,7 @@ zh-Hant = "操作"
 
 [widgets.procs_phone.asks_to_exit_sigterm_unsaved_work_in_may_be_lost]
 en = "Asks {scope} to exit (SIGTERM). Unsaved work in {name} may be lost."
-ar = "يرسل طلب إنهاء إلى {scope} ‏(SIGTERM). قد يُفقد العمل غير المحفوظ في {name}."
+ar = "يرسل طلب إنهاء إلى {scope} (SIGTERM). قد يُفقد العمل غير المحفوظ في {name}."
 bg = "Изпраща заявка за прекратяване до {scope} (SIGTERM). Незапазената работа в {name} може да се загуби."
 bn = "{scope}-কে প্রস্থান করতে বলে (SIGTERM)। {name}-এ অসংরক্ষিত কাজ হারিয়ে যেতে পারে।"
 cs = "Požádá o ukončení: {scope} (SIGTERM). Neuložená práce v „{name}“ se může ztratit."

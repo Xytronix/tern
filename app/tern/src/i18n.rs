@@ -104,12 +104,38 @@ mod tests {
 			}
 		};
 		// The phone's Needs You list draws what happened in a pane and what
-		// the pane is called, and Back names the list itself.
-		// A host key's sheets and Forget ask with the last three.
-		check("phone.attention.needs_you");
-		for group in
-			["cli.inbox.", "cli.session_pane.", "phone.hosts.", "prefs.host.", "stage.hosts."]
-		{
+		// the pane is called; the rest are the sheets that ask.
+		for group in [
+			"cli.inbox.",
+			"cli.session_pane.",
+			"core.menus.",
+			"files_carly.file_sheets.",
+			"files_carly.file_wiki.",
+			"files_carly.files_ops.",
+			"files_carly.files_phone_acts.",
+			"files_carly.files_phone_branches.",
+			"files_carly.files_phone_changed.",
+			"git.changes_sheets.",
+			"git.folders.",
+			"git.inspector_detail.",
+			"git.menus.",
+			"git.pages.",
+			"git.palette.",
+			"git.refs.",
+			"phone.",
+			"prefs.host.",
+			"sqlite.browse_condformats.",
+			"sqlite.dialogs_edit_table_phone.",
+			"sqlite.execute_close.",
+			"sqlite.execute_tabs.do_you_want_to_save_",
+			"sqlite.phone_query.",
+			"sqlite.phone_sheets.",
+			"stage.ask.",
+			"stage.hosts.",
+			"stage.received.",
+			"stage.term_run.",
+			"widgets.procs_phone.",
+		] {
 			assert!(keys.iter().any(|key| key.starts_with(group)), "no messages in {group}");
 			for key in keys.iter().filter(|key| key.starts_with(group)) {
 				check(key);

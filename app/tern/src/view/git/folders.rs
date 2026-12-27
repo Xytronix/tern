@@ -20,7 +20,7 @@ use crate::{
 	daemon::client::{Depth, Listing},
 	view::{
 		Tern,
-		phone_sheet::{self, Dismiss, Spec},
+		phone_sheet::{self, Spec},
 		touch::{self, Haptic},
 	},
 };
@@ -55,7 +55,7 @@ pub fn open(app: &mut Tern, source: Source, dir: &str, pick: impl Fn(&mut Tern, 
 	let spec = Spec::new(tr!("git.folders.clone_into"))
 		.skins(super::PHONE_SKINS)
 		.sub(dir.clone())
-		.dismiss(Dismiss::Cancel)
+		.pick()
 		.large_only()
 		.class("gp-folders")
 		.on_close(|app: &mut Tern| app.git.folders = None);
@@ -154,7 +154,7 @@ fn render(app: &mut Tern, entries: Option<Vec<Entry>>, note: Option<String>) {
 	ui!(patch &mut app.ui, page =>
 		<div>
 			<div class="gp-fhere"><i:folder-open/><span>{dir.clone()}</span></div>
-			<div class="ps-group" role="group" aria-label={tr!("git.folders.folders")}>
+			<div class="ps-group ps-browse" role="group" aria-label={tr!("git.folders.folders")}>
 				if let Some(up) = up {
 					<button class="ps-row" type="button" on:click={GoFolder(up)}>
 						<i:arrow-up aria-hidden="true"/>
@@ -215,6 +215,37 @@ fn choose(app: &mut Tern) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn folders_to_clone_into_keep_one_line_each() {
+		use crate::{session::Session, settings::Settings, view::phone};
+
+		let dir = tempfile::tempdir().expect("a directory");
+		let root = dir.path().join("a-project-".repeat(12));
+		std::fs::create_dir_all(root.join("a-folder-".repeat(14))).expect("a folder");
+		let session = Session::new(Settings::default(), root.clone(), true);
+		let mut app = Tern::new(session);
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		open(&mut app, Source::Local, &root.to_string_lossy(), |_, _| {});
+		app.render();
+		app.ui.update(5000.0);
+		let ui = &app.ui;
+		let rows = ui.query_all(".gp-folders .ps-lbl").expect("a selector");
+		assert_eq!(rows.len(), 2, "Enclosing folder and the folder");
+		for row in rows {
+			let h = ui.rect_now(row).raw().h;
+			assert!(h > 0.0 && h < 30.0, "a folder wraps: {h}");
+		}
+		let head = ui.query_all(".gp-folders .ps-head").expect("a selector")[0];
+		let h = ui.rect_now(head).raw().h;
+		assert!(h > 0.0 && h < 60.0, "the header takes the folders' room: {h}");
+		let here = ui.query_all(".gp-folders .gp-fhere").expect("a selector")[0];
+		let h = ui.rect_now(here).raw().h;
+		assert!(h > 0.0 && h < 30.0, "the heading over them wraps: {h}");
+	}
 
 	#[test]
 	fn folders_end_in_a_slash_and_climb_to_their_parent() {

@@ -24,7 +24,7 @@ use super::{
 use crate::view::{
 	Tern,
 	git::{self, Origin, dialog::Form},
-	phone_sheet::{self, Detent, Dismiss, Spec},
+	phone_sheet::{self, Detent, Spec},
 	touch::{self, Haptic},
 };
 
@@ -371,7 +371,7 @@ fn confirm(
 	run: impl Fn(&mut Tern) + 'static,
 ) {
 	let spec = Spec::new(title)
-		.dismiss(Dismiss::Cancel)
+		.destructive()
 		.at(Detent::Medium)
 		.class("fb-confirm")
 		.skins(&[super::super::FILES]);

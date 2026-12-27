@@ -495,6 +495,21 @@
 			padding: 14px;
 			border-radius: 38px;
 			text-align: left;
+			/* a name it asks about wraps whole, and what hides in it shows as a marker; one taller
+			   than its room scrolls */
+			-stencil-hidden-text: mark;
+			overflow: hidden auto;
+			overflow-wrap: anywhere;
+			scrollbar-width: none;
+			/* the first two are its entrance (the kit's dialog.css) */
+			animation:
+				glassIn 0.34s var(--out),
+				mdlMove 0.34s var(--out),
+				phMore linear both;
+			animation-timeline: auto, auto, scroll(self block);
+			> * {
+				flex: none;
+			}
 			.mdl-ic {
 				display: none;
 			}
@@ -693,5 +708,26 @@
 @keyframes phRiseFace {
 	from {
 		opacity: 0;
+	}
+}
+
+/* a question that scrolls (the sheets', the git and terminal confirms' and the alerts') fades where it
+   goes on, and a thumb says so also where empty lines leave nothing to fade */
+@keyframes phMore {
+	from,
+	96% {
+		mask-image: linear-gradient(#000 calc(100% - 32px), transparent);
+	}
+	from,
+	to {
+		background-image: linear-gradient(var(--t3), var(--t3));
+		background-repeat: no-repeat;
+		background-size: 3px 25%;
+	}
+	from {
+		background-position: 100% 0;
+	}
+	to {
+		background-position: 100% 100%;
 	}
 }

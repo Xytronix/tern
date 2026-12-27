@@ -15,6 +15,9 @@
 //!
 //! Paths use the [`pathpick`](super::pathpick) picker kept open under the
 //! field (create, clone into, save patch).
+//!
+//! On the phone a form without fields, which only asks, is a confirm sheet
+//! ([`pages::confirm`], [`sheets::discard_rows`]).
 
 use std::{
 	path::{Path, PathBuf},
@@ -37,6 +40,8 @@ use tern_icons::Icon;
 
 use super::{
 	Origin,
+	changes::sheets,
+	pages,
 	pathpick::{self, Kind, Picker},
 };
 use crate::{
@@ -197,6 +202,22 @@ pub struct Dialog {
 pub fn open(app: &mut Tern, origin: &Origin, form: Form) {
 	crate::view::menus::close(app);
 	close(app);
+	let phone = crate::view::phone::on(app);
+	let form = match form {
+		Form::Confirm { title, body, action, op, .. } if phone => {
+			let op = (origin.clone(), op);
+			let lines = Vec::new();
+			pages::confirm(app, pages::Confirm { title, body, lines, action, op, safer: None });
+			app.render();
+			return;
+		},
+		Form::DiscardRows if phone => {
+			sheets::discard_rows(app, origin);
+			app.render();
+			return;
+		},
+		form => form,
+	};
 	let prior = app.ui.focused();
 	let d = &mut app.git.dialog;
 	d.prior = prior;
@@ -694,7 +715,7 @@ fn build(app: &mut Tern) {
 		crate::view::defer(doc, move |app| handle_action(app, &act));
 		true
 	});
-	if crate::view::phone::on(app) && !matches!(form, Form::Confirm { .. } | Form::DiscardRows) {
+	if crate::view::phone::on(app) {
 		header_actions(&mut app.ui, &handle);
 	}
 	let ui = &mut app.ui;
@@ -1759,6 +1780,74 @@ mod tests {
 	use super::{
 		gitea_url, github_url, hosted_url, patch_file, patch_slug, ref_name_error, repo_name,
 	};
+
+	/// On the phone a question asked while typing into a terminal keeps the
+	/// keys through every render; Escape cancels it and the terminal has them
+	/// again. A window grown too wide for the phone's shell cancels it too.
+	#[test]
+	#[cfg(native)]
+	fn a_question_over_a_terminal_keeps_the_keys_until_answered() {
+		use stencil_git::{ops::Op, repos::Place};
+		use stencil_ui::{InputEvent, Key, Modifiers};
+
+		use super::{Form, Origin, open};
+		use crate::{
+			session::Session,
+			settings::Settings,
+			view::{Tern, phone, softkeys},
+		};
+
+		let dir = std::env::temp_dir();
+		let mut app = Tern::new(Session::new(Settings::default(), dir.clone(), true));
+		app.ui.set_viewport(390.0, 844.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		app.render();
+		let id = app.session.focus_id().expect("a pane");
+		let input = app.stage.grid(&app.ui, id).expect("its grid").input();
+		softkeys::resume(&mut app, true);
+		app.ui.focus(input);
+
+		let ask = |app: &mut Tern| {
+			open(app, &Origin::repo(Place::local(dir.clone())), Form::Confirm {
+				title:  String::from("Force push?"),
+				body:   String::from("It overwrites the remote branch."),
+				action: String::from("Force push"),
+				danger: true,
+				op:     Op::Push { force: true },
+			});
+			app.ui.update(1000.0);
+			app.render();
+		};
+		let asks = |app: &Tern| {
+			!app
+				.ui
+				.query_all(".gp-confirm")
+				.expect("selector")
+				.is_empty()
+		};
+
+		ask(&mut app);
+		assert!(asks(&app));
+		let focused = app.ui.focused().map(|f| app.ui.text_content(f));
+		assert_eq!(focused.as_deref(), Some("Cancel"), "the question has the keys");
+		app.ui.handle_input(InputEvent::KeyDown {
+			key:      Key::Escape,
+			mods:     Modifiers::default(),
+			repeat:   false,
+			physical: Default::default(),
+		});
+		app.drain_deferred();
+		assert!(!asks(&app), "Escape cancels it");
+		assert_eq!(app.ui.focused(), Some(input), "the terminal has the keys again");
+
+		ask(&mut app);
+		app.ui.set_viewport(844.0, 390.0, 1.0);
+		app.render();
+		assert!(!phone::on(&app) && !asks(&app), "no question is left without its sheet");
+		assert_eq!(app.ui.focused(), Some(input));
+	}
 
 	#[test]
 	fn github_and_gitea_urls_from_slugs() {

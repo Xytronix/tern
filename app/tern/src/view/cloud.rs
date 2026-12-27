@@ -51,7 +51,10 @@ use crate::{
 		provider::Provider,
 		tab::{self, Plan, Seen},
 	},
-	daemon::remote::{self, HostSpec},
+	daemon::{
+		identity::marked_name,
+		remote::{self, HostSpec},
+	},
 	gitinfo,
 	session::{
 		Launch, Session,
@@ -253,7 +256,7 @@ pub fn bring_back(app: &mut Tern) {
 	let name = tab
 		.name
 		.clone()
-		.unwrap_or_else(|| back_machine(app).unwrap().name.clone());
+		.unwrap_or_else(|| marked_name(&back_machine(app).unwrap().name).into_owned());
 	ask::bring_back(app, id, &name);
 }
 
@@ -1436,6 +1439,8 @@ impl Script {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::settings::Settings;
+
 	#[test]
 	fn scenario_steps_parse_and_print_back() {
 		for line in
@@ -1461,14 +1466,13 @@ mod tests {
 			"Setting up repo · Cloning"
 		);
 	}
-	#[test]
-	fn machines_are_matched_to_hosts_by_endpoint() {
-		let endpoint = stencil_net::NodeId::from_seed(&[0x66; 32]).to_string();
-		let machine = Machine {
+	/// A machine at `host` called `name`.
+	fn machine(host: &str, name: &str) -> Machine {
+		Machine {
 			provider:  ProviderId::Stencil,
 			sandbox:   String::from("mch_1"),
-			host:      endpoint.clone(),
-			name:      String::from("repo"),
+			host:      host.to_owned(),
+			name:      name.to_owned(),
 			checkouts: vec![crate::cloud::machines::SentCheckout {
 				root: PathBuf::from("/w/repo"),
 				dir:  String::from("~/repo"),
@@ -1486,11 +1490,54 @@ mod tests {
 				focus:  0,
 				panes:  Vec::new(),
 			},
-		};
+		}
+	}
+
+	#[test]
+	fn machines_are_matched_to_hosts_by_endpoint() {
+		let endpoint = stencil_net::NodeId::from_seed(&[0x66; 32]).to_string();
+		let machine = machine(&endpoint, "repo");
 		assert_eq!(
 			spec_of(&machine).unwrap().to_string(),
 			endpoint.parse::<HostSpec>().unwrap().to_string()
 		);
 		assert!(spec_of(&Machine { host: String::new(), ..machine }).is_none());
+	}
+
+	/// The question marks what the machine's name hides, but leaves the name
+	/// the user gave the tab as it is written.
+	#[test]
+	fn bring_back_marks_the_machines_name_but_not_the_tabs() {
+		use stencil_window::system::{DialogResult, answer_dialog};
+
+		for (tab, shown) in [
+			(None, "build<U+202E>01<U+2028>x"),
+			(Some("\u{2764}\u{fe0f} api"), "\u{2764}\u{fe0f} api"),
+			(Some("\u{645}\u{6cc}\u{200c}\u{62e}"), "\u{645}\u{6cc}\u{200c}\u{62e}"),
+		] {
+			let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+			app.ui.set_viewport(1280.0, 800.0, 1.0);
+			app.render();
+			let address = "can@build.example";
+			let host = app.session.stage_host(address).expect("a host");
+			app.desktop.cloud.machines = vec![machine(address, "build\u{202e}01\u{2028}x")];
+			let id = app.session.tab().expect("a tab").id;
+			app.session.name_tab(id, tab);
+			let space = hosts::tagged(host, 1);
+			app.session.tab_by_id_mut(id).expect("the tab").space = space;
+			app.session.space = space;
+
+			bring_back(&mut app);
+			let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+				panic!("one question is open");
+			};
+			// Where the system shows none, Tern draws what the box says.
+			answer_dialog(&mut app, question, DialogResult::Unshown);
+			let [asked] = app.ui.query_all(".tn-ask-msg").expect("a selector")[..] else {
+				panic!("the question is drawn");
+			};
+			let asked = app.ui.text_content(asked);
+			assert_eq!(asked, tr!("stage.ask.bring_back", name = shown));
+		}
 	}
 }

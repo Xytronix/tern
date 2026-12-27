@@ -1673,7 +1673,13 @@ pub fn confirmed(app: &mut Tern, host: HostId, targets: Targets, sig: Signal) {
 
 /// Asks whether to quit (`force`: force quit) `targets` in block `id`
 /// ([`super::ask::quit`]; the phone's sheet for one, with its helpers).
-fn ask_quit(app: &mut Tern, id: u64, targets: Vec<Target>, helpers: Vec<Target>, force: bool) {
+pub(super) fn ask_quit(
+	app: &mut Tern,
+	id: u64,
+	targets: Vec<Target>,
+	helpers: Vec<Target>,
+	force: bool,
+) {
 	if targets.is_empty() {
 		return;
 	}
@@ -2121,7 +2127,7 @@ fn copy_line(app: &mut Tern, line: &str) {
 /// and its `helpers` (nearest first), in the phone's sheet that says how many
 /// go: Quit, and Force Quit in red.
 fn confirm_quit(app: &mut Tern, id: u64, first: &Target, helpers: &[Target], force: bool) {
-	use super::phone_sheet::{self, Detent, Dismiss, Row, Spec};
+	use super::phone_sheet::{self, Detent, Row, Spec};
 
 	let own = own(id);
 	let pid = first.pid;
@@ -2166,7 +2172,7 @@ fn confirm_quit(app: &mut Tern, id: u64, first: &Target, helpers: &[Target], for
 		tr!("widgets.procs_phone.quit_2", name = stencil_i18n::Arg::display(&name))
 	};
 	let spec = Spec::new(title)
-		.dismiss(Dismiss::Cancel)
+		.destructive()
 		.at(Detent::Medium)
 		.class("pr-quit");
 	phone_sheet::open(app, spec, move |app, parts| {

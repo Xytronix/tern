@@ -584,7 +584,7 @@ fn ask_reset(app: &mut Tern, id: u64) {
 	{
 		return;
 	}
-	let confirm =
+	let mut dialog =
 		Dialog::new(tr!("sqlite.browse_condformats.clear_all_conditional_formats_of_this_column"))
 			.size(DialogSize::Sm)
 			.danger(true)
@@ -610,8 +610,11 @@ fn ask_reset(app: &mut Tern, id: u64) {
 					body,
 					&tr!("sqlite.browse_condformats.every_format_in_the_list_goes_nothing"),
 				);
-			})
-			.open(&mut app.ui, root);
+			});
+	if crate::view::phone::on(app) {
+		dialog = dialog.alert();
+	}
+	let confirm = dialog.open(&mut app.ui, root);
 	edit(app, id, |e| e.confirm = Some(confirm));
 }
 
@@ -708,4 +711,62 @@ pub fn clear_column(app: &mut Tern, id: u64, col: usize) {
 		&tr!("sqlite.browse_condformats.cleared_conditional_formats"),
 		"",
 	);
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+	use super::*;
+	use crate::view::{
+		phone,
+		sqlite::{
+			self, Area,
+			host_tests::{shortcut_app, until},
+		},
+	};
+
+	#[test]
+	fn clearing_all_formats_asks_in_an_alert_on_a_phone_only() {
+		for (width, phone) in [(320.0, true), (390.0, true), (1200.0, false)] {
+			let (_dir, mut app, id) = shortcut_app([]);
+			sqlite::world::Script::Exec("CREATE TABLE t(a); INSERT INTO t VALUES(1);".into())
+				.run(&mut app)
+				.unwrap();
+			until(&mut app, "the table", sqlite::settled);
+			sqlite::show_area(&mut app, id, Area::Browse);
+			until(&mut app, "the rows", sqlite::settled);
+			app.ui.set_viewport(width, 700.0, 1.0);
+			if phone {
+				phone::Script::Phone(None).run(&mut app).unwrap();
+			}
+			open(&mut app, id, 1);
+			add(&mut app, id);
+			ask_reset(&mut app, id);
+			app.render();
+			app.ui.update(5000.0);
+			let title = app
+				.ui
+				.query_all(".mdl-t")
+				.unwrap()
+				.into_iter()
+				.find(|&n| app.ui.text_content(n).starts_with("Clear all"))
+				.expect("the question");
+			let card = app
+				.ui
+				.ancestors(title)
+				.find(|&n| app.ui.has_class(n, "mdl"))
+				.expect("its card");
+			assert_eq!(app.ui.has_class(card, "mdl-alert"), phone, "at {width}");
+			let closes = app.ui.query_all(".mdl-x").unwrap();
+			let closes = closes
+				.into_iter()
+				.any(|x| app.ui.ancestors(x).any(|n| n == card));
+			assert_eq!(closes, !phone, "a window's dialog has its close button");
+			if !phone {
+				continue;
+			}
+			let r = app.ui.rect_now(title).raw();
+			assert!(r.h > 30.0, "at {width} the question is cut to one line: {r:?}");
+			assert!(r.x >= 0.0 && r.x + r.w <= width, "{r:?}");
+		}
+	}
 }

@@ -767,9 +767,10 @@ fn confirm_delete(app: &mut Tern, host: hosts::HostId, items: Vec<PathBuf>, why:
 			"files_carly.files_ops.delete_what_permanently",
 			what = stencil_i18n::Arg::display(&what)
 		))
-		.dismiss(phone_sheet::Dismiss::Cancel)
+		.destructive()
 		.at(phone_sheet::Detent::Medium)
-		.class("fb-confirm");
+		.class("fb-confirm")
+		.skins(&[super::FILES]);
 		phone_sheet::open(app, spec, move |app: &mut Tern, parts| {
 			let ui = &mut app.ui;
 			let body = if why == Why::NoTrash {

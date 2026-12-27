@@ -508,7 +508,8 @@ impl DialogHandle {
 	}
 
 	/// Focuses the first control in the body (else the primary button,
-	/// else the card).
+	/// else the card), scrolled into view. An alert taller than its room
+	/// stays where its question starts instead.
 	pub fn focus_first(self, doc: &mut Document) {
 		let order = doc.tab_stops(self.card);
 		let first = order
@@ -517,7 +518,11 @@ impl DialogHandle {
 			.find(|&n| doc.ancestors(n).any(|a| a == self.body))
 			.or_else(|| self.primary.filter(|p| order.contains(p)))
 			.unwrap_or(self.card);
-		crate::focus::focus(doc, first);
+		if doc.has_class(self.layer, "alert") {
+			doc.focus(first);
+		} else {
+			crate::focus::focus(doc, first);
+		}
 	}
 }
 

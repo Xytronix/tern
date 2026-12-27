@@ -1118,6 +1118,22 @@
 			.mdl-foot {
 				display: none;
 			}
+			/* What names a file wraps beside its icon, one long word too. */
+			.sq-ex-dest > span,
+			.sq-ic-empty-t {
+				min-width: 0;
+			}
+			/* The CSV import's question over the answers, each whole. */
+			.sq-ic-ask {
+				flex-wrap: wrap;
+				.sq-ic-ask-t {
+					flex: 1 1 calc(100% - 40px);
+				}
+				.acts {
+					flex: 1 1 100%;
+					flex-wrap: wrap;
+				}
+			}
 			input[type='checkbox'],
 			.chk {
 				min-width: 24px;

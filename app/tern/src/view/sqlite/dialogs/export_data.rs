@@ -1785,6 +1785,29 @@ lines', 1e300 * 1e300, 'x');",
 		assert_eq!(names, ["/out/albums.json", "/out/aux.t.json"]);
 	}
 
+	#[cfg(desktop)]
+	#[test]
+	fn a_phone_wraps_a_long_file_name_in_the_destination_line() {
+		use crate::view::{phone, sqlite::host_tests::shortcut_app};
+
+		let (_dir, mut app, id) = shortcut_app([]);
+		app.ui.set_viewport(320.0, 844.0, 1.0);
+		phone::Script::Phone(None).run(&mut app).unwrap();
+		let query = super::Source::Query {
+			sql:  String::from("SELECT 1"),
+			name: "customers_export_final_version_".repeat(3),
+		};
+		super::open(&mut app, id, DataKind::Csv, query);
+		app.render();
+		app.ui.update(5000.0);
+		let one = |selector: &str| {
+			let found = app.ui.query_all(selector).unwrap();
+			app.ui.rect_now(found[0]).raw()
+		};
+		let (line, text) = (one(".sqq-dlg .sq-ex-dest"), one(".sqq-dlg .sq-ex-dest > span"));
+		assert!(text.x + text.w <= line.x + line.w, "it runs out: {text:?} {line:?}");
+	}
+
 	#[test]
 	fn destination_line_counts_files() {
 		let names = |n: &[&str]| n.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();

@@ -42,7 +42,12 @@ use stencil_git::{
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
 use stencil_math::Vec2;
-use stencil_ui::{Document, Event, EventKind, NodeId, PointerButton, Tag, gfx, ui};
+use stencil_ui::{
+	Document, Event, EventKind, NodeId, PointerButton, Tag, gfx,
+	text::{HiddenText, marked},
+	top_layer::{InputTrap, LayerTier},
+	ui,
+};
 use tern_icons::Icon;
 
 use super::{
@@ -2407,6 +2412,9 @@ pub struct Confirm {
 /// Opens a destructive confirm as a bottom action sheet: the question, its
 /// consequence and scope, the red action, the safer choice under it and
 /// Cancel apart (a warning haptic as it rises).
+///
+/// It is a window-modal layer: it keeps the keys until it is answered,
+/// whatever renders behind it, and gives them back as it goes.
 pub fn confirm(app: &mut Tern, c: Confirm) {
 	close_layer(app);
 	crate::view::menus::close(app);
@@ -2421,7 +2429,8 @@ pub fn confirm(app: &mut Tern, c: Confirm) {
 	let mut cancel = NodeId::default();
 	let safer_label = safer.as_ref().map(|(label, _)| label.clone());
 	ui!(patch &mut app.ui, root =>
-		<div class="gp-layer gp-confirm" role="alertdialog" aria-label={title.clone()}>
+		<div class="gp-layer gp-confirm" role="alertdialog" aria-modal="true"
+			aria-label={&*marked(&title, HiddenText::Mark)}>
 			<div class="gp-dim" on:click={LayerAction::Close}/>
 			<div class="gp-sheet">
 				<div class="gp-cgroup">
@@ -2486,6 +2495,8 @@ pub fn confirm(app: &mut Tern, c: Confirm) {
 			});
 		});
 	}
+	app.ui
+		.show_top_layer(root, LayerTier::Modal, InputTrap::Modal);
 	app.ui.focus(cancel);
 	app.ui.on_action::<LayerAction>(root, |doc, _| {
 		crate::view::defer(doc, move |app| {
@@ -2493,13 +2504,8 @@ pub fn confirm(app: &mut Tern, c: Confirm) {
 		});
 		true
 	});
-	app.ui.on(root, EventKind::KeyDown, |doc, ev| {
-		if ev.key == Some(stencil_ui::Key::Escape) {
-			ev.prevent();
-			crate::view::defer(doc, move |app| {
-				close_layer(app);
-			});
-		}
+	app.ui.on_layer_dismiss(root, move |doc| {
+		doc.emit(root, LayerAction::Close);
 	});
 	touch::haptic(app, Haptic::Warning);
 }

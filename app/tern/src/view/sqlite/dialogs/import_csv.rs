@@ -1284,6 +1284,8 @@ fn question(doc: &mut Document, d: &ImportCsv, focus: bool) {
 		doc.insert_before(d.handle.card, ask, Some(d.handle.foot));
 		// DB4S's default answer is No.
 		doc.focus(no);
+		// On the phone the answers above it can fill the sheet.
+		doc.scroll_into_view(ask, stencil_ui::ScrollBlock::Nearest);
 	}
 }
 
@@ -2311,5 +2313,96 @@ mod tests {
 		// text to DB4S's temporary file's.
 		assert_eq!(table_for(true, true, "", &file, "shared"), "sales");
 		assert_eq!(table_for(true, true, "", &text, "shared"), "csv_clipboard");
+	}
+
+	/// Beside a file name too long for its row, and tools too wide for theirs,
+	/// the headings stay whole: the name is what gives way.
+	#[cfg(desktop)]
+	#[test]
+	fn a_phones_headings_stay_whole_beside_a_long_file_name() {
+		use stencil_ui::TextPos;
+
+		use super::{ImportCsv, ImportFile, open_files};
+		use crate::view::{
+			phone,
+			sqlite::host_tests::{shortcut_app, until},
+		};
+
+		let mut broken = Vec::new();
+		for width in [320.0, 390.0] {
+			let (dir, mut app, id) = shortcut_app([]);
+			app.ui.set_viewport(width, 844.0, 1.0);
+			phone::Script::Phone(None).run(&mut app).unwrap();
+			let files = ["customers", "orders"].map(|name| {
+				let path = dir
+					.path()
+					.join(format!("{name}-export-2026-final-version-for-the-build-host.csv"));
+				std::fs::write(&path, "a,b\n1,2\n").unwrap();
+				ImportFile::Window(path)
+			});
+			open_files(&mut app, id, files.into());
+			until(&mut app, "the preview", |app| {
+				super::super::get::<ImportCsv>(app, id).is_some_and(|d| !d.previewing)
+			});
+			app.ui.update(5000.0);
+			let ui = &app.ui;
+			let labels = ui.query_all(".sqq-dlg .sq-ic-lbl").unwrap();
+			assert_eq!(labels.len(), 2, "Files and Preview");
+			for label in labels {
+				let text = ui.children(label)[0];
+				let said = ui.text_content(text);
+				let ends = (TextPos::new(ui, text, 0), TextPos::new(ui, text, said.len()));
+				let tops: Vec<f32> = ui
+					.char_rects(ends.0, ends.1)
+					.into_iter()
+					.map(|(_, _, r)| r.y)
+					.collect();
+				assert_eq!(tops.len(), said.len(), "at {width} {said} is cut");
+				if tops.iter().any(|top| (top - tops[0]).abs() > 1.0) {
+					broken.push((width, said));
+				}
+			}
+		}
+		assert!(broken.is_empty(), "broken inside the word: {broken:?}");
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_phone_asks_about_an_existing_table_over_the_answers() {
+		use super::{ImportCsv, open_text, question};
+		use crate::view::{phone, sqlite::host_tests::shortcut_app};
+
+		for (width, height) in [(320.0, 700.0), (390.0, 700.0), (390.0, 844.0)] {
+			let (_dir, mut app, id) = shortcut_app([]);
+			app.ui.set_viewport(width, height, 1.0);
+			phone::Script::Phone(None).run(&mut app).unwrap();
+			open_text(&mut app, id, "a,b\n1,2\n".into());
+			super::super::with::<ImportCsv, _>(&mut app, id, |ui, d| {
+				d.question = Some((0, "customers".into()));
+				question(ui, d, true);
+			})
+			.expect("the import");
+			app.render();
+			app.ui.update(5000.0);
+			let one = |selector: &str| {
+				let found = app.ui.query_all(selector).unwrap();
+				app.ui.rect_now(found[0]).raw()
+			};
+			let (card, text) = (one(".sq-ic-ask"), one(".sq-ic-ask-t"));
+			assert!(text.w > card.w * 0.7, "at {width} the question is a strip: {text:?} {card:?}");
+			let (body, foot) = (one(".sqq-dlg > .ps-body"), one(".sqq-dlg > .ps-foot"));
+			assert!(
+				card.y >= body.y && card.y + card.h <= foot.y,
+				"at {width}x{height} the question is out of view: {card:?} {body:?} {foot:?}"
+			);
+			for button in app.ui.query_all(".sq-ic-ask .btn").unwrap() {
+				let r = app.ui.rect_now(button).raw();
+				assert!(r.y >= text.y + text.h, "at {width} an answer is beside it: {r:?} {text:?}");
+				assert!(
+					r.x >= card.x && r.x + r.w <= card.x + card.w + 0.5,
+					"at {width} an answer leaves the sheet: {r:?}"
+				);
+			}
+		}
 	}
 }

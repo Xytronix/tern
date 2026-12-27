@@ -46,6 +46,7 @@ use super::{
 	reactive::{self, Change, Phase, Reaction},
 };
 use crate::{
+	daemon::identity::marked_name,
 	limits::Limits,
 	paste::{self, Paste, Target},
 	session::{
@@ -389,7 +390,7 @@ pub fn quit(app: &mut Tern, host: HostId, targets: super::procs::Targets, force:
 		.session
 		.host(host)
 		.filter(|h| !h.is_local())
-		.map_or_default(|h| tr!("stage.ask.on", h_name = AsRef::<str>::as_ref(&h.name)));
+		.map_or_default(|h| tr!("stage.ask.on", h_name = &*marked_name(&h.name)));
 	let message = match targets.one() {
 		Some((pid, name)) => format!("{verb} “{name}” ({pid}){on}?"),
 		None => tr!(
@@ -453,7 +454,7 @@ fn viewers(names: &[String]) -> String {
 			if name.is_empty() {
 				tr!("stage.ask.another_window").into_owned()
 			} else {
-				name.clone()
+				marked_name(name).into_owned()
 			}
 		})
 		.collect();
@@ -516,11 +517,11 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 			let who = viewers(&fate.keeping);
 			tr!("stage.ask.viewed_keeps", who = &who)
 		} else {
-			let names: Vec<&str> = fate
+			let names: Vec<_> = fate
 				.stays
 				.iter()
 				.filter_map(|&id| app.session.host(id))
-				.map(|host| host.name.as_str())
+				.map(|host| marked_name(&host.name))
 				.collect();
 			let host = names.join(", ");
 			tr!("stage.ask.host_keeps", host = &host)
@@ -645,6 +646,7 @@ pub fn quit_tern(app: &mut Tern, running: &[String]) {
 /// machine `machine` (called `name`): Discard or Cancel.
 #[cfg(desktop)]
 pub fn discard(app: &mut Tern, host: HostId, machine: String, name: &str) {
+	let name = marked_name(name);
 	let question = MessageBox {
 		kind:     MessageKind::Warning,
 		title:    Some(tr!("stage.ask.discard_machine").into_owned()),
@@ -667,6 +669,7 @@ pub fn discard(app: &mut Tern, host: HostId, machine: String, name: &str) {
 /// Asks whether to stop sending to cloud `name`: Stop or Keep Going.
 #[cfg(desktop)]
 pub fn stop_cloud(app: &mut Tern, name: &str) {
+	let name = marked_name(name);
 	let question = MessageBox {
 		kind:     MessageKind::Question,
 		title:    Some(tr!("stage.ask.stop_sending_to_cloud").into_owned()),
@@ -770,7 +773,7 @@ pub fn discard_discovery(app: &mut Tern, sandbox: String, name: &str) {
 	let question = MessageBox {
 		kind:     MessageKind::Question,
 		title:    Some(tr!("stage.ask.discard_the_discovery_machine").into_owned()),
-		message:  tr!("stage.ask.discard_discovery_detail", name = name),
+		message:  tr!("stage.ask.discard_discovery_detail", name = &*marked_name(name)),
 		detail:   None,
 		buttons:  vec![tr!("stage.ask.discard").into_owned(), tr!("stage.ask.keep").into_owned()],
 		default:  0,
@@ -821,13 +824,19 @@ pub fn delete_profile(app: &mut Tern, name: &str) {
 }
 
 /// Asks whether to resume omp session file `file` in a new tab on host
-/// `host` (named `on`): Resume or Cancel, Cancel the default.
+/// `host` (named `on`; this machine by Tern's own words for it, which are
+/// shown as they are): Resume or Cancel, Cancel the default.
 ///
 /// A `tern://omp` link from outside Tern asks for it
 /// ([`super::session_link`]) with a file on another host or outside omp's
 /// sessions folder.
 #[cfg(desktop)]
 pub fn resume_session(app: &mut Tern, host: HostId, file: String, on: &str) {
+	let on = if host == hosts::LOCAL {
+		on.into()
+	} else {
+		marked_name(on)
+	};
 	let question = MessageBox {
 		kind:     MessageKind::Warning,
 		title:    Some(tr!("stage.ask.resume_omp_session").into_owned()),
@@ -1506,6 +1515,31 @@ mod tests {
 			assert_eq!(app.ui.has_class(button, "bad"), red);
 			press(&mut app, stencil_ui::Key::Escape);
 		}
+	}
+
+	/// Resuming a session of this machine names it in the user's language as
+	/// it is written: Hebrew's "this Mac" starts with a direction mark, which
+	/// is no computer's name hiding something.
+	#[cfg(desktop)]
+	#[test]
+	fn resuming_here_names_this_machine_as_it_is_written() {
+		let hebrew = stencil_i18n::Locale::parse("he").expect("a locale");
+		let here = crate::i18n::t_for(&hebrew, "core.machine.this_mac");
+		assert!(here.contains('\u{200f}'), "{here:?}");
+		let mut app = sleeping(ConfirmClose::Never);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		resume_session(&mut app, hosts::LOCAL, String::from("/a.jsonl"), &here);
+		let [id] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+			panic!("one resume question is open");
+		};
+		stencil_window::system::answer_dialog(&mut app, id, DialogResult::Unshown);
+		app.render();
+		let [asked] = app.ui.query_all(".tn-ask-msg").expect("selector")[..] else {
+			panic!("the question is drawn");
+		};
+		let asked = app.ui.text_content(asked);
+		assert!(asked.contains(&*here), "{asked:?}");
 	}
 
 	/// ⌘Q (Quit Tern) asks as closing the last window does: with a command

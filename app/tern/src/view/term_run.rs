@@ -32,7 +32,11 @@
 use stencil_i18n::tr;
 use stencil_icons::IconHandle;
 use stencil_kit::ToastLevel;
-use stencil_ui::{Document, Key, NodeId, PointerButton, Tag, TimerId, ui};
+use stencil_ui::{
+	Document, Key, NodeId, PointerButton, Tag, TimerId,
+	text::{HiddenText, marked},
+	ui,
+};
 use tern_icons::Icon;
 
 use super::{
@@ -196,7 +200,8 @@ pub fn confirm(app: &mut Tern, c: Confirm) {
 	// Confirm floats outside the stage, on its own host.
 	ui.attach_component_sheets(root, "tn-term-confirm", &[TERM_RUN]);
 	ui!(patch ui, root =>
-		<div class="ta-cf" role="alertdialog" aria-modal="true" aria-label={title.clone()}
+		<div class="ta-cf" role="alertdialog" aria-modal="true"
+			aria-label={&*marked(&title, HiddenText::Mark)}
 			on:keydown={|doc, ev| {
 				if !doc.has_class(ev.current, "out") && ev.key == Some(Key::Escape) {
 					ev.prevent();
@@ -386,7 +391,7 @@ pub fn confirm_clear(app: &mut Tern, id: u64) {
 		.prompt_starts()
 		.saturating_sub(usize::from(screen.at_shell_prompt()));
 	let shell = shell_name(pane);
-	let dir = squeeze(&app.session.place(pane).path);
+	let dir = app.session.place(pane).path;
 	let mut c = Confirm::new(
 		tr!("stage.term_run.clear_question"),
 		tr!("stage.term_run.clear_line_count", count = lines, lines = grouped(lines)),
@@ -418,17 +423,6 @@ fn grouped(n: usize) -> String {
 		out.push(c);
 	}
 	out
-}
-
-/// A `~`-abbreviated path with its middle folded (`~/…/termview`) once
-/// more than two names follow its root.
-fn squeeze(path: &str) -> String {
-	let (head, rest) = path.split_once('/').unwrap_or((path, ""));
-	let names: Vec<&str> = rest.split('/').filter(|n| !n.is_empty()).collect();
-	match names.as_slice() {
-		[_, _, .., last] => format!("{head}/…/{last}"),
-		_ => path.to_owned(),
-	}
 }
 
 /// The shell (or block program) pane `pane` runs: `zsh`, also while a
@@ -1173,13 +1167,5 @@ mod tests {
 		assert_eq!(grouped(999), "999");
 		assert_eq!(grouped(2048), "2,048");
 		assert_eq!(grouped(1_234_567), "1,234,567");
-	}
-
-	#[test]
-	fn long_paths_fold_their_middle() {
-		assert_eq!(squeeze("~/work/stencil/crates/termview"), "~/…/termview");
-		assert_eq!(squeeze("~/work/stencil"), "~/work/stencil");
-		assert_eq!(squeeze("/work/stencil/crates"), "/…/crates");
-		assert_eq!(squeeze("~"), "~");
 	}
 }

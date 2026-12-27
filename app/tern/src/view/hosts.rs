@@ -1111,18 +1111,20 @@ fn unconnected(app: &Tern) -> Vec<crate::daemon::remote::SavedHost> {
 pub(crate) fn forget_saved(app: &mut Tern, spec: &crate::daemon::remote::HostSpec, name: &str) {
 	use stencil_window::system::{DialogResult, MessageBox, MessageKind};
 	let address = spec.to_string();
+	// The system draws the question: what the name hides is marked here.
+	let shown = marked_name(name);
 	let who = if name == address {
-		address
+		shown.clone().into_owned()
 	} else {
-		format!("{name} ({address})")
+		format!("{shown} ({})", marked_name(&address))
 	};
 	let question = MessageBox {
 		kind:     MessageKind::Warning,
 		title:    Some(tr!("stage.hosts.forget_host").into_owned()),
-		message:  tr!("stage.hosts.forget", name = AsRef::<str>::as_ref(&name)),
+		message:  tr!("stage.hosts.forget", name = AsRef::<str>::as_ref(&shown)),
 		detail:   Some(format!(
-			"Removes {who} from your saved hosts and un-pins its host key. What runs on {name} keeps \
-			 running; add the host again to see it."
+			"Removes {who} from your saved hosts and un-pins its host key. What runs on {shown} \
+			 keeps running; add the host again to see it."
 		)),
 		buttons:  vec![
 			tr!("stage.hosts.forget_2").into_owned(),

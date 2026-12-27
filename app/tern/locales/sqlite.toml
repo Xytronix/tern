@@ -42707,7 +42707,7 @@ zh-Hant = "取消"
 
 [sqlite.execute_close.do_you_want_to_save_the_changes]
 en = "Do you want to save the changes made to the SQL file {value}?"
-ar = "هل تريد حفظ التغييرات التي أجريتها على ملف SQL ‏{value}؟"
+ar = "هل تريد حفظ التغييرات التي أجريتها على ملف SQL {value}؟"
 bg = "Искате ли да запазите промените в SQL файла {value}?"
 bn = "আপনি কি SQL ফাইল {value}-তে করা পরিবর্তনগুলি সংরক্ষণ করতে চান?"
 cs = "Chcete uložit změny v souboru SQL {value}?"
@@ -47342,7 +47342,7 @@ zh-Hant = "放棄"
 
 [sqlite.execute_tabs.do_you_want_to_save_the_changes]
 en = "Do you want to save the changes made to the SQL file {value}?"
-ar = "هل تريد حفظ التغييرات التي أجريتها على ملف SQL ‏{value}؟"
+ar = "هل تريد حفظ التغييرات التي أجريتها على ملف SQL {value}؟"
 bg = "Искате ли да запазите промените в SQL файла {value}?"
 bn = "আপনি কি SQL ফাইল {value}-তে করা পরিবর্তনগুলি সংরক্ষণ করতে চান?"
 cs = "Chcete uložit změny v souboru SQL {value}?"

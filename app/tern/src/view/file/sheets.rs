@@ -23,7 +23,7 @@ use crate::{
 	settings::AutoSave,
 	view::{
 		Tern,
-		phone_sheet::{self, Detent, Dismiss, Row, Spec},
+		phone_sheet::{self, Detent, Row, Spec},
 		touch::{self, Haptic},
 	},
 };
@@ -430,7 +430,7 @@ pub fn ask_leave(app: &mut Tern, id: u64) {
 			"files_carly.file_sheets.name_auto_save_is_off",
 			name = stencil_i18n::Arg::display(&name)
 		))
-		.dismiss(Dismiss::Cancel)
+		.destructive()
 		.class("fp-leave")
 		.at(Detent::Medium);
 	phone_sheet::open(app, spec, move |app, parts| {

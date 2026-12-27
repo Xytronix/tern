@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use stencil_harness::{Session, Viewport};
 use stencil_platform::DialogResult;
+use stencil_ui::TextPos;
 use stencil_window::system::answer_dialog;
 use tern::view::Tern;
 
@@ -235,6 +236,21 @@ fn the_phone_sheet_names_every_unsaved_file() {
 		["This can't be undone.", "doomed.txt", "kept.txt", "There are unsaved changes in an editor."]
 	{
 		assert!(body.contains(line), "{line}: {body}");
+	}
+	// Each line stands in from the sheet's edges, as in the other questions.
+	let ui = &folder.session.app().ui;
+	let sheet = ui
+		.rect_now(ui.query_all(".fb-confirm").expect("a selector")[0])
+		.raw();
+	for p in ui.query_all(".fb-cf-body").expect("a selector") {
+		let text = ui.children(p)[0];
+		let ends = (TextPos::new(ui, text, 0), TextPos::new(ui, text, ui.text_content(text).len()));
+		for (_, _, r) in ui.char_rects(ends.0, ends.1) {
+			assert!(
+				r.x >= sheet.x + 16.0 && r.x + r.w <= sheet.x + sheet.w - 16.0,
+				"a line touches the sheet's edge: {r:?} {sheet:?}"
+			);
+		}
 	}
 }
 

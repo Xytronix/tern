@@ -31,7 +31,7 @@ use super::{
 	Tern,
 	deck::{self, Card, Deck},
 	phone,
-	phone_sheet::{self, Detent, Dismiss, Spec},
+	phone_sheet::{self, Detent, Spec},
 	phone_switch,
 	reactive::{self, Change, Phase, Reaction},
 };
@@ -130,7 +130,7 @@ pub fn received(app: &mut Tern, paths: &[PathBuf]) {
 	if phone::on(app) {
 		let spec = Spec::new(title)
 			.sub(sub)
-			.dismiss(Dismiss::Cancel)
+			.pick()
 			.at(Detent::Medium)
 			.class("rc-sheet")
 			.on_close(move |app| dropped(app, opened));
@@ -263,7 +263,7 @@ fn sheet(ui: &mut Document, page: NodeId, chats: &[Chat], headed: bool, waiting:
 
 fn chat_group(ui: &mut Document, parent: NodeId, chats: &[Chat]) -> NodeId {
 	let group = ui!(retain ui, parent =>
-		<div class="ps-group" role="group" aria-label={chats[0].session.as_str()}/>
+		<div class="ps-group ps-browse" role="group" aria-label={chats[0].session.as_str()}/>
 	);
 	ui.reconcile_children(
 		group,
@@ -363,5 +363,51 @@ fn dropped(app: &mut Tern, opened: u64) {
 	if app.received.opened == opened {
 		app.received.files.clear();
 		app.received.chooser = None;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{program::Program, settings::Settings};
+
+	#[test]
+	fn chats_to_choose_keep_the_switchers_rows() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui.set_viewport(320.0, 568.0, 1.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		received(&mut app, &[PathBuf::from(format!("/tmp/{}.png", "a-picture-".repeat(14)))]);
+		let Some(Chooser::Sheet(page)) = app.received.chooser else {
+			panic!("a sheet");
+		};
+		let chat = Chat {
+			space:   1,
+			pane:    1,
+			card:    Card {
+				pane:    1,
+				program: Program::Shell,
+				icon:    None,
+				glyph:   None,
+				mark:    None,
+				still:   false,
+			},
+			title:   "a-chat-".repeat(14),
+			place:   "~/a/place".into(),
+			session: "work".into(),
+			on:      false,
+		};
+		sheet(&mut app.ui, page, &[chat], false, None);
+		app.ui.update(5000.0);
+		let head = app.ui.query_all(".rc-sheet .ps-head").expect("a selector")[0];
+		let h = app.ui.rect_now(head).raw().h;
+		assert!(h > 0.0 && h < 60.0, "the header takes the chats' room: {h}");
+		let row = app.ui.query_all(".rc-sheet .ps-row").expect("a selector")[0];
+		// A sheet at half height is drawn smaller than the screen's 320.
+		let sheet = app.ui.query_all(".rc-sheet").expect("a selector")[0];
+		let scale = app.ui.rect_now(sheet).raw().w / 320.0;
+		let h = app.ui.rect_now(row).raw().h / scale;
+		assert!((h - 56.0).abs() < 0.5, "a switcher row is 56 high: {h}");
 	}
 }

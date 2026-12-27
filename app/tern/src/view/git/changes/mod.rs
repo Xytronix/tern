@@ -33,7 +33,7 @@
 pub(super) mod composer;
 pub mod files;
 mod phone;
-mod sheets;
+pub(in crate::view) mod sheets;
 mod swipe;
 pub(super) mod wip;
 
@@ -356,9 +356,7 @@ pub fn has_focus(app: &Tern) -> bool {
 
 /// Asks before discarding the lines picked in git block `id`'s diff.
 pub fn confirm_rows(app: &mut Tern, id: u64) {
-	if crate::view::phone::on(app) {
-		sheets::discard_rows(app, id);
-	} else if let Some(origin) = Origin::block(app, id) {
+	if let Some(origin) = Origin::block(app, id) {
 		super::dialog::open(app, &origin, Form::DiscardRows);
 	}
 }

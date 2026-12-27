@@ -81,6 +81,9 @@ versions (`src/changelog.rs`).
 - A program's title and message in the phone's Needs You list could hide or reorder characters; they now show as markers such as `<U+200B>`
 - Pairing a computer hid its name, account and host key under the camera; they now show in full before you pair
 - The host name was cut when trusting a changed key; it now wraps whole
+- Confirmations before you close, quit, delete, discard, clear or open something cut long names and explanations; they now wrap whole, and a very long one scrolls
+- Names in those confirmations could hide or reorder characters; they now show as markers
+- The question about importing a CSV into an existing table opened out of view on the phone; it now scrolls into view
 
 #### macOS
 

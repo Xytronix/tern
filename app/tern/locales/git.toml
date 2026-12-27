@@ -21331,7 +21331,7 @@ zh-Hant = "此處沒有資料夾"
 
 [git.folders.value_does_not_exist]
 en = "{value} does not exist"
-ar = "‏{value} غير موجود"
+ar = "{value} غير موجود"
 bg = "{value} не съществува"
 bn = "{value} বিদ্যমান নেই"
 cs = "{value} neexistuje"
