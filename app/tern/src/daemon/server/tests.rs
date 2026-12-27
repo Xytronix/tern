@@ -173,6 +173,37 @@ fn only_windows_that_own_host_looks_change_the_plugin_locale() {
 	assert_eq!(daemon.hubs.plugin_locale, Some(Locale::AR_XB));
 }
 
+#[test]
+fn a_look_for_a_file_fails_at_once_without_a_file_hub() {
+	let (_, notes) = channel().unwrap();
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	assert!(daemon.hubs.files.is_none());
+	let window = join(&mut daemon, 1);
+	daemon.request(1, Request::Hello {
+		version:  wire::VERSION,
+		identity: None,
+		kind:     ClientKind::Window,
+		window:   String::from("1"),
+		fresh:    false,
+		every:    false,
+		native:   false,
+	});
+	heard(&window);
+	daemon.request(
+		1,
+		Request::File(files::wire::Request::Locate {
+			id:      7,
+			dir:     String::from("/work"),
+			path:    String::from("/work/gone.rs"),
+			written: String::from("gone.rs"),
+		}),
+	);
+	let failed = heard(&window)
+		.into_iter()
+		.any(|reply| matches!(reply, Reply::File(files::wire::Reply::Failed { id: 7, .. })));
+	assert!(failed, "the window would wait for ever");
+}
+
 #[cfg(hosts)]
 #[test]
 fn a_cap_call_is_answered_only_to_a_current_window_that_sees_the_pane_and_never_granted_here_by_default()

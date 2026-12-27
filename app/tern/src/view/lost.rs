@@ -612,9 +612,10 @@ pub(super) mod tests {
 	fn a_host_too_old_to_look_says_the_file_is_not_there() {
 		let (dir, mut app) = tern();
 		let root = dunce::canonicalize(dir.path()).expect("a folder");
-		// The level before: it knows other new requests, not this one.
-		const { assert!(wire::MOVED_LEVEL < wire::LOCATE_LEVEL) };
-		let host = attach(&mut app, &root, wire::MOVED_LEVEL);
+		// Levels name one feature each: a daemon of the last one before does not
+		// know the request.
+		const { assert!(wire::SURFACE_CHUNKS_LEVEL < wire::LOCATE_LEVEL) };
+		let host = attach(&mut app, &root, wire::LOCATE_LEVEL - 1);
 		let gone = root.join("b.rs");
 		click(&mut app, host, &gone);
 		until(&mut app, "the toast", |app| {
@@ -623,6 +624,7 @@ pub(super) mod tests {
 				.is_ok_and(|toasts| !toasts.is_empty())
 		});
 		assert!(!palette::is_open(&app));
+		assert!(!app.lost.searching(), "the host, which would answer, was not asked");
 		assert!(!opened(&app, host, &gone), "no new file in its place");
 		let here = root.join("src/a.rs");
 		click(&mut app, host, &here);
