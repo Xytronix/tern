@@ -20,8 +20,11 @@ func TestKeyDecoderRegressions(t *testing.T) {
 		{"modified SS3", "\x1bO1;5A\x1bO1;2R", []Key{{Name: "up", Ctrl: true}, {Name: "f3", Shift: true}}},
 		{"shifted symbols", "\x1b[61;2u\x1b[49:64;2u", []Key{{Name: "+", Text: "+", Shift: true}, {Name: "@", Text: "@", Shift: true}}},
 		{"reported text", "\x1b[97;5;98:99u\x1b[97;2;65u", []Key{{Name: "a", Text: "bc", Ctrl: true}, {Name: "a", Text: "A", Shift: true}}},
-		{"unknown functional codes", "\x1b[57344u\x1b[57441;2u\x1b[55296u\x1b[1114112u", nil},
+		{"unknown functional codes", "\x1b[57344u\x1b[57454u\x1b[57441;2u\x1b[55296u\x1b[1114112u", nil},
 		{"releases and reports", "\x1b[97;1:3u\x1b[1;1:3A\x1b[?9u\x1b[12;40R", nil},
+		{"tmux modified f3", "\x1b[1;2R\x1b[1;5R\x1b[1;3R\x1b[1;4R", []Key{{Name: "f3", Shift: true}, {Name: "f3", Ctrl: true}, {Name: "f3", Alt: true}, {Name: "f3", Shift: true, Alt: true}}},
+		{"cursor reports are not f3", "\x1b[1;1R\x1b[1R\x1b[R\x1b[1;17R\x1b[12;40R", nil},
+		{"kitty private use glyph", "\x1b[57504;5u", []Key{{Name: "\ue0a0", Ctrl: true}}},
 		{"control strings", "\x1b]11;rgb:ff/ff/ff\a\x1b_Ppayload\x1b\\q", []Key{{Name: "q", Text: "q"}}},
 		{"unicode", "😀界é", []Key{{Name: "😀", Text: "😀"}, {Name: "界", Text: "界"}, {Name: "é", Text: "é"}}},
 	}
@@ -331,4 +334,40 @@ func TestParserDropsOversizedClipboardPacket(t *testing.T) {
 			t.Fatalf("boundary packet not delivered: clips %d", len(clips))
 		}
 	})
+}
+
+// Bytes of an incomplete sequence are looked at once: a final byte put among
+// those already read goes unseen.
+func TestIncompleteSequencesAreReadOnce(t *testing.T) {
+	for _, tc := range []struct{ start, end string }{
+		{"\x1b[1111", "1A"},
+		{"\x1b[1 !!", "!A"},
+		{"\x1b]1111", "1\x07"},
+	} {
+		var d KeyDecoder
+		d.Feed([]byte(tc.start))
+		d.buf[3] = tc.end[1]
+		if d.Feed([]byte(tc.end[:1])); len(d.buf) != len(tc.start)+1 {
+			t.Errorf("KeyDecoder read %q again", tc.start)
+		}
+		if d.Feed([]byte(tc.end[1:])); len(d.buf) != 0 {
+			t.Errorf("KeyDecoder held %q past its end", tc.start+tc.end)
+		}
+		if got := d.Feed([]byte("\x1b[1;5A")); len(got) != 1 || !got[0].Is("ctrl+up") {
+			t.Errorf("after %q: %v", tc.start+tc.end, got)
+		}
+		if tc.start[1] != '[' {
+			continue
+		}
+		var p Parser
+		p.Feed([]byte(tc.start))
+		p.buf[3] = 'A'
+		if got := p.Feed([]byte(tc.end[:1])); got != nil {
+			t.Errorf("Parser read %q again: %v", tc.start, got)
+		}
+		p.Feed([]byte(tc.end[1:]))
+		if got := p.Feed([]byte("\x1b[?1c")); len(got) != 1 || !got[0].DA1 {
+			t.Errorf("after %q: %v", tc.start+tc.end, got)
+		}
+	}
 }
