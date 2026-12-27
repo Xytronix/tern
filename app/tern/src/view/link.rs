@@ -620,7 +620,7 @@ mod tests {
 	/// brings a bar swiped away back all the same.
 	#[test]
 	fn a_draft_typed_into_a_sleeping_chat_brings_the_bar_back() {
-		let Asleep { mut app, pane, .. } = asleep_on(|session, client, welcome| {
+		let Asleep { mut app, pane, .. } = asleep_on("s1", |session, client, welcome| {
 			session
 				.attach_client("can@devbox", client, welcome)
 				.expect("the host");

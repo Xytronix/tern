@@ -781,11 +781,12 @@ fn table_measure_gives_prose_the_room_short_columns_spare_on_two_lines() {
 	// hold the prose's measure and the label only wrapped, to two lines at
 	// most, while the date (under half the floor) stays whole; 380px hold less
 	// than the measure and still fit; 300px are under the floors and scroll,
-	// the label whole again.
+	// the label whole again. The text is small enough for that in system
+	// fonts wider than the Mac's.
 	let mut d = doc(
-		"table{border-collapse:collapse;-stencil-table-floor:200px;-stencil-table-measure:\
-		 300px}td{padding:0}.wide{width:4000px}.fits{width:480px}.tight{width:380px}.scrolls{width:\
-		 300px}",
+		"table{font-size:13px;border-collapse:collapse;-stencil-table-floor:200px;\
+		 -stencil-table-measure:300px}td{padding:0}.wide{width:4000px}.fits{width:480px}.\
+		 tight{width:380px}.scrolls{width:300px}",
 	);
 	let prose = "Rescanned work folds before mounting and mounted folded blocks as stubs";
 	let texts = ["06-14", "Rarely, a borderline repro", prose];
@@ -3551,4 +3552,23 @@ fn disc_markers_size_in_device_px() {
 	assert_eq!(marker_at(&mut d), (-18.0, 15.0, 7.0, 5.0));
 	d.set_viewport(800.0, 600.0, 2.0);
 	assert_eq!(marker_at(&mut d), (-17.5, 14.5, 7.5, 5.0));
+}
+
+/// Turning `unicode-bidi` on or off lays the text out again.
+#[test]
+fn a_unicode_bidi_change_lays_out_again() {
+	let mut d = doc("p{margin:0;width:400px;font-size:16px}.auto{unicode-bidi:plaintext}");
+	let body = d.body();
+	let p = el(&mut d, body, Tag::P, "");
+	let text = d.append_text(p, "שלום");
+	let left = |d: &mut Document| {
+		d.flush();
+		let inline = d.node(p).layout.inline.as_ref().unwrap();
+		inline.span_rects(text).next().unwrap().x
+	};
+	assert_eq!(left(&mut d), 0.0);
+	d.add_class(p, "auto");
+	assert!(left(&mut d) > 200.0, "starts from the right");
+	d.remove_class(p, "auto");
+	assert_eq!(left(&mut d), 0.0);
 }

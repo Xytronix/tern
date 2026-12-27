@@ -6,7 +6,8 @@
 //! replacement too, the empty key's among them when the windows that
 //! restarted showed other keys; `tern reopen KEY` and the tray's Reopen
 //! Window open one any time), and ⌘Q in any
-//! window has every window run its quit before the app quits. A window opens
+//! window has every window agree ([`quit`]), then run its quit before the
+//! app quits. A window opens
 //! only once this machine's daemon took it: a daemon from before windows of
 //! their own hangs up on its hello, and a toast offers to restart it.
 //!
@@ -51,7 +52,8 @@
 //!
 //! The quick terminal counts for none of the rules above about the last
 //! window: closing the last other window quits the app, closing the quick
-//! window with it and keeping its sessions. A program pane it hands over
+//! window with it once it agrees too and keeping its sessions. A program
+//! pane it hands over
 //! ([`hand_over`]) opens as a tab in the main window focused last.
 //!
 //! [`Settings::global_hotkey`]: crate::settings::Settings::global_hotkey
@@ -77,6 +79,7 @@ use crate::{session::Handoff, settings::QuickStyle};
 
 #[cfg(any(target_os = "macos", windows))]
 mod lease;
+pub mod quit;
 
 /// The control protocol's `target` name of the windows after the first
 /// (`main`): it reaches the earliest of them still open.
@@ -94,11 +97,22 @@ struct Registry {
 	keys:       BTreeSet<String>,
 	/// The open windows' slots and wakes.
 	open:       Vec<(u64, stencil_thread::Wake)>,
+	/// Each window's nonzero count of panes with unread agent activity.
+	#[cfg(any(target_os = "macos", test))]
+	unread:     BTreeMap<u64, usize>,
+	/// The count last sent to the process-wide Dock tile; zero clears it.
+	#[cfg(any(target_os = "macos", test))]
+	badged:     usize,
 	/// The persistent session key of each live slot.
 	open_keys:  BTreeMap<u64, String>,
 	/// The last slot given.
 	next:       u64,
-	/// A quit under way.
+	/// A quit whose windows are still being asked ([`quit`]).
+	review:     Option<quit::Review>,
+	/// The system asked to quit and has not heard that Tern stays.
+	waits:      bool,
+	/// A quit under way: every window agreed, or it asks nobody (an
+	/// update's restart).
 	quitting:   Option<Quitting>,
 	/// The settings every window follows, as the window that last changed
 	/// one has them ([`sync_global`]).
@@ -174,11 +188,9 @@ struct Hotkeys {
 #[derive(Default)]
 struct Quick {
 	/// Its window.
-	window:  QuickWindow,
+	window: QuickWindow,
 	/// A press of its hotkey (or `tern quick`) it has yet to act on.
-	asked:   bool,
-	/// The last other window closed: it closes too, keeping its sessions.
-	closing: bool,
+	asked:  bool,
 }
 
 /// The quick terminal's window.
@@ -235,6 +247,8 @@ pub struct Window {
 	quick:    bool,
 	/// Its entry among the open windows, once it can be woken.
 	slot:     Option<Slot>,
+	/// Quitting despite the busy programs was confirmed here ([`quit`]).
+	certain:  bool,
 	/// The process-wide settings as this window last saw them.
 	seen:     Common,
 	/// The process's window saves of settings as this window last counted
@@ -320,9 +334,12 @@ impl Drop for Slot {
 				}
 				if r.quick.window == QuickWindow::Open(id) {
 					r.quick.window = QuickWindow::Closed;
-					r.quick.closing = false;
 				}
 				let mut takeover: Vec<stencil_thread::Wake> = Vec::new();
+				#[cfg(any(target_os = "macos", test))]
+				if r.unread.remove(&id).is_some() && r.badged != 0 {
+					takeover.extend(r.open.first().map(|(_, wake)| wake.clone()));
+				}
 				// The window after it takes the updater over:
 				// the first still open, even when the one woken before it
 				// closed before it did.
@@ -332,6 +349,18 @@ impl Drop for Slot {
 				// The window after it takes the global hotkeys over.
 				if held && r.hotkeys != Hotkeys::default() {
 					takeover.extend(r.holder().and_then(|slot| r.wake_of(slot)));
+				}
+				// A quit it was asking about is dropped; a window left tells the
+				// system.
+				if r
+					.review
+					.as_mut()
+					.is_some_and(|review| !review.goes_on_without(id))
+				{
+					r.review = None;
+				}
+				if r.waits && r.review.is_none() {
+					takeover.extend(r.open.first().map(|(_, wake)| wake.clone()));
 				}
 				// Panes on their way to it open in another window.
 				if let Some(to) = r.main_window()
@@ -603,6 +632,39 @@ fn follow_saves(app: &mut Tern) {
 	app.render();
 }
 
+/// Updates this window's contribution and returns a changed Dock badge.
+/// Counts are per pane, not per entry or repeat; ordinary OSC notifications
+/// are not requests for input.
+#[cfg(any(target_os = "macos", test))]
+fn dock_badge(app: &Tern) -> Option<usize> {
+	use crate::inbox::Kind;
+
+	let id = slot_of(app)?;
+	let enabled = app.session.settings.agents.dock_badge;
+	let mut panes = smallvec::SmallVec::<[u64; 8]>::new();
+	if enabled {
+		panes.extend(app.session.inbox.entries().iter().filter_map(|entry| {
+			matches!(entry.kind(), Kind::StatusWait | Kind::Finished | Kind::Failed)
+				.then_some(entry.pane)
+		}));
+		panes.sort_unstable();
+		panes.dedup();
+	}
+	REGISTRY.with_borrow_mut(|r| {
+		if panes.is_empty() {
+			r.unread.remove(&id);
+		} else {
+			r.unread.insert(id, panes.len());
+		}
+		let count = if enabled { r.unread.values().sum() } else { 0 };
+		if r.badged == count {
+			return None;
+		}
+		r.badged = count;
+		Some(count)
+	})
+}
+
 /// Brings window `app` in step with the process-wide settings
 /// ([`Registry::global`]). A change of one it sees in its own settings
 /// decides it for the process and wakes every window, which takes it on (so
@@ -810,17 +872,6 @@ pub fn take_quick_asked(app: &Tern) -> bool {
 	};
 	REGISTRY.with_borrow_mut(|r| {
 		r.quick.window == QuickWindow::Open(id) && std::mem::take(&mut r.quick.asked)
-	})
-}
-
-/// Whether window `app`, the quick terminal, closes because the last other
-/// window closed ([`close`]): it keeps its sessions.
-pub fn take_quick_closing(app: &Tern) -> bool {
-	let Some(id) = slot_of(app) else {
-		return false;
-	};
-	REGISTRY.with_borrow_mut(|r| {
-		r.quick.window == QuickWindow::Open(id) && std::mem::take(&mut r.quick.closing)
 	})
 }
 
@@ -1108,7 +1159,8 @@ pub fn close_ends_sessions(app: &Tern) -> bool {
 /// ([`Session::close_window`]: its sessions end and no launch reopens it)
 /// when [`close_ends_sessions`], else keeping them (`leave_daemon`). The
 /// last open window quits the app with it, so it also installs a
-/// downloaded build.
+/// downloaded build; with the quick terminal open it quits through
+/// [`quit::instead_of_closing`] instead.
 ///
 /// [`Session::close_window`]: crate::session::Session::close_window
 pub fn close(app: &mut Tern) {
@@ -1127,18 +1179,6 @@ pub fn close(app: &mut Tern) {
 	#[cfg(desktop)]
 	if !last {
 		leave_pending(app);
-	}
-	// The quick terminal goes with the last other window, keeping its
-	// sessions: its window would keep the app running.
-	if last && !app.is_quick() {
-		let wake = REGISTRY.with_borrow_mut(|r| {
-			let slot = r.quick_slot()?;
-			r.quick.closing = true;
-			r.wake_of(slot)
-		});
-		if let Some(wake) = wake {
-			wake.wake();
-		}
 	}
 }
 
@@ -1181,6 +1221,12 @@ fn take_back(app: &mut Tern) {
 		app.windows.new = false;
 		carried.append(&mut app.windows.carried);
 	}
+	// Nor does a window still starting get to show its own as Tern quits.
+	REGISTRY.with_borrow_mut(|r| {
+		if r.quitting.is_some() {
+			carried.extend(r.arriving.drain(..).map(|(_, handoff)| handoff));
+		}
+	});
 	for handoff in carried {
 		app.session.adopt_pane(handoff);
 	}
@@ -1321,6 +1367,16 @@ pub fn sync(app: &mut Tern, host: &mut Host) {
 	inherit(app);
 	follow_saves(app);
 	sync_global(app);
+	#[cfg(target_os = "macos")]
+	if let Some(count) = dock_badge(app) {
+		// AppKit has one tile for the whole process, not one per document.
+		let mut label = std::fmt::NumBuffer::new();
+		host.set_badge(if count == 0 {
+			None
+		} else {
+			Some(count.format_into(&mut label))
+		});
+	}
 	let session = &app.session;
 	let titled = app
 		.plugins
@@ -1504,7 +1560,14 @@ fn show(
 			r.keys.insert(given.clone());
 		});
 	}
-	session.join_daemon(client, welcome);
+	let restore = match &action {
+		Open::Restore => crate::session::hosts::RestoreIntent::Restore,
+		Open::Quick => crate::session::hosts::RestoreIntent::Quick,
+		Open::New { .. } => crate::session::hosts::RestoreIntent::Fresh,
+		#[cfg(target_os = "linux")]
+		Open::Launch(_) => crate::session::hosts::RestoreIntent::Fresh,
+	};
+	session.join_daemon(client, welcome, restore);
 	let mut app = Tern::new(session);
 	super::account::share(owner, &mut app);
 	stencil_kit::set_glass(&mut app.ui);
@@ -1539,9 +1602,10 @@ fn show(
 	let _ = stencil_window::open_app(host, app, &super::window::options(), TARGET);
 }
 
-/// What window `app` does about quitting now; `asked`: ⌘Q (or a restart)
-/// asked here, which begins it: every other window is woken to run its
-/// quit, and this one runs its own last.
+/// What window `app` does about quitting now; `asked`: the last window
+/// agreed here ([`quit`]) or a restart was asked for here, which begins it:
+/// every other window is woken to run its quit, and the one that was asked
+/// to quit runs its own last.
 pub fn quitting(app: &Tern, asked: bool) -> Quit {
 	let Some(id) = app.windows.slot.as_ref().map(|slot| slot.0) else {
 		// A window that can't be woken is on its own.
@@ -1550,10 +1614,24 @@ pub fn quitting(app: &Tern, asked: bool) -> Quit {
 	let (quit, wakes) = REGISTRY.with_borrow_mut(|r| {
 		let mut wakes: Vec<stencil_thread::Wake> = Vec::new();
 		if asked && r.quitting.is_none() {
-			let others = r.open.iter().filter(|(slot, _)| *slot != id);
-			wakes.extend(others.clone().map(|(_, wake)| wake.clone()));
-			let due = others.map(|(slot, _)| *slot).collect();
-			r.quitting = Some(Quitting { asker: Some(id), due, finished: false });
+			let asker = r
+				.review
+				.take()
+				.and_then(|review| review.last())
+				.unwrap_or(id);
+			wakes.extend(
+				r.open
+					.iter()
+					.filter(|(slot, _)| *slot != id)
+					.map(|(_, wake)| wake.clone()),
+			);
+			let due = r
+				.open
+				.iter()
+				.map(|(slot, _)| *slot)
+				.filter(|&slot| slot != asker)
+				.collect();
+			r.quitting = Some(Quitting { asker: Some(asker), due, finished: false });
 		}
 		let Registry { open, quitting, .. } = r;
 		let Some(q) = quitting else {
@@ -1596,6 +1674,82 @@ pub fn quitting(app: &Tern, asked: bool) -> Quit {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::session::{Alert, Session};
+
+	#[test]
+	fn dock_badge_follows_unread_agent_panes_not_notifications() {
+		let mut app =
+			Tern::new(Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true));
+		attach(&mut app, stencil_thread::Wake::default());
+		let s = &mut app.session;
+		s.settings.agents.notify_needs_attention = false;
+		s.settings.agents.notify_turn_finished = false;
+		let first = s.focus_id().unwrap();
+		s.new_space(None);
+		let second = s.focus_id().unwrap();
+		s.new_space(None);
+		let third = s.focus_id().unwrap();
+		for alert in [Alert::Bell, Alert::Done(0), Alert::Done(1), Alert::Exited(2), Alert::Waiting] {
+			s.record(third, alert, String::new());
+		}
+		s.record_status_wait(first, None);
+		s.record(first, Alert::Finished, String::new());
+		s.record(first, Alert::Finished, String::new());
+		s.record(second, Alert::Failed, String::new());
+		assert_eq!(dock_badge(&app), None, "off by default");
+		app.session.settings.agents.dock_badge = true;
+		assert_eq!(dock_badge(&app), Some(2), "each unread pane counts once");
+		app.session.resolve_status_wait(first);
+		assert_eq!(dock_badge(&app), None, "the first pane still has an unread turn");
+		let finished = app
+			.session
+			.inbox
+			.entries()
+			.iter()
+			.find(|e| e.alert == Alert::Finished)
+			.unwrap()
+			.seq;
+		app.session.dismiss_entry(finished);
+		assert_eq!(dock_badge(&app), Some(1));
+		app.session.focus(second);
+		app.session.seen();
+		assert_eq!(dock_badge(&app), Some(0), "reading clears the last unread turn");
+		app.session.record_status_wait(first, None);
+		assert_eq!(dock_badge(&app), Some(1));
+		app.session.resolve_status_wait(first);
+		assert_eq!(dock_badge(&app), Some(0), "resolving the only request clears the badge");
+	}
+
+	#[test]
+	fn dock_badge_keeps_other_windows_unread_counts_when_one_closes() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		};
+
+		let open = |wake| {
+			let mut settings = crate::settings::Settings::default();
+			settings.agents.dock_badge = true;
+			let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+			attach(&mut app, wake);
+			let pane = app.session.focus_id().unwrap();
+			app.session.record(pane, Alert::Finished, String::new());
+			app
+		};
+		let woken = Arc::new(AtomicBool::new(false));
+		let flag = woken.clone();
+		let mut first = open(stencil_thread::Wake::new(move || flag.store(true, Ordering::Relaxed)));
+		let second = open(stencil_thread::Wake::default());
+		assert_eq!(dock_badge(&first), Some(1));
+		assert_eq!(dock_badge(&second), Some(2));
+		first.session.settings.agents.dock_badge = false;
+		assert_eq!(dock_badge(&first), Some(0), "turning off the setting clears the whole tile");
+		first.session.settings.agents.dock_badge = true;
+		assert_eq!(dock_badge(&first), Some(2), "existing unread turns come back");
+		drop(second);
+		assert!(woken.load(Ordering::Relaxed));
+		assert_eq!(dock_badge(&first), Some(1));
+	}
 
 	/// The global hotkey settings register their keys from the window (alone
 	/// in its process), unregister one when cleared, and a press of either
