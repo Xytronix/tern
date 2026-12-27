@@ -9,8 +9,9 @@
 //! Before the hold the finger is a plain one: a drag pans the transcript
 //! as one anywhere on the grid does, and a tap on a tick glides to its
 //! mark as a press does, on the lift instead of the touch-down
-//! ([`stencil_kit::rail::tap`]). Pointers that don't touch the screen keep
-//! the rail's press, thumb drag and paging.
+//! ([`stencil_kit::rail::tap`]), unless another mark's took its place by
+//! then. Pointers that don't touch the screen keep the rail's press, thumb
+//! drag and paging.
 
 use std::sync::Arc;
 
@@ -62,6 +63,9 @@ pub struct Finger {
 	held:   bool,
 	/// The hold's timer, until it fires or the finger pans or lifts.
 	timer:  Option<TimerId>,
+	/// The mark whose tick it touched down on, which a tap glides to: its
+	/// block and [`crate::Mark::id`].
+	tap:    Option<(SurfaceId, Arc<str>)>,
 	/// The mark scrubbing last took the view to: its block and
 	/// [`crate::Mark::id`].
 	on:     Option<(SurfaceId, Arc<str>)>,
@@ -88,13 +92,15 @@ pub fn down(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 		doc.cancel_timer_for(root, timer);
 	}
 	let timer = doc.after_for(root, HOLD_MS, move |doc| hold(doc, root));
+	let tap = tapped(doc, grid, ev.y).map(|t| (t.key, Arc::clone(&t.id)));
 	grid.track.finger = Some(Finger {
-		start:  Vec2::new(ev.x, ev.y),
-		y:      ev.y,
+		start: Vec2::new(ev.x, ev.y),
+		y: ev.y,
 		panned: false,
-		held:   false,
-		timer:  Some(timer),
-		on:     None,
+		held: false,
+		timer: Some(timer),
+		tap,
+		on: None,
 	});
 	grid.show_bar(doc);
 	doc.set_state(root, node);
@@ -167,8 +173,9 @@ pub fn moved(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 }
 
 /// The finger lifted (true: it was one on the rail): a scrub lets the rail
-/// narrow, a tap on a tick glides to its mark.
-pub fn up(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
+/// narrow, a tap on a tick glides to its mark while the tick there is still
+/// that mark's.
+pub fn up(doc: &mut Document, root: NodeId) -> bool {
 	let mut handled = false;
 	lend(doc, root, |grid, doc, term| {
 		let Some(finger) = grid.track.finger.take() else {
@@ -182,14 +189,25 @@ pub fn up(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 			doc.remove_class(grid.track.bar, "scrub");
 		} else if !finger.panned
 			&& let Some(term) = term
-			&& let Some(Hit::Mark(i)) = overview::tap(doc, grid.track.bar, ev.y)
-			&& let Some(&Tick { key, index, .. }) = grid.track.tick_at.get(i)
+			&& let Some((key, id)) = finger.tap
+			&& let Some(tick) = tapped(doc, grid, finger.start.y)
+			&& tick.key == key
+			&& tick.id == id
 		{
+			let index = tick.index;
 			grid.glide_to(doc, term, key, index, false);
 		}
 		grid.show_bar(doc);
 	});
 	handled
+}
+
+/// The tick a finger's tap at viewport y `y` is on.
+fn tapped<'a>(doc: &Document, grid: &'a Grid, y: f32) -> Option<&'a Tick> {
+	match overview::tap(doc, grid.track.bar, y)? {
+		Hit::Mark(i) => grid.track.tick_at.get(i),
+		_ => None,
+	}
 }
 
 /// The system took the finger away: the rail lets go where it is.

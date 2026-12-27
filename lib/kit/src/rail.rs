@@ -656,8 +656,8 @@ fn track(doc: &Document, el: NodeId, y: f32) -> (f32, f32) {
 }
 
 /// What a tap at viewport y `y` lands on, without pressing the rail (a
-/// finger's tap, decided on its lift): the nearest mark within reach, even
-/// under the thumb, else the thumb or the track.
+/// finger's tap, which acts on its lift): the nearest mark within reach,
+/// even under the thumb, else the thumb or the track.
 pub fn tap(doc: &Document, el: NodeId, y: f32) -> Option<Hit> {
 	let (h, y) = track(doc, el, y);
 	doc.painted::<Rail>(el)?.tap_at(h, y)

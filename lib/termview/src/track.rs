@@ -266,7 +266,7 @@ pub fn bar_move(doc: &mut Document, root: NodeId, ev: &mut Event) {
 /// under the thumb glides to its mark; the bar fades after the usual pause.
 pub fn bar_up(doc: &mut Document, root: NodeId, ev: &mut Event) {
 	ev.stop();
-	if rail::up(doc, root, ev) {
+	if rail::up(doc, root) {
 		return;
 	}
 	lend(doc, root, |grid, ui, term| {

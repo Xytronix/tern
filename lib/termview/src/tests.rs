@@ -1617,12 +1617,7 @@ impl Reader {
 
 	/// Rests a finger on tick `n` until it grabs the rail.
 	fn grab(&mut self, n: usize) {
-		let finger = stencil_ui::Pointer {
-			kind: stencil_ui::PointerType::Touch,
-			id: 1,
-			..stencil_ui::Pointer::MOUSE
-		};
-		let mut ev = self.at_tick(EventKind::PointerDown, finger, n);
+		let mut ev = self.at_tick(EventKind::PointerDown, FINGER, n);
 		bar_down(&mut self.ui, self.handle.root(), &mut ev);
 		self.ui.update(self.ui.now + 1000.0);
 		self.ui.run_callbacks();
@@ -1722,6 +1717,13 @@ fn the_scrub_bubble_stays_with_the_prompt_in_view_as_more_load_above_it() {
 	}
 }
 
+/// A finger on the screen.
+const FINGER: stencil_ui::Pointer = stencil_ui::Pointer {
+	kind: stencil_ui::PointerType::Touch,
+	id: 1,
+	..stencil_ui::Pointer::MOUSE
+};
+
 /// What a click on tick `n` of `was`, under the thumb, heads for once the
 /// marks become each of `then` in turn during the press.
 fn clicked(was: &[Mark], then: &[&[Mark]], n: usize) -> Option<usize> {
@@ -1760,6 +1762,42 @@ fn a_tick_becoming_another_prompts_during_a_press_under_the_thumb_drops_its_clic
 	// Its prompt goes, then another comes in its place.
 	let other = [&plain[..2], &plain[3..]].concat();
 	assert_eq!(clicked(&plain, &[&plain[..2], &other], 2), None);
+}
+
+/// What a finger's tap on tick `n` of `was`, lifted over tick `lift` of it,
+/// heads for once the marks become `then` before the lift.
+fn finger_tapped(was: &[Mark], then: &[Mark], n: usize, lift: usize) -> Option<usize> {
+	let mut r = Reader::new();
+	r.set_marks(was.to_vec());
+	let root = r.handle.root();
+	let mut down = r.at_tick(EventKind::PointerDown, FINGER, n);
+	let mut up = r.at_tick(EventKind::PointerUp, FINGER, lift);
+	bar_down(&mut r.ui, root, &mut down);
+	r.set_marks(then.to_vec());
+	bar_up(&mut r.ui, root, &mut up);
+	r.grid().scrolling.glide.map(|g| g.index)
+}
+
+#[test]
+fn a_fingers_tap_goes_to_the_prompt_it_touched_or_nowhere_once_another_has_its_tick() {
+	// Ticks closer than a finger's reach.
+	let close = |topics: &[Option<&str>]| {
+		let mut marks = topic_marks(topics);
+		for mark in &mut marks {
+			mark.top /= 10.0;
+		}
+		marks
+	};
+	let (login, search) = (Some("Login page"), Some("Search"));
+	let plain = close(&[None; 8]);
+	assert_eq!(finger_tapped(&plain, &plain, 2, 2), Some(2));
+	// Its prompt joins a topic, and the next topic's tick is within reach.
+	let regrouped = close(&[login, login, login, search, search, search, search, search]);
+	assert_eq!(finger_tapped(&plain, &regrouped, 2, 2), None);
+	// Its tick stays while others go.
+	assert_eq!(finger_tapped(&plain, &regrouped, 3, 3), Some(3));
+	// The finger rolls onto the next tick before it lifts.
+	assert_eq!(finger_tapped(&plain, &plain, 2, 3), Some(2));
 }
 
 #[test]
