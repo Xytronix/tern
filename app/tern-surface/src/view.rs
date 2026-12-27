@@ -682,6 +682,12 @@ impl Chat {
 		matches!(self, Self::Console)
 	}
 
+	/// Whether code block heads are icons unless their node says otherwise:
+	/// not Console's, which spell the fence out (```` ```rust ````).
+	pub(crate) const fn icon_heads(self) -> bool {
+		!matches!(self, Self::Console)
+	}
+
 	/// The class the regions carry.
 	const fn class(self) -> &'static str {
 		match self {
@@ -1849,7 +1855,7 @@ pub(crate) struct Look {
 	chat: Chat,
 	/// The chat style the regions carry: [`Env::chat`] while the surface is
 	/// chat-styled ([`Surface::chat_styled`]), else none.
-	skin: Option<Chat>,
+	pub(crate) skin: Option<Chat>,
 	/// [`Env::chat_width`] the DOM was drawn with.
 	chat_width: ChatWidth,
 	/// [`Env::intro`] the DOM was drawn with.
