@@ -861,7 +861,58 @@ fn moving_a_tabs_only_pane_into_another_tab_closes_the_empty_tab() {
 }
 
 #[test]
-fn panes_moved_into_a_tab_fill_it_in_rows_like_new_blocks() {
+fn closing_a_pane_relayouts_only_while_fewer_than_relayout_on_close_remain() {
+	let rect = |x, y, w, h| layout::Rect { x, y, w, h };
+	let panes = |s: &Session| s.tab().expect("a tab").root.layout(layout::FULL).0;
+
+	// Default (0 = never): closing the left pane of 1|(2/3) leaves 2/3 stacked.
+	let mut s = session();
+	s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
+	assert_eq!(s.settings.relayout_on_close, 0);
+	let a = s.focus_id().expect("a pane");
+	let b = s.new_browser("", file::Where::Beside);
+	let c = s.new_browser("", file::Where::Beside);
+	s.close_pane(a);
+	assert_eq!(panes(&s), [(b, rect(0.0, 0.0, 1.0, 0.5)), (c, rect(0.0, 0.5, 1.0, 0.5))]);
+
+	// Threshold 4: 5 -> 4 does not relayout (4 is not < 4), 4 -> 3 and 3 -> 2
+	// do.
+	let mut s = session();
+	s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
+	s.settings.relayout_on_close = 4;
+	let p1 = s.focus_id().expect("a pane");
+	for _ in 0..4 {
+		s.new_browser("", file::Where::Beside);
+	}
+
+	// 5 -> 4: closing p1 leaves 4 panes in 3 columns, untouched.
+	s.close_pane(p1);
+	assert_eq!(panes(&s).len(), 4);
+	assert!((panes(&s)[0].1.w - 1.0 / 3.0).abs() < 1e-4, "4 panes should not relayout");
+
+	// Fresh 4-pane 2x2: closing top-right p2 leaves 3 (< 4) -> main + stack.
+	let mut s = session();
+	s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
+	s.settings.relayout_on_close = 4;
+	let p1 = s.focus_id().expect("a pane");
+	let p2 = s.new_browser("", file::Where::Beside);
+	let p3 = s.new_browser("", file::Where::Beside);
+	let p4 = s.new_browser("", file::Where::Beside);
+	s.close_pane(p2);
+	assert_eq!(panes(&s), [
+		(p1, rect(0.0, 0.0, 0.5, 1.0)),
+		(p3, rect(0.5, 0.0, 0.5, 0.5)),
+		(p4, rect(0.5, 0.5, 0.5, 0.5)),
+	]);
+
+	// 3 -> 2: closing left p1 leaves 2 (< 4) -> side by side instead of stacked.
+	s.close_pane(p1);
+	assert_eq!(panes(&s), [(p3, rect(0.0, 0.0, 0.5, 1.0)), (p4, rect(0.5, 0.0, 0.5, 1.0))]);
+	assert!(s.focus_id().is_some_and(|f| f == p3 || f == p4));
+}
+
+#[test]
+fn panes_moved_into_a_tab_fill_it_evenly_like_new_blocks() {
 	let mut s = session();
 	s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
 	let first = s.focus_id().expect("a pane");
@@ -880,9 +931,9 @@ fn panes_moved_into_a_tab_fill_it_in_rows_like_new_blocks() {
 	assert_eq!(s.tabs.len(), 1);
 	assert_eq!(s.tabs[0].root.layout(layout::FULL).0, [
 		(first, rect(0.0, 0.0)),
+		(moved[2], rect(0.0, 0.5)),
 		(moved[0], rect(0.5, 0.0)),
-		(moved[1], rect(0.0, 0.5)),
-		(moved[2], rect(0.5, 0.5)),
+		(moved[1], rect(0.5, 0.5)),
 	]);
 }
 

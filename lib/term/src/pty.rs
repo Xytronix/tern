@@ -643,49 +643,86 @@ impl SurfaceClock {
 }
 
 /// The surface and status facts a window can inspect without taking a
-/// background parser's screen. `S` holds the program's `hello` name.
+/// background parser's screen. `S` holds shared string fields (`app`,
+/// `live_title`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScreenSummary<S> {
 	/// The program named by a listening surface.
-	pub app:       Option<S>,
+	pub app:          Option<S>,
+	/// Some open surface's program listens for host events.
+	pub listening:    bool,
 	/// The active buffer has a live surface.
-	pub live:      bool,
+	pub live:         bool,
 	/// That live surface is a chat (not just one kept in history).
-	pub live_chat: bool,
+	pub live_chat:    bool,
+	/// The handle of the live surface, if any.
+	pub live_id:      Option<crate::SurfaceId>,
+	/// The title `o` gave the live surface, if any.
+	pub live_title:   Option<S>,
+	/// Whether the live surface flows inline (inline mode, or a stand-in
+	/// screen surface) and is not suspended.
+	pub live_flows:   bool,
+	/// The surface currently taking edits: the live surface, or the active
+	/// inline surface when hibernated with no live surface.
+	pub editing_id:   Option<crate::SurfaceId>,
+	/// Whether the program requested paste events (`Screen::paste_events`).
+	pub paste_events: bool,
 	/// The running command draws its frames in the cells
 	/// ([`Screen::command_drew`]).
-	pub drew:      bool,
+	pub drew:         bool,
 	/// The newest chat, including a closed transcript, and its document epoch.
-	pub chat_doc:  Option<(crate::SurfaceId, crate::surface::EpochId)>,
+	pub chat_doc:     Option<(crate::SurfaceId, crate::surface::EpochId)>,
 	/// The state and blocker of the current status record.
-	pub status:    Option<(crate::status::State, Option<crate::status::Blocker>)>,
+	pub status:       Option<(crate::status::State, Option<crate::status::Blocker>)>,
 }
 
 impl<'a> ScreenSummary<&'a str> {
 	fn of(screen: &'a Screen) -> Self {
 		let surfaces = screen.surfaces();
 		let live = surfaces.live();
+		let live_id = live.map(crate::Surface::key);
+		let live_flows = live.is_some_and(|s| {
+			matches!(s.mode(), crate::SurfaceMode::Inline)
+				|| (s.mode() == crate::SurfaceMode::Screen && !surfaces.covers(s))
+		}) && live.is_some_and(|s| !s.doc().suspended());
+		let editing_id = if live_id.is_none() && surfaces.hibernated().is_some() {
+			surfaces.active_inline_id()
+		} else {
+			live_id
+		};
 		Self {
-			app:       surfaces.app(),
-			live:      live.is_some(),
+			app: surfaces.app(),
+			listening: surfaces.listening(),
+			live: live.is_some(),
 			live_chat: live.is_some_and(crate::Surface::chat),
-			drew:      screen.command_drew(),
-			chat_doc:  surfaces
+			live_id,
+			live_title: live.and_then(crate::Surface::title),
+			live_flows,
+			editing_id,
+			paste_events: screen.paste_events(),
+			drew: screen.command_drew(),
+			chat_doc: surfaces
 				.iter()
 				.rfind(|s| s.chat())
 				.map(|s| (s.key(), s.doc().epoch())),
-			status:    screen.status().current().map(|r| (r.state, r.blocker)),
+			status: screen.status().current().map(|r| (r.state, r.blocker)),
 		}
 	}
 }
 
 #[cfg(native)]
 impl<S> ScreenSummary<S> {
-	const fn with_app<T>(&self, app: Option<T>) -> ScreenSummary<T> {
+	const fn with_strings<T>(&self, app: Option<T>, live_title: Option<T>) -> ScreenSummary<T> {
 		ScreenSummary {
 			app,
+			listening: self.listening,
 			live: self.live,
 			live_chat: self.live_chat,
+			live_id: self.live_id,
+			live_title,
+			live_flows: self.live_flows,
+			editing_id: self.editing_id,
+			paste_events: self.paste_events,
 			drew: self.drew,
 			chat_doc: self.chat_doc,
 			status: self.status,
