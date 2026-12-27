@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
+from .input import csi_final
 from .wire import Json
 
 
@@ -274,6 +275,7 @@ class KeyDecoder:
     def __init__(self) -> None:
         self._buf = bytearray()
         self._paste: bytearray | None = None
+        self._resume = 0  # where the scan for the end of a held CSI resumes
 
     @property
     def pending(self) -> bool:
@@ -309,7 +311,9 @@ class KeyDecoder:
                 continue
             key, used = self._one(buf, i, final)
             if used == 0:
+                self._resume = max(self._resume - i, 0)
                 break
+            self._resume = 0
             if key is not None:
                 out.append(key)
             i += used
@@ -326,12 +330,9 @@ class KeyDecoder:
             return (Key("escape"), 1) if final else (None, 0)
         nxt = buf[i + 1]
         if nxt == 0x5B:  # CSI
-            j = i + 2
-            while j < n and 0x30 <= buf[j] <= 0x3F:
-                j += 1
-            while j < n and 0x20 <= buf[j] <= 0x2F:
-                j += 1
+            j = csi_final(buf, max(i + 2, self._resume))
             if j >= n:
+                self._resume = j
                 return (None, n - i) if final else (None, 0)
             if not 0x40 <= buf[j] <= 0x7E:
                 return None, j - i

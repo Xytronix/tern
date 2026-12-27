@@ -10903,6 +10903,28 @@ fn two_taps_on_a_phone_picker_row_dont_activate_it_three_times() {
 }
 
 #[test]
+fn picker_tree_bounds_indent_guides() {
+	let mut pane = Pane::new();
+	pane.frame(json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+	["add", "pk", "layer", null, {"id": "pk", "k": "picker", "p": {
+		"layout": "tree", "items": [{"id": "a", "label": "Alpha", "depth": 0}],
+	}}]]));
+	pane.sync();
+	assert_eq!(only_text(&pane, "#pk-a .pk-label"), "Alpha");
+	assert!(all(&pane, "#pk-a .pk-g").is_empty());
+
+	// Check the first excess depth before u32::MAX so an uncapped renderer
+	// fails the assertion without attempting a huge allocation.
+	for (depth, guides) in [(2, 2), (32, 32), (33, 32), (u32::MAX, 32), (1, 1)] {
+		pane.frame(json!([["set", "pk", {
+			"items": [{"id": "a", "label": "Alpha", "depth": depth}],
+		}]]));
+		pane.sync();
+		assert_eq!(all(&pane, "#pk-a .pk-g").len(), guides, "depth {depth}");
+	}
+}
+
+#[test]
 fn a_select_only_phone_picker_commits_by_action_but_desktop_still_activates() {
 	let mut pane = Pane::new();
 	pane.phone = true;

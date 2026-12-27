@@ -1579,7 +1579,7 @@ func shellLines(pr map[string]any) []string {
 			return prefix + command
 		}
 		depth, _ := num(v["depth"])
-		result := prefix + strings.Repeat("  ", max(0, int(depth))) + command
+		result := prefix + strings.Repeat("  ", int(min(max(depth, 0), 64))) + command
 		if meta := str(v, "meta"); meta != "" {
 			result += "  " + meta
 		}

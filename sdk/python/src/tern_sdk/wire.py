@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypeAlias, get_args
@@ -117,17 +118,11 @@ def split(inner: bytes) -> Message | None:
     return Message(verb, tuple(params), inner[pos:])
 
 
+_LEADING_PARAMETER: Final = re.compile(rb"[A-Za-z0-9_-]++=[!-:<-~]*+;")
+
+
 def _leads_with_parameter(body: bytes, at: int) -> bool:
-    n = len(body)
-    i = at
-    while i < n and _key_byte(body[i]):
-        i += 1
-    if i == at or i >= n or body[i] != 0x3D:
-        return False
-    i += 1
-    while i < n and _value_byte(body[i]):
-        i += 1
-    return i < n and body[i] == 0x3B
+    return _LEADING_PARAMETER.match(body, at) is not None
 
 
 def _chunk_end(body: bytes, start: int, limit: int) -> int:
@@ -136,16 +131,23 @@ def _chunk_end(body: bytes, start: int, limit: int) -> int:
     if target >= n:
         return n
 
-    def safe(at: int) -> bool:
-        return body[at] & 0xC0 != 0x80 and not _leads_with_parameter(body, at)
-
-    for at in range(target, start, -1):
-        if safe(at):
-            return at
-    for at in range(target + 1, n):
-        if safe(at):
-            return at
-    return n
+    # Every byte of a parameter's key leads with that parameter, and the byte
+    # on either side of the key does not, so one look decides a whole key.
+    at = target
+    if _leads_with_parameter(body, at):
+        while at > start and _key_byte(body[at]):
+            at -= 1
+    while at > start and body[at] & 0xC0 == 0x80:
+        at -= 1
+    if at > start:
+        return at
+    at = target + 1
+    while at < n and body[at] & 0xC0 == 0x80:
+        at += 1
+    if _leads_with_parameter(body, at):
+        while _key_byte(body[at]):
+            at += 1
+    return at
 
 
 def chunks(body: bytes, limit: int) -> Iterator[bytes]:

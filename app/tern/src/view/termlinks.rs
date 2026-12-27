@@ -31,7 +31,8 @@
 //! nothing, since nothing here can reach its files. Existence is asked of
 //! [`crate::pathlink::Exists`] (this machine's worker, else the host's
 //! hub): until it answers there is no underline, and a click made
-//! meanwhile opens when the answer comes (within [`ARM_MS`]).
+//! meanwhile opens when the answer comes (within [`ARM_MS`]), unless a newer
+//! press or key came first.
 //!
 //! A pointer move with the modifier held reuses the row it read (the row's
 //! characters and columns, read again only when the row, the scroll or the
@@ -56,6 +57,7 @@ use std::{
 
 use serde_json::{Value, json};
 use stencil_math::Vec2;
+use stencil_platform::{Event, Host};
 use stencil_term::{Screen, SurfaceMode, SurfaceState};
 use stencil_termview::{
 	Grid,
@@ -64,6 +66,7 @@ use stencil_termview::{
 use stencil_ui::{
 	Document, EventKind, Modifiers, NodeId, PointerButton, Tag, css::Property as P, gfx::Rect, ui,
 };
+use stencil_window::{Extension, Lent};
 
 use super::{
 	Tern,
@@ -123,6 +126,8 @@ pub struct TermLinks {
 	target:             Target,
 	/// A click owns its destination until the stat request completes.
 	armed:              Option<PendingOpen>,
+	/// A second press must reach the same link before the click may open.
+	confirming:         bool,
 	/// Existence answers and the worker.
 	exists:             pathlink::Exists,
 	/// This machine's home directory (`~`), once needed.
@@ -466,11 +471,57 @@ impl PendingOpen {
 	}
 }
 
+/// The user went on to something else: a link clicked before it no longer
+/// opens over it.
+pub(super) fn interrupt(app: &mut Tern) {
+	app.links.armed = None;
+	app.links.confirming = false;
+}
+
+/// Ends a clicked link's wait at the next press or key ([`interrupt`]). It
+/// hears the window's events before anything handles them, so also a press
+/// no element gets (on a scrollbar, a window drag).
+#[derive(Default)]
+pub struct Interrupts;
+
+impl<D: 'static> Extension<D> for Interrupts {
+	fn host_event(
+		&mut self,
+		_host: Option<&mut Host>,
+		mut doc: Lent<'_>,
+		event: Event,
+	) -> Result<bool, Event> {
+		// An input method may send only text, the Edit menu only a command.
+		let went_on = match &event {
+			Event::Key { key, down: true, .. } => key.modifier().is_none(),
+			Event::PointerDown { .. } | Event::Text(_) | Event::Command(_) => true,
+			Event::Preedit { text, .. } => !text.is_empty(),
+			_ => false,
+		};
+		if went_on && let Some(app) = doc.any().downcast_mut::<Tern>() {
+			// The host counts by time and distance, not by target. Only `press`
+			// can confirm a double click; a scrollbar may keep it altogether.
+			if let Event::PointerDown { button: PointerButton::Primary, clicks: 2, mods, .. } = &event
+				&& link_mod(*mods)
+			{
+				// A plain click waits to see whether it becomes a double click,
+				// which selects a word instead.
+				app.links.armed.take_if(|open| open.plain);
+				app.links.confirming = app.links.armed.is_some();
+			} else {
+				interrupt(app);
+			}
+		}
+		Err(event)
+	}
+}
+
 /// An existence answer arrived: a click that waited opens, and the
 /// underline follows.
 fn answered(app: &mut Tern) {
 	let now = app.ui.now;
 	if let Some(mut open) = app.links.armed.take()
+		&& !app.links.confirming
 		&& now <= open.until
 		&& app.session.pane(open.pane).is_some()
 		&& !(open.plain && now >= open.from && app.session.focus_id() != Some(open.pane))
@@ -497,10 +548,22 @@ fn answered(app: &mut Tern) {
 /// the link modifier, else leaves that to its [`release`].
 fn press(app: &mut Tern, over: Over, button: PointerButton, mods: Modifiers, clicks: u32) {
 	let held = link_mod(mods);
-	if button != PointerButton::Primary || !(held || over.plain) || clicks > 1 {
+	let confirming = std::mem::take(&mut app.links.confirming);
+	if button != PointerButton::Primary || !(held || over.plain) || (clicks > 1 && !confirming) {
 		return;
 	}
 	aim(app, over, held);
+	if confirming {
+		let t = &app.links.target;
+		app.links.armed.take_if(|open| {
+			t.pane != Some(open.pane)
+				|| t.host != open.path.file.host
+				|| t.path != open.path.file.path
+				|| (t.line, t.col) != (open.path.line, open.path.col)
+				|| mods.alt != open.beside
+		});
+		return;
+	}
 	let links = &app.links;
 	let t = &links.target;
 	if t.pane != Some(over.pane) {

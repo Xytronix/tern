@@ -220,7 +220,12 @@ use super::*;
 /// 100: direct native local clients mark their hello (`Hello.native`) and on
 /// Linux report their allowlisted graphical-session environment for panes they
 /// start ([`Request::SessionEnv`], [`SESSION_ENV_LEVEL`]).
-/// 101: windows draw past moments (the surface feature `ago`), which
+/// 101: the file hub takes back a note's text a window still held when the
+/// hub before went away without writing it
+/// (`crate::files::wire::Request::Recover`, [`RECOVER_LEVEL`]).
+/// 102: windows tell the file hub what they renamed, and its buffers follow
+/// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
+/// 103: windows draw past moments (the surface feature `ago`), which
 /// daemons leave out while a window below [`AGO_LEVEL`] is attached, and
 /// daemons say what their clock reads ([`Reply::Welcome`]'s `now_ms`) and
 /// when output was written ([`Reply::Output`]'s `at_ms`).
@@ -230,7 +235,7 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 101;
+pub const VERSION: u32 = 103;
 
 /// The first level whose windows draw past moments (the surface feature
 /// `ago`).
@@ -238,7 +243,15 @@ pub const VERSION: u32 = 101;
 /// An older one draws them as running timers, so while one is attached
 /// daemons leave `ago` out of what they tell programs, which then send the
 /// time as text.
-pub const AGO_LEVEL: u32 = 101;
+pub const AGO_LEVEL: u32 = 103;
+
+/// The first level whose daemons have open files follow a rename
+/// (`crate::files::wire::Request::Moved`). An older one is told nothing.
+pub const MOVED_LEVEL: u32 = 102;
+
+/// The first level whose daemons weigh a note's text a window gives back
+/// against the note's file (`crate::files::wire::Request::Recover`).
+pub const RECOVER_LEVEL: u32 = 101;
 
 /// The first level whose daemons take a local Linux client's allowlisted
 /// graphical-session environment for panes it starts

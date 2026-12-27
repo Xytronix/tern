@@ -365,7 +365,10 @@ function kittyKey(params: string, modParam: number | undefined, mods: Mods): Key
  * more bytes or `flush()`.
  */
 export class KeyDecoder {
+   /** The undecided sequence, at the start of a buffer that may have room for more. */
    #held: Uint8Array = EMPTY;
+   /** Where scanning `#held` for its end resumes: its last byte, all before it is seen. */
+   #scanned = 0;
    /** The text of a bracketed paste so far, when inside one. */
    #paste: Uint8Array[] | null = null;
 
@@ -376,12 +379,29 @@ export class KeyDecoder {
 
    /** Decodes the next key bytes. */
    feed(data: Uint8Array): Key[] {
-      const bytes = this.#held.length > 0 ? concatBytes([this.#held, data]) : data;
-      this.#held = EMPTY;
+      const joined = this.#held.length > 0;
+      const bytes = joined ? this.#join(data) : data;
       const out: Key[] = [];
       const end = this.#decode(bytes, out, false);
-      this.#held = bytes.slice(end);
+      if (end === bytes.length) this.#held = EMPTY;
+      else this.#held = joined && end === 0 ? bytes : new Uint8Array(bytes.subarray(end));
+      this.#scanned = Math.max(0, this.#held.length - 1);
       return out;
+   }
+
+   /** `#held` with `data` after it, in the same buffer while that has room. */
+   #join(data: Uint8Array): Uint8Array {
+      const held = this.#held;
+      const size = held.length + data.length;
+      let buffer = held.buffer;
+      if (size > buffer.byteLength) {
+         const grown = new Uint8Array(size * 2);
+         grown.set(held);
+         buffer = grown.buffer;
+      }
+      const bytes = new Uint8Array(buffer, 0, size);
+      bytes.set(data, held.length);
+      return bytes;
    }
 
    /**
@@ -394,6 +414,7 @@ export class KeyDecoder {
       const bytes = this.#held;
       this.#held = EMPTY;
       this.#decode(bytes, out, true);
+      this.#scanned = 0;
       return out;
    }
 
@@ -445,7 +466,7 @@ export class KeyDecoder {
          return 2;
       }
       if (next === 0x5d || next === 0x5f) {
-         for (let j = i + 2; j < bytes.length; j++) {
+         for (let j = Math.max(i + 2, this.#scanned); j < bytes.length; j++) {
             if (bytes[j] === 0x07) return j + 1 - i;
             if (bytes[j] === ESC && bytes[j + 1] === 0x5c) return j + 2 - i;
          }
@@ -465,7 +486,7 @@ export class KeyDecoder {
       final: boolean
    ): number {
       const intro = bytes[at + 1];
-      let j = at + 2;
+      let j = Math.max(at + 2, this.#scanned);
       while (j < bytes.length && (bytes[j] ?? 0) >= 0x30 && (bytes[j] ?? 0) <= 0x3f) j++;
       while (j < bytes.length && (bytes[j] ?? 0) >= 0x20 && (bytes[j] ?? 0) <= 0x2f) j++;
       const f = bytes[j];

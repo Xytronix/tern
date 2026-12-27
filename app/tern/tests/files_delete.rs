@@ -1,5 +1,5 @@
-//! Delete, ⇧Delete, the name field and New Folder's key in the Files pane, in
-//! a headless window.
+//! Delete, ⇧Delete, F2, the name field and New Folder's key in the Files pane,
+//! in a headless window.
 
 use std::path::PathBuf;
 
@@ -172,6 +172,29 @@ fn delete_trashes_the_selection() {
 	assert!(!folder.doomed.exists());
 	assert!(folder.kept.exists());
 	assert!(trashed.exists(), "moved to the Trash, not deleted");
+}
+
+/// Renaming a file open with unsaved text keeps its block on it: Save writes
+/// the new name.
+#[test]
+fn a_renamed_open_file_saves_under_its_new_name() {
+	let mut folder = Folder::open("files-rename-open");
+	let renamed = folder.doomed.with_file_name("renamed.txt");
+	let _ = std::fs::remove_file(&renamed);
+	folder.run("files hide");
+	folder.run(&format!("file open {}", folder.doomed.display()));
+	folder.run("type x");
+	for line in ["files show", "files wait", "files cursor doomed.txt"] {
+		folder.run(line);
+	}
+	folder.press("F2");
+	folder.run("type renamed");
+	folder.press("Enter");
+	assert!(renamed.exists() && !folder.doomed.exists());
+	folder.run("file save");
+	folder.run("file wait saved");
+	assert!(std::fs::read_to_string(&renamed).unwrap().starts_with('x'));
+	assert!(!folder.doomed.exists(), "the old name came back");
 }
 
 #[test]

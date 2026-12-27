@@ -516,10 +516,11 @@ fn panes_a_script_starts_for_a_tailnet_peer_name_the_peer() {
 		.expect("its screen");
 	assert!(text.contains("mallory@github"), "{text}");
 
-	let elsewhere = script.in_window("other").expect("another window's script");
+	let mut elsewhere = script.in_window("other").expect("another window's script");
+	// Answered on the same connection, so after it said whom it acts for.
+	elsewhere.reload().expect("the daemon answers");
 	assert!(
-		Script::connect_to(&d.socket)
-			.expect("a second script")
+		elsewhere
 			.inspect()
 			.clients
 			.iter()
@@ -528,7 +529,6 @@ fn panes_a_script_starts_for_a_tailnet_peer_name_the_peer() {
 				&& c.identity == peer),
 		"a script it opens for another window acts for the peer too"
 	);
-	drop(elsewhere);
 }
 
 #[test]

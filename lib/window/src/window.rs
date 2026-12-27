@@ -2108,6 +2108,8 @@ impl<D: Doc> DocWindow<D> {
 		self.catch_up(host);
 		if matches!(event, Event::CloseRequested) {
 			tracing::info!(window = self.name, "window close requested");
+		} else if matches!(event, Event::QuitRequested) {
+			tracing::info!(window = self.name, "quit requested");
 		}
 		// Ahead of the document's system, which takes the event as its own.
 		// The event path requests the frame that makes up for it.

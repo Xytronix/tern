@@ -1455,6 +1455,53 @@ fn capture_terminal(
 	(term, rx)
 }
 
+/// A chat that hands its pane to a sign-in closes its surface, then adopts
+/// it over a new connection, counting its frames from 1 again. The window
+/// acknowledges those it draws although it drew as many before: left
+/// waiting, the chat would hold back its next frame (an approval, say) until
+/// the pane was hidden (#167).
+#[test]
+fn a_shown_chat_that_adopts_its_surface_keeps_its_frame_credits() {
+	let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let pane = app.session.focus_id().unwrap();
+	let (term, rx) = capture_terminal(chat_screen(1));
+	app.session.pane_mut(pane).unwrap().term = Some(term);
+	let mut t = 0.0;
+	let mut draw = |app: &mut Tern, bytes: &[u8]| -> Vec<u64> {
+		app.stage.reclaim_terms(&mut app.session);
+		app.session
+			.pane_mut(pane)
+			.and_then(|p| p.term.as_mut())
+			.expect("a terminal")
+			.screen_mut()
+			.feed(bytes);
+		app.render();
+		t += 100.0;
+		frame_at(app, t);
+		let written: Vec<u8> = rx.drain().flatten().collect();
+		captured_events(&written)
+			.into_iter()
+			.filter(|event| event["ev"] == "ack")
+			.filter_map(|event| event["s"].as_u64())
+			.collect()
+	};
+	let frame = |seq: u64| {
+		let ops = serde_json::json!([["set", "main", {"gap": if seq == 1 { "sm" } else { "md" }}]]);
+		let frame = serde_json::json!({"sf": "s1", "s": seq, "ops": ops});
+		format!("\x1b_tsp;f;{frame}\x1b\\")
+	};
+	assert_eq!(draw(&mut app, b""), [1]);
+	assert_eq!(draw(&mut app, frame(2).as_bytes()), [2]);
+
+	let close = serde_json::json!({"id": "s1", "keep": true});
+	let adopt = serde_json::json!({"id": "s1", "adopt": true, "chat": true});
+	let again = format!("\x1b_tsp;x;{close}\x1b\\\x1b_tsp;o;{adopt}\x1b\\{}{}", frame(1), frame(2));
+	assert_eq!(draw(&mut app, again.as_bytes()), [2], "as many frames as before");
+	assert_eq!(draw(&mut app, frame(3).as_bytes()), [3]);
+	assert!(draw(&mut app, b"").is_empty(), "each is acknowledged once");
+}
+
 /// Send pressed while the link to a remote chat is lost reaches the agent
 /// once, when the link is back; a confirmation pressed meanwhile never does.
 #[test]
