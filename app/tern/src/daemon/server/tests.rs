@@ -8292,7 +8292,7 @@ mod hibernation {
 	fn a_commit_for_a_replaced_program_is_dropped() {
 		let dir = tempfile::tempdir().unwrap();
 		let (wakeup, notes) = channel().unwrap();
-		let mut daemon = hibernating(&dir.path().join("daemon.sock"), Store::new(None), notes);
+		let mut daemon = Daemon::new(&dir.path().join("daemon.sock"), Store::new(None), notes);
 		let run = daemon.epoch;
 		let window = hello_at(&mut daemon, 1, wire::VERSION);
 		let other = hello_at(&mut daemon, 2, wire::VERSION);
