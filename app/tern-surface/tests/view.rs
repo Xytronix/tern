@@ -21506,13 +21506,16 @@ fn a_past_moment_shows_its_age_with_the_exact_time_on_hover_and_nothing_without_
 #[test]
 fn a_past_moment_is_current_and_wakes_again_in_the_frame_that_shows_its_pane_again() {
 	let mut pane = Pane::new();
-	pane.main(&[json!({"id": "a", "k": "elapsed", "p": {"age": 0, "format": "ago"}})]);
+	let start = stencil_time::clock::now().as_millisecond();
+	pane.view.set_wall_at(Some(start - 60_000));
+	pane.main(&[json!({"id": "a", "k": "elapsed", "p": {"age": 60_000, "format": "ago"}})]);
 	let text = |pane: &Pane| pane.app.ui.text_content(pane.el("a").expect("drawn"));
 	assert_eq!(text(&pane), "just now");
-	pane.view.tick(&mut pane.app.ui, pane.now);
+	assert_eq!(pane.view.tick(&mut pane.app.ui, pane.now), None, "a time that stands still");
 	pane.away(true);
 	assert_eq!(pane.view.tick(&mut pane.app.ui, pane.now), None, "nothing to wake for unseen");
-	pane.view.set_wall_ahead(60_000);
+	// The clock runs on, a minute later.
+	pane.view.set_wall_at(None);
 	pane.now += 60_000.0;
 	pane.away(false);
 	pane.sync();

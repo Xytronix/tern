@@ -106,7 +106,8 @@ impl TernPlayer {
 
 	/// Feed output bytes; `at` is the event's ms (TSP surface clock). Empty
 	/// bytes only say that playback reached `at`: feed them after a seek into a
-	/// quiet stretch.
+	/// quiet stretch, and now and then while one plays. Past moments ("5m
+	/// ago") stand still between feeds, as in a paused or finished clip.
 	pub fn feed(&self, bytes: &[u8], at: f64) {
 		self.handle.feed(bytes, at);
 	}

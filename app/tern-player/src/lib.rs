@@ -21,7 +21,8 @@
 //! player.keyframe(snapshot, ms);           // `k`: Screen::save() bytes
 //! player.feed(new TextEncoder().encode(text), ms); // `o` (and `x` bytes)
 //! player.resize(cols, rows);               // `r`
-//! player.feed(new Uint8Array(), position); // after a seek: where it landed
+//! player.feed(new Uint8Array(), position); // after a seek: where it landed;
+//!                                          // and as a quiet stretch plays
 //! canvas.style.aspectRatio = `${player.width()} / ${player.height()}`;
 //! // …later
 //! player.free();

@@ -2,8 +2,8 @@
 //! clock time, with its date on another day, all in the viewer's time zone.
 //!
 //! A moment on screen asks for a wakeup when its own text changes: once a
-//! minute within the hour, then at midnight; those of other days and those off
-//! screen ask for none.
+//! minute within the hour, then at midnight; those of other days, those off
+//! screen and those told at a time that stands still ask for none.
 
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 use stencil_hash::HashMap;
@@ -15,6 +15,11 @@ use crate::kinds::calendar;
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
+
+/// How far (ms) the wall clock and the document's may drift apart before a
+/// wakeup asked for is asked for anew: more is a clock that was set, or a
+/// machine that slept.
+const DRIFT: f64 = 1000.0;
 
 fn at(ms: i64) -> Timestamp {
 	Timestamp::from_millisecond(ms).unwrap_or_default()
@@ -96,23 +101,42 @@ struct Drawn {
 #[derive(Default)]
 pub struct Agos {
 	/// Element and moment (Unix ms) by node id.
-	map:              HashMap<String, (NodeId, i64)>,
+	map:     HashMap<String, (NodeId, i64)>,
 	/// The texts as last written.
-	drawn:            Option<Drawn>,
+	drawn:   Option<Drawn>,
 	/// The viewer reads a 12-hour clock.
-	hour12:           bool,
-	/// How far (ms) the time they are told at is ahead of the wall clock
-	/// ([`crate::View::set_wall_ahead`]).
-	pub(crate) ahead: i64,
+	hour12:  bool,
+	/// The time (Unix ms) they are told at, `None` the wall clock's
+	/// ([`crate::View::set_wall_at`]).
+	wall_at: Option<i64>,
 	/// One was shown since the last tick, perhaps before its first layout: that
 	/// tick asks for its wakeup wherever it is.
-	fresh:            bool,
+	fresh:   bool,
+	/// The wakeup last asked for: when a text on screen changes (Unix ms), and
+	/// the document time (ms) that stands for it. Every tick until then asks
+	/// for this same one, as the document keeps each it did not have yet.
+	asked:   Option<(i64, f64)>,
 }
 
 impl Agos {
 	/// The time (Unix ms) the moments are told at.
 	pub(crate) fn now(&self) -> i64 {
-		clock::now().as_millisecond().saturating_add(self.ahead)
+		self
+			.wall_at
+			.unwrap_or_else(|| clock::now().as_millisecond())
+	}
+
+	/// The time set with [`Self::set_wall_at`].
+	pub(crate) const fn wall_at(&self) -> Option<i64> {
+		self.wall_at
+	}
+
+	/// Tells the moments at `at` (Unix ms), or by the wall clock.
+	pub(crate) fn set_wall_at(&mut self, at: Option<i64>) {
+		if self.wall_at != at {
+			self.wall_at = at;
+			self.asked = None;
+		}
 	}
 
 	/// Follows the viewer's clock convention: a change has the next tick
@@ -171,6 +195,10 @@ impl Agos {
 				due = due.min(wait(then, wall, &zone).map_or(i64::MAX, |ms| wall.saturating_add(ms)));
 			}
 			self.drawn = Some(Drawn { span: wall..due, zone: zone.clone(), locale });
+			self.asked = None;
+		}
+		if self.wall_at.is_some() {
+			return None;
 		}
 		let wait = self
 			.map
@@ -183,8 +211,18 @@ impl Agos {
 			})
 			.filter_map(|&(_, then)| wait(then, wall, &zone))
 			.min()?;
+		let deadline = wall.saturating_add(wait);
 		#[expect(clippy::cast_precision_loss, reason = "a day of ms at most")]
-		Some(now + wait as f64)
+		let due = now + wait as f64;
+		if let Some((until, at)) = self.asked
+			&& until == deadline
+			&& at > now
+			&& (at - due).abs() <= DRIFT
+		{
+			return Some(at);
+		}
+		self.asked = Some((deadline, due));
+		Some(due)
 	}
 }
 
@@ -326,6 +364,49 @@ mod tests {
 		ui.set_scroll(scroller, 0.0, 0.0);
 		ui.update(2.0);
 		assert_eq!(due(&mut ui), Some(60_000.0));
+	}
+
+	#[test]
+	fn many_ticks_ask_for_one_wakeup_until_its_time_changes() {
+		let mut ui = Document::new();
+		ui.set_viewport(200.0, 100.0, 1.0);
+		let body = ui.body();
+		let el = ui.create(stencil_ui::Tag::Div);
+		ui.set_attr(el, "style", "height: 20px");
+		ui.append(body, el);
+		let start = ms("2026-12-24T13:32:20Z");
+		let midnight = ms("2026-12-25T00:00:00Z");
+		let mut agos = Agos { fresh: true, ..Agos::default() };
+		agos.map.insert("a".to_owned(), (el, start - 2 * HOUR));
+		let first = agos.tick_at(&mut ui, 0.3, start, TimeZone::UTC);
+		let first = first.expect("a wakeup for the one just shown");
+		assert_eq!(first, 0.3 + (midnight - start) as f64);
+		ui.update(0.3);
+		let mut tick = |agos: &mut Agos, now: f64, wall: i64| {
+			let due = agos.tick_at(&mut ui, now, wall, TimeZone::UTC);
+			due.expect("a wakeup")
+		};
+		let mut now = 0.3;
+		for frame in 0..2000 {
+			now += 16.0 + f64::from(frame % 7) * 0.37;
+			let wall = start + now as i64;
+			assert_eq!(tick(&mut agos, now, wall), first, "frame {frame}");
+		}
+
+		// The wall clock jumps an hour ahead: midnight is an hour nearer.
+		let wall = start + now as i64 + HOUR;
+		let jumped = tick(&mut agos, now, wall);
+		assert_eq!(jumped, now + (midnight - wall) as f64);
+		now += 16.4;
+		assert_eq!(tick(&mut agos, now, wall + 16), jumped);
+
+		// One whose text changes sooner.
+		agos.map.insert("b".to_owned(), (el, wall - 5 * MINUTE));
+		let sooner = tick(&mut agos, now, wall + 16);
+		assert_eq!(sooner, now + (MINUTE - 16) as f64);
+		// Woken a moment early, it asks again, not for a time gone by.
+		let early = tick(&mut agos, sooner, wall + MINUTE - 1);
+		assert_eq!(early, sooner + 1.0);
 	}
 
 	#[test]

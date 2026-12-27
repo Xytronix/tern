@@ -161,10 +161,11 @@ impl View {
 	}
 
 	/// Has the view tell its past moments (`elapsed` `format:"ago"`) as of
-	/// `ms` ahead of the wall clock (behind it when negative), for a host that
-	/// shows another time than now, as a recording's.
-	pub fn set_wall_ahead(&mut self, ms: i64) {
-		self.st.borrow_mut().clocks.agos.ahead = ms;
+	/// `at` (Unix ms), which stands still until the next call, for a host that
+	/// shows another time than now, as a recording's. `None` follows the wall
+	/// clock.
+	pub fn set_wall_at(&mut self, at: Option<i64>) {
+		self.st.borrow_mut().clocks.agos.set_wall_at(at);
 	}
 
 	/// The pane is switching to this chat. Present its existing messages
@@ -1110,10 +1111,10 @@ impl View {
 	/// Remounts without keeping half-written drawing state. Only the host's
 	/// wire id, copy flag, time and outstanding media releases survive.
 	fn remount(&mut self, ui: &mut stencil_ui::Document) -> bool {
-		let (regions, sf, copy, paced, ahead) = {
+		let (regions, sf, copy, paced, wall_at) = {
 			let st = self.st.borrow();
-			let ahead = st.clocks.agos.ahead;
-			(st.regions, st.sf.clone(), st.host.copy, st.transcript.pacing, ahead)
+			let wall_at = st.clocks.agos.wall_at();
+			(st.regions, st.sf.clone(), st.host.copy, st.transcript.pacing, wall_at)
 		};
 		let [Some(main), Some(dock), Some(layer)] = regions.map(|el| ui.parent(el)) else {
 			return false;
@@ -1131,7 +1132,7 @@ impl View {
 		st.sf = sf;
 		st.host.copy = copy;
 		st.transcript.pacing = paced;
-		st.clocks.agos.ahead = ahead;
+		st.clocks.agos.set_wall_at(wall_at);
 		st.out = out;
 		true
 	}

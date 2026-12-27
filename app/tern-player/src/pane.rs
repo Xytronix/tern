@@ -123,7 +123,8 @@ impl Pane {
 		dark: bool,
 		hour12: bool,
 	) -> Self {
-		screen.set_surface_wall(wall_ms());
+		let now = wall_ms();
+		screen.set_surface_wall(now);
 		set_hour12(&mut screen, hour12);
 		let inbox = Inbox::new();
 		let term = Rc::new(RefCell::new(Terminal::remote(screen, Silent, &inbox)));
@@ -134,7 +135,7 @@ impl Pane {
 			inbox,
 			el,
 			grid,
-			views: Views::default(),
+			views: Views { present: now, ..Views::default() },
 			dark,
 			sized: None,
 			measured: None,
@@ -166,7 +167,7 @@ impl Pane {
 					.with_grid(doc, |grid, doc| grid.drop_block(doc, m.key));
 			}
 		}
-		self.views = Views::default();
+		self.views = Views { present: now, ..Views::default() };
 		self.grid.with_grid(doc, Grid::reset);
 		*self.term.borrow_mut() = Terminal::remote(screen, Silent, &self.inbox);
 		self.size(doc);
@@ -181,14 +182,14 @@ impl Pane {
 
 	/// Feeds `bytes` the program wrote at `at` (ms into the recording: the
 	/// TSP surface clock), the recording having reached `reached` with what is
-	/// fed along with it: that is the present its past moments are told at, so
-	/// a seek, a pause or another speed puts them right with the next output.
+	/// fed along with it: that is the present its past moments are told at
+	/// until more is fed, so they stand still in a paused or finished clip.
 	pub fn feed(&mut self, bytes: &[u8], at: u64, reached: u64) {
-		let now = wall_ms();
+		let present = self.views.present;
 		let start = *self
 			.start
-			.get_or_insert_with(|| now.saturating_sub_unsigned(reached));
-		self.views.ahead = start.saturating_add_unsigned(reached).saturating_sub(now);
+			.get_or_insert_with(|| present.saturating_sub_unsigned(reached));
+		self.views.present = start.saturating_add_unsigned(reached);
 		let mut term = self.term.borrow_mut();
 		term.set_surface_clock(SurfaceClock::Fixed {
 			ms:   at,
@@ -482,9 +483,9 @@ struct Views {
 	/// surface, its document version and the UI document's structure
 	/// generation they were read at.
 	docked:   Option<Docked>,
-	/// How far (ms) the recording's present is ahead of the wall clock
+	/// The recording's present (Unix ms on [`Pane::start`]'s timeline)
 	/// ([`Pane::feed`]).
-	ahead:    i64,
+	present:  i64,
 }
 
 /// The live inline view's floor and slot, with what they were read at:
@@ -554,7 +555,7 @@ impl Views {
 				continue;
 			};
 			let env = env(surfaces, dark, cell, ui.now);
-			m.view.set_wall_ahead(self.ahead);
+			m.view.set_wall_at(Some(self.present));
 			m.remark |= m.view.sync(ui, surface, &env);
 			// The live inline surface's composer floors the pane's dock.
 			if tail == Some(key) {

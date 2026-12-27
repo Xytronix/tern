@@ -85,7 +85,8 @@ impl Handle {
 
 	/// Feeds output the program wrote `at` ms into the recording. Empty
 	/// `bytes` only say that the recording reached `at`, as after a seek into
-	/// a quiet stretch.
+	/// a quiet stretch or while one plays: past moments stand still between
+	/// feeds.
 	pub fn feed(&self, bytes: &[u8], at: f64) {
 		let at = at.max(0.0) as u64;
 		self.push(Command::Feed(bytes.to_vec(), at));
@@ -492,6 +493,60 @@ mod tests {
 		show();
 		handle.feed(b"", 67.0 * MINUTE);
 		assert_eq!(reads(&mut player, "key"), "12m ago");
+	}
+
+	/// Lets the viewer's clock run on past what is left of the minute at
+	/// [`ALMOST`].
+	fn wait() {
+		std::thread::sleep(std::time::Duration::from_millis(200));
+	}
+
+	/// Just short of a minute into the recording.
+	const ALMOST: f64 = MINUTE - 100.0;
+
+	#[test]
+	fn past_moments_stand_still_in_a_paused_or_finished_clip() {
+		let (mut player, handle) = Player::new(80, 24, true, 1.0);
+		handle
+			.keyframe(&surface().save(), Some(0.0))
+			.expect("a snapshot");
+		handle.feed(&moment(2, "a"), 0.0);
+		handle.feed(b".", ALMOST);
+		assert_eq!(reads(&mut player, "a"), "just now");
+		wait();
+		assert_eq!(reads(&mut player, "a"), "just now", "paused, or at its end");
+		// Played on: the time it stood still does not count.
+		handle.feed(b".", 2.0 * MINUTE - 100.0);
+		assert_eq!(reads(&mut player, "a"), "1m ago");
+		handle.feed(b"", 2.0 * MINUTE);
+		assert_eq!(reads(&mut player, "a"), "2m ago");
+	}
+
+	#[test]
+	fn past_moments_stand_still_after_a_seek_in_a_paused_clip() {
+		let (mut player, handle) = Player::new(80, 24, true, 1.0);
+		let mut screen = surface();
+		screen.set_surface_wall(0);
+		screen.feed(&moment(2, "key"));
+		screen.set_surface_wall(ALMOST as i64);
+		let saved = screen.save();
+		// To a keyframe, with its time and without.
+		for at in [Some(ALMOST), None] {
+			handle.keyframe(&saved, at).expect("a snapshot");
+			assert_eq!(reads(&mut player, "key"), "just now");
+			wait();
+			assert_eq!(reads(&mut player, "key"), "just now", "{at:?}");
+			handle.feed(b".", ALMOST);
+			assert_eq!(reads(&mut player, "key"), "just now", "{at:?}, played on");
+			handle.feed(b".", 3.0 * MINUTE);
+			assert_eq!(reads(&mut player, "key"), "3m ago", "{at:?}, played on");
+		}
+		// Into the quiet after it.
+		handle.keyframe(&saved, Some(ALMOST)).expect("a snapshot");
+		handle.feed(b"", 5.0 * MINUTE + ALMOST);
+		assert_eq!(reads(&mut player, "key"), "5m ago");
+		wait();
+		assert_eq!(reads(&mut player, "key"), "5m ago");
 	}
 
 	#[test]
