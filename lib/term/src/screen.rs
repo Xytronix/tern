@@ -47,6 +47,7 @@ use std::{
 
 use stencil_color::Rgb8;
 
+pub(crate) use self::surface::PreparedSurfaceFrame;
 pub use self::{
 	commands::CommandBlock,
 	dcs::TmuxControl,
@@ -764,6 +765,16 @@ struct SurfaceState {
 	/// The program's live audio queries, for the host to route, until
 	/// [`Screen::take_live_queries`].
 	live:               Vec<crate::surface::LiveQuery>,
+	/// Set during [`Screen::feed_yielding`] so a completed large TSP `f`
+	/// message is stashed in `deferred_frame` instead of parsed under the
+	/// screen lock.
+	defer_large_frame:  bool,
+	/// A completed large TSP `f` message waiting for off-lock JSON decode and
+	/// pre-building.
+	deferred_frame:     Option<crate::surface::wire::Message>,
+	/// Bumped on RIS (`surfaces_reset`) so a stale off-lock prepared frame is
+	/// discarded if a reset intervened.
+	generation:         u64,
 }
 
 impl std::fmt::Debug for Screen {
@@ -912,6 +923,9 @@ impl Screen {
 				missing_blobs: Vec::new(),
 				live_audio: false,
 				live: Vec::new(),
+				defer_large_frame: false,
+				deferred_frame: None,
+				generation: 0,
 			},
 			version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
 			used_rows: AtomicU16::new(0),
@@ -995,6 +1009,23 @@ impl Screen {
 	/// Parses program output into the screen.
 	pub fn feed(&mut self, bytes: &[u8]) {
 		self.feed_tee(bytes, None, None);
+	}
+
+	/// Parses program output without a mirror tee, yielding right after any
+	/// completed large TSP `f` (frame) APC so the caller can parse its JSON
+	/// and pre-build its nodes off the screen lock. Returns the bytes consumed.
+	pub(crate) fn feed_yielding(&mut self, bytes: &[u8]) -> usize {
+		self.touch();
+		let _span = tracing::trace_span!("vt", bytes = bytes.len()).entered();
+		self.gfx.image_relay.relaying(false);
+		self.tsp.defer_large_frame = true;
+		let mut parser = std::mem::take(&mut self.parser);
+		let consumed = parser.advance_yielding(self, bytes);
+		self.parser = parser;
+		self.tsp.defer_large_frame = false;
+		self.lens_fed();
+		self.sweep_surface_anchors();
+		consumed
 	}
 
 	/// Whether the output fed so far stopped inside an escape sequence or a

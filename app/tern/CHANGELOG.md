@@ -17,6 +17,15 @@ versions (`src/changelog.rs`).
 
 - **Idle scrollback limit** (off by default): Settings › Terminal › Scrolling can permanently trim the oldest lines of long-idle terminals to save memory
 
+### Fixed
+
+- Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
+
+#### omp & agent chats
+
+- Long agent chats could freeze or drop frames while receiving large updates or running with Clawdi open
+- Text just typed in omp's composer disappeared for a moment after an arrow key, a paste or a word delete while omp was busy
+
 ## 1.0.5
 
 ### Changed

@@ -108,11 +108,10 @@ impl Mark {
 	}
 
 	fn reported(p: &Pane) -> Option<Self> {
-		let current = p.statuses().is_some_and(Records::reported);
 		match p.state() {
 			Some(State::Blocked) => Some(Self::Waiting),
-			Some(State::Error) if current => Some(Self::Failed),
-			Some(State::Done) if current => Some(Self::Done),
+			Some(State::Error) if p.statuses().is_some_and(Records::reported) => Some(Self::Failed),
+			Some(State::Done) if p.statuses().is_some_and(Records::reported) => Some(Self::Done),
 			_ => p.busy().then_some(Self::Working),
 		}
 	}
