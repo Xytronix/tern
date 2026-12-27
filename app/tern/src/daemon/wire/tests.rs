@@ -163,6 +163,7 @@ fn every_message_round_trips_through_a_frame() {
 			reopens:   None,
 		}),
 		Request::Input { pane: 7, bytes: Bytes::from_static(b"ls\r\x1b[A") },
+		Request::Composed { pane: 7, bytes: Bytes::from("かな"), run: 9, program: 3 },
 		Request::Resize { pane: 7, cols: 120, rows: 40, width: 960, height: 640 },
 		Request::Kill { pane: 7 },
 		Request::Clear { pane: 7 },
@@ -501,6 +502,7 @@ fn every_message_round_trips_through_a_frame() {
 			screen:     Bytes::from_static(b"\x1b[1;1Hx"),
 			instance:   5,
 			restart_id: 9,
+			program:    4,
 		},
 		Reply::Snapshot {
 			pane:       2,
@@ -511,6 +513,7 @@ fn every_message_round_trips_through_a_frame() {
 			screen:     Bytes::new(),
 			instance:   0,
 			restart_id: 0,
+			program:    0,
 		},
 		Reply::History {
 			pane:       2,
@@ -1641,6 +1644,7 @@ fn hibernation_messages_round_trip_and_ride_their_streams() {
 		wake_error:       Some(String::from("spawn failed")),
 		instance:         7,
 		history_lines:    120,
+		program:          2,
 	};
 	assert_eq!(hibernated.route(), Some(Route::Pane(3)));
 	assert_eq!(Reply::decode(Bytes::from(hibernated.encode())), Ok(hibernated));

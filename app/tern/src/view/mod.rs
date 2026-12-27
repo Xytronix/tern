@@ -1674,7 +1674,7 @@ fn grid_holds(doc: &mut Document, root: NodeId, input: Sending<'_>) -> bool {
 /// `TermPolicy::take_text`: text typed or committed into the grid that is
 /// not the program's: dropped while a chat's web page has the keyboard,
 /// one character the extra keys hold modifiers for, or the composer's.
-fn grid_text(doc: &mut Document, _: NodeId, text: &str) -> bool {
+fn grid_text(doc: &mut Document, root: NodeId, text: &str) -> bool {
 	let Some(ctx) = keys::KeyContext::current(doc) else {
 		return false;
 	};
@@ -1692,12 +1692,42 @@ fn grid_text(doc: &mut Document, _: NodeId, text: &str) -> bool {
 	}
 	if ctx.composer_inserts() {
 		let text = text.to_owned();
-		defer(doc, move |app| {
-			composer::insert(app, &text);
+		let composed_for = doc.input().committing().and_then(|_| program(doc, root));
+		defer(doc, move |app| match composed_for {
+			Some((id, replaced)) => {
+				// News heard since the commit may have brought another program.
+				if app.session.pane(id).is_some_and(|p| p.replaced == replaced) {
+					composer::commit(app, &text, true);
+				}
+			},
+			None => {
+				composer::insert(app, &text);
+			},
 		});
 		return true;
 	}
 	false
+}
+
+/// The pane grid `root` shows and how often its program was replaced, as last
+/// drawn ([`surface::Program`]).
+fn program(doc: &Document, root: NodeId) -> Option<(u64, u64)> {
+	let &GridOwner { id, .. } = doc.state::<GridOwner>(root)?;
+	Some((id, doc.state::<surface::Program>(root)?.replaced))
+}
+
+/// Gives the pane of grid `root` the `queue` its terminal's input waits in for
+/// the composer of the chat that woke.
+fn hold_composed(doc: &mut Document, root: NodeId, queue: crate::session::WakeQueue) {
+	let Some((id, replaced)) = program(doc, root) else {
+		return;
+	};
+	defer(doc, move |app| {
+		app.stage.reclaim_terms(&mut app.session);
+		if let Some(pane) = app.session.pane_mut(id).filter(|p| p.replaced == replaced) {
+			pane.hold_composed(queue);
+		}
+	});
 }
 
 /// TermPolicy calls this while the terminal is lent to the document and
@@ -1711,7 +1741,7 @@ fn before_grid_send(doc: &mut Document, root: NodeId, input: Sending<'_>) {
 			&& let Some(live) = term.screen().surfaces().live()
 			&& let Some(text) = tern_surface::View::take_kept(doc, root, live)
 		{
-			term.write(text.as_bytes());
+			term.composed(|term| term.write(text.as_bytes()));
 		}
 	});
 	// The summoned stack and the composer show what was sent themselves.

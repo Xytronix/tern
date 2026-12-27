@@ -107,6 +107,7 @@ pub use profile_session::ProfileSession;
 pub use screen_session::ScreenSession;
 use screen_session::Shown;
 pub(super) use shared::Shared;
+pub use shared::Showing;
 use shared::{Delivery, Offer, PaneLink, Pending};
 pub(super) use socket::*;
 pub use sqlite_session::SqliteSession;
@@ -485,6 +486,8 @@ pub struct TakenTerminal {
 	pub instance:   u64,
 	/// Correlation id from [`wire::Reply::Snapshot`] (0 if not a restart).
 	pub restart_id: u64,
+	/// The program it shows.
+	pub showing:    Showing,
 }
 
 /// News from the daemon the session applies on the UI thread.
@@ -728,6 +731,8 @@ pub enum Update {
 		instance:         u64,
 		/// Scrollback history lines available on disk.
 		history_lines:    u64,
+		/// Its program's number ([`wire::Reply::Snapshot`]'s `program`).
+		program:          u64,
 	},
 	/// Sleeping pane `pane` started waking ([`wire::Reply::Waking`]); its
 	/// live screen follows once its program is back.
@@ -1612,7 +1617,7 @@ impl Client {
 	/// Opens the mirror before sending the start or restart request.
 	fn spawn_terminal(&self, spawn: Spawn, config: Config, restart: bool) -> Terminal {
 		let pane = spawn.pane;
-		let inbox = {
+		let (inbox, run) = {
 			let mut panes = self.shared.panes.lock();
 			self.shared.discard_inbox(&mut panes, pane);
 			if restart {
@@ -1624,13 +1629,14 @@ impl Client {
 			let state = panes.map.entry(pane).or_default();
 			state.pending = None;
 			state.screen_run = run;
+			state.started_run = run;
 			state.child_pid = None;
 			state.inbox = Some(inbox.clone());
 			state.cold_inbox = None;
 			state.told = Some((spawn.cols, spawn.rows));
 			state.strayed = false;
 			panes.pull.spawned(pane);
-			inbox
+			(inbox, run)
 		};
 		// The daemon's screen takes the config shown now; its values follow.
 		let (surfaces, prompt) = {
@@ -1649,7 +1655,10 @@ impl Client {
 			screen.set_prompt_config(prompt);
 		}
 		self.shared.send(&Request::Spawn(spawn));
-		Terminal::remote(screen, PaneLink { pane, shared: Arc::clone(&self.shared) }, &inbox)
+		// The first program of its id. A later one's screen says so.
+		let link =
+			PaneLink { pane, shared: Arc::clone(&self.shared), showing: Showing { run, program: 1 } };
+		Terminal::remote(screen, link, &inbox)
 	}
 
 	/// Pane `pane`'s terminal, from the screen the daemon sent (at the
@@ -1704,6 +1713,7 @@ impl Client {
 			inbox,
 			instance,
 			restart_id,
+			showing,
 			#[cfg(native)]
 			restoring,
 		} = pending;
@@ -1729,9 +1739,9 @@ impl Client {
 		if let Some(news) = news {
 			news.apply(&mut screen);
 		}
-		let term =
-			Terminal::remote(screen, PaneLink { pane, shared: Arc::clone(&self.shared) }, &inbox);
-		Some(TakenTerminal { term, instance, restart_id })
+		let link = PaneLink { pane, shared: Arc::clone(&self.shared), showing };
+		let term = Terminal::remote(screen, link, &inbox);
+		Some(TakenTerminal { term, instance, restart_id, showing })
 	}
 
 	/// Replaying a checkpoint can rebuild a large surface tree and read
@@ -2056,16 +2066,13 @@ impl Client {
 	/// Sends input to a sleeping pane (waking it on the daemon), or holds it
 	/// while input is held across a disconnect.
 	pub fn asleep_input(&self, pane: u64, bytes: &[u8]) {
-		{
-			let mut session = self.shared.session.lock();
-			if session.held.on {
-				session.held.keep(pane, bytes);
-				return;
-			}
-		}
-		self
-			.shared
-			.send(&Request::Input { pane, bytes: Bytes::copy_from_slice(bytes) });
+		self.shared.input(pane, bytes);
+	}
+
+	/// [`Self::asleep_input`] for text an input method composed for the
+	/// program the pane is `showing`: none that took its place gets it.
+	pub(crate) fn asleep_composed(&self, pane: u64, bytes: &[u8], showing: Showing) {
+		self.shared.composed(pane, bytes, showing);
 	}
 
 	/// Sends a paste to a sleeping pane (waking it on the daemon), or holds
@@ -2075,7 +2082,7 @@ impl Client {
 			let mut session = self.shared.session.lock();
 			if session.held.on {
 				if !text.is_empty() {
-					session.held.keep(pane, text.as_bytes());
+					session.held.keep(pane, text.as_bytes(), None);
 				}
 				return;
 			}
@@ -3205,10 +3212,10 @@ impl Client {
 			}
 			std::mem::take(&mut session.held.panes)
 		};
-		for (pane, bytes, _) in out {
+		for held in out {
 			self
 				.shared
-				.send(&Request::Input { pane, bytes: Bytes::from(bytes) });
+				.send_input(held.pane, Bytes::from(held.bytes), held.of);
 		}
 	}
 
@@ -3221,8 +3228,9 @@ impl Client {
 			.held
 			.panes
 			.iter()
-			.find(|(p, ..)| *p == pane)
-			.map_or(0, |(.., keys)| *keys)
+			.filter(|held| held.pane == pane)
+			.map(|held| held.keys)
+			.sum()
 	}
 
 	/// Forgets what was held for pane `pane`'s program: it never goes out.
@@ -3233,7 +3241,7 @@ impl Client {
 			.lock()
 			.held
 			.panes
-			.retain(|(p, ..)| *p != pane);
+			.retain(|held| held.pane != pane);
 	}
 
 	/// Has a network link whose app just came back to the front (an

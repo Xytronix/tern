@@ -900,6 +900,7 @@ fn hibernation_supersedes_only_live_screens_that_precede_it() {
 		screen: Bytes::from(Screen::new(20, 4).save()),
 		instance: 0,
 		restart_id: 0,
+		program: 0,
 	};
 	client.replay(live(4));
 	client.replay(live(5));
@@ -919,6 +920,7 @@ fn hibernation_supersedes_only_live_screens_that_precede_it() {
 		wake_error:       None,
 		instance:         0,
 		history_lines:    0,
+		program:          0,
 	});
 	assert!(matches!(client.updates().as_slice(), [Update::Hibernated {
 		pane: 4,
@@ -1033,6 +1035,7 @@ fn stale_instance_hibernated_and_waking_are_dropped_after_newer_snapshot() {
 		screen:     Bytes::from(Screen::new(20, 4).save()),
 		instance:   10,
 		restart_id: 0,
+		program:    0,
 	});
 	// Out-of-order Hibernated and Waking with older instance numbers must be
 	// dropped.
@@ -1052,6 +1055,7 @@ fn stale_instance_hibernated_and_waking_are_dropped_after_newer_snapshot() {
 		wake_error:       None,
 		instance:         9,
 		history_lines:    0,
+		program:          0,
 	});
 	client.replay(Reply::Waking { pane: 4, instance: 9 });
 	assert!(client.updates().is_empty());
@@ -1088,6 +1092,7 @@ fn pane_restart_replaces_a_late_wake_atomically_and_supports_older_daemons() {
 		screen: Bytes::from(Screen::new(20, 4).save()),
 		instance,
 		restart_id,
+		program: 0,
 	};
 	client.replay(snapshot(1, 0));
 	client.replay(Reply::PaneReceipt { pane: 4, bytes: 600 });
@@ -1157,6 +1162,7 @@ fn terminal_plugin_failure_retires_only_the_preceding_screen_in_another_viewer()
 		screen: Bytes::from(Screen::new(cols, 4).save()),
 		instance: 0,
 		restart_id: 0,
+		program: 0,
 	};
 
 	// This window did not request either restart. Both old screens are
@@ -1267,6 +1273,7 @@ fn mirrors_take_the_daemons_prompt_values_and_config_in_order_with_their_screens
 		screen:     Bytes::from(screen.save()),
 		instance:   0,
 		restart_id: 0,
+		program:    0,
 	});
 	assert_eq!(client.take_prompt(4), None, "the screen carries it");
 	let other = PromptConfig { style: PromptStyle::Lean, ..PromptConfig::default() };
@@ -1924,6 +1931,7 @@ fn shown_goes_on_change_and_only_to_daemons_that_pull() {
 		screen:     Bytes::new(),
 		instance:   0,
 		restart_id: 0,
+		program:    0,
 	});
 	assert!(client.in_sync(1));
 	// A reconnect to a daemon that pulls asks it.
@@ -1956,6 +1964,7 @@ fn restoring_a_window_snapshot_keeps_its_own_output_prompt_and_exit() {
 			screen:     Bytes::from(screen.save()),
 			instance:   0,
 			restart_id: 0,
+			program:    0,
 		}
 	};
 	client.shared.apply(snapshot(b"\x1b]2;old\x07"));
@@ -2010,6 +2019,7 @@ fn discarding_a_mirror_returns_its_credit_and_fences_the_old_parser() {
 		screen:     Bytes::new(),
 		instance:   0,
 		restart_id: 0,
+		program:    0,
 	};
 	client.shared.apply(snapshot());
 	let mut old = client.take_terminal(1, Config::default()).unwrap();
@@ -2051,6 +2061,7 @@ fn a_reconnect_resumes_mirrors_within_the_same_daemon_run() {
 		screen:     Bytes::new(),
 		instance:   0,
 		restart_id: 0,
+		program:    0,
 	});
 	client.shared.apply(synced(1, 4, 0));
 	let output = |seq| Reply::Output { pane: 1, bytes: Bytes::from_static(b"x"), seq, credit: 0 };
@@ -2116,6 +2127,7 @@ fn a_reconnect_resumes_mirrors_within_the_same_daemon_run() {
 		screen:     Bytes::new(),
 		instance:   0,
 		restart_id: 0,
+		program:    0,
 	});
 	assert!(
 		client
@@ -2163,6 +2175,7 @@ fn full_screen(pane: u64) -> Reply {
 		screen: Bytes::from(screen.save()),
 		instance: 0,
 		restart_id: 0,
+		program: 0,
 	}
 }
 
@@ -2305,6 +2318,7 @@ fn a_metered_reconnect_resumes_mirrors_and_returns_the_replays_credit() {
 		screen:     Bytes::new(),
 		instance:   0,
 		restart_id: 0,
+		program:    0,
 	});
 	client.shared.apply(synced(1, 4, 0));
 	let mut term = client
@@ -2420,6 +2434,7 @@ fn a_page_asked_before_the_latest_screen_is_dropped() {
 		screen: Bytes::new(),
 		instance,
 		restart_id: 0,
+		program: 0,
 	};
 	let pages = || -> Vec<u64> {
 		client
@@ -2460,7 +2475,8 @@ fn a_reconnected_daemon_hears_each_checkout_word_again_and_an_old_one_none() {
 	};
 	let said = |shown| Request::Checkout { pane: 7, shown };
 	let (client, sent) = recording(wire::CHECKOUT_LEVEL, None);
-	let mut link = PaneLink { pane: 7, shared: Arc::clone(&client.shared) };
+	let mut link =
+		PaneLink { pane: 7, shared: Arc::clone(&client.shared), showing: Showing::default() };
 	assert!(link.tell_checkout(true));
 	assert!(link.tell_checkout(true));
 	assert_eq!(checkouts(&sent), [said(true)], "once per change");
@@ -2471,7 +2487,8 @@ fn a_reconnected_daemon_hears_each_checkout_word_again_and_an_old_one_none() {
 	// An old daemon hears none: the window tells the program itself, until
 	// the link reaches an upgraded daemon.
 	let (old, sent) = recording(wire::CHECKOUT_LEVEL - 1, None);
-	let mut link = PaneLink { pane: 7, shared: Arc::clone(&old.shared) };
+	let mut link =
+		PaneLink { pane: 7, shared: Arc::clone(&old.shared), showing: Showing::default() };
 	assert!(!link.tell_checkout(true));
 	assert_eq!(checkouts(&sent), none());
 	old.shared.welcomed(2, wire::CHECKOUT_LEVEL, None);
@@ -2528,6 +2545,7 @@ fn history_updates_carry_the_latest_screen_instance() {
 		screen:     Bytes::new(),
 		instance:   3,
 		restart_id: 0,
+		program:    0,
 	});
 	client.shared.apply(history(7, 0, false));
 	assert!(
@@ -2556,6 +2574,7 @@ fn history_updates_carry_the_latest_screen_instance() {
 		wake_error:       None,
 		instance:         4,
 		history_lines:    10,
+		program:          0,
 	});
 	client.shared.apply(Reply::Waking { pane: 7, instance: 5 });
 	client.shared.apply(history(7, 0, false));
@@ -2577,6 +2596,7 @@ fn history_updates_carry_the_latest_screen_instance() {
 		screen:     Bytes::new(),
 		instance:   5,
 		restart_id: 0,
+		program:    0,
 	});
 	client.shared.apply(history(7, 0, false));
 	assert!(
@@ -2703,4 +2723,32 @@ fn handshake_marks_native_only_when_opted_in_and_gates_session_env_on_level() {
 			.any(|req| matches!(req, Request::SessionEnv(_))),
 		"{follow_new:?}"
 	);
+}
+
+/// Text composed at a mirror names the program it shows, also when it waited
+/// for a lost link, and keeps its place among the keys. A daemon that numbers
+/// no programs hears it as any input.
+#[test]
+fn composed_text_names_its_program_across_a_lost_link() {
+	let input = |text: &'static str| Request::Input { pane: 7, bytes: Bytes::from(text) };
+	let composed =
+		Request::Composed { pane: 7, bytes: Bytes::from("かな"), run: 9, program: 2 };
+	for (program, second) in [(2, composed), (0, input("かな"))] {
+		let (client, sent) = recording(wire::VERSION, None);
+		let showing = Showing { run: Some(9), program };
+		let mut link = PaneLink { pane: 7, shared: Arc::clone(&client.shared), showing };
+		link.write_composed("かな".as_bytes());
+		assert_eq!(drain(&sent), [second.clone()]);
+		client.hold_input(true);
+		link.write(b"a");
+		link.write_composed("かな".as_bytes());
+		link.write(b"b");
+		assert_eq!(client.held_keys(7), 3);
+		client.hold_input(false);
+		if program == 0 {
+			assert_eq!(drain(&sent), [input("aかなb")]);
+		} else {
+			assert_eq!(drain(&sent), [input("a"), second, input("b")]);
+		}
+	}
 }

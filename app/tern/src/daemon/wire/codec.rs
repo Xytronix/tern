@@ -22,9 +22,16 @@ impl From<&Request> for pb::Request {
 				spawn: Some(pb::Spawn::from(spawn)),
 				id:    *id,
 			}),
-			Request::Input { pane, bytes } => {
-				Kind::Input(request::Input { pane: *pane, bytes: bytes.clone() })
-			},
+			Request::Input { pane, bytes } => Kind::Input(request::Input {
+				pane:         *pane,
+				bytes:        bytes.clone(),
+				composed_for: None,
+			}),
+			Request::Composed { pane, bytes, run, program } => Kind::Input(request::Input {
+				pane:         *pane,
+				bytes:        bytes.clone(),
+				composed_for: Some(request::input::ComposedFor { run: *run, program: *program }),
+			}),
 			&Request::Resize { pane, cols, rows, width, height } => Kind::Resize(request::Resize {
 				pane,
 				cols: u32::from(cols),
@@ -368,6 +375,9 @@ impl TryFrom<pb::Request> for Request {
 				id:    m.id,
 				spawn: m.spawn.ok_or(DecodeError::Malformed)?.try_into()?,
 			},
+			Kind::Input(request::Input { pane, bytes, composed_for: Some(of) }) => {
+				Self::Composed { pane, bytes, run: of.run, program: of.program }
+			},
 			Kind::Input(m) => Self::Input { pane: m.pane, bytes: m.bytes },
 			Kind::Resize(m) => Self::Resize {
 				pane:   m.pane,
@@ -701,18 +711,27 @@ impl From<&Reply> for pb::Reply {
 				cpus:       room.map(|r| u32::from(r.cpus)),
 				memory_mib: room.map(|r| r.memory_mib),
 			}),
-			Reply::Snapshot { pane, cols, rows, exited, keep_open, screen, instance, restart_id } => {
-				Kind::Snapshot(reply::Snapshot {
-					pane:       *pane,
-					cols:       u32::from(*cols),
-					rows:       u32::from(*rows),
-					exited:     *exited,
-					keep_open:  *keep_open,
-					screen:     screen.clone(),
-					instance:   *instance,
-					restart_id: *restart_id,
-				})
-			},
+			Reply::Snapshot {
+				pane,
+				cols,
+				rows,
+				exited,
+				keep_open,
+				screen,
+				instance,
+				restart_id,
+				program,
+			} => Kind::Snapshot(reply::Snapshot {
+				pane:       *pane,
+				cols:       u32::from(*cols),
+				rows:       u32::from(*rows),
+				exited:     *exited,
+				keep_open:  *keep_open,
+				screen:     screen.clone(),
+				instance:   *instance,
+				restart_id: *restart_id,
+				program:    *program,
+			}),
 			Reply::History { pane, cols, bytes, top, more, generation, request } => {
 				Kind::History(reply::History {
 					pane:       *pane,
@@ -855,6 +874,7 @@ impl From<&Reply> for pb::Reply {
 				wake_error,
 				instance,
 				history_lines,
+				program,
 			} => Kind::Hibernated(reply::Hibernated {
 				pane:             *pane,
 				snapshot:         *snapshot,
@@ -871,6 +891,7 @@ impl From<&Reply> for pb::Reply {
 				wake_error:       wake_error.clone(),
 				instance:         *instance,
 				history_lines:    *history_lines,
+				program:          *program,
 			}),
 			&Reply::Waking { pane, instance } => Kind::Waking(reply::Waking { pane, instance }),
 			Reply::SleepAnswer { id, pane, error, input } => Kind::SleepAnswer(reply::SleepAnswer {
@@ -1053,6 +1074,7 @@ impl TryFrom<pb::Reply> for Reply {
 				screen:     m.screen,
 				instance:   m.instance,
 				restart_id: m.restart_id,
+				program:    m.program,
 			},
 			Kind::History(m) => Self::History {
 				pane:       m.pane,
@@ -1165,6 +1187,7 @@ impl TryFrom<pb::Reply> for Reply {
 				wake_error:       m.wake_error,
 				instance:         m.instance,
 				history_lines:    m.history_lines,
+				program:          m.program,
 			},
 			Kind::Waking(m) => Self::Waking { pane: m.pane, instance: m.instance },
 			Kind::SleepAnswer(m) => {

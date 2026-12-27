@@ -1981,6 +1981,7 @@ fn a_launch_never_starts_the_panes_its_daemon_runs() {
 		screen:     Bytes::from(screen.save()),
 		instance:   0,
 		restart_id: 0,
+		program:    0,
 	});
 	client.hear(synced(false, Some(12345)));
 	s.poll();

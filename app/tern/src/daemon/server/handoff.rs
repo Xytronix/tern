@@ -435,6 +435,7 @@ impl Daemon {
 				sleep: super::Sleep::Awake,
 				keep_awake: saved.keep_awake,
 				instance: 1,
+				program_no: 1,
 				last_cpu: None,
 				session_env: None,
 			});

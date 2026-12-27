@@ -408,7 +408,13 @@ pub fn run(app: &mut Tern, command: EditCommand) -> bool {
 /// Puts `text` (typed, committed by an IME or pasted) over the focused
 /// composer's selection; false when there is none.
 pub fn insert(app: &mut Tern, text: &str) -> bool {
-	apply(app, EditOp::Insert(text))
+	commit(app, text, false)
+}
+
+/// [`insert`], for text an input method `composed` for the program shown: none
+/// that took its place gets it ([`stencil_term::Terminal::composed`]).
+pub(super) fn commit(app: &mut Tern, text: &str, composed: bool) -> bool {
+	edit(app, EditOp::Insert(text), composed).is_some_and(|pass| !pass)
 }
 
 /// After a forwarded key only the program knows what is in the editor.
@@ -686,7 +692,7 @@ pub(super) fn send_kept(app: &mut Tern, id: u64) {
 		.and_then(|v| v.live_mut(term))
 		&& let Some(text) = view.send_kept()
 	{
-		term.write(text.as_bytes());
+		term.composed(|term| term.write(text.as_bytes()));
 	}
 }
 
@@ -826,7 +832,7 @@ pub fn reply(app: &mut Tern, id: u64, quoted: &str) {
 		handle.focus(&mut app.ui);
 	}
 	if asleep {
-		if edit(app, EditOp::Insert(quoted)).is_none() {
+		if edit(app, EditOp::Insert(quoted), false).is_none() {
 			app.paste_into(id, quoted, Vec::new());
 		}
 		keep_draft(app, id, true);
@@ -866,14 +872,14 @@ fn quote(text: &str) -> String {
 /// after the event ([`tern_surface::Edited::pass`]: text typed over a
 /// picker's selected query, which the event cleared).
 fn apply(app: &mut Tern, op: EditOp<'_>) -> bool {
-	edit(app, op).is_some_and(|pass| !pass)
+	edit(app, op, false).is_some_and(|pass| !pass)
 }
 
 /// [`apply`]: whether `op` still goes on to the program, `None` when the
 /// composer does not take it. In a sleeping pane the draft edited here is
 /// kept for the wake ([`keep_draft`]), which a text change starts under
 /// Wake on type, and `/` or `@` (a command or a mention) always.
-fn edit(app: &mut Tern, op: EditOp<'_>) -> Option<bool> {
+fn edit(app: &mut Tern, op: EditOp<'_>, composed: bool) -> Option<bool> {
 	let id = focused_grid(app)?;
 	let wake = changes_text(op)
 		&& (app.session.settings.hibernate.wake_on_type || matches!(op, EditOp::Insert("/" | "@")));
@@ -883,7 +889,11 @@ fn edit(app: &mut Tern, op: EditOp<'_>) -> Option<bool> {
 		.filter(|p| local_editing(p))
 		.and_then(|p| p.term.as_mut())?;
 	let views = stage.surfaces_only_mut(id)?;
-	let edited = views.edit(ui, term, op)?;
+	let edited = if composed {
+		term.composed(|term| views.edit(ui, term, op))
+	} else {
+		views.edit(ui, term, op)
+	}?;
 	if let Some(copied) = edited.copy
 		&& let Some(view) = views.editing(term)
 	{

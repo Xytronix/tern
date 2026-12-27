@@ -68,7 +68,7 @@ use crate::daemon::{
 };
 use crate::{
 	daemon::{
-		client::{Client, EventFeed, Update, Welcome},
+		client::{Client, EventFeed, Showing, Update, Welcome},
 		wire::{ClientInfo, Event, Events, Inspect},
 	},
 	limits::Limits,
@@ -3253,6 +3253,7 @@ impl Session {
 					wake_error,
 					instance,
 					history_lines: _,
+					program,
 				} => {
 					let id = tag(pane);
 					let on_screen = ranks.get(&id).is_some_and(|&at| at < shown);
@@ -3283,12 +3284,15 @@ impl Session {
 					// Coming into sight rebuilt the terminal before this answer
 					// to its sync came. Showing the same, it stays, with its
 					// views and their elements.
+					let showing = Showing { run: daemon.screen_run(pane), program };
+					// Its terminal names the program it was built for.
 					let current = p.term.is_some()
+						&& p.showing() == showing
 						&& p
 							.hibernate_meta
 							.as_ref()
 							.is_some_and(|held| held.rebuilt && held.shows_as(&meta));
-					p.enter_instance(daemon.screen_run(pane), instance, true);
+					p.enter_instance(showing, instance, true);
 					p.cold_search = None;
 					p.hibernated = true;
 					p.waking = false;
@@ -3320,6 +3324,7 @@ impl Session {
 							(*config).clone(),
 							surfaces,
 							&queue,
+							showing,
 						));
 						seed(p);
 					} else {
@@ -4354,10 +4359,18 @@ impl Session {
 			return;
 		}
 		let queue = pane.wake_queue().clone();
+		let showing = pane.showing();
 		let meta = pane.hibernate_meta.as_mut().expect("checked above");
 		meta.rebuilt = true;
-		pane.term =
-			Some(hibernated_terminal(native(id), meta, &client, (*config).clone(), surfaces, &queue));
+		pane.term = Some(hibernated_terminal(
+			native(id),
+			meta,
+			&client,
+			(*config).clone(),
+			surfaces,
+			&queue,
+			showing,
+		));
 		seed(pane);
 	}
 
@@ -4407,23 +4420,40 @@ impl Session {
 /// waking it. No program runs behind it to exit.
 struct Asleep {
 	/// Keys following local edits must follow them on the wire as well.
-	input:  super::WakeQueue,
+	input:   super::WakeQueue,
 	/// The pane (the daemon's id).
-	pane:   u64,
+	pane:    u64,
 	/// Its daemon.
-	client: Client,
+	client:  Client,
+	/// The program that sleeps.
+	showing: Showing,
+}
+
+impl Asleep {
+	/// Queues `input` behind what waits for the wake, which it asks for.
+	fn queue(&self, input: super::WakeInput) {
+		let request = !self.input.restarting() && !self.input.forwarding();
+		self.input.push(input);
+		if request {
+			self.client.wake(self.pane);
+		}
+	}
 }
 
 impl stencil_term::Link for Asleep {
 	fn write(&mut self, bytes: &[u8]) {
 		if self.input.pending() {
-			let request = !self.input.restarting() && !self.input.forwarding();
-			self.input.push(super::WakeInput::Bytes(bytes.to_vec()));
-			if request {
-				self.client.wake(self.pane);
-			}
+			self.queue(super::WakeInput::Bytes(bytes.to_vec()));
 		} else {
 			self.client.asleep_input(self.pane, bytes);
+		}
+	}
+
+	fn write_composed(&mut self, bytes: &[u8]) {
+		if self.input.pending() {
+			self.queue(super::WakeInput::Composed(bytes.to_vec()));
+		} else {
+			self.client.asleep_composed(self.pane, bytes, self.showing);
 		}
 	}
 
@@ -4479,9 +4509,11 @@ fn install_taken_terminal(
 	} else {
 		pane.wake_error = None;
 		// Another window may have restarted it.
-		pane.replaced |= taken.restart_id != 0;
+		if taken.restart_id != 0 {
+			pane.program_replaced();
+		}
 	}
-	pane.enter_instance(daemon.screen_run(native(pane.id)), taken.instance, false);
+	pane.enter_instance(taken.showing, taken.instance, false);
 	if taken.term.exit_status().is_none() {
 		// Restarted elsewhere: it runs.
 		pane.exited = None;
@@ -4513,6 +4545,7 @@ fn hibernated_terminal(
 	config: stencil_term::Config,
 	surfaces: stencil_term::SurfaceEnv,
 	input: &super::WakeQueue,
+	showing: Showing,
 ) -> stencil_term::Terminal {
 	let mut screen = stencil_term::Screen::restore(&meta.tail_screen, config.clone())
 		.unwrap_or_else(|_| stencil_term::Screen::with_config(meta.cols, meta.rows, config));
@@ -4529,7 +4562,7 @@ fn hibernated_terminal(
 	client.register_cold_inbox(pane, &inbox);
 	let mut term = stencil_term::Terminal::remote(
 		screen,
-		Asleep { pane, client: client.clone(), input: input.clone() },
+		Asleep { pane, client: client.clone(), input: input.clone(), showing },
 		&inbox,
 	);
 	term.set_local_navigation(true);

@@ -59,6 +59,10 @@ pub enum Reply {
 		instance:   u64,
 		/// Correlates an atomic [`Request::RestartPane`] ([`HIBERNATE_LEVEL`]).
 		restart_id: u64,
+		/// The pane's program, counted within the daemon's run: a sleep and a
+		/// wake keep the number, a replacement takes the next. 0 from a daemon
+		/// that names none.
+		program:    u64,
 	},
 	/// Pane `pane`'s scrollback (`stencil_term::Screen::save_history`) at
 	/// width `cols`.
@@ -453,6 +457,8 @@ pub enum Reply {
 		instance:         u64,
 		/// Scrollback history lines available on disk ([`HIBERNATE_LEVEL`]).
 		history_lines:    u64,
+		/// Its program ([`Reply::Snapshot`]'s `program`).
+		program:          u64,
 	},
 	/// Sleeping pane `pane` started waking ([`HIBERNATE_LEVEL`]).
 	Waking {

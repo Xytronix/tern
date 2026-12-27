@@ -6,6 +6,7 @@ use std::{borrow::Cow, sync::Arc};
 use parking_lot::RwLock;
 
 use super::*;
+use crate::daemon::client::Showing;
 
 /// A command the shell reported started (OSC 133;C).
 #[derive(Clone, Debug)]
@@ -228,13 +229,15 @@ pub struct Pane {
 	/// Request id of the in-flight atomic restart (`Request::RestartPane`), if
 	/// any.
 	pub(crate) restart_id:    Option<u64>,
-	/// Another program took its program's place since its view last synced
-	/// ([`crate::view::surface::Views::replaced`]).
-	pub(crate) replaced:      bool,
-	/// The program it last showed: the daemon run it is in
-	/// ([`crate::daemon::client::Client::screen_run`]) and its lifecycle
-	/// instance there. Kept while its daemon is gone, unlike `instance`.
-	pub(super) known:         Option<(Option<u64>, u64)>,
+	/// How often another program took its program's place, as far as this
+	/// window heard ([`crate::view::surface::Program`]).
+	pub(crate) replaced:      u64,
+	/// The program it shows slept or woke since its view last synced, unseen
+	/// here maybe ([`crate::view::surface::Views::woke`]).
+	pub(crate) woke:          bool,
+	/// The program it last showed and its lifecycle instance. Kept while its
+	/// daemon is gone, unlike `instance`.
+	pub(super) known:         Option<(Showing, u64)>,
 	/// Latest daemon instance generation observed for this pane.
 	pub(super) instance:      u64,
 	/// It sleeps and its wake is under way: its live screen follows.
@@ -355,12 +358,18 @@ pub enum WakeInput {
 	Action(serde_json::Value),
 	Move(String),
 	Bytes(Vec<u8>),
+	/// Text an input method composed ([`stencil_term::Terminal::composed`]).
+	Composed(Vec<u8>),
 	Paste(String, Vec<(String, Vec<u8>)>),
 }
 
 impl stencil_term::DeferredInput for WakeQueue {
 	fn write(&mut self, bytes: &[u8]) {
 		self.push(WakeInput::Bytes(bytes.to_vec()));
+	}
+
+	fn write_composed(&mut self, bytes: &[u8]) {
+		self.push(WakeInput::Composed(bytes.to_vec()));
 	}
 
 	fn paste(&mut self, text: &str, flavors: Vec<(String, Vec<u8>)>) {
@@ -406,12 +415,19 @@ impl WakeQueue {
 	}
 
 	fn needs_editor(&self) -> bool {
+		self.0.read().items.iter().any(|i| {
+			matches!(i, WakeInput::Draft { .. } | WakeInput::Move(_) | WakeInput::Composed(_))
+		})
+	}
+
+	/// Whether it holds text composed for the program shown before.
+	fn composed(&self) -> bool {
 		self
 			.0
 			.read()
 			.items
 			.iter()
-			.any(|i| matches!(i, WakeInput::Draft { .. } | WakeInput::Move(_)))
+			.any(|i| matches!(i, WakeInput::Composed(_)))
 	}
 
 	// Once a key goes to the program we cannot predict its effect on the draft.
@@ -419,7 +435,7 @@ impl WakeQueue {
 		let queue = self.0.read();
 		matches!(
 			queue.items[queue.restart.unwrap_or_default()..].last(),
-			Some(WakeInput::Bytes(_) | WakeInput::Paste(..))
+			Some(WakeInput::Bytes(_) | WakeInput::Composed(_) | WakeInput::Paste(..))
 		)
 	}
 
@@ -479,7 +495,7 @@ impl WakeQueue {
 					canceled |= !flavors.is_empty();
 					text
 				},
-				WakeInput::Bytes(bytes) => {
+				WakeInput::Bytes(bytes) | WakeInput::Composed(bytes) => {
 					let Ok(text) = String::from_utf8(bytes) else {
 						canceled = true;
 						continue;
@@ -645,17 +661,18 @@ impl Pane {
 	}
 
 	/// This window started its program, in daemon run `run` or here (`None`),
-	/// in place of any it showed. No screen tells its first instance.
+	/// in place of any it showed: the first of its id, or the daemon's screen
+	/// says which.
 	pub(super) const fn started(&mut self, run: Option<u64>) {
-		self.replaced |= self.known.is_some();
-		self.known = Some((run, 1));
+		self.replaced += self.known.is_some() as u64;
+		self.known = Some((Showing { run, program: 1 }, 1));
 	}
 
 	/// Its daemon said which run it is: that of a program this window started
 	/// there before it did.
 	pub(super) fn listed(&mut self, run: u64) {
 		if self.instance == 0
-			&& let Some((known @ None, _)) = &mut self.known
+			&& let Some((Showing { run: known @ None, .. }, _)) = &mut self.known
 			&& self
 				.term
 				.as_ref()
@@ -665,25 +682,52 @@ impl Pane {
 		}
 	}
 
-	/// The screen of lifecycle `instance` in daemon run `run` takes the place
-	/// of the one shown, `asleep` or live. Another run started its programs
-	/// anew, or took them over, which nothing tells apart. In the same run any
-	/// step but falling asleep and waking counts as a restart, which a window
-	/// whose link was down hears of in no other way; a sleep called off keeps
-	/// the instance while its program goes on. The window may not have heard
-	/// of a wake either: with a surface, the surface's handle tells that from
-	/// a restart (`view::surface`); without one, it counts as a restart.
-	pub(super) fn enter_instance(&mut self, run: Option<u64>, instance: u64, asleep: bool) {
-		let keeps = if self.hibernated {
-			!asleep && (self.waking || self.sleeps_in_surface())
-		} else {
-			asleep
-		};
-		self.replaced |= self
-			.known
-			.is_some_and(|(known_run, known)| run != known_run || instance > known + u64::from(keeps));
-		self.known = Some((run, instance));
+	/// The program it last showed.
+	pub(super) fn showing(&self) -> Showing {
+		self.known.map_or_default(|(showing, _)| showing)
+	}
+
+	/// The screen of lifecycle `instance`, `showing` its program, takes the
+	/// place of the one shown, `asleep` or live. Another run started its
+	/// programs anew, or took them over, which nothing tells apart. In the same
+	/// run the program's number says whether it is still the one shown.
+	///
+	/// A daemon before protocol level 103 gives no number: any step but falling
+	/// asleep and waking counts as a restart, which a window whose link was down
+	/// hears of in no other way. The window may not have heard of a wake either:
+	/// with a surface, the surface's handle tells that from a restart
+	/// (`view::surface`); without one, it counts as a restart.
+	pub(super) fn enter_instance(&mut self, showing: Showing, instance: u64, asleep: bool) {
+		if let Some((known, at)) = self.known {
+			let replaced = if showing.run != known.run {
+				true
+			} else if showing.program != 0 && known.program != 0 {
+				self.woke |= instance != at;
+				showing.program != known.program
+			} else {
+				let keeps = if self.hibernated {
+					!asleep && (self.waking || self.sleeps_in_surface())
+				} else {
+					asleep
+				};
+				instance > at + u64::from(keeps)
+			};
+			if replaced {
+				self.program_replaced();
+			}
+		}
+		self.known = Some((showing, instance));
 		self.instance = instance;
+	}
+
+	/// Another program took the place of the one shown. What was composed for
+	/// that one goes to no other: it is kept for the user, with what was typed
+	/// around it.
+	pub(super) fn program_replaced(&mut self) {
+		self.replaced += 1;
+		if self.wake_input.as_ref().is_some_and(WakeQueue::composed) {
+			self.recover_wake_input();
+		}
 	}
 
 	/// Its daemon is gone, and its instance count and sleep with it. It may
@@ -696,6 +740,29 @@ impl Pane {
 			*instance += 1;
 		}
 		self.instance = 0;
+	}
+
+	/// Whether a restart this window asked for is under way: the program shown
+	/// may be gone already.
+	pub(crate) const fn restarting(&self) -> bool {
+		self.restarting
+	}
+
+	/// Takes over `queue`, where text composed for the composer of a chat that
+	/// woke waits, with what is typed after it, until that composer has the
+	/// focus ([`Self::replay_wake_input`]).
+	pub(crate) fn hold_composed(&mut self, queue: WakeQueue) {
+		match &self.wake_input {
+			Some(held) if held.pending() => {
+				for input in queue.take() {
+					held.push(input);
+				}
+				if let Some(term) = &mut self.term {
+					term.defer_input(Some(Box::new(held.clone())));
+				}
+			},
+			_ => self.wake_input = Some(queue),
+		}
 	}
 
 	/// Whether its program slept with a surface open.
@@ -738,7 +805,7 @@ impl Pane {
 		}
 		self.restarting = false;
 		self.restart_id = None;
-		self.replaced = true;
+		self.replaced += 1;
 		self.term = None;
 		self.ended = None;
 		self.hibernated = false;
@@ -987,6 +1054,7 @@ impl Pane {
 					}
 				},
 				WakeInput::Bytes(bytes) => term.write(&bytes),
+				WakeInput::Composed(bytes) => term.composed(|term| term.write(&bytes)),
 				WakeInput::Paste(text, flavors) => term.paste(&text, flavors),
 			}
 		}
@@ -1295,7 +1363,8 @@ impl Pane {
 			hibernated: false,
 			restarting: false,
 			restart_id: None,
-			replaced: false,
+			replaced: 0,
+			woke: false,
 			known: None,
 			instance: 0,
 			waking: false,

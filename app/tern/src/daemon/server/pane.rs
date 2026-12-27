@@ -128,6 +128,9 @@ pub(super) struct Pane {
 	/// restarts, hibernation completion, wake completion, and a sleep canceled
 	/// because another job took the terminal).
 	pub(super) instance:      u64,
+	/// Which program of this pane it is, from 1: one that slept and woke keeps
+	/// the number, one that took its place has the next.
+	pub(super) program_no:    u64,
 	/// Per-process `(pid, started, cpu_ns)` samples at the last idle scan and
 	/// when they were read, to tell a quiet program from a busy one.
 	pub(super) last_cpu:      Option<(Vec<(u32, u64, u64)>, Instant)>,
@@ -356,7 +359,7 @@ impl Daemon {
 		let mut dropped = self.panes.remove(&pane);
 		// No program ever starts under a tmux mirror's id.
 		if let Some(p) = dropped.as_ref().filter(|p| p.shadow.is_none()) {
-			self.retired.insert(pane, (p.instance, p.seq));
+			self.retired.insert(pane, (p.instance, p.program_no, p.seq));
 		}
 		self.sleep_states.remove(&pane);
 		// A start in its place (a restart, a pane waiting for its folder
@@ -384,16 +387,17 @@ impl Daemon {
 		dropped
 	}
 
-	/// The [`Pane::instance`], [`Pane::seq`] and [`Pane::sent`] a program
-	/// starting as pane `pane` begins with. After another of that id in this
-	/// run ([`Self::drop_pane`]) they go on from it, so windows tell the two
-	/// apart and a mirror of the old one takes a fresh screen.
-	pub(super) fn numbered(&mut self, pane: u64) -> (u64, u64, Replay) {
+	/// The [`Pane::instance`], [`Pane::program_no`], [`Pane::seq`] and
+	/// [`Pane::sent`] a program starting as pane `pane` begins with. After
+	/// another of that id in this run ([`Self::drop_pane`]) they go on from it,
+	/// so windows tell the two apart and a mirror of the old one takes a fresh
+	/// screen.
+	pub(super) fn numbered(&mut self, pane: u64) -> (u64, u64, u64, Replay) {
 		let mut sent = Replay::default();
-		let Some((instance, seq)) = self.retired.remove(&pane) else {
-			return (1, 0, sent);
+		let Some((instance, program, seq)) = self.retired.remove(&pane) else {
+			return (1, 1, 0, sent);
 		};
 		sent.invalidate(seq + 1);
-		(instance + 1, seq + 1, sent)
+		(instance + 1, program + 1, seq + 1, sent)
 	}
 }

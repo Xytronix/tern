@@ -22,6 +22,8 @@ pub(super) struct Pending {
 	pub(super) instance:   u64,
 	/// Correlation id for an atomic [`Request::RestartPane`].
 	pub(super) restart_id: u64,
+	/// The program it shows.
+	pub(super) showing:    Showing,
 	/// Owned by this snapshot, not by the pane id. A newer snapshot or a
 	/// forgotten pane disconnects the old decoder, including on id reuse.
 	#[cfg(native)]
@@ -257,6 +259,9 @@ pub(super) struct PaneState {
 	pub(super) screen_instance: u64,
 	/// The daemon run the latest screen came from ([`Client::screen_run`]).
 	pub(super) screen_run:      Option<u64>,
+	/// The daemon run its program started in, when this window started it:
+	/// known once the daemon listed its panes.
+	pub(super) started_run:     Option<u64>,
 	/// In-flight atomic [`Request::RestartPane`] id, if any.
 	pub(super) pending_restart: Option<u64>,
 	/// Receipts received but not yet returned for this particular mirror.
@@ -854,6 +859,7 @@ impl Shared {
 		screen: Bytes,
 		instance: u64,
 		restart_id: u64,
+		program: u64,
 	) {
 		let (known, previous) = {
 			let mut panes = self.panes.lock();
@@ -890,6 +896,7 @@ impl Shared {
 				inbox,
 				instance,
 				restart_id,
+				showing: Showing { run, program },
 				#[cfg(native)]
 				restoring: None,
 			};
@@ -989,6 +996,7 @@ impl Shared {
 				mut screen,
 				instance,
 				restart_id,
+				program,
 			} => {
 				let checkpoint = self.panes.lock().checkpoint.take_if(|(of, ..)| *of == pane);
 				if let Some((_, size, parts)) = checkpoint
@@ -1003,7 +1011,8 @@ impl Shared {
 					}
 					screen = Bytes::from(joined);
 				}
-				self.snapshot(pane, (cols, rows), exited, keep_open, screen, instance, restart_id);
+				let size = (cols, rows);
+				self.snapshot(pane, size, exited, keep_open, screen, instance, restart_id, program);
 				self.notify(Capability::Session);
 			},
 			Reply::History { pane, bytes, top, more, generation, request, .. } => {
@@ -1121,6 +1130,7 @@ impl Shared {
 				wake_error,
 				instance,
 				history_lines,
+				program,
 			} => {
 				let mut accepted = true;
 				// Retire only what preceded this snapshot. Waiting for the
@@ -1161,6 +1171,7 @@ impl Shared {
 					wake_error,
 					instance,
 					history_lines,
+					program,
 				});
 			},
 			Reply::Waking { pane, instance } => {
@@ -1266,6 +1277,9 @@ impl Shared {
 						for pane in state.map.values_mut() {
 							pane.last_instance = 0;
 						}
+					}
+					for pane in state.map.values_mut() {
+						pane.started_run.get_or_insert(epoch);
 					}
 					state.pull.listed(epoch, panes, out);
 				});
@@ -1678,21 +1692,86 @@ impl Shared {
 pub(super) struct Held {
 	/// Holding.
 	pub(super) on:    bool,
-	/// Each pane typed into meanwhile, in the order it first was: the bytes
-	/// and how many writes (keys, pastes) made them.
-	pub(super) panes: Vec<(u64, Vec<u8>, u32)>,
+	/// What was typed into each pane meanwhile, in order.
+	pub(super) panes: Vec<HeldInput>,
+}
+
+/// Input held for one pane ([`Held`]).
+#[derive(Debug)]
+pub(super) struct HeldInput {
+	/// The pane.
+	pub(super) pane:  u64,
+	/// The run and program it was composed for ([`Request::Composed`]).
+	pub(super) of:    Option<(u64, u64)>,
+	/// The bytes.
+	pub(super) bytes: Vec<u8>,
+	/// How many writes (keys, pastes) made them.
+	pub(super) keys:  u32,
 }
 
 impl Held {
-	/// Keeps `bytes` written to pane `pane`.
-	pub(super) fn keep(&mut self, pane: u64, bytes: &[u8]) {
-		match self.panes.iter_mut().find(|(p, ..)| *p == pane) {
-			Some((_, kept, keys)) => {
-				kept.extend_from_slice(bytes);
-				*keys += 1;
+	/// Keeps `bytes` written to pane `pane`, composed for `of` if any.
+	pub(super) fn keep(&mut self, pane: u64, bytes: &[u8], of: Option<(u64, u64)>) {
+		match self.panes.iter_mut().rfind(|held| held.pane == pane) {
+			Some(held) if held.of == of => {
+				held.bytes.extend_from_slice(bytes);
+				held.keys += 1;
 			},
-			None => self.panes.push((pane, bytes.to_vec(), 1)),
+			_ => self
+				.panes
+				.push(HeldInput { pane, of, bytes: bytes.to_vec(), keys: 1 }),
 		}
+	}
+}
+
+/// The program a mirror shows, which text composed at it is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Showing {
+	/// The daemon run it is in ([`Reply::Panes`]'s `epoch`); `None` before the
+	/// daemon named it.
+	pub run:     Option<u64>,
+	/// Its number there ([`Reply::Snapshot`]'s `program`), 0 from a daemon
+	/// that gives none.
+	pub program: u64,
+}
+
+impl Shared {
+	/// Sends `bytes` to pane `pane`'s program, or holds them while the link is
+	/// lost.
+	pub(super) fn input(&self, pane: u64, bytes: &[u8]) {
+		self.input_of(pane, bytes, None);
+	}
+
+	/// [`Self::input`] for text an input method composed at a mirror
+	/// `showing` its program: it reaches no program that took its place. A
+	/// daemon that numbers none takes it as any input.
+	pub(super) fn composed(&self, pane: u64, bytes: &[u8], showing: Showing) {
+		let of = (showing.program != 0)
+			.then(|| {
+				let started = || self.panes.lock().map.get(&pane)?.started_run;
+				Some((showing.run.or_else(started)?, showing.program))
+			})
+			.flatten();
+		self.input_of(pane, bytes, of);
+	}
+
+	fn input_of(&self, pane: u64, bytes: &[u8], of: Option<(u64, u64)>) {
+		{
+			let mut session = self.session.lock();
+			if session.held.on {
+				session.held.keep(pane, bytes, of);
+				return;
+			}
+		}
+		self.send_input(pane, Bytes::copy_from_slice(bytes), of);
+	}
+
+	/// Sends `bytes` to pane `pane`, composed for `of` if any.
+	pub(super) fn send_input(&self, pane: u64, bytes: Bytes, of: Option<(u64, u64)>) {
+		self.send(&match of {
+			Some((run, program)) => Request::Composed { pane, bytes, run, program },
+			None => Request::Input { pane, bytes },
+		});
 	}
 }
 
@@ -1700,23 +1779,20 @@ impl Held {
 /// comes from it.
 pub(super) struct PaneLink {
 	/// The pane.
-	pub(super) pane:   u64,
+	pub(super) pane:    u64,
 	/// The connection.
-	pub(super) shared: Arc<Shared>,
+	pub(super) shared:  Arc<Shared>,
+	/// The program its terminal shows.
+	pub(super) showing: Showing,
 }
 
 impl Link for PaneLink {
 	fn write(&mut self, bytes: &[u8]) {
-		{
-			let mut session = self.shared.session.lock();
-			if session.held.on {
-				session.held.keep(self.pane, bytes);
-				return;
-			}
-		}
-		self
-			.shared
-			.send(&Request::Input { pane: self.pane, bytes: Bytes::copy_from_slice(bytes) });
+		self.shared.input(self.pane, bytes);
+	}
+
+	fn write_composed(&mut self, bytes: &[u8]) {
+		self.shared.composed(self.pane, bytes, self.showing);
 	}
 
 	fn holds_input(&self) -> bool {

@@ -225,13 +225,17 @@ use super::*;
 /// (`crate::files::wire::Request::Recover`, [`RECOVER_LEVEL`]).
 /// 102: windows tell the file hub what they renamed, and its buffers follow
 /// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
+/// 103: text an input method composed names the program it was composed for,
+/// and a daemon drops it once another took the pane ([`Request::Composed`],
+/// [`Reply::Snapshot`]'s and [`Reply::Hibernated`]'s `program`). An older
+/// daemon skips the name and takes the text as any input.
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 102;
+pub const VERSION: u32 = 103;
 
 /// The first level whose daemons have open files follow a rename
 /// (`crate::files::wire::Request::Moved`). An older one is told nothing.
