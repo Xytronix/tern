@@ -47,6 +47,7 @@ use std::{
 
 use stencil_color::Rgb8;
 
+pub(crate) use self::surface::PreparedSurfaceFrame;
 pub use self::{
 	commands::CommandBlock,
 	dcs::TmuxControl,
@@ -764,6 +765,16 @@ struct SurfaceState {
 	/// The program's live audio queries, for the host to route, until
 	/// [`Screen::take_live_queries`].
 	live:               Vec<crate::surface::LiveQuery>,
+	/// Set during [`Screen::feed_yielding`] so a completed large TSP `f`
+	/// message is stashed in `deferred_frame` instead of parsed under the
+	/// screen lock.
+	defer_large_frame:  bool,
+	/// A completed large TSP `f` message waiting for off-lock JSON decode and
+	/// pre-building.
+	deferred_frame:     Option<crate::surface::wire::Message>,
+	/// Bumped on RIS (`surfaces_reset`) so a stale off-lock prepared frame is
+	/// discarded if a reset intervened.
+	generation:         u64,
 }
 
 impl std::fmt::Debug for Screen {
@@ -790,13 +801,20 @@ impl Screen {
 	#[must_use]
 	pub fn with_config(cols: u16, rows: u16, config: Config) -> Self {
 		let (cols, rows) = (usize::from(cols.max(1)), usize::from(rows.max(1)));
+		Self::with_grid(blank_grid(cols, rows), cols, config)
+	}
+
+	/// A screen showing `grid` (at least one line, each `cols` wide) using
+	/// `config`.
+	fn with_grid(grid: VecDeque<Line>, cols: usize, config: Config) -> Self {
+		let rows = grid.len();
 		let clipboard = Clipboard::new(config.clipboard);
 		let surfaces = Surfaces::new(config.surfaces, config.surface_budget);
 		Self {
 			parser: Parser::new(),
 			cols,
 			rows,
-			grid: blank_grid(cols, rows),
+			grid,
 			cursor: Cursor::default(),
 			modes: Modes::default(),
 			selection: SelectionState::None,
@@ -905,6 +923,9 @@ impl Screen {
 				missing_blobs: Vec::new(),
 				live_audio: false,
 				live: Vec::new(),
+				defer_large_frame: false,
+				deferred_frame: None,
+				generation: 0,
 			},
 			version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
 			used_rows: AtomicU16::new(0),
@@ -988,6 +1009,23 @@ impl Screen {
 	/// Parses program output into the screen.
 	pub fn feed(&mut self, bytes: &[u8]) {
 		self.feed_tee(bytes, None, None);
+	}
+
+	/// Parses program output without a mirror tee, yielding right after any
+	/// completed large TSP `f` (frame) APC so the caller can parse its JSON
+	/// and pre-build its nodes off the screen lock. Returns the bytes consumed.
+	pub(crate) fn feed_yielding(&mut self, bytes: &[u8]) -> usize {
+		self.touch();
+		let _span = tracing::trace_span!("vt", bytes = bytes.len()).entered();
+		self.gfx.image_relay.relaying(false);
+		self.tsp.defer_large_frame = true;
+		let mut parser = std::mem::take(&mut self.parser);
+		let consumed = parser.advance_yielding(self, bytes);
+		self.parser = parser;
+		self.tsp.defer_large_frame = false;
+		self.lens_fed();
+		self.sweep_surface_anchors();
+		consumed
 	}
 
 	/// Whether the output fed so far stopped inside an escape sequence or a
@@ -1198,6 +1236,20 @@ impl Screen {
 		})
 	}
 
+	/// Whether range row `row` has any multicell origin taller than one row.
+	#[must_use]
+	pub fn has_tall_multicell_at_range(&self, row: i64) -> bool {
+		if !self.scroll.blocks || (self.alt_screen() && row < 0) {
+			return false;
+		}
+		self.line_at_range(row).is_some_and(|line| {
+			line.cells().iter().any(|c| {
+				c.multicell()
+					.is_some_and(|b| b.is_origin() && b.cells_high() > 1)
+			})
+		})
+	}
+
 	/// Absolute line number of range row `row` (0 is the live grid's top row,
 	/// negative values index scrollback).
 	#[must_use]
@@ -1324,6 +1376,7 @@ impl Screen {
 						&& run.link == cell.link()
 						&& run.mark == mark
 						&& run.selected == selected
+						&& usize::from(run.col + run.cols) == col
 						&& run.multicell.is_none()
 						&& cell.multicell().is_none() =>
 				{

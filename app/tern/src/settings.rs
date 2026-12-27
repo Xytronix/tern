@@ -147,6 +147,9 @@ pub const PARK_PILE_SIZE_RANGE: (f32, f32) = (0.5, 2.0);
 /// Most frames [`Settings::frames_queued`] lets the GPU queue.
 pub const MAX_FRAMES_QUEUED: u8 = 3;
 
+/// Largest [`Settings::relayout_on_close`] threshold (panes).
+pub const MAX_RELAYOUT_ON_CLOSE: u8 = 12;
+
 /// Longest [`CursorSettings::glide`] (ms).
 pub const MAX_CURSOR_GLIDE: u16 = 240;
 
@@ -322,8 +325,8 @@ pub struct SavedGpu {
 	pub opengl:   bool,
 }
 
-/// Which click opens a link (a URL in terminal output, a link on a program
-/// surface). ⌘-click always does.
+/// Which click opens a link (a URL or a file path in terminal output, a link
+/// on a program surface). ⌘-click always does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinkClick {
 	/// A click on its own: a drag still selects, ⇧-click extends a
@@ -718,7 +721,8 @@ pub struct Settings {
 	pub global_tab_numbers:      bool,
 	/// A tab says, under its name, what its agent is doing: the focused
 	/// pane's program status message (OSC 7501 `msg`) while it works or
-	/// waits on you (Settings › Appearance › Show agent activity in tabs).
+	/// waits on you, or the step over its chat's composer while it works
+	/// without one (Settings › Appearance › Show agent activity in tabs).
 	/// Side tabs and the Rail layout's tabs show it: `view::vtabs`,
 	/// `view::tabbar`.
 	pub tab_activity:            bool,
@@ -974,6 +978,10 @@ pub struct Settings {
 	/// Place new blocks): where the tab has room, or always right of or
 	/// below it (`Session::placement`).
 	pub new_splits:              SplitDir,
+	/// Re-arranges a tab's remaining blocks into an even layout
+	/// ([`crate::layout::Node::relayout`]) when closing a block leaves fewer
+	/// than this many (0: never; Settings › General › Relayout on close).
+	pub relayout_on_close:       u8,
 	/// Where New agent block opens the agent.
 	pub agent_placement:         AgentPlacement,
 	/// What a press on another session's tab does.
@@ -1809,6 +1817,7 @@ impl Settings {
 			.tabs_width
 			.map(|px| px.clamp(MIN_TABS_WIDTH, MAX_TABS_WIDTH));
 		settings.frames_queued = settings.frames_queued.clamp(1, MAX_FRAMES_QUEUED);
+		settings.relayout_on_close = settings.relayout_on_close.min(MAX_RELAYOUT_ON_CLOSE);
 		settings.scroll_speed = settings
 			.scroll_speed
 			.clamp(SCROLL_SPEED_RANGE.0, SCROLL_SPEED_RANGE.1);

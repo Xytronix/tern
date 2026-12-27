@@ -704,6 +704,66 @@ fn program_status_refreshes_attention_and_progress_without_repeating_completion(
 }
 
 #[test]
+fn plugins_hear_each_agent_exit_once() {
+	struct Exited;
+	impl stencil_term::Link for Exited {
+		fn write(&mut self, _: &[u8]) {}
+
+		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+		fn exit_status(&mut self) -> Option<i32> {
+			Some(0)
+		}
+
+		fn clear(&mut self) {}
+	}
+
+	let mut s = session();
+	let shell = s.focus_id().expect("shell");
+	s.split(Axis::Row);
+	let chat = s.focus_id().expect("chat");
+	s.split(Axis::Row);
+	let agent = s.focus_id().expect("agent");
+	s.split(Axis::Row);
+	let other = s.focus_id().expect("other");
+	s.pane_mut(chat).expect("chat").plugin = Some(PluginPane {
+		kind:       String::from("demo.chat"),
+		args:       Vec::new(),
+		title:      String::from("Chat"),
+		icon:       String::from("puzzle"),
+		fullscreen: false,
+	});
+	s.pane_mut(agent).expect("agent").agent.command = Some("omp".into());
+	for (id, output) in [
+		(shell, "\x1b]133;A\x07$ \x1b]133;C;cmdline=omp\x07"),
+		(chat, "\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"screen\",\"chat\":true}\x1b\\"),
+		(agent, ""),
+		(other, "\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07"),
+	] {
+		let config = stencil_term::Config { surfaces: true, ..stencil_term::Config::default() };
+		let screen = stencil_term::Screen::with_config(80, 24, config);
+		let feed = stencil_term::Inbox::new();
+		feed.push(output.as_bytes());
+		s.pane_mut(id).expect("pane").term = Some(Terminal::remote(screen, Exited, &feed));
+	}
+	s.poll();
+	s.poll();
+	let mut ends: Vec<_> = s
+		.plugin
+		.events
+		.iter()
+		.filter_map(|event| match event {
+			crate::plugins::Event::AgentFinished { pane, end } => Some((*pane, *end)),
+			_ => None,
+		})
+		.collect();
+	ends.sort_by_key(|&(pane, _)| pane);
+	assert_eq!(ends, [shell, chat, agent].map(|id| (id, TurnEnd::Exited)));
+}
+
+#[test]
 fn an_agent_turn_ends_for_plugins_unless_a_prompt_waits_for_it() {
 	let mut s = session();
 	let agent = s.focus_id().expect("a pane");
@@ -801,7 +861,58 @@ fn moving_a_tabs_only_pane_into_another_tab_closes_the_empty_tab() {
 }
 
 #[test]
-fn panes_moved_into_a_tab_fill_it_in_rows_like_new_blocks() {
+fn closing_a_pane_relayouts_only_while_fewer_than_relayout_on_close_remain() {
+	let rect = |x, y, w, h| layout::Rect { x, y, w, h };
+	let panes = |s: &Session| s.tab().expect("a tab").root.layout(layout::FULL).0;
+
+	// Default (0 = never): closing the left pane of 1|(2/3) leaves 2/3 stacked.
+	let mut s = session();
+	s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
+	assert_eq!(s.settings.relayout_on_close, 0);
+	let a = s.focus_id().expect("a pane");
+	let b = s.new_browser("", file::Where::Beside);
+	let c = s.new_browser("", file::Where::Beside);
+	s.close_pane(a);
+	assert_eq!(panes(&s), [(b, rect(0.0, 0.0, 1.0, 0.5)), (c, rect(0.0, 0.5, 1.0, 0.5))]);
+
+	// Threshold 4: 5 -> 4 does not relayout (4 is not < 4), 4 -> 3 and 3 -> 2
+	// do.
+	let mut s = session();
+	s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
+	s.settings.relayout_on_close = 4;
+	let p1 = s.focus_id().expect("a pane");
+	for _ in 0..4 {
+		s.new_browser("", file::Where::Beside);
+	}
+
+	// 5 -> 4: closing p1 leaves 4 panes in 3 columns, untouched.
+	s.close_pane(p1);
+	assert_eq!(panes(&s).len(), 4);
+	assert!((panes(&s)[0].1.w - 1.0 / 3.0).abs() < 1e-4, "4 panes should not relayout");
+
+	// Fresh 4-pane 2x2: closing top-right p2 leaves 3 (< 4) -> main + stack.
+	let mut s = session();
+	s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
+	s.settings.relayout_on_close = 4;
+	let p1 = s.focus_id().expect("a pane");
+	let p2 = s.new_browser("", file::Where::Beside);
+	let p3 = s.new_browser("", file::Where::Beside);
+	let p4 = s.new_browser("", file::Where::Beside);
+	s.close_pane(p2);
+	assert_eq!(panes(&s), [
+		(p1, rect(0.0, 0.0, 0.5, 1.0)),
+		(p3, rect(0.5, 0.0, 0.5, 0.5)),
+		(p4, rect(0.5, 0.5, 0.5, 0.5)),
+	]);
+
+	// 3 -> 2: closing left p1 leaves 2 (< 4) -> side by side instead of stacked.
+	s.close_pane(p1);
+	assert_eq!(panes(&s), [(p3, rect(0.0, 0.0, 0.5, 1.0)), (p4, rect(0.5, 0.0, 0.5, 1.0))]);
+	assert!(s.focus_id().is_some_and(|f| f == p3 || f == p4));
+}
+
+#[test]
+fn panes_moved_into_a_tab_fill_it_evenly_like_new_blocks() {
 	let mut s = session();
 	s.stage_size = stencil_math::Size::new(2560.0, 1440.0);
 	let first = s.focus_id().expect("a pane");
@@ -820,9 +931,9 @@ fn panes_moved_into_a_tab_fill_it_in_rows_like_new_blocks() {
 	assert_eq!(s.tabs.len(), 1);
 	assert_eq!(s.tabs[0].root.layout(layout::FULL).0, [
 		(first, rect(0.0, 0.0)),
+		(moved[2], rect(0.0, 0.5)),
 		(moved[0], rect(0.5, 0.0)),
-		(moved[1], rect(0.0, 0.5)),
-		(moved[2], rect(0.5, 0.5)),
+		(moved[1], rect(0.5, 0.5)),
 	]);
 }
 
@@ -1286,6 +1397,41 @@ fn a_surface_program_is_not_named_after_the_command_line_that_started_it() {
 }
 
 #[test]
+fn a_chats_tab_is_offered_its_whole_title() {
+	const TITLE: &str = "PI: Launch pilot and recon of the parser";
+	let mut s = session();
+	let id = s.focus_id().expect("a pane");
+	let tidy = |s: &Session| s.tidy_name(s.tab().expect("a tab").id);
+
+	// Typed at a shell: the command line runs while the chat shows.
+	let omp = tsp("o", serde_json::json!({"id": "s:1", "mode": "inline", "role": "omp.session"}));
+	let start = format!("\x1b]133;C;cmdline=omp\x07{omp}\x1b]0;{TITLE}\x07");
+	showing(&mut s, id, &start);
+	assert_eq!(tidy(&s), None, "the tab shows it already");
+	s.rename_tab(Some("mine"));
+	assert_eq!(tidy(&s).as_deref(), Some(TITLE));
+
+	// Asleep, no surface of it is live and no command line runs.
+	let pane = s.pane_mut(id).expect("the pane");
+	pane.term = None;
+	pane.commands.running = None;
+	pane.hibernate_meta = Some(HibernatedMeta {
+		snapshot:         1,
+		mirror_gen:       1,
+		title:            TITLE.to_owned(),
+		cwd:              String::from("/tmp"),
+		cols:             80,
+		rows:             24,
+		omp_session_file: Some(String::from("/tmp/s.jsonl")),
+		header:           bytes::Bytes::new(),
+		tail_screen:      bytes::Bytes::new(),
+		loaded:           Vec::new(),
+		rebuilt:          false,
+	});
+	assert_eq!(tidy(&s).as_deref(), Some(TITLE));
+}
+
+#[test]
 fn a_streamed_surface_frame_changes_the_pane_screen_not_the_session() {
 	let mut s = session();
 	let id = s.focus_id().expect("a pane");
@@ -1323,6 +1469,50 @@ fn a_streamed_surface_frame_changes_the_pane_screen_not_the_session() {
 	// Another event in the same poll is state.
 	let rang = format!("{}\x07", frame(4, set("d")));
 	assert_eq!(play(&mut s, &rang), Polled::State);
+}
+
+/// A frame that changes the step on omp's working row is state while the
+/// tabs show it, and the pane's screen alone while they do not.
+#[test]
+fn a_new_step_on_the_working_row_is_state_only_while_tabs_show_it() {
+	let mut s = session();
+	let id = s.focus_id().expect("a pane");
+	let (inbox, _written) = heard_pane(&mut s, id);
+	let play = |s: &mut Session, output: &str| {
+		inbox.push(output.as_bytes());
+		s.poll()
+	};
+	let frame = |seq: u64, ops: serde_json::Value| {
+		tsp("f", serde_json::json!({"sf": "s:1", "s": seq, "ops": ops}))
+	};
+	let set = |id: &str, text: &str| serde_json::json!([["set", id, {"text": text}]]);
+	play(&mut s, "\x1b]133;C;cmdline=omp\x07\x1b]7501;state=working:app=omp\x07");
+	play(
+		&mut s,
+		&tsp("o", serde_json::json!({"id": "s:1", "mode": "inline", "role": "omp.session"})),
+	);
+	let add = serde_json::json!([
+		["add", "main", "s:1", null, {"id": "main", "k": "text", "p": {"text": "a"}}],
+		["add", "dock", "s:1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "label", "k": "shimmer", "p": {"role": "omp.working.label", "text": "Reading"}},
+		]}],
+	]);
+	play(&mut s, &frame(1, add));
+	assert_eq!(play(&mut s, &frame(2, set("label", "Editing"))), Polled::Screens, "not shown");
+	s.settings.tab_activity = true;
+	assert_eq!(play(&mut s, &frame(3, set("label", "Testing"))), Polled::State);
+	assert_eq!(play(&mut s, &frame(4, set("main", "b"))), Polled::Screens, "the same step");
+	assert_eq!(play(&mut s, &frame(5, set("label", "Linting"))), Polled::State);
+
+	// Enabling the setting shows the current step without a surface frame.
+	// The very next frame can clear it rather than supply another step.
+	s.settings.tab_activity = false;
+	play(&mut s, &frame(6, set("label", "Building")));
+	s.settings.tab_activity = true;
+	assert_eq!(s.pane(id).expect("pane").activity().as_deref(), Some("Building"));
+	assert_eq!(play(&mut s, &frame(7, set("label", "Working…"))), Polled::State);
+	assert!(s.pane(id).expect("pane").activity().is_none());
+	assert_eq!(play(&mut s, &frame(8, set("main", "c"))), Polled::Screens);
 }
 
 #[test]

@@ -6,10 +6,7 @@ use std::rc::Weak;
 use stencil_ui::ClipboardData;
 
 use super::*;
-use crate::kinds::{
-	editing::{EXPECT_MS, byte_to_utf16},
-	editor::utf16_to_byte,
-};
+use crate::kinds::{editing::byte_to_utf16, editor::utf16_to_byte};
 
 /// A grid's input handlers run without borrowing the application. Only the
 /// surface still receiving input can supply its editor and tray state.
@@ -68,7 +65,13 @@ impl View {
 			SurfaceMode::Screen => !surfaces.covers(surface),
 			SurfaceMode::Flow | SurfaceMode::Block => false,
 		};
-		if !flows || surface.doc().suspended() {
+		self.pages_pane_with(ui, flows && !surface.doc().suspended())
+	}
+
+	/// Same as [`Self::pages_pane`], taking the precomputed `flows` flag
+	/// (whether the live surface flows in the pane and is not suspended).
+	pub fn pages_pane_with(&self, ui: &stencil_ui::Document, flows: bool) -> bool {
+		if !flows {
 			return false;
 		}
 		let st = self.st.borrow();
@@ -1126,11 +1129,11 @@ pub(super) fn program_drew(cx: &mut Cx<'_>) {
 	let Some(m) = st.nodes.get_mut(id) else {
 		return;
 	};
-	if !kinds::editor::heard(m, now) {
+	let Some(wait) = kinds::editor::heard(m, now) else {
 		return;
-	}
+	};
 	let (rc, id, owner) = (Rc::clone(cx.rc), id.clone(), m.el);
-	cx.ui.after_for(owner, EXPECT_MS + 1.0, move |ui| {
+	cx.ui.after_for(owner, wait + 1.0, move |ui| {
 		let Ok(mut st) = rc.try_borrow_mut() else {
 			return;
 		};

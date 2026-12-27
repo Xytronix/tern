@@ -231,6 +231,8 @@ pub struct Session {
 	attached:              attach::Attached,
 	/// What panes did out of sight, newest first ([`crate::inbox`]).
 	pub inbox:             crate::inbox::Inbox,
+	/// The failed programs it told of ([`exits`]).
+	exits:                 exits::Exits,
 	/// Panes waiting on you drawn over the active tab, front first
 	/// ([`summon`]): this window's alone, never saved.
 	summoned:              Vec<u64>,
@@ -304,8 +306,8 @@ pub struct Nav {
 	pub active:   usize,
 	/// The tab each space showed last (space id → tab id).
 	recent:       HashMap<u64, u64>,
-	/// The last terminal directory in each space, kept when its tabs close.
-	last_dirs:    HashMap<u64, PathBuf>,
+	/// Where each space's next tab starts while the space is empty.
+	last_dirs:    HashMap<u64, LastDir>,
 	/// The spaces this window showed, least recently first, each once: the
 	/// window goes back to the last of them when the space it shows ends
 	/// ([`Self::came_from`]).
@@ -341,6 +343,14 @@ pub struct Nav {
 	/// The chooser block whose choice is opening: the next block placed
 	/// while it has focus takes its place ([`Self::take_choice`]).
 	choosing:     Option<u64>,
+}
+
+/// A directory kept for an empty space's next tab.
+struct LastDir {
+	path:   PathBuf,
+	/// Picked by the user, so used as it is; else left by the space's last
+	/// terminal.
+	picked: bool,
 }
 
 /// This machine's daemon as the window knows it: starting, silent, stale,
@@ -464,7 +474,9 @@ impl LocalDaemon {
 	/// The saved structure showed `shown` last: a restore of the remote
 	/// hosts, when one is asked for, shows it again.
 	fn restore_shown(&mut self, shown: Option<hosts::Shown>) {
-		self.restore = self.restore.take().map(|_| hosts::Restore { shown });
+		if let Some(restore) = &mut self.restore {
+			restore.shown = shown;
+		}
 	}
 
 	/// Has the owning view take the opens it relays; false when it does
@@ -785,6 +797,13 @@ impl Session {
 			names,
 			attached: attach::Attached::default(),
 			inbox: crate::inbox::Inbox::new(!ephemeral),
+			// A desktop app seldom ends; a phone's does all the time.
+			exits: if cfg!(all(native, not(hosts))) && !ephemeral {
+				crate::settings::config_dir()
+					.map_or_default(|dir| exits::Exits::kept(dir.join("told-exits")))
+			} else {
+				exits::Exits::default()
+			},
 			summoned: Vec::new(),
 			power_off: false,
 			clock_origin: (!ephemeral).then(Instant::now),
@@ -1943,17 +1962,20 @@ impl Session {
 		self.new_tab_in(cwd);
 	}
 
-	/// Where a new tab starts: the focused pane's directory (the last
-	/// terminal's in an empty session), or the configured start folder.
+	/// Where a new tab starts: the focused pane's directory (in an empty
+	/// session the folder picked for it, else the last terminal's), or the
+	/// configured start folder.
 	fn tab_dir(&self) -> PathBuf {
 		match self.settings.new_tabs {
 			TabDir::Focused => {
-				let cwd = if self.tab().is_none()
-					&& let Some(dir) = self.nav.last_dirs.get(&self.space)
-				{
-					dir.clone()
-				} else {
-					self.start_dir()
+				let last = match self.tab() {
+					Some(_) => None,
+					None => self.nav.last_dirs.get(&self.space),
+				};
+				let cwd = match last {
+					Some(last) if last.picked => return last.path.clone(),
+					Some(last) => last.path.clone(),
+					None => self.start_dir(),
 				};
 				// omp's session worktrees go when their session ends: start at
 				// the main checkout, where the next omp makes its own.
@@ -1965,6 +1987,16 @@ impl Session {
 			},
 			TabDir::Home if self.current_host() == hosts::LOCAL => self.local_home(),
 			TabDir::Home => hosts::remote_home(),
+		}
+	}
+
+	/// Has the current space's next tab start in `dir`, a folder of this
+	/// machine, when the space is empty and local: with a tab open, new ones
+	/// follow its focused pane.
+	pub(crate) fn start_empty_in(&mut self, dir: &Path) {
+		if self.tab().is_none() && self.current_host() == hosts::LOCAL {
+			let picked = LastDir { path: dir.to_path_buf(), picked: true };
+			self.nav.last_dirs.insert(self.space, picked);
 		}
 	}
 
@@ -2283,9 +2315,18 @@ impl Session {
 			return;
 		}
 		self.hand_over_pips(at, id, pip::OVER_CLOSED);
+		let limit = usize::from(self.settings.relayout_on_close);
+		let stage = self.stage_size;
+		let min = self.room();
 		let tab = &mut self.tabs[at];
 		let previous = tab.root.cycle(id, -1);
 		tab.root.remove(id);
+		if limit > 0 && stage.w > 1.0 {
+			let left = tab.root.count();
+			if left > 1 && left < limit {
+				tab.root.relayout(stage, min);
+			}
+		}
 		if tab.focus == id {
 			tab.focus = previous.unwrap_or(id);
 			tab.zoomed = false;
@@ -2504,6 +2545,13 @@ impl Session {
 		self.open_split(focus, pane, None);
 	}
 
+	/// Least room automatic placement and close-relayout leave a pane, scaled
+	/// with the interface font size.
+	fn room(&self) -> stencil_math::Size {
+		let zoom = f32::from(self.settings.ui_size()) / f32::from(DEFAULT_FONT);
+		ROOM * zoom
+	}
+
 	/// Where automatic placement puts a new pane in leaf `focus`'s tab,
 	/// focused on `focus`: joining `focus`'s row or column when
 	/// [`Settings::new_splits`] picks a side, else [`Node::placement`] with
@@ -2515,8 +2563,7 @@ impl Session {
 			(SplitDir::Right, _) => Placement::Join(focus, Axis::Row),
 			(SplitDir::Below, _) => Placement::Join(focus, Axis::Column),
 			(SplitDir::Auto, Some(tab)) if self.stage_size.w > 1.0 => {
-				let zoom = f32::from(self.settings.ui_size()) / f32::from(DEFAULT_FONT);
-				tab.root.placement(self.stage_size, ROOM * zoom, focus)
+				tab.root.placement(self.stage_size, self.room(), focus)
 			},
 			(SplitDir::Auto, _) => Placement::Split(focus, Axis::Row),
 		}
@@ -2682,8 +2729,14 @@ impl Session {
 			if pane.dir.host.is_some() {
 				// A path reported by ssh belongs to another machine.
 				self.nav.last_dirs.remove(&space);
-			} else if self.nav.last_dirs.get(&space) != Some(&pane.dir.path) {
-				self.nav.last_dirs.insert(space, pane.dir.path.clone());
+			} else if self
+				.nav
+				.last_dirs
+				.get(&space)
+				.is_none_or(|last| last.picked || last.path != pane.dir.path)
+			{
+				let left = LastDir { path: pane.dir.path.clone(), picked: false };
+				self.nav.last_dirs.insert(space, left);
 			}
 		}
 	}
@@ -4571,6 +4624,7 @@ mod closed;
 #[cfg(native)]
 mod control;
 pub mod disasm;
+mod exits;
 pub mod explorer;
 pub mod file;
 pub mod fullscreen;
