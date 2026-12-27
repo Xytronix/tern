@@ -173,6 +173,11 @@ impl Daemon {
 		if !pane_due && !self.saves.layout_due(now) {
 			return;
 		}
+		// Coalesce before copying screens or consuming dirty flags and retired
+		// files. Only this loop sends saves, so a free slot stays free.
+		if self.saves.store.pending() {
+			return;
+		}
 		if self.windows.layouts.is_empty() {
 			if self.saves.release() {
 				let retire = std::mem::take(&mut self.saves.retire_snapshots);

@@ -1214,7 +1214,9 @@ impl Screen {
 	/// [`Document::close`] does for a closed one (the program sends its
 	/// live composer again; hosts read [`Surface::composer_draft`] before
 	/// waking it), keeping `main`; its paging ends once every chunk is
-	/// loaded.
+	/// loaded. Its frames count afresh: a program that adopts over a new
+	/// connection numbers them from 1 again, and an `ack` measured against
+	/// the old count would never go out.
 	fn surface_adopt(&mut self, id: &str, opening: Opening) {
 		let Opening { title, role, quiet, closable, chat, inline: _, font } = opening;
 		let open = self.tsp.surfaces.open_in(Buffer::Main, SurfaceMode::Inline);
@@ -1251,6 +1253,8 @@ impl Screen {
 			surface.paged = None;
 		}
 		surface.closed = false;
+		surface.seq = 0;
+		surface.acked = 0;
 		surface.quiet = quiet;
 		surface.closable = closable;
 		surface.chat = chat;
@@ -1261,6 +1265,7 @@ impl Screen {
 		if role.is_some() {
 			surface.role = role;
 		}
+		self.tsp.acks.retain(|(k, _)| *k != key);
 		self.surface_changed(key);
 	}
 

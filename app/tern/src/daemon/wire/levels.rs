@@ -220,7 +220,12 @@ use super::*;
 /// 100: direct native local clients mark their hello (`Hello.native`) and on
 /// Linux report their allowlisted graphical-session environment for panes they
 /// start ([`Request::SessionEnv`], [`SESSION_ENV_LEVEL`]).
-/// 101: the file hub looks for a file a link names that is not there
+/// 101: the file hub takes back a note's text a window still held when the
+/// hub before went away without writing it
+/// (`crate::files::wire::Request::Recover`, [`RECOVER_LEVEL`]).
+/// 102: windows tell the file hub what they renamed, and its buffers follow
+/// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
+/// 103: the file hub looks for a file a link names that is not there
 /// (`crate::files::wire::Request::Locate`, [`LOCATE_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
@@ -228,7 +233,15 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 101;
+pub const VERSION: u32 = 103;
+
+/// The first level whose daemons have open files follow a rename
+/// (`crate::files::wire::Request::Moved`). An older one is told nothing.
+pub const MOVED_LEVEL: u32 = 102;
+
+/// The first level whose daemons weigh a note's text a window gives back
+/// against the note's file (`crate::files::wire::Request::Recover`).
+pub const RECOVER_LEVEL: u32 = 101;
 
 /// The first level whose daemons take a local Linux client's allowlisted
 /// graphical-session environment for panes it starts
@@ -240,7 +253,7 @@ pub const SESSION_ENV_LEVEL: u32 = 100;
 ///
 /// An older one ignores the request, so a window asks only daemons from here
 /// on, and says the file is not there without looking further.
-pub const LOCATE_LEVEL: u32 = 101;
+pub const LOCATE_LEVEL: u32 = 103;
 
 /// The first level whose windows read
 /// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and

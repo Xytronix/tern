@@ -129,6 +129,11 @@ pub(super) fn cancel(app: &mut Tern) {
 	app.lost.click = None;
 }
 
+/// Whether a followed link's file is still being looked at.
+pub(super) const fn waiting(app: &Tern) -> bool {
+	app.lost.click.is_some()
+}
+
 /// Follows `link` now that its file was looked at.
 fn go(
 	app: &mut Tern,
@@ -275,6 +280,7 @@ pub(super) mod tests {
 	};
 
 	use stencil_editor::Load;
+	use stencil_platform::Event;
 
 	use super::*;
 	use crate::{
@@ -525,10 +531,26 @@ pub(super) mod tests {
 		let (here, gone) = (root.join("src/a.rs"), root.join("b.rs"));
 		let first = app.session.focused().expect("a pane").id;
 
-		click(&mut app, host, &gone);
-		cancel(&mut app);
-		answered(&mut app);
-		assert!(!palette::is_open(&app), "a key or a press came first");
+		// As the window hands them over, before the document hears of them.
+		let press = |clicks| Event::PointerDown {
+			pos: stencil_math::Vec2::new(1.0, 1.0),
+			button: stencil_ui::PointerButton::Primary,
+			clicks,
+			pointer: stencil_ui::Pointer::default(),
+			mods: stencil_ui::Modifiers::default(),
+		};
+		for (event, goes_on) in [(press(1), true), (Event::Text("a".into()), true), (press(2), false)]
+		{
+			click(&mut app, host, &gone);
+			let _ = <Tern as stencil_window::App>::extensions::<Tern>().host_event(
+				None,
+				stencil_window::Lent::new(&mut app),
+				event,
+			);
+			answered(&mut app);
+			assert_eq!(palette::is_open(&app), !goes_on);
+		}
+		palette::close(&mut app);
 
 		click(&mut app, host, &gone);
 		click(&mut app, host, &here);
@@ -591,8 +613,8 @@ pub(super) mod tests {
 		let (dir, mut app) = tern();
 		let root = dunce::canonicalize(dir.path()).expect("a folder");
 		// The level before: it knows other new requests, not this one.
-		const { assert!(wire::SESSION_ENV_LEVEL < wire::LOCATE_LEVEL) };
-		let host = attach(&mut app, &root, wire::SESSION_ENV_LEVEL);
+		const { assert!(wire::MOVED_LEVEL < wire::LOCATE_LEVEL) };
+		let host = attach(&mut app, &root, wire::MOVED_LEVEL);
 		let gone = root.join("b.rs");
 		click(&mut app, host, &gone);
 		until(&mut app, "the toast", |app| {

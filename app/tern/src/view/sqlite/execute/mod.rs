@@ -44,7 +44,9 @@ use tern_icons::Icon;
 
 pub(super) use self::log::find_keys as log_find_keys;
 pub use self::{
-	close::{guard_close, project_saved, project_unsaved},
+	close::{
+		asks_close, cancel as cancel_close, fileless, guard_close, project_saved, project_unsaved,
+	},
 	log::{LogView, find as find_log, focused as log_focused, mount_log, sync_log},
 	results::{load_all, plot_feed, select_rows},
 	script::Script,
@@ -232,6 +234,11 @@ impl ExecuteView {
 	/// Whether it waits for a job of its own (statements, result pages).
 	pub fn busy(&self) -> bool {
 		self.running.is_some() || self.tabs.iter().any(|t| t.results.borrow().busy())
+	}
+
+	/// Whether statements run.
+	pub const fn runs(&self) -> bool {
+		self.running.is_some()
 	}
 
 	/// The current tab.

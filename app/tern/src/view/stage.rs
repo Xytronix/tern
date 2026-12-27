@@ -1697,7 +1697,14 @@ fn mount_pane(app: &mut Tern, id: u64) {
 	});
 	doc.on_capture_event(inner, EventKind::Native, move |doc, ev| {
 		if matches!(WebEvent::of(ev), Some(WebEvent::Focus(true))) {
-			super::defer_tracked(doc, move |app| claim(app, id));
+			super::defer_tracked(doc, move |app| {
+				// The page keeps the press that focused it to itself. Where Tern
+				// moved the focus, this pane has it already.
+				if app.session.focus_id() != Some(id) {
+					super::termlinks::interrupt(app);
+				}
+				claim(app, id);
+			});
 		}
 	});
 	super::files::drag::attach_pane_body(ui, inner, id);

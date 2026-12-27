@@ -350,18 +350,30 @@ func chunkEnd(body []byte, start, limit int) int {
 	if target >= len(body) {
 		return len(body)
 	}
-	safe := func(at int) bool { return body[at]&0xc0 != 0x80 && !leadsWithParam(body[at:]) }
-	for at := target; at > start; at-- {
-		if safe(at) {
-			return at
+	// Every byte of a parameter's key leads with that parameter, and the byte
+	// on either side of the key does not, so one look decides a whole key.
+	at := target
+	if leadsWithParam(body[at:]) {
+		for at > start && keyByte(body[at]) {
+			at--
 		}
 	}
-	for at := target + 1; at < len(body); at++ {
-		if safe(at) {
-			return at
+	for at > start && body[at]&0xc0 == 0x80 {
+		at--
+	}
+	if at > start {
+		return at
+	}
+	at = target + 1
+	for at < len(body) && body[at]&0xc0 == 0x80 {
+		at++
+	}
+	if leadsWithParam(body[at:]) {
+		for keyByte(body[at]) {
+			at++
 		}
 	}
-	return len(body)
+	return at
 }
 
 // Chunks splits body into pieces of at most limit bytes that Tern's parser

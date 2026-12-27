@@ -3,6 +3,7 @@ package tern
 import (
 	"bytes"
 	"io"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -93,5 +94,30 @@ func TestRefusedBlobIsNotSent(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no blob")
+	}
+}
+
+// A chunk never starts with what reads as a parameter, even when the only cuts
+// before the limit are inside one long key.
+func TestChunksCutAroundLongParameters(t *testing.T) {
+	const limit = 1 << 20
+	key, value := bytes.Repeat([]byte("a"), limit+10), append(bytes.Repeat([]byte("b"), limit), ';')
+	body := append(append(bytes.Clone(key), '='), value...)
+	for _, tc := range []struct {
+		name string
+		body []byte
+		want []int
+	}{
+		{"key from the start", body, []int{limit + 10, limit, 2}},
+		{"byte before the key", append([]byte(`{"é`), body...), []int{2, limit + 12, limit, 2}},
+	} {
+		var got []int
+		pieces := Chunks(tc.body, limit)
+		for _, p := range pieces {
+			got = append(got, len(p))
+		}
+		if !slices.Equal(got, tc.want) || !bytes.Equal(bytes.Join(pieces, nil), tc.body) {
+			t.Errorf("%s: pieces of %v bytes, want %v", tc.name, got, tc.want)
+		}
 	}
 }
