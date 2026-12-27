@@ -56,10 +56,12 @@ list every session's tabs. With **Hide side tabs** on, the list tucks into
 a strip at the window's edge and slides out while the pointer rests there;
 **Show/hide sidebar** ⌘B (Ctrl+Alt+Shift+\\) hides or shows it. The same
 section has **Scroll over side tabs to switch tabs**, **Number side tabs
-across sessions** and **Show agent activity in tabs**: while an agent works
-or waits on you, its tab says under its name what the agent reports doing
-(its OSC 7501 status message), or the step over its chat's composer when it
-works without sending one, as omp does. Side tabs and the Rail layout show it.
+across sessions** and **Show agent activity in tabs**: while an agent works,
+waits on you, has failed, or has finished and you haven't looked yet, its tab
+says under its name what the agent reports (its OSC 7501 status message). When
+it reports no text, the tab says the step over its chat's composer while it
+works, as with omp, or else its state. In a split tab, the block that needs you
+most speaks for the tab. Side tabs and the Rail layout show it.
 
 **Peek at tabs** ⌃⌥↓ (Ctrl+Alt+↓) and **Mission Control** ⌃⌥↑ (Ctrl+Alt+↑)
 show your tabs at a glance. On a Mac trackpad, Settings › Terminal ›

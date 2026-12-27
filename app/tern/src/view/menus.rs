@@ -798,6 +798,9 @@ fn open_pane_menu(
 		if running {
 			items.push(item(Command::CopyPaneId));
 		}
+		if Command::CopyWorkingDirectory.available(app) {
+			items.push(item(Command::CopyWorkingDirectory));
+		}
 		items.push(MenuItem::separator());
 	}
 	items.extend(layout_items(app));
