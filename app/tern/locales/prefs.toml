@@ -66149,3 +66149,9 @@ ur = "omp کی چیٹ کے ساتھ ایک کالم جو اس کے ایجنٹس 
 vi = "Một cột bên cạnh cuộc trò chuyện của omp, theo dõi các tác nhân và trạng thái của chúng. Cột thu gọn khi ngăn đang chọn không phải cuộc trò chuyện omp hoặc cửa sổ quá hẹp, và trở lại khi có chỗ."
 zh-Hans = "omp 聊天旁的一栏，跟随它的智能体及其状态。当前窗格不是 omp 聊天或窗口太窄时会收起，有空间时再回来。"
 zh-Hant = "omp 聊天旁的一欄，跟隨其智慧代理及其狀態。目前窗格不是 omp 聊天或視窗太窄時會收合，有空間時再回來。"
+
+[prefs.pages.relayout_on_close]
+en = "Relayout on close"
+
+[prefs.pages.relayout_on_close_hint]
+en = "Arrange remaining blocks into an even layout when closing one leaves fewer than this many."

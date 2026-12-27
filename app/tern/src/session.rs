@@ -2315,9 +2315,18 @@ impl Session {
 			return;
 		}
 		self.hand_over_pips(at, id, pip::OVER_CLOSED);
+		let limit = usize::from(self.settings.relayout_on_close);
+		let stage = self.stage_size;
+		let min = self.room();
 		let tab = &mut self.tabs[at];
 		let previous = tab.root.cycle(id, -1);
 		tab.root.remove(id);
+		if limit > 0 && stage.w > 1.0 {
+			let left = tab.root.count();
+			if left > 1 && left < limit {
+				tab.root.relayout(stage, min);
+			}
+		}
 		if tab.focus == id {
 			tab.focus = previous.unwrap_or(id);
 			tab.zoomed = false;
@@ -2536,6 +2545,13 @@ impl Session {
 		self.open_split(focus, pane, None);
 	}
 
+	/// Least room automatic placement and close-relayout leave a pane, scaled
+	/// with the interface font size.
+	fn room(&self) -> stencil_math::Size {
+		let zoom = f32::from(self.settings.ui_size()) / f32::from(DEFAULT_FONT);
+		ROOM * zoom
+	}
+
 	/// Where automatic placement puts a new pane in leaf `focus`'s tab,
 	/// focused on `focus`: joining `focus`'s row or column when
 	/// [`Settings::new_splits`] picks a side, else [`Node::placement`] with
@@ -2547,8 +2563,7 @@ impl Session {
 			(SplitDir::Right, _) => Placement::Join(focus, Axis::Row),
 			(SplitDir::Below, _) => Placement::Join(focus, Axis::Column),
 			(SplitDir::Auto, Some(tab)) if self.stage_size.w > 1.0 => {
-				let zoom = f32::from(self.settings.ui_size()) / f32::from(DEFAULT_FONT);
-				tab.root.placement(self.stage_size, ROOM * zoom, focus)
+				tab.root.placement(self.stage_size, self.room(), focus)
 			},
 			(SplitDir::Auto, _) => Placement::Split(focus, Axis::Row),
 		}

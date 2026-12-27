@@ -87,13 +87,16 @@ Run the command again or switch tabs to stop broadcasting.
 
 Blocks that place themselves (a new agent, a page or file opened beside,
 a parked pane brought back, a block dropped onto a tab or moved there
-with **Move pane to tab…**) fill the tab in rows: a tab wider than tall
-splits left to right first, then blocks go side by side while each keeps
-about 800px of width, with a row across the whole tab below, up to three
-blocks across and two rows down; a row a block joins shares its width
-evenly. Past that, or in a tab too small for it, the block takes a third
-row, or else halves the largest block. **Split right** and **Split down**
-always split the focused block.
+with **Move pane to tab…**) fill the tab evenly: a tab wider than tall
+splits left to right first, a third block stacks below the right one and
+leaves the left one at full height, and a fourth goes below the left one.
+A fifth starts a third column if every column keeps about 800px of width,
+and a sixth goes below it. Past that, or without the width, the block takes
+a row across the whole tab, or else halves the largest block. Set
+**Relayout on close** in Settings › General › Tabs and splits to
+re-arrange remaining blocks into those shapes whenever closing one leaves
+fewer than the chosen count. **Split right** and **Split down** always
+split the focused block.
 
 **Move pane to tab…**, **Move pane to session…** and **Move pane to
 window…** move a block elsewhere. **Park pane** ⌃⇧↓ (Ctrl+Shift+↓) puts a

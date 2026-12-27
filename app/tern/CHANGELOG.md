@@ -13,7 +13,18 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- Relayout on close setting (Settings › General › Tabs and splits): re-arrange remaining blocks into an even layout when closing one leaves fewer than the set count (off by default)
+
 ### Changed
+
+- Browser automation allowlists now restrict navigation to HTTP and HTTPS and enforce host restrictions on network loads more strictly.
+- A third block in a tab now stacks below the right one and leaves the left one at full height, instead of taking a row across the bottom
+
+#### omp & agent chats
+
+- Code blocks in the Reader and Spine chat styles show their language as an icon in its GitHub color, and Copy and Run as icons that slide out on hover in Spine
 
 #### iOS & Android
 
@@ -21,7 +32,9 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Encrypted PDFs that declare a longer key than their encryption uses failed to open
 - Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
+- A malformed TIFF image could crash Tern by running it out of memory
 - While a host reconnected, pasted text could arrive before what was typed ahead of it, and large pastes could be lost
 - Taps, swipes and clicks in a terminal could reach its program after a host reconnected
 
@@ -29,6 +42,11 @@ versions (`src/changelog.rs`).
 
 - Long agent chats could freeze or drop frames while receiving large updates or running with Clawdi open
 - Text just typed in omp's composer disappeared for a moment after an arrow key, a paste or a word delete while omp was busy
+- Code blocks in your own messages showed dark or light squares behind their top corners in the Reader chat style
+
+#### Plugins
+
+- Overlapping `tern.secrets.set` calls for one name could fail or store a mix of both values when the system keychain was unavailable
 
 #### iOS & Android
 

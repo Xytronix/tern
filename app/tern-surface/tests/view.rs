@@ -15048,6 +15048,14 @@ fn only_text(pane: &Pane, selector: &str) -> String {
 	pane.app.ui.text_content(el)
 }
 
+/// The word of the one Run button, an icon named by it.
+fn run_word(pane: &Pane) -> String {
+	let [run] = all(pane, ".code-run")[..] else {
+		panic!("one Run button: {:?}", all(pane, ".code-run"))
+	};
+	attr(pane, run, "aria-label").expect("a named icon button")
+}
+
 /// Presses the one Run button and returns the run it asked the host for.
 fn press_run(pane: &mut Pane) -> (RunId, Shell, String) {
 	let [run] = all(pane, ".code-run")[..] else {
@@ -15310,8 +15318,9 @@ fn markdown_copy_sticks_until_the_next_code_block() {
 }
 
 /// An `md` node's props shape its code blocks: `cwd` goes with the run it
-/// asks for, `icons` makes Run and Copy icons named by their words,
-/// `head = "always"` keeps the head shown, and `run = false` offers no Run.
+/// asks for, `icons` makes Run and Copy icons named by their words (`false`
+/// keeps the words), `head = "always"` keeps the head shown, and `run = false`
+/// offers no Run.
 #[test]
 fn md_props_set_the_run_folder_and_shape_the_code_head() {
 	let mut pane = Pane::new();
@@ -15320,7 +15329,7 @@ fn md_props_set_the_run_folder_and_shape_the_code_head() {
 		{"id": "m", "k": "md", "p": {
 			"text": "```sh\npwd\n```\n", "cwd": "/usr", "icons": true, "head": "always",
 		}},
-		{"id": "n", "k": "md", "p": {"text": "```sh\nls\n```\n", "run": false}},
+		{"id": "n", "k": "md", "p": {"text": "```sh\nls\n```\n", "run": false, "icons": false}},
 	]}]]));
 	pane.sync();
 	let [run] = all(&pane, ".code-run")[..] else {
@@ -15348,6 +15357,41 @@ fn md_props_set_the_run_folder_and_shape_the_code_head() {
 	assert_eq!(cwd.as_deref(), Some("/usr"));
 }
 
+/// Reader and Spine draw a code block's language and Copy as icons, Console
+/// spells them out, and a switch redraws the blocks on screen. A language
+/// without an icon keeps its word in every style.
+#[test]
+fn code_heads_are_icons_in_reader_and_spine_and_words_in_console() {
+	let mut pane = Pane::new();
+	pane.chat = Chat::Reader;
+	markdown(&mut pane, "```rust\nfn f() {}\n```\n\n```zzz\n1\n```\n\n```\nplain\n```\n");
+	for chat in [Chat::Reader, Chat::Console, Chat::Spine] {
+		pane.chat = chat;
+		pane.sync();
+		let icons = chat != Chat::Console;
+		let [rust, unknown, plain] = all(&pane, ".code-head > span")[..] else {
+			panic!("a language per code block")
+		};
+		let ui = &pane.app.ui;
+		let shown = [rust, unknown, plain].map(|label| ui.text_content(label));
+		let words = if icons {
+			["", "zzz", ""]
+		} else {
+			["rust", "zzz", "text"]
+		};
+		assert_eq!(shown, words, "{chat:?}");
+		assert_eq!(attr(&pane, rust, "title").as_deref(), icons.then_some("rust"));
+		assert_eq!(attr(&pane, plain, "title").as_deref(), icons.then_some("text"));
+		let tinted = [rust, unknown, plain].map(|label| ui.has_class(label, "tinted"));
+		assert_eq!(tinted, [icons, false, false], "only a language wears a color");
+		let copies: Vec<_> = all(&pane, ".code-copy")
+			.into_iter()
+			.map(|copy| ui.text_content(copy))
+			.collect();
+		assert_eq!(copies, [if icons { "" } else { "Copy" }; 3], "{chat:?}");
+	}
+}
+
 #[test]
 fn a_run_streams_its_output_under_the_code_and_says_how_it_ended() {
 	let mut pane = Pane::new();
@@ -15355,7 +15399,7 @@ fn a_run_streams_its_output_under_the_code_and_says_how_it_ended() {
 	markdown(&mut pane, "```bash\nmake test\n```\n");
 	let (id, shell, _) = press_run(&mut pane);
 	assert_eq!(shell, Shell::Bash);
-	assert_eq!(only_text(&pane, ".code-run"), "Stop");
+	assert_eq!(run_word(&pane), "Stop");
 	assert_eq!(only_text(&pane, ".code-out-state"), "Running");
 	let lines: Vec<String> = (1..=20).map(|i| format!("line {i}")).collect();
 	let (head, tail) = lines.split_at(10);
@@ -15387,7 +15431,7 @@ fn a_run_streams_its_output_under_the_code_and_says_how_it_ended() {
 	pane.sync();
 	assert_eq!(only_text(&pane, ".code-out-state"), "exit 2");
 	assert_eq!(only_text(&pane, ".code-out-time"), "1.5s");
-	assert_eq!(only_text(&pane, ".code-run"), "Run");
+	assert_eq!(run_word(&pane), "Run");
 	let card = all(&pane, ".code")[0];
 	assert!(pane.app.ui.has_class(card, "failed"));
 	assert!(!pane.app.ui.has_class(card, "running"));
@@ -15429,7 +15473,7 @@ fn stop_interrupts_a_run_and_clear_takes_its_output_away() {
 	pane.click(stop);
 	pane.sync();
 	assert_eq!(pane.view.take(), [Output::Stop(id)]);
-	assert_eq!(only_text(&pane, ".code-run"), "Stopping…");
+	assert_eq!(run_word(&pane), "Stopping…");
 	pane.click(stop);
 	pane.sync();
 	assert_eq!(pane.view.take(), [], "pressing Stop again while it stops asks nothing more");
@@ -15444,7 +15488,7 @@ fn stop_interrupts_a_run_and_clear_takes_its_output_away() {
 	pane.sync();
 	assert!(all(&pane, ".code-out").is_empty(), "Clear takes the output away");
 	assert_eq!(pane.view.run_status_visible(&mut pane.app.ui, id), None);
-	assert_eq!(only_text(&pane, ".code-run"), "Run");
+	assert_eq!(run_word(&pane), "Run");
 	pane.view.ran(&mut pane.app.ui, id, Ran::Output(b"late"));
 	pane.sync();
 	assert!(all(&pane, ".code-out").is_empty(), "a cleared run takes no more output");
@@ -15469,7 +15513,7 @@ fn a_run_follows_its_code_block_and_ends_when_the_code_does() {
 	// The block is drawn anew at another width: the output shows again.
 	pane.app.ui.set_viewport(500.0, 600.0, 1.0);
 	pane.sync();
-	assert_eq!(only_text(&pane, ".code-run"), "Stop");
+	assert_eq!(run_word(&pane), "Stop");
 	assert_eq!(all(&pane, ".code-out").len(), 1);
 	assert_eq!(pane.view.take(), []);
 	// Other code in the block: the run that ran the old code ends.
@@ -15479,7 +15523,7 @@ fn a_run_follows_its_code_block_and_ends_when_the_code_does() {
 	pane.sync();
 	assert_eq!(pane.view.take(), [Output::Forget(id)]);
 	assert!(all(&pane, ".code-out").is_empty());
-	assert_eq!(only_text(&pane, ".code-run"), "Run");
+	assert_eq!(run_word(&pane), "Run");
 	// A block whose node leaves the document ends its run too.
 	let (id, ..) = press_run(&mut pane);
 	pane.frame(json!([["del", "m"]]));
