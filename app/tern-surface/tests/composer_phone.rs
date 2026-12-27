@@ -360,6 +360,59 @@ fn a_composition_in_an_empty_draft_can_be_sent() {
 	assert!(sent(&events, "n", "submit"), "{events:?}");
 }
 
+/// A second tap on Send sends nothing more, whether it comes before the
+/// program took the draft or lands on the Stop that then stands there. A draft
+/// typed since, or one the program left alone, can be sent.
+#[test]
+fn a_second_tap_on_send_neither_sends_again_nor_stops_the_turn() {
+	let draft = |text: &str| json!(["set", "ed", {"text": text, "cursor": text.len()}]);
+	for busy in [false, true] {
+		let mut p = full("Then test");
+		if busy {
+			work(&mut p);
+		}
+		let slot = |p: &Pane| {
+			let el = if busy {
+				find(p, ".sf-send")
+			} else {
+				p.el("send")
+			};
+			el.expect("Send")
+		};
+		let id = if busy { "n" } else { "send" };
+		let send = slot(&p);
+		assert!(sent(&tap(&mut p, send), id, "submit"), "busy: {busy}");
+		p.pass(200.0);
+		let send = slot(&p);
+		let again = tap(&mut p, send);
+		assert!(!sent(&again, id, "submit"), "busy: {busy}, still waiting: {again:?}");
+
+		p.pass(2000.0);
+		if busy {
+			p.frame(json!([draft("")]));
+		} else {
+			p.frame(json!([draft(""), ["del", "send"], ["add", "stop", "bar", null, {"id": "stop",
+				"k": "text", "p": {"role": "omp.composer.stop", "text": "Stop",
+					"actions": {"click": "interrupt"}}}]]));
+		}
+		p.pass(100.0);
+		let stop = p.el("stop").expect("stop");
+		assert!(shows(&p, stop), "busy: {busy}");
+		let late = tap(&mut p, stop);
+		assert!(!sent(&late, "stop", "interrupt"), "busy: {busy}, meant for Send: {late:?}");
+		p.pass(600.0);
+		assert!(sent(&tap(&mut p, stop), "stop", "interrupt"), "busy: {busy}, meant for Stop");
+
+		p.frame(json!([draft("More")]));
+		settle(&mut p);
+		let send = find(&p, ".sf-send").expect("Send");
+		assert!(sent(&tap(&mut p, send), "n", "submit"), "busy: {busy}, another draft");
+		p.pass(6000.0);
+		let send = find(&p, ".sf-send").expect("Send");
+		assert!(sent(&tap(&mut p, send), "n", "submit"), "busy: {busy}, left alone");
+	}
+}
+
 /// Tern 1.0.3's ACP chats name their composer's part and take no `submit` on
 /// it: a Send there would do nothing, in the place of the button that stops
 /// the turn.
@@ -423,6 +476,154 @@ fn a_send_shown_beside_stop_leaves_both_in_place() {
 	p.frame(json!([["set", "send", {"actions": null}]]));
 	settle(&mut p);
 	assert!(find(&p, ".sf-send").is_some() && !shows(&p, p.el("stop").expect("stop")));
+}
+
+/// Whatever kind of node a program's Send is, one that takes no tap makes
+/// room for Tern's, and is back in the row once it takes one.
+#[test]
+fn a_send_that_takes_no_tap_makes_room_for_terns() {
+	let click = json!({"click": "submit"});
+	for (kind, off, on) in [
+		("button", json!({"disabled": true}), json!({"disabled": null})),
+		("button", json!({"disabled": "Not now"}), json!({"disabled": null})),
+		("button", json!({"busy": true}), json!({"busy": null})),
+		("text", json!({"actions": null}), json!({"actions": click})),
+	] {
+		let mut p = full("Then test");
+		p.frame(json!([
+			["del", "send"],
+			["add", "stop", "bar", null, {"id": "stop", "k": "text", "p": {
+				"role": "omp.composer.stop", "text": "Stop", "actions": {"click": "interrupt"}}}],
+			["add", "send", "bar", null, {"id": "send", "k": kind, "p": {
+				"role": "omp.composer.send", "text": "Send", "actions": click}}],
+			["set", "send", off],
+		]));
+		settle(&mut p);
+		let (own, stop) = (p.el("send").expect("send"), p.el("stop").expect("stop"));
+		assert!(!shows(&p, own) && !shows(&p, stop), "{kind} {off}: one button in the slot");
+		assert_eq!(attr(&p, own, "aria-disabled").as_deref(), Some("true"), "{kind} {off}");
+		let send = find(&p, ".sf-send").expect("Tern's Send");
+		let events = tap(&mut p, send);
+		assert!(sent(&events, "n", "submit"), "{kind} {off}: {events:?}");
+
+		p.pass(6000.0);
+		p.frame(json!([["set", "send", on]]));
+		settle(&mut p);
+		assert!(shows(&p, own) && shows(&p, stop), "{kind} {on}: both, as the program has it");
+		assert!(find(&p, ".sf-send").is_none(), "{kind} {on}");
+		assert_eq!(attr(&p, own, "aria-disabled").as_deref(), Some("false"), "{kind} {on}");
+		let events = tap(&mut p, own);
+		assert!(sent(&events, "send", "submit"), "{kind} {on}: {events:?}");
+	}
+}
+
+/// Outside the phone's layout a button the program disabled stays disabled to
+/// a screen reader.
+#[test]
+fn leaving_the_phones_layout_keeps_a_disabled_send_disabled() {
+	let mut p = full("Fix it");
+	p.frame(json!([["del", "send"], ["add", "send", "bar", null, {"id": "send", "k": "button",
+		"p": {"role": "omp.composer.send", "text": "Send", "disabled": true}}]]));
+	settle(&mut p);
+	p.phone = false;
+	settle(&mut p);
+	let send = p.el("send").expect("send");
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("true"));
+}
+
+/// A program's composer may be a one-line `input`: what it holds can be sent,
+/// into a running turn too, and once.
+#[test]
+fn a_composer_with_an_input_sends_what_it_holds() {
+	let mut p = roleless(true);
+	p.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col"}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"composerPart": "composer", "steer": true}, "c": [
+				{"id": "line", "k": "row", "p": {"composerPart": "fold-row"}, "c": [
+					{"id": "ed", "k": "input", "p": {"text": "", "cursor": 0, "sendable": true}},
+				]},
+				{"id": "bar", "k": "row", "p": {"composerPart": "bar"}, "c": [
+					{"id": "send", "k": "kbd", "p": {"role": "omp.composer.send", "keys": ["enter"],
+						"title": "Send", "actions": {"click": "submit"}}},
+				]},
+			]},
+		]}],
+		["focus", "ed"],
+	]));
+	settle(&mut p);
+	let send = p.el("send").expect("send");
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("true"));
+	assert!(!sent(&tap(&mut p, send), "send", "submit"), "nothing to send");
+
+	p.frame(json!([["set", "ed", {"text": "hello", "cursor": 5}]]));
+	settle(&mut p);
+	assert_eq!(attr(&p, send, "aria-disabled").as_deref(), Some("false"));
+	assert!(sent(&tap(&mut p, send), "send", "submit"));
+	p.pass(200.0);
+	assert!(!sent(&tap(&mut p, send), "send", "submit"), "tapped twice");
+	p.frame(json!([["set", "ed", {"text": "hello you", "cursor": 9}]]));
+	p.pass(200.0);
+	assert!(sent(&tap(&mut p, send), "send", "submit"), "another draft");
+
+	p.frame(json!([["set", "ed", {"text": "", "cursor": 0}]]));
+	work(&mut p);
+	p.pass(600.0);
+	assert!(shows(&p, p.el("stop").expect("stop")) && find(&p, ".sf-send").is_none());
+	p.frame(json!([["set", "ed", {"text": "Then test", "cursor": 9}]]));
+	settle(&mut p);
+	let send = find(&p, ".sf-send").expect("Send in Stop's place");
+	assert!(sent(&tap(&mut p, send), "n", "submit"), "it steers the turn");
+}
+
+/// Folded, the row says what a composer's `input` holds, never a secret one's,
+/// and a tap on it brings the keys there.
+#[test]
+fn the_folded_row_shows_an_inputs_draft_and_opens_it() {
+	let mut p = roleless(true);
+	p.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "other", "k": "input", "p": {"text": ""}},
+		]}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"composerPart": "composer"}, "c": [
+				{"id": "line", "k": "row", "p": {"composerPart": "fold-row"}, "c": [
+					{"id": "ed", "k": "input", "p": {"text": "hello", "sendable": true}},
+				]},
+				{"id": "bar", "k": "row", "p": {"composerPart": "bar"}, "c": [
+					{"id": "model", "k": "text", "p": {"composerPart": "model", "text": "echo"}},
+				]},
+			]},
+		]}],
+		["focus", "other"],
+	]));
+	p.focused = false;
+	settle(&mut p);
+	let row = find(&p, ".sf-caption").expect("the row's text");
+	assert!(p.app.ui.text_content(row).contains("hello"));
+	let events = tap(&mut p, row);
+	assert!(events.iter().any(|e| e["ev"] == "focus" && e["id"] == "ed"), "{events:?}");
+
+	p.frame(json!([["set", "ed", {"secret": true}]]));
+	settle(&mut p);
+	let row = find(&p, ".sf-caption").expect("the row's text");
+	assert!(!p.app.ui.text_content(row).contains("hello"));
+}
+
+/// An editor with a vim `mode` leaves native editing to its program: a draft
+/// changed there is another one all the same.
+#[test]
+fn a_draft_changed_in_a_modal_editor_can_be_sent_at_once() {
+	let mut p = full("Fix it");
+	p.frame(json!([["set", "ed", {"mode": "INSERT"}]]));
+	settle(&mut p);
+	let send = p.el("send").expect("send");
+	assert!(sent(&tap(&mut p, send), "send", "submit"));
+	p.pass(200.0);
+	assert!(!sent(&tap(&mut p, send), "send", "submit"), "the same draft");
+	p.frame(json!([["set", "ed", {"text": "Fix it now", "cursor": 10}]]));
+	p.pass(200.0);
+	assert!(sent(&tap(&mut p, send), "send", "submit"), "another draft");
 }
 
 /// Text the editor keeps until its program reads input goes ahead of the
@@ -626,7 +827,36 @@ fn a_composer_without_a_bar_keeps_its_header_on_a_phone() {
 	}
 }
 
-/// A plugin's composer may hold its editor directly, with no row around it:
+/// The header of a read-only view is the box's one row, as tall as its
+/// buttons, whatever the box holds unseen beside it.
+#[test]
+fn a_read_only_views_header_is_the_boxs_one_row() {
+	let mut p = roleless(true);
+	p.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col"}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"role": "omp.editor"}, "c": [
+				{"id": "head", "k": "row", "p": {"role": "omp.composer.focus"}, "c": [
+					{"id": "agent", "k": "text", "p": {"role": "omp.composer.agent", "text": "Scout"}},
+				]},
+			]},
+		]}],
+	]));
+	settle(&mut p);
+	let head = p.el("head").expect("header");
+	let height = |p: &mut Pane| p.app.ui.rect(head).raw().h;
+	assert!((height(&mut p) - 40.0).abs() < 0.5, "alone: {}", height(&mut p));
+	p.frame(json!([["add", "ctx", "n", null, {"id": "ctx", "k": "meter", "p": {
+		"role": "omp.composer.context", "value": 0.6}}]]));
+	settle(&mut p);
+	assert!(!shows(&p, p.el("ctx").expect("context")));
+	assert!((height(&mut p) - 40.0).abs() < 0.5, "beside the context: {}", height(&mut p));
+	p.frame(json!([["add", "ed", "n", null, {"id": "ed", "k": "editor", "p": {"text": ""}}]]));
+	settle(&mut p);
+	assert!(height(&mut p) > 40.5, "set off from a draft: {}", height(&mut p));
+}
+
+/// A plugin's composer may hold its editor, or a one-line `input`, directly:
 /// the box is the field there too, and folds to the same one row as omp's.
 #[test]
 fn an_editor_directly_in_the_composer_is_no_field_inside_the_box() {
@@ -655,32 +885,34 @@ fn an_editor_directly_in_the_composer_is_no_field_inside_the_box() {
 	let col = omp.el("n").expect("composer");
 	let row = omp.app.ui.rect(col).raw().h;
 
-	let mut p = Pane::new();
-	p.phone = true;
-	p.attach = true;
-	let root = p.app.ui.root();
-	p.app.ui.add_class(root, "tn-phone");
-	p.frame(json!([
-		["add", "main", "s1", null, {"id": "main", "k": "col"}],
-		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
-			{"id": "n", "k": "col", "p": {"composerPart": "composer"}, "c": [
-				{"id": "ed", "k": "editor", "p": {"text": "one", "cursor": 3, "sendable": true}},
-				{"id": "bar", "k": "row", "p": {"composerPart": "bar"}, "c": [
-					{"id": "model", "k": "text", "p": {"composerPart": "model", "text": "echo"}},
+	for kind in ["editor", "input"] {
+		let mut p = Pane::new();
+		p.phone = true;
+		p.attach = true;
+		let root = p.app.ui.root();
+		p.app.ui.add_class(root, "tn-phone");
+		p.frame(json!([
+			["add", "main", "s1", null, {"id": "main", "k": "col"}],
+			["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+				{"id": "n", "k": "col", "p": {"composerPart": "composer"}, "c": [
+					{"id": "ed", "k": kind, "p": {"text": "one", "cursor": 3, "sendable": true}},
+					{"id": "bar", "k": "row", "p": {"composerPart": "bar"}, "c": [
+						{"id": "model", "k": "text", "p": {"composerPart": "model", "text": "echo"}},
+					]},
 				]},
-			]},
-		]}],
-		["focus", "ed"],
-	]));
-	settle(&mut p);
-	assert_eq!(look(&p), field, "typing, as omp's");
-	assert_eq!(starts(&p), at, "typing, where omp's do");
-	let col = p.el("n").expect("composer");
+			]}],
+			["focus", "ed"],
+		]));
+		settle(&mut p);
+		assert_eq!(look(&p), field, "{kind}, typing, as omp's");
+		assert_eq!(starts(&p), at, "{kind}, typing, where omp's do");
+		let col = p.el("n").expect("composer");
 
-	p.focused = false;
-	settle(&mut p);
-	let folded = p.app.ui.rect(col).raw().h;
-	assert!((folded - row).abs() < 0.5, "one row: {folded}, omp's {row}");
+		p.focused = false;
+		settle(&mut p);
+		let folded = p.app.ui.rect(col).raw().h;
+		assert!((folded - row).abs() < 0.5, "{kind}, one row: {folded}, omp's {row}");
+	}
 }
 
 /// A program that names its composer's parts, with none of omp's roles, has

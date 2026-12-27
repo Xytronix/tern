@@ -72,10 +72,13 @@ something to list. A composer without a bar doesn't fold on a phone.
 
 A composer that takes a message while a turn runs sets boolean `steer` on its
 container. On a phone, while the bar shows a stop button (role
-`omp.composer.stop`, not `hidden`) and the draft isn't empty, a `sendable`
-editor's Send takes that button's place and sends the action `submit` to the
-container. Without `steer`, or while the bar shows a send button of its own
-(role `omp.composer.send`), the stop button stays.
+`omp.composer.stop`, not `hidden`) and the draft isn't empty, Tern's Send
+takes that button's place and sends the action `submit` to the container. The
+composer's `editor` (or `input`, when it has no `editor`) must be `sendable`.
+Without `steer`, or while the bar shows a send button of its own (role
+`omp.composer.send`), the stop button stays. A phone hides a send button that
+takes no click (without a click action, `disabled` or `busy`), so it doesn't
+count as shown.
 
 A composer that asks a question in place of its draft sets boolean `ask` on
 its container. It then takes answers, not prompts: Tern never sends a prompt

@@ -6,8 +6,10 @@
 //! needs: how full the context is as a ring in the model chip
 //! (`span.sf-deco.sf-ctx`), Send grayed while there is nothing to send
 //! (`.sf-blank` on the bar), and Send in Stop's place once there is, while a
-//! turn runs (`button.sf-deco.sf-send`, `.sf-steers` on the bar). Without a +
-//! ([`sync_attach`]) the bar is `.sf-no-attach`: its text leads the row.
+//! turn runs (`button.sf-deco.sf-send`, `.sf-steers` on the bar). A Send of
+//! the program's that takes no tap is `.sf-inert` and hidden. Without a +
+//! ([`sync_attach`]) the bar is `.sf-no-attach`: its text leads the row. A
+//! composer of nothing but its header is `.sf-view-only`.
 //!
 //! The bar's facts, modes, level and spending have no room beside a thumb's
 //! buttons: the sheet hides them (omp-phone.css) and + lists them
@@ -33,17 +35,69 @@ pub const COMPOSER_BUTTONS: &str = concat!(
 #[derive(Default)]
 pub struct PhoneRow {
 	/// The context ring in the model chip.
-	ring: Option<NodeId>,
+	ring:   Option<NodeId>,
 	/// Send in Stop's place.
-	send: Option<NodeId>,
-	/// The program's Send (its node id) while there is nothing to send.
-	mute: Option<String>,
+	send:   Option<NodeId>,
+	/// The program's Send (its node id).
+	own:    Option<String>,
+	/// The program's Stop (its node id) while it stands in Send's place.
+	stop:   Option<String>,
+	/// Whether there is nothing to send.
+	blank:  bool,
+	/// The last tap on Send, until the turn after it ends.
+	sent:   Option<Sent>,
+	/// Whether a turn runs: the program shows its Stop.
+	turn:   bool,
+	/// When Stop took the place of a Send just tapped (ms).
+	turned: Option<f64>,
 }
 
+/// A tap on Send.
+struct Sent {
+	/// When (ms).
+	at:    f64,
+	/// The draft it sent, text and number of attachments, as the first pass
+	/// after it has them (what was being composed included).
+	draft: Option<(String, usize)>,
+	/// Whether the draft is another since: the program took it, or somebody
+	/// typed on.
+	taken: bool,
+}
+
+/// How long (ms) a tap on Stop does nothing once it took the place of a Send
+/// just tapped: a second tap meant for Send.
+const TURN_MS: f64 = 500.0;
+
 impl PhoneRow {
-	/// Whether a click on node `id` does nothing: Send with nothing to send.
-	pub(super) fn mutes(&self, id: &str) -> bool {
-		self.mute.as_deref() == Some(id)
+	/// Whether a click on node `id` at `now` does nothing: Send with nothing
+	/// to send or tapped already ([`Self::waits`]), Stop just put under the
+	/// finger.
+	pub(super) fn mutes(&self, id: &str, now: f64) -> bool {
+		if self.own.as_deref() == Some(id) {
+			return self.blank || self.waits(now);
+		}
+		self.stop.as_deref() == Some(id) && self.turned.is_some_and(|at| now - at < TURN_MS)
+	}
+
+	/// Whether the draft went out and the program has yet to take it. One it
+	/// left as it was can be sent again after
+	/// [`EXPECT_MS`](kinds::editing::EXPECT_MS).
+	fn waits(&self, now: f64) -> bool {
+		self
+			.sent
+			.as_ref()
+			.is_some_and(|sent| !sent.taken && now - sent.at < kinds::editing::EXPECT_MS)
+	}
+
+	/// Notes a click on node `id` at `now` when that is the program's Send.
+	pub(super) fn clicked(&mut self, id: &str, now: f64) {
+		if self.own.as_deref() == Some(id) {
+			self.send(now);
+		}
+	}
+
+	fn send(&mut self, now: f64) {
+		self.sent = Some(Sent { at: now, draft: None, taken: false });
 	}
 }
 
@@ -171,12 +225,12 @@ fn context<'d>(doc: &'d Document, col: &'d Node) -> Option<&'d Node> {
 		.find(|n| n.role() == Some("omp.composer.context") && shown(n))
 }
 
-/// Whether composer `col` holds nothing to send: its editor shows blank text
+/// Whether composer `col` holds nothing to send: its field shows blank text
 /// (typed here, not yet the program's, counts, as does what an input method
 /// still composes: Send commits it first) and no attachment waits.
 fn blank(cx: &Cx<'_>, col: &Node) -> bool {
 	let doc = cx.doc();
-	let text = find(doc, col, |n| n.kind() == Kind::Editor)
+	let text = part::field(doc, col)
 		.and_then(|n| Some((n.id(), cx.st.nodes.get(n.id())?)))
 		.is_some_and(|(id, m)| {
 			cx.st.editing.composing.as_deref() == Some(id) || !kinds::editor::is_blank(cx.ui, m)
@@ -186,13 +240,24 @@ fn blank(cx: &Cx<'_>, col: &Node) -> bool {
 	!text && !attached
 }
 
-/// The program's Send in composer bar `bar`: its node id and as drawn.
-fn program_send<'d>(cx: &Cx<'d>, bar: &'d Node) -> Option<(&'d str, NodeId)> {
+/// What composer `col` holds to send: its text and number of attachments.
+fn draft(cx: &Cx<'_>, col: &Node) -> (String, usize) {
+	let doc = cx.doc();
+	let text = part::field(doc, col)
+		.and_then(|n| kinds::editor::held(cx.ui, cx.st.nodes.get(n.id())?))
+		.unwrap_or_default();
+	let attached = find(doc, col, |n| part::composer(n) == Some("attachments"))
+		.map_or(0, |n| doc.children(n).count());
+	(text, attached)
+}
+
+/// The program's Send in composer bar `bar`: its node and as drawn.
+fn program_send<'d>(cx: &Cx<'d>, bar: &'d Node) -> Option<(&'d Node, NodeId)> {
 	let send = cx
 		.doc()
 		.children(bar)
 		.find(|n| n.role() == Some("omp.composer.send"))?;
-	Some((send.id(), cx.st.nodes.get(send.id())?.el))
+	Some((send, cx.st.nodes.get(send.id())?.el))
 }
 
 /// Keeps a phone's composer row (see the module docs); true when the DOM
@@ -201,6 +266,12 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 	let before = cx.ui.generation();
 	let doc = cx.doc();
 	let col = composer_node(cx.st, doc);
+	if let Some(col) = col
+		&& let Some(el) = cx.st.nodes.get(col.id()).map(|m| m.el)
+	{
+		let bare = cx.env.phone && !has_row(cx.st, doc) && part::field(doc, col).is_none();
+		cx.ui.toggle_class(el, "sf-view-only", bare);
+	}
 	let found = col.zip(composer_bar(cx.st, doc)).and_then(|(col, bar)| {
 		let el = cx.st.nodes.get(bar.id())?.el;
 		Some((col, bar, el))
@@ -216,8 +287,14 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 			for class in ["sf-blank", "sf-steers", "sf-no-attach"] {
 				cx.ui.remove_class(el, class);
 			}
-			if let Some((_, send)) = program_send(cx, bar) {
-				cx.ui.remove_attr(send, "aria-disabled");
+			if let Some((node, send)) = program_send(cx, bar) {
+				cx.ui.remove_class(send, "sf-inert");
+				// A disabled button's own says so in every layout.
+				let disabled = node.kind() == Kind::Button
+					&& kinds::button::disabled(Props(node.props())).is_some();
+				if !disabled {
+					cx.ui.remove_attr(send, "aria-disabled");
+				}
 			}
 		}
 		return cx.ui.generation() != before;
@@ -228,13 +305,26 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 	let plus = cx.st.composer.attach.is_some();
 	cx.ui.toggle_class(el, "sf-no-attach", !plus);
 	let send = program_send(cx, bar);
+	let inert = send.is_some_and(|(node, _)| click(node).is_none());
 	if let Some((_, el)) = send {
+		cx.ui.toggle_class(el, "sf-inert", inert);
+		let off = blank || inert;
 		cx.ui
-			.set_attr(el, "aria-disabled", if blank { "true" } else { "false" });
+			.set_attr(el, "aria-disabled", if off { "true" } else { "false" });
 	}
-	let mute = send.map(|(id, _)| id).filter(|_| blank);
-	if row.mute.as_deref() != mute {
-		row.mute = mute.map(str::to_owned);
+	row.blank = blank;
+	let turn = child("omp.composer.stop").is_some_and(shown);
+	if std::mem::replace(&mut row.turn, turn) && !turn {
+		row.sent = None;
+	}
+	let own = send.map(|(node, _)| node.id());
+	if row.own.as_deref() != own {
+		row.own = own.map(str::to_owned);
+	}
+	if let Some(sent) = row.sent.as_mut().filter(|sent| !sent.taken) {
+		let now = draft(cx, col);
+		sent.taken = blank || sent.draft.as_ref().is_some_and(|was| *was != now);
+		sent.draft.get_or_insert(now);
 	}
 	// The microphone the program records with is its own machine's: a mic to
 	// tap shows only where that is this one. One recording already can be
@@ -247,14 +337,25 @@ pub(super) fn sync_phone(cx: &mut Cx<'_>) -> bool {
 			.toggle_class(mic, "sf-elsewhere", idle && !cx.env.run_code);
 	}
 	// A program that shows its own Send beside Stop needs no other; one that
-	// takes no tap is a hint the sheet hides.
-	let own_send = child("omp.composer.send").is_some_and(shown)
-		&& send.is_some_and(|(_, el)| !cx.ui.has_class(el, "sf-phone-hint"));
+	// takes no tap is hidden.
+	let own_send = !inert && send.is_some_and(|(node, _)| shown(node));
 	let steers = !blank
 		&& !own_send
 		&& child("omp.composer.stop").is_some_and(shown)
 		&& part::takes_submit(doc, col);
 	cx.ui.toggle_class(el, "sf-steers", steers);
+	let stop = child("omp.composer.stop")
+		.filter(|n| shown(n) && !steers && !own_send)
+		.map(Node::id);
+	if row.stop.as_deref() != stop {
+		let now = cx.ui.now;
+		row.turned = row
+			.sent
+			.as_ref()
+			.filter(|sent| now - sent.at < kinds::editing::EXPECT_MS)
+			.map(|_| now);
+		row.stop = stop.map(str::to_owned);
+	}
 	sync_send(cx, &mut row, el, steers);
 	let chip = doc
 		.children(bar)
@@ -283,8 +384,12 @@ fn sync_send(cx: &mut Cx<'_>, row: &mut PhoneRow, bar: NodeId, on: bool) {
 		cx.on(el, EventKind::PointerDown, |_, _, ev| ev.keep_focus());
 		cx.on(el, EventKind::Click, |st, ui, ev| {
 			ev.stop();
+			if st.composer.phone.waits(ui.now) {
+				return;
+			}
 			let col = st.composer.ids.borrow().col.as_deref().map(str::to_owned);
 			if let Some(col) = col {
+				st.composer.phone.send(ui.now);
 				run_action(st, ui, &col, "submit", ev);
 			}
 		});

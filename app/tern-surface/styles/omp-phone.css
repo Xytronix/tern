@@ -592,11 +592,12 @@
 			> .sf-meter[data-role='omp.composer.context'] {
 				display: none;
 			}
-			> :is([data-composer-part='fold-row'], .sf-editor) {
+			> :is([data-composer-part='fold-row'], .sf-editor, .sf-input) {
 				margin: 8px 11px 10px;
 			}
-			/* the box is the field: its editor is no well inside it, in a row or on its own */
-			.sf-editor {
+			/* the box is the field: its editor or input is no well inside it, in a row or on its own */
+			:is(.sf-editor, .sf-input) {
+				height: auto;
 				padding: 0;
 				border-radius: 0;
 				background: none;
@@ -604,13 +605,14 @@
 			}
 			/* nor are its rows narrowed or inset past the box's own padding, as a plain column's in the
 			   dock are (omp-chat-reader.css) */
-			> :is(.sf-editor, .sf-row[data-composer-part]) {
+			> :is(.sf-editor, .sf-input, .sf-row[data-composer-part]) {
 				align-self: stretch;
 				width: auto;
 				max-width: none;
 			}
 			> :is(
 				.sf-editor,
+				.sf-input,
 				.sf-row[data-composer-part='bar'],
 				.sf-row[data-composer-part]:not([data-role])
 			) {
@@ -619,9 +621,8 @@
 			> :is([data-role='omp.composer.focus'], [data-role='omp.composer.to']) {
 				margin: 4px 11px 0;
 			}
-			/* alone (a read-only view of a subagent), the header is the box's one row: no draft to
-			   set off */
-			> [data-role='omp.composer.focus']:only-child {
+			/* a read-only view of a subagent: the header is the box's one row, no draft to set off */
+			&.sf-view-only > [data-role='omp.composer.focus'] {
 				height: var(--ph-btn);
 				margin: 0 5px 0 11px;
 				padding-bottom: 0;
@@ -649,7 +650,12 @@
 		}
 		.sf-chat-reader.sf-folded
 			.sf-col[data-composer-part='composer']
-			> :is([data-composer-part='fold-row'], [data-composer-part='attachments'], .sf-editor) {
+			> :is(
+				[data-composer-part='fold-row'],
+				[data-composer-part='attachments'],
+				.sf-editor,
+				.sf-input
+			) {
 			min-height: 0;
 			overflow: hidden;
 			opacity: 0;
@@ -686,12 +692,15 @@
 			> :is(.sf-row:empty, .sf-col:empty, .sf-spacer) {
 				display: none;
 			}
-			/* the row's buttons, open and folded; a Send the program takes no tap on (omp's while it
-			   records) stays the hidden hint above */
+			/* a Send the program takes no tap on: omp's while it records, a disabled button */
+			> [data-role='omp.composer.send'].sf-inert {
+				display: none;
+			}
+			/* the row's buttons, open and folded */
 			> :is(
 				.sf-attach,
 				.sf-send,
-				[data-role='omp.composer.send']:where(:not(.sf-phone-hint)),
+				[data-role='omp.composer.send'],
 				[data-role='omp.composer.stop'],
 				[data-role='omp.composer.skip'],
 				[data-role='omp.composer.dictation']

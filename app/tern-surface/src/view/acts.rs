@@ -410,8 +410,9 @@ pub(super) fn common_actions(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		else {
 			return;
 		};
-		// A phone's Send with nothing to send keeps the tap and does nothing.
-		if st.composer.phone.mutes(&click_id) {
+		// A phone's Send with nothing to send, or tapped a second time, keeps
+		// the tap and does nothing.
+		if st.composer.phone.mutes(&click_id, ui.now) {
 			ev.stop();
 			return;
 		}
@@ -424,6 +425,7 @@ pub(super) fn common_actions(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 			return;
 		}
 		ev.stop();
+		st.composer.phone.clicked(&click_id, ui.now);
 		run_action(st, ui, &click_id, &act, ev);
 	});
 	cx.on(m.el, EventKind::DblClick, move |st, ui, ev| {
