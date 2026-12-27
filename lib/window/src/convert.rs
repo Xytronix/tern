@@ -267,6 +267,7 @@ pub fn translate(event: Event) -> Option<InputEvent> {
 		| Event::DifferentiateWithoutColor(_)
 		| Event::WindowMoved
 		| Event::CloseRequested
+		| Event::QuitRequested
 		| Event::Menu(_)
 		| Event::MenuClosed
 		| Event::AccessibilityActive(_)

@@ -107,7 +107,7 @@ impl<T> Registry<T> {
 /// Every session registry of a connection.
 pub(super) struct Subsystems {
 	/// Listings in flight.
-	pub(super) listings:    Registry<Arc<Mutex<Listed>>>,
+	pub(super) listings:    Registry<Arc<Listed>>,
 	/// Where the answers to questions in flight go, by request id (also
 	/// the ids of requests whose answers come among the updates).
 	pub(super) answers:     Registry<Sender<Reply>>,
@@ -881,9 +881,8 @@ impl Shared {
 			// The screen carries what the engine sent before it.
 			state.prompt = None;
 			state.child_pid = None;
-			if let Some(status) = exited {
-				state.exit = Some(status);
-			}
+			// One without a status runs: its last program's is no more.
+			state.exit = exited;
 			state.kept = keep_open;
 			let pending = Pending {
 				screen,
@@ -1056,7 +1055,7 @@ impl Shared {
 			Reply::Dir { id, root, entries, done, error } => {
 				let listing = self.subsystems().listings.get(id).cloned();
 				if let Some(listing) = listing {
-					listing.lock().receive(entries, root, done, error);
+					listing.receive(entries, root, done, error);
 					if done {
 						self.subsystems().listings.remove(id);
 					}
@@ -1260,8 +1259,18 @@ impl Shared {
 			// first order ([`Client::prioritize`]): this comes before it
 			// adopted the layout the welcome carried.
 			Reply::Panes { epoch, panes } => {
-				self.schedule(|state, out| state.pull.listed(epoch, panes, out));
+				self.schedule(|state, out| {
+					// A successor takes over the same pane ids but counts their
+					// instances from one. Only fence stale screens within a run.
+					if state.pull.epoch().is_some_and(|last| last != epoch) {
+						for pane in state.map.values_mut() {
+							pane.last_instance = 0;
+						}
+					}
+					state.pull.listed(epoch, panes, out);
+				});
 				self.push(Update::Listed { run: epoch });
+				self.notify(Capability::Session);
 			},
 			Reply::Synced { pane, seq, lines, replayed, gone, generation, child_pid } => {
 				self.schedule(|panes, out| {
@@ -1487,7 +1496,7 @@ impl Shared {
 			(listings, Arc::clone(&subsystems.git))
 		};
 		for listing in listings {
-			listing.lock().fail(error);
+			listing.fail(error);
 		}
 		// Edits queue until the link is back.
 		self.link_news(crate::files::client::Inbound::Down, crate::canvas::client::Inbound::Down);
