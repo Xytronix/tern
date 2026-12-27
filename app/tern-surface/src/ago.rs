@@ -5,7 +5,7 @@
 //! minute within the hour, then at midnight; those of other days and those off
 //! screen ask for none.
 
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::{Timestamp, Zoned, tz::TimeZone};
 use stencil_hash::HashMap;
 use stencil_i18n::tr;
 use stencil_time::{Format, clock};
@@ -20,6 +20,25 @@ fn at(ms: i64) -> Timestamp {
 	Timestamp::from_millisecond(ms).unwrap_or_default()
 }
 
+/// `then`'s time of day, to the second when `seconds`; a 12-hour clock names
+/// the half of the day in the interface language.
+fn time_of_day(then: &Zoned, hour12: bool, seconds: bool) -> String {
+	let format = match (hour12, seconds) {
+		(false, false) => "%H:%M",
+		(false, true) => "%H:%M:%S",
+		(true, false) => "%-I:%M",
+		(true, true) => "%-I:%M:%S",
+	};
+	let time = then.strftime(format).to_string();
+	if !hour12 {
+		time
+	} else if then.hour() < 12 {
+		tr!("clock.am", time = time)
+	} else {
+		tr!("clock.pm", time = time)
+	}
+}
+
 /// The moment `then` (Unix ms) as read at `now` in `zone`; one ahead of `now`
 /// is now.
 pub fn text(then: i64, now: i64, zone: &TimeZone, hour12: bool) -> String {
@@ -31,9 +50,7 @@ pub fn text(then: i64, now: i64, zone: &TimeZone, hour12: bool) -> String {
 		return stencil_time::minutes_ago(age / MINUTE);
 	}
 	let then = at(then).to_zoned(zone.clone());
-	let time = then
-		.strftime(if hour12 { "%-I:%M %p" } else { "%H:%M" })
-		.to_string();
+	let time = time_of_day(&then, hour12, false);
 	let (day, today) = (then.date(), at(now).to_zoned(zone.clone()).date());
 	if day == today {
 		return time;
@@ -49,9 +66,7 @@ pub fn text(then: i64, now: i64, zone: &TimeZone, hour12: bool) -> String {
 /// The moment `then` in full, to the second.
 fn full(then: i64, zone: &TimeZone, hour12: bool) -> String {
 	let then = at(then).to_zoned(zone.clone());
-	let time = then
-		.strftime(if hour12 { "%-I:%M:%S %p" } else { "%H:%M:%S" })
-		.to_string();
+	let time = time_of_day(&then, hour12, true);
 	tr!("clock.date_time", date = calendar::long(then.date()), time = time)
 }
 
@@ -201,6 +216,24 @@ mod tests {
 		assert_eq!(read("2027-01-02T12:00:00Z", &cet, false), "Dec 24, 2026, 14:32");
 		assert_eq!(read("2026-12-24T10:00:00Z", &cet, false), "just now", "one ahead is now");
 		assert_eq!(full(then, &cet, false), "Dec 24, 2026, 14:32:00");
+	}
+
+	#[test]
+	fn a_12_hour_clock_names_the_half_of_the_day_in_the_viewers_language() {
+		let utc = TimeZone::UTC;
+		let read = |tag: &str, then: &str| {
+			let (then, now) = (ms(then), ms("2026-12-25T23:00:00Z"));
+			let locale = stencil_i18n::Locale::parse(tag).expect("a language");
+			stencil_i18n::with_locale(locale, || (text(then, now, &utc, true), full(then, &utc, true)))
+		};
+		let (today, title) = read("ko", "2026-12-25T14:32:05Z");
+		assert_eq!(today, "오후 2:32");
+		assert!(title.ends_with(" 오후 2:32:05"), "{title}");
+		let (yesterday, _) = read("ko", "2026-12-24T14:32:00Z");
+		assert!(yesterday.ends_with(" 오후 2:32"), "{yesterday}");
+		assert_eq!(read("ko", "2026-12-25T00:05:00Z").0, "오전 12:05");
+		assert_eq!(read("zh-Hans", "2026-12-25T12:05:00Z").0, "下午12:05");
+		assert_eq!(read("sv", "2026-12-25T11:59:00Z").0, "11:59 fm");
 	}
 
 	#[test]

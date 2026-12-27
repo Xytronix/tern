@@ -37,8 +37,9 @@ const DRIFT: f32 = 0.03;
 
 /// What the page asked for, in order.
 enum Command {
-	/// Show this screen (a keyframe or a blank one).
-	Screen(Box<Screen>),
+	/// Show this screen (a keyframe or a blank one), as it was at this ms
+	/// when the page says so.
+	Screen(Box<Screen>, Option<u64>),
 	/// Feed output written at this ms.
 	Feed(Vec<u8>, u64),
 	/// The pane resized.
@@ -65,22 +66,26 @@ struct Shared {
 pub struct Handle(Rc<RefCell<Shared>>);
 
 impl Handle {
-	/// Replaces the screen with `snapshot` (`Screen::save`).
+	/// Replaces the screen with `snapshot` (`Screen::save`), taken `at` ms into
+	/// the recording. Without `at` it counts as taken at the first output fed
+	/// after it, and its past moments miss the quiet between the two.
 	///
 	/// # Errors
 	/// The snapshot does not decode.
-	pub fn keyframe(&self, snapshot: &[u8]) -> Result<(), Corrupt> {
+	pub fn keyframe(&self, snapshot: &[u8], at: Option<f64>) -> Result<(), Corrupt> {
 		let screen = Screen::restore(snapshot, pane::config())?;
-		self.show(screen);
+		self.show(screen, at.map(|at| at.max(0.0) as u64));
 		Ok(())
 	}
 
 	/// Replaces the screen with a blank `cols`×`rows` one.
 	pub fn clear(&self, cols: u16, rows: u16) {
-		self.show(Screen::with_config(cols.max(1), rows.max(1), pane::config()));
+		self.show(Screen::with_config(cols.max(1), rows.max(1), pane::config()), None);
 	}
 
-	/// Feeds output the program wrote `at` ms into the recording.
+	/// Feeds output the program wrote `at` ms into the recording. Empty
+	/// `bytes` only say that the recording reached `at`, as after a seek into
+	/// a quiet stretch.
 	pub fn feed(&self, bytes: &[u8], at: f64) {
 		let at = at.max(0.0) as u64;
 		self.push(Command::Feed(bytes.to_vec(), at));
@@ -108,13 +113,13 @@ impl Handle {
 		}
 	}
 
-	/// Shows `screen` next: what was queued before it would only be
-	/// replaced.
-	fn show(&self, screen: Screen) {
+	/// Shows `screen`, of `at` ms into the recording, next: what was queued
+	/// before it would only be replaced.
+	fn show(&self, screen: Screen, at: Option<u64>) {
 		let mut shared = self.0.borrow_mut();
 		shared.size = (screen.cols(), screen.rows());
 		shared.queue.clear();
-		shared.queue.push(Command::Screen(Box::new(screen)));
+		shared.queue.push(Command::Screen(Box::new(screen), at));
 		wake(&shared);
 	}
 
@@ -216,17 +221,19 @@ impl Player {
 		};
 		let changed = !queue.is_empty() || dark != self.dark;
 		self.set_dark(dark);
-		let fed = |command: &Command| match command {
+		let time = |command: &Command| match command {
+			Command::Screen(_, at) => *at,
 			Command::Feed(_, at) => Some(*at),
-			_ => None,
+			Command::Resize(..) => None,
 		};
-		let first = queue.iter().find_map(fed).unwrap_or(0);
-		let reached = queue.iter().rev().find_map(fed).unwrap_or(0);
+		// A screen is always the first command ([`Handle::show`]).
+		let first = queue.iter().find_map(time);
+		let reached = queue.iter().rev().find_map(time).unwrap_or(0);
 		for command in queue {
 			match command {
-				Command::Screen(screen) => {
-					let ms = reached.saturating_sub(first);
-					self.pane.replace(&mut self.ui, *screen, ms);
+				Command::Screen(screen, _) => {
+					let times = first.map(|at| (at, reached));
+					self.pane.replace(&mut self.ui, *screen, times);
 				},
 				Command::Feed(bytes, at) => self.pane.feed(&bytes, at, reached),
 				Command::Resize(cols, rows) => self.pane.resize(&mut self.ui, cols, rows),
@@ -407,6 +414,14 @@ mod tests {
 
 	const MINUTE: f64 = 60_000.0;
 
+	/// A screen with an empty surface for [`moment`]s.
+	fn surface() -> Screen {
+		let mut screen = Screen::with_config(80, 24, pane::config());
+		screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\"}\x1b\\");
+		screen.feed(b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"main\",\"s1\",null,{\"id\":\"main\",\"k\":\"col\"}]]}\x1b\\");
+		screen
+	}
+
 	/// A frame adding past moment `id`, new when sent, as number `seq`.
 	fn moment(seq: u64, id: &str) -> Vec<u8> {
 		let node = json!({"id": id, "k": "elapsed", "p": {"age": 0, "format": "ago"}});
@@ -433,13 +448,12 @@ mod tests {
 	#[test]
 	fn a_seek_shows_past_moments_as_old_as_the_recording_has_them_there() {
 		let (mut player, handle) = Player::new(80, 24, true, 1.0);
-		let mut screen = Screen::with_config(80, 24, pane::config());
+		let mut screen = surface();
 		screen.set_surface_wall(0);
-		screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\"}\x1b\\");
-		screen.feed(b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"main\",\"s1\",null,{\"id\":\"main\",\"k\":\"col\"}]]}\x1b\\");
 		screen.feed(&moment(2, "key"));
-		handle.keyframe(&screen.save()).expect("a snapshot");
-		handle.feed(b".", 0.0);
+		handle
+			.keyframe(&screen.save(), Some(0.0))
+			.expect("a snapshot");
 		handle.feed(&moment(3, "a"), MINUTE);
 		handle.feed(&moment(4, "b"), 29.0 * MINUTE);
 		handle.feed(b".", 30.0 * MINUTE);
@@ -453,14 +467,39 @@ mod tests {
 	}
 
 	#[test]
+	fn a_quiet_stretch_after_a_keyframe_ages_its_past_moments() {
+		let (mut player, handle) = Player::new(80, 24, true, 1.0);
+		let mut screen = surface();
+		screen.set_surface_wall(0);
+		screen.feed(&moment(2, "key"));
+		screen.set_surface_wall(5 * MINUTE as i64);
+		let saved = screen.save();
+		let show = || {
+			handle
+				.keyframe(&saved, Some(60.0 * MINUTE))
+				.expect("a snapshot");
+		};
+		// A seek: the keyframe and the first output, ten minutes on, at once.
+		show();
+		handle.feed(b".", 70.0 * MINUTE);
+		assert_eq!(reads(&mut player, "key"), "15m ago");
+		// Played faster: the keyframe shows before that output comes.
+		show();
+		assert_eq!(reads(&mut player, "key"), "5m ago");
+		handle.feed(b".", 70.0 * MINUTE);
+		assert_eq!(reads(&mut player, "key"), "15m ago");
+		// A seek into the quiet itself.
+		show();
+		handle.feed(b"", 67.0 * MINUTE);
+		assert_eq!(reads(&mut player, "key"), "12m ago");
+	}
+
+	#[test]
 	fn past_moments_read_on_the_viewers_clock_in_every_screen_shown() {
 		let (mut player, handle) = Player::new(80, 24, true, 1.0);
-		let mut screen = Screen::with_config(80, 24, pane::config());
-		screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\"}\x1b\\");
-		screen.feed(b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"main\",\"s1\",null,{\"id\":\"main\",\"k\":\"col\"}]]}\x1b\\");
-		let saved = screen.save();
+		let saved = surface().save();
 		let half_day = |player: &mut Player| {
-			handle.keyframe(&saved).expect("a snapshot");
+			handle.keyframe(&saved, None).expect("a snapshot");
 			handle.feed(&moment(2, "a"), 0.0);
 			handle.feed(b".", 120.0 * MINUTE);
 			let text = reads(player, "a");

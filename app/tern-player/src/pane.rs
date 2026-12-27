@@ -94,9 +94,9 @@ pub struct Pane {
 	/// The cell and device scale the grid last measured at: a new
 	/// measure drops the rows it painted.
 	measured: Option<(Size, f32)>,
-	/// When (Unix ms) the recording started, had the output first fed to this
-	/// screen reached its end just then: its past moments count on this
-	/// timeline. `None` before any output.
+	/// When (Unix ms) the recording started, had it reached just then what this
+	/// screen was first shown with: its past moments count on this timeline.
+	/// `None` until a keyframe or output says its time.
 	start:    Option<i64>,
 	/// The viewer reads a 12-hour clock.
 	hour12:   bool,
@@ -148,13 +148,16 @@ impl Pane {
 	/// Shows `screen` instead: a keyframe, or a blank screen. The views and
 	/// what the grid drew start over (nothing of the last screen's scroll
 	/// position or surface blocks carries over); the grid keeps its element
-	/// and measured cell, so the next frame draws at once. The output fed
-	/// along with it spans `ms` of the recording: its past moments, like its
-	/// timers, count from the first of it.
-	pub fn replace(&mut self, doc: &mut Document, mut screen: Screen, ms: u64) {
-		screen.set_surface_wall(wall_ms().saturating_sub_unsigned(ms));
+	/// and measured cell, so the next frame draws at once. `times` are the
+	/// recording's (ms) when the screen was so, which its past moments count
+	/// from, and that reached with the output fed along with it; `None` when
+	/// neither the keyframe nor output says one.
+	pub fn replace(&mut self, doc: &mut Document, mut screen: Screen, times: Option<(u64, u64)>) {
+		let now = wall_ms();
+		self.start = times.map(|(_, reached)| now.saturating_sub_unsigned(reached));
+		let behind = times.map_or(0, |(at, reached)| reached.saturating_sub(at));
+		screen.set_surface_wall(now.saturating_sub_unsigned(behind));
 		set_hour12(&mut screen, self.hour12);
-		self.start = None;
 		for m in std::mem::take(&mut self.views.mounted) {
 			drop(m.view.unmount(doc));
 			if !m.cover {
