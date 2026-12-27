@@ -11,11 +11,10 @@
 //! [`Files::locate`]: crate::files::client::Files::locate
 //! [`Scope::Missing`]: super::palette::Scope::Missing
 
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
 
 use stencil_git::{
 	model::{DiffRequest, Scope, Whitespace},
-	repo::OpenMode,
 	repos::Place,
 };
 use stencil_i18n::tr;
@@ -38,8 +37,10 @@ pub struct Lost {
 	pub(super) found: Located,
 	/// Why nothing could be looked for.
 	pub(super) error: Option<String>,
-	/// A last version to show once its repository is open.
-	opening:          Option<(Place, DiffRequest)>,
+	/// The last version git block `.0` shows once its repository is open.
+	opening:          Option<(u64, DiffRequest)>,
+	/// The click whose file its host is asked about ([`follow`]).
+	click:            Option<Rc<Click>>,
 	/// The git block and path a last version opens in, and the line and column
 	/// (0-based) its link named.
 	landing:          Option<(u64, String, u32, u32)>,
@@ -58,6 +59,26 @@ pub struct Link {
 	pub col:     Option<u32>,
 }
 
+/// A clicked link waiting for its host.
+struct Click {
+	/// The pane it is in.
+	pane:  u64,
+	/// The block that had the focus.
+	focus: Option<u64>,
+}
+
+/// Which links ask the plugins' `tern.route.open` handlers first, by what
+/// they lead to.
+#[derive(Clone, Copy)]
+pub struct Routes {
+	/// A file.
+	pub file:    bool,
+	/// A folder.
+	pub folder:  bool,
+	/// Nothing.
+	pub missing: bool,
+}
+
 impl Lost {
 	/// Whether the look for the file is still under way.
 	pub(super) const fn searching(&self) -> bool {
@@ -66,9 +87,13 @@ impl Lost {
 }
 
 /// Follows `link`, clicked in pane `pane`: opens its file placed as `how`
-/// (`routes`: the plugins' `tern.route.open` handlers decide first), shows a
-/// folder in the Files pane, or looks for a file that is not there.
-pub(super) fn follow(app: &mut Tern, pane: u64, link: Link, how: Where, routes: bool) {
+/// (`routes`: when the plugins' `tern.route.open` handlers decide first), shows
+/// a folder in the Files pane, or looks for a file that is not there.
+///
+/// Another machine's answer may take a while: it is dropped once the user went
+/// on ([`cancel`], or another block took the focus).
+pub(super) fn follow(app: &mut Tern, pane: u64, link: Link, how: Where, routes: Routes) {
+	cancel(app);
 	#[cfg(native)]
 	if crate::session::hosts::on_this_machine(link.file.host) {
 		let kind = match std::fs::metadata(&link.file.path) {
@@ -80,9 +105,28 @@ pub(super) fn follow(app: &mut Tern, pane: u64, link: Link, how: Where, routes: 
 		return;
 	}
 	let file = link.file.clone();
+	let click = Rc::new(Click { pane, focus: app.session.focus_id() });
+	app.lost.click = Some(Rc::clone(&click));
 	file::stat(app, &file, move |app, stat| {
-		go(app, pane, link, how, routes, stat.map(|s| s.kind));
+		if app
+			.lost
+			.click
+			.take_if(|waiting| Rc::ptr_eq(waiting, &click))
+			.is_none()
+		{
+			return;
+		}
+		let focus = app.session.focus_id();
+		if app.session.pane(pane).is_some() && (focus == click.focus || focus == Some(click.pane)) {
+			go(app, pane, link, how, routes, stat.map(|s| s.kind));
+		}
 	});
+}
+
+/// The user went on to something else: a link clicked before opens nothing
+/// over it.
+pub(super) fn cancel(app: &mut Tern) {
+	app.lost.click = None;
 }
 
 /// Follows `link` now that its file was looked at.
@@ -91,22 +135,26 @@ fn go(
 	pane: u64,
 	link: Link,
 	how: Where,
-	routes: bool,
+	routes: Routes,
 	kind: Result<EntryKind, Error>,
 ) {
-	if kind == Err(Error::NotFound) {
-		look(app, pane, link);
-		return;
-	}
 	app.session.focus(pane);
 	// A plugin may handle the open without rendering the focus change.
 	app.edited();
-	if kind == Ok(EntryKind::Dir) {
-		super::files::open_dir(app, &link.file);
-		return;
+	let open = Open { file: link.file.clone(), line: link.line, col: link.col, how };
+	match kind {
+		Err(Error::NotFound) => {
+			if !(routes.missing && file::link_routed(app, open)) {
+				look(app, pane, link);
+			}
+		},
+		Ok(EntryKind::Dir) => {
+			if !(routes.folder && file::link_routed(app, open)) {
+				super::files::open_dir(app, &link.file);
+			}
+		},
+		_ => file::open_link(app, open, routes.file, kind.is_err()),
 	}
-	let open = Open { file: link.file, line: link.line, col: link.col, how };
-	file::open_link(app, open, routes, kind.is_err());
 }
 
 /// Looks for the missing file of `link`, listing what turns up in the
@@ -174,10 +222,10 @@ pub(super) fn open_last_version(app: &mut Tern) {
 			return;
 		},
 	};
-	let git = app.session.new_git(place.clone(), Where::Glimpse);
+	let git = app.session.new_git(place, Where::Glimpse);
 	app.session.focus(git);
 	app.lost.landing = at.map(|(line, col)| (git, last.path.clone(), line, col));
-	app.lost.opening = Some((place, DiffRequest {
+	app.lost.opening = Some((git, DiffRequest {
 		path:       last.path,
 		old_path:   None,
 		scope:      Scope::Commit(last.rev),
@@ -197,20 +245,25 @@ pub(super) fn landing(app: &mut Tern, id: u64, path: &str) -> Option<(u32, u32)>
 	Some((line, col))
 }
 
-/// Shows the last version waiting for its repository, once that is open.
+/// Shows the last version waiting for its repository, once that is open; none
+/// once its block is gone.
 pub fn poll(app: &mut Tern) {
-	let open = app
-		.lost
-		.opening
-		.as_ref()
-		.is_some_and(|(place, _)| app.session.repos.get(place).is_some());
-	let Some((place, request)) = app.lost.opening.take_if(|_| open) else {
+	let Some((id, _)) = app.lost.opening else {
 		return;
 	};
-	app.session
-		.repos
-		.with(&place, |repo, _| repo.open_file(request, OpenMode::File));
-	app.render_heard();
+	let Some(root) = super::git::root(app, id) else {
+		app.lost.opening = None;
+		return;
+	};
+	if app.session.repos.get(&root).is_none()
+		|| super::git::view(app, id).is_none_or(|view| view.root != root)
+	{
+		return;
+	}
+	if let Some((id, request)) = app.lost.opening.take() {
+		super::git::review::show_meanwhile(app, id, request);
+		app.render_heard();
+	}
 }
 
 #[cfg(all(test, unix))]
@@ -233,6 +286,8 @@ pub(super) mod tests {
 		},
 		settings::Settings,
 	};
+
+	const NO_ROUTES: Routes = Routes { file: false, folder: false, missing: false };
 
 	/// Tern in a repository holding `src/a.rs`, `old/b.rs` and `new/b.rs`.
 	pub(in crate::view) fn tern() -> (tempfile::TempDir, Tern) {
@@ -291,7 +346,7 @@ pub(super) mod tests {
 			.into_owned();
 		let file = FileRef { host, path: path.to_path_buf() };
 		let link = Link { file, written, line: Some(2), col: None };
-		follow(app, pane, link, Where::Default, false);
+		follow(app, pane, link, Where::Default, NO_ROUTES);
 	}
 
 	fn until(app: &mut Tern, what: &str, done: impl Fn(&Tern) -> bool) {
@@ -310,7 +365,7 @@ pub(super) mod tests {
 		let file = FileRef { host: LOCAL, path: path.to_path_buf() };
 		let link = Link { file, written: String::new(), line: None, col: None };
 		let down = Err(Error::Io(String::from("the link is down")));
-		go(app, pane, link, Where::Default, false, down);
+		go(app, pane, link, Where::Default, NO_ROUTES, down);
 	}
 
 	/// Opens `path` on this machine on purpose; its block.
@@ -454,10 +509,90 @@ pub(super) mod tests {
 	}
 
 	#[test]
+	fn a_late_answer_opens_nothing_once_the_user_went_on() {
+		let (dir, mut app) = tern();
+		let root = dunce::canonicalize(dir.path()).expect("a folder");
+		let host = attach(&mut app, &root, wire::VERSION);
+		let answered = |app: &mut Tern| {
+			let deadline = Instant::now() + Duration::from_secs(10);
+			while app.files.stats_waiting() > 0 {
+				assert!(Instant::now() < deadline, "waited for the host");
+				file::poll(app);
+				std::thread::sleep(Duration::from_millis(2));
+			}
+			app.render();
+		};
+		let (here, gone) = (root.join("src/a.rs"), root.join("b.rs"));
+		let first = app.session.focused().expect("a pane").id;
+
+		click(&mut app, host, &gone);
+		cancel(&mut app);
+		answered(&mut app);
+		assert!(!palette::is_open(&app), "a key or a press came first");
+
+		click(&mut app, host, &gone);
+		click(&mut app, host, &here);
+		answered(&mut app);
+		until(&mut app, "the newer link's file", |app| opened(app, host, &here));
+		assert!(!palette::is_open(&app), "a newer link was followed");
+
+		app.session.focus(first);
+		click(&mut app, host, &gone);
+		let other = open(&mut app, &root.join("new/b.rs"));
+		answered(&mut app);
+		assert!(!palette::is_open(&app));
+		assert_eq!(app.session.focus_id(), Some(other), "the focus stays where the user took it");
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn plugins_take_links_to_nothing_and_to_folders_first() {
+		const TAKES: &str = r#"
+			local tern = require("tern")
+			tern.route.open(function(req)
+				if req.origin ~= "link" then return nil end
+				if string.find(req.path, "elsewhere") then
+					return { path = string.gsub(req.path, "elsewhere", "src/a.rs") }
+				end
+				if string.find(req.path, "mine") then return { handled = true } end
+			end)
+		"#;
+		let (dir, mut app) = tern();
+		let plugin = tempfile::tempdir().expect("a folder");
+		app.render();
+		crate::plugins::load_entry(&mut app, plugin.path(), "taker", TAKES);
+		let root = dunce::canonicalize(dir.path()).expect("a folder");
+		let pane = app.session.focused().expect("a pane").id;
+		let lead = |app: &mut Tern, name: &str, routes: Routes, kind| {
+			let file = FileRef { host: LOCAL, path: root.join(name) };
+			let link = Link { file, written: name.to_owned(), line: None, col: None };
+			go(app, pane, link, Where::Default, routes, kind);
+		};
+		let all = Routes { file: true, folder: true, missing: true };
+		let nothing = || Err(Error::NotFound);
+
+		lead(&mut app, "mine.rs", all, nothing());
+		assert!(!palette::is_open(&app), "the plugin has it");
+		lead(&mut app, "mine", all, Ok(EntryKind::Dir));
+		let shown = app.session.files.root().map(|r| r.key.path.clone());
+		assert_ne!(shown, Some(root.join("mine")), "the plugin has the folder too");
+		lead(&mut app, "elsewhere", all, nothing());
+		assert!(opened(&app, LOCAL, &root.join("src/a.rs")), "the plugin's file opens");
+		assert!(!palette::is_open(&app));
+		lead(&mut app, "mine.rs", NO_ROUTES, nothing());
+		assert!(palette::is_open(&app), "not asked: looked for");
+		palette::close(&mut app);
+		lead(&mut app, "b.rs", all, nothing());
+		assert!(palette::is_open(&app), "no plugin wants it: looked for");
+	}
+
+	#[test]
 	fn a_host_too_old_to_look_says_the_file_is_not_there() {
 		let (dir, mut app) = tern();
 		let root = dunce::canonicalize(dir.path()).expect("a folder");
-		let host = attach(&mut app, &root, wire::LOCATE_LEVEL - 1);
+		// The level before: it knows other new requests, not this one.
+		const { assert!(wire::SESSION_ENV_LEVEL < wire::LOCATE_LEVEL) };
+		let host = attach(&mut app, &root, wire::SESSION_ENV_LEVEL);
 		let gone = root.join("b.rs");
 		click(&mut app, host, &gone);
 		until(&mut app, "the toast", |app| {

@@ -89,14 +89,23 @@ pub(in crate::view) fn install(app: &mut Tern) {
 	for kind in
 		[EventKind::KeyDown, EventKind::Input, EventKind::BeforeInput, EventKind::PointerDown]
 	{
-		app.ui.on_capture(body, kind, |doc, _| {
-			super::defer_tracked(doc, |app| {
+		app.ui.on_capture(body, kind, |doc, ev| {
+			// Neither a double click's second press nor a modifier alone goes
+			// on from a followed link.
+			let on = ev.clicks <= 1 && ev.key.is_none_or(|key| key.modifier().is_none());
+			super::defer_tracked(doc, move |app| {
 				app.links.armed.take_if(|open| open.plain);
+				if on {
+					super::lost::cancel(app);
+				}
 			});
 		});
 	}
 }
 
+/// Plugins may take a path's file, never its folder.
+const ROUTES: super::lost::Routes =
+	super::lost::Routes { file: true, folder: false, missing: true };
 /// How long a click on a path whose existence is still being checked waits
 /// to open it (ms).
 const ARM_MS: f64 = 800.0;
@@ -585,7 +594,7 @@ fn open_path(app: &mut Tern, pane: u64, to: Destination, kind: Kind, beside: boo
 		Where::Default
 	};
 	let Destination { file, written, line, col } = to;
-	super::lost::follow(app, pane, super::lost::Link { file, written, line, col }, how, true);
+	super::lost::follow(app, pane, super::lost::Link { file, written, line, col }, how, ROUTES);
 }
 
 fn underline(ui: &mut Document, body: NodeId, active: bool) {
@@ -1451,7 +1460,7 @@ pub(super) fn open_link(app: &mut Tern, pane: u64, link: &Link) {
 				line:    *line,
 				col:     *col,
 			};
-			super::lost::follow(app, pane, link, Where::Default, true);
+			super::lost::follow(app, pane, link, Where::Default, ROUTES);
 		},
 		Link::Url { url, hyperlink: true } => {
 			super::open_hyperlink(app, pane, url, Modifiers::default())

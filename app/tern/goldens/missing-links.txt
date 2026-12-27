@@ -2,6 +2,7 @@
 # there wears its icon.
 size 1100 700
 ready
+run "d=${TMPDIR:-/tmp}/tern-missing-links && rm -rf $d && mkdir -p $d/src && cd $d && touch src/here.rs && clear" done
 surface-play "goldens/fixtures/missing-links.jsonl"
 wait 900
 move 900 600

@@ -1913,16 +1913,21 @@ pub(crate) fn follow_link(
 	}
 	let host = crate::session::hosts::host_of(id);
 	let target = match file::file_url(url, host, file::pane_dir(app, id)) {
-		Some((path, line, col)) => Some((path.display().to_string(), path, line, col)),
+		Some((path, line, col)) => Some((path.display().to_string(), path, line, col, false)),
 		None => crate::pathlink::linked(url)
 			.zip(file::link_path(app, id, url))
-			.map(|((written, ..), (path, line, col))| (written, path, line, col)),
+			.map(|((written, ..), (path, line, col))| (written, path, line, col, true)),
 	};
-	if let Some((written, path, line, col)) = target {
+	if let Some((written, path, line, col, plain)) = target {
 		let how = if mods.alt {
 			file::Where::Beside
 		} else {
 			file::Where::Default
+		};
+		let routes = lost::Routes {
+			file:    routes,
+			folder:  routes && host != crate::session::hosts::LOCAL,
+			missing: routes && !(plain && crate::session::hosts::on_this_machine(host)),
 		};
 		let file = file::FileRef { host, path };
 		lost::follow(app, id, lost::Link { file, written, line, col }, how, routes);

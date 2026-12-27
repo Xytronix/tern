@@ -90,7 +90,7 @@ versions (`src/changelog.rs`).
 - Idle chats could stay awake and keep using memory past the hibernation timeout when they refreshed in the background
 - Images in messages from an agent on a remote host could stay stuck on their placeholder text until you opened a file
 - `tern agents wait` could miss a reply that was ready just before the timeout, and installed agents could stay missing after refreshing the agent list
-- Links to missing files could open an empty new file, most often on remote hosts. They are now dimmed, and clicking one lists files with the same name or a deleted file's last version
+- Links to missing files opened an empty new file; they are now dimmed, and clicking one lists files with that name or its last version in git
 - Folder links on remote hosts showed an error instead of opening the folder
 
 #### Tabs

@@ -250,12 +250,12 @@ pub(crate) use lsp::request_format;
 pub(in crate::view) use lsp::supports as supports_lsp;
 use notes::*;
 pub use notes::{new_note, note_undo_pending, reopen_last_note, seeded_note};
-pub(in crate::view) use opening::open_link;
 pub(super) use opening::open_source;
 use opening::*;
 #[cfg(native)]
 pub use opening::{Held, open_held};
 pub use opening::{associations, goto, moved, open, open_files, open_from, removed};
+pub(in crate::view) use opening::{link_routed, open_link};
 use paste::*;
 pub use paste::{paste_markdown_image, pasted_markdown, takes_markdown};
 #[cfg(desktop)]
@@ -1044,6 +1044,12 @@ impl From<Option<u64>> for Opened {
 }
 
 impl Files {
+	/// How many stats wait for their host's answer.
+	#[cfg(test)]
+	pub(super) fn stats_waiting(&self) -> usize {
+		self.stats.len()
+	}
+
 	/// Serves this machine's files from `hub`, in this process.
 	#[cfg(test)]
 	pub(super) fn serve_local(&mut self, hub: &std::sync::Arc<crate::files::hub::Hub>) {

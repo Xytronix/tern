@@ -210,6 +210,19 @@ enum Before {
 	Open(DiffRequest, OpenMode),
 }
 
+impl Before {
+	/// What `repo` has open.
+	fn of(repo: &RepoSession) -> Self {
+		repo.open.as_ref().map_or(Self::Closed, |o| {
+			let mut request = o.request.clone();
+			if o.mode != OpenMode::History {
+				request.scope = o.home.clone();
+			}
+			Self::Open(request, o.mode)
+		})
+	}
+}
+
 /// A review that ended ([`ending`]), for [`end`].
 pub struct Ending {
 	/// Its repository.
@@ -478,15 +491,7 @@ pub fn sync(app: &mut Tern, id: u64) {
 		return;
 	};
 	let unread = git::view(app, id).is_some_and(|v| v.review.before.is_none());
-	let before = unread.then(|| {
-		repo.open.as_ref().map_or(Before::Closed, |o| {
-			let mut request = o.request.clone();
-			if o.mode != OpenMode::History {
-				request.scope = o.home.clone();
-			}
-			Before::Open(request, o.mode)
-		})
-	});
+	let before = unread.then(|| Before::of(repo));
 	let working = &repo.snap.working;
 	let counts = (working.unstaged().count(), working.staged().count());
 	let status = wip::fingerprint(working);
@@ -847,10 +852,31 @@ pub fn toggle_open_read(app: &mut Tern, id: u64) {
 }
 
 /// What ending review `view` puts back ([`end`]); `None` for a block that
-/// is no review, or one that never read its repository.
+/// is no review and showed nothing meanwhile ([`show_meanwhile`]), or one that
+/// never read its repository.
 pub fn ending(view: &GitView) -> Option<Ending> {
 	let before = view.review.before.clone()?;
 	Some(Ending { root: view.root.clone(), left: view.review.seen.clone(), before })
+}
+
+/// Shows file `request` whole in git block `id`, no review, for as long as the
+/// block is there: its end puts back what the repository had open, as a
+/// review's does ([`end`]), for the other blocks on it.
+pub fn show_meanwhile(app: &mut Tern, id: u64, request: DiffRequest) {
+	let Some(root) = git::root(app, id) else {
+		return;
+	};
+	let Some(before) = app.session.repos.get(&root).map(Before::of) else {
+		return;
+	};
+	let seen = (request.path.clone(), request.scope.clone());
+	app.session
+		.repos
+		.with(&root, |repo, _| repo.open_file(request, OpenMode::File));
+	if let Some(view) = git::view_mut(app, id) {
+		view.review.before = Some(before);
+		view.review.seen = Some(seen);
+	}
 }
 
 /// Puts back the file `e`'s repository had open before the review, when the
@@ -1590,6 +1616,39 @@ mod tests {
 	fn shown(app: &Tern, id: u64) -> Option<(String, Scope)> {
 		let open = git::repo(app, id)?.open.as_ref()?;
 		Some((open.request.path.clone(), open.request.scope.clone()))
+	}
+
+	/// A file shown for as long as its block is there leaves the other blocks
+	/// on the repository what they showed.
+	#[test]
+	fn a_file_shown_meanwhile_gives_way_to_what_was_open() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let mut app = reviewing_app(dir.path());
+		let root = Place::new(crate::session::hosts::LOCAL, dir.path().canonicalize().expect("dir"));
+		let stays = app.session.new_git(root.clone(), Where::Beside);
+		settle(&mut app, |app| git::repo(app, stays).is_some_and(|r| r.ready));
+		let ask = |path: &str, scope: Scope| DiffRequest {
+			path: path.to_owned(),
+			old_path: None,
+			scope,
+			whitespace: Default::default(),
+		};
+		app.session
+			.repos
+			.with(&root, |repo, _| repo.open_file(ask("a.txt", Scope::Unstaged), OpenMode::Diff));
+		app.render();
+		let before = shown(&app, stays);
+		assert_eq!(before, Some((String::from("a.txt"), Scope::Unstaged)));
+
+		let glimpse = app.session.new_git(root, Where::Glimpse);
+		app.render();
+		show_meanwhile(&mut app, glimpse, ask("b.txt", Scope::Staged));
+		app.render();
+		assert_eq!(shown(&app, glimpse), Some((String::from("b.txt"), Scope::Staged)));
+		app.session.close_pane(glimpse);
+		app.render();
+		assert!(app.session.pane(glimpse).is_none(), "the glimpse closed");
+		assert_eq!(shown(&app, stays), before);
 	}
 
 	#[cfg(desktop)]

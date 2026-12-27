@@ -22,6 +22,26 @@ fn open_routed(
 	origin: plugins::Origin,
 	must_exist: bool,
 ) -> Opened {
+	if let Asked::Done(opened) = ask_routes(app, &mut open, origin) {
+		return opened;
+	}
+	// A glimpse from the Files pane, the palette or the like keeps showing
+	// the source; a link's shows the page as it always did.
+	let pages = origin == plugins::Origin::Link || open.how != Where::Glimpse;
+	open_resolved(app, open, pages, must_exist).into()
+}
+
+/// What the plugins' `tern.route.open` handlers made of an open.
+enum Asked {
+	/// They took it.
+	Done(Opened),
+	/// Tern opens it: another file than asked for (true), or the same.
+	Open(bool),
+}
+
+/// Has the plugins' `tern.route.open` handlers decide on `open` for
+/// `origin`, which they may change.
+fn ask_routes(app: &mut Tern, open: &mut Open, origin: plugins::Origin) -> Asked {
 	open.file.path = resolve(app, &open.file);
 	// A file association asks to see the file, not for another copy of
 	// its tab. A different file still gets a tab of its own.
@@ -53,28 +73,40 @@ fn open_routed(
 				.session
 				.routed_plugin_block(open.file.host, &kind, args, dir, open.how);
 			app.render();
-			return id.into();
+			return Asked::Done(id.into());
 		},
 		Some(Decision::Url(url)) => {
 			let focus = app.session.focus_id().unwrap_or_default();
 			if !crate::view::routed_link(app, focus, &url, Modifiers::default()) {
 				crate::view::follow_link(app, focus, &url, Modifiers::default(), false);
 			}
-			return Opened::Routed;
+			return Asked::Done(Opened::Routed);
 		},
 		Some(Decision::Path { path, how }) => {
-			open.file.path = PathBuf::from(path);
+			let asked = std::mem::replace(&mut open.file.path, PathBuf::from(path));
 			open.file.path = resolve(app, &open.file);
 			if let Some(how) = how.and_then(|h| plugins::how(&h, app.session.focus_id())) {
 				open.how = how;
 			}
+			return Asked::Open(open.file.path != asked);
 		},
-		Some(Decision::Handled) => return Opened::Routed,
+		Some(Decision::Handled) => return Asked::Done(Opened::Routed),
 	}
-	// A glimpse from the Files pane, the palette or the like keeps showing
-	// the source; a link's shows the page as it always did.
-	let pages = origin == plugins::Origin::Link || open.how != Where::Glimpse;
-	open_resolved(app, open, pages, must_exist).into()
+	Asked::Open(false)
+}
+
+/// Whether the plugins' `tern.route.open` handlers took a followed link that
+/// leads to no file (a folder, or nothing), or sent it to another file, which
+/// opens.
+pub(in crate::view) fn link_routed(app: &mut Tern, mut open: Open) -> bool {
+	match ask_routes(app, &mut open, plugins::Origin::Link) {
+		Asked::Done(_) => true,
+		Asked::Open(false) => false,
+		Asked::Open(true) => {
+			open_resolved(app, open, true, false);
+			true
+		},
+	}
 }
 
 /// Opens the file a followed link leads to (`routes`: the plugins'

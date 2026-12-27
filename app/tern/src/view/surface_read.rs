@@ -52,6 +52,8 @@ struct Stated {
 	pane:    u64,
 	surface: SurfaceId,
 	id:      ReadId,
+	/// What the path names, once it was looked at.
+	file:    Option<FileRef>,
 	/// The hub follows the path under this ticket, once it was looked at.
 	follow:  Option<u64>,
 	/// What the view was told last.
@@ -157,7 +159,7 @@ pub fn stat(app: &mut Tern, pane: u64, surface: SurfaceId, id: ReadId, path: &st
 	};
 	app.surface_reads
 		.stats
-		.push(Stated { pane, surface, id, follow: None, told: None });
+		.push(Stated { pane, surface, id, file: None, follow: None, told: None });
 	// `file::poll` already runs one coalesced `app.render()` after draining all
 	// stat replies in the batch; avoid triggering a full `view_render` per
 	// reply.
@@ -166,25 +168,78 @@ pub fn stat(app: &mut Tern, pane: u64, surface: SurfaceId, id: ReadId, path: &st
 		file::stat(app, file, move |app, stat| {
 			let kind = kind_of(&stat);
 			let stats = &mut app.surface_reads.stats;
-			let of = |s: &&Stated| s.pane == pane && s.surface == surface;
-			let room = stats
-				.iter()
-				.filter(of)
-				.filter(|s| s.follow.is_some())
-				.count()
-				< MAX_FOLLOWED;
 			let Some(stated) = stats.iter_mut().find(|s| s.id == id) else {
 				return;
 			};
 			stated.told = Some(kind);
-			if room {
-				let ticket = file::follow_path(app, &asked);
-				if let Some(stated) = app.surface_reads.stats.iter_mut().find(|s| s.id == id) {
-					stated.follow = Some(ticket);
-				}
+			stated.file = Some(asked);
+			if kind == FileKind::Missing {
+				check_folder(app, id);
+			} else {
+				follow(app, id);
 			}
 			give_stat(app, pane, surface, id, kind, false);
 		});
+	});
+}
+
+/// Has the hub follow stat `id`'s path, unless it does or its surface has
+/// [`MAX_FOLLOWED`].
+fn follow(app: &mut Tern, id: ReadId) {
+	let stats = &app.surface_reads.stats;
+	let Some(stated) = stats.iter().find(|s| s.id == id) else {
+		return;
+	};
+	let of = |s: &&Stated| s.pane == stated.pane && s.surface == stated.surface;
+	let followed = stats
+		.iter()
+		.filter(of)
+		.filter(|s| s.follow.is_some())
+		.count();
+	let Some(file) = stated
+		.file
+		.clone()
+		.filter(|_| stated.follow.is_none() && followed < MAX_FOLLOWED)
+	else {
+		return;
+	};
+	let ticket = file::follow_path(app, &file);
+	if let Some(stated) = app.surface_reads.stats.iter_mut().find(|s| s.id == id) {
+		stated.follow = Some(ticket);
+	}
+}
+
+/// Follows stat `id`'s path, where nothing is, only while its folder is there:
+/// without one to watch, the hub would look at it every second. The next stat
+/// of it, after the chat's turn, looks again.
+fn check_folder(app: &mut Tern, id: ReadId) {
+	let folder = app
+		.surface_reads
+		.stats
+		.iter()
+		.find(|s| s.id == id)
+		.and_then(|s| s.file.as_ref())
+		.and_then(|file| {
+			let path = file.path.parent()?.to_path_buf();
+			Some(FileRef { host: file.host, path })
+		});
+	let Some(folder) = folder else {
+		return;
+	};
+	file::stat(app, &folder, move |app, stat| {
+		if kind_of(&stat) == FileKind::Dir {
+			follow(app, id);
+			return;
+		}
+		let stats = &mut app.surface_reads.stats;
+		let ticket = stats
+			.iter_mut()
+			.find(|s| s.id == id)
+			.filter(|s| s.told == Some(FileKind::Missing))
+			.and_then(|s| s.follow.take());
+		if let Some(ticket) = ticket {
+			file::unfollow_path(app, ticket);
+		}
 	});
 }
 
@@ -226,6 +281,9 @@ pub fn followed(
 		return Some(false);
 	}
 	let (pane, surface, id) = (stated.pane, stated.surface, stated.id);
+	if kind == FileKind::Missing {
+		check_folder(app, id);
+	}
 	give_stat(app, pane, surface, id, kind, false);
 	Some(true)
 }
@@ -416,6 +474,85 @@ mod tests {
 		let read = |path| std::fs::read(requested(LOCAL, cwd, path).path).unwrap();
 		assert_eq!(read("link/../a"), b"there");
 		assert_eq!(read("missing/../a"), b"here");
+	}
+
+	/// A chat links two files that are not there: one in a folder that is, one
+	/// in a folder that is not.
+	#[cfg(unix)]
+	#[test]
+	fn a_missing_path_is_followed_only_while_its_folder_is_there() {
+		use std::time::{Duration, Instant};
+
+		use stencil_window::Doc;
+
+		use super::{FileKind, Tern};
+		use crate::view::{file, lost::tests::tern};
+
+		let (dir, mut app) = tern();
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.render();
+		let pane = app.session.focus_id().expect("a pane");
+		let (_inbox, _written) = crate::session::tests::heard_pane(&mut app.session, pane);
+		let ops = r#"[["add","main","s1",null,{"id":"main","k":"col","c":[
+			{"id":"a","k":"md","p":{"text":"[near](src/gone.rs) and [far](none/gone.rs)"}}]}]]"#
+			.replace(['\n', '\t'], "");
+		let frame = format!(
+			"\x1b_tsp;o;{{\"id\":\"s1\",\"mode\":\"inline\"}}\x1b\\\x1b_tsp;f;{{\"sf\":\"s1\",\"s\":\
+			 1,\"ops\":{ops}}}\x1b\\"
+		);
+		let p = app.session.pane_mut(pane).expect("the pane");
+		p.term
+			.as_mut()
+			.expect("a terminal")
+			.screen_mut()
+			.feed(frame.as_bytes());
+		let until = |app: &mut Tern, what: &str, done: &dyn Fn(&Tern) -> bool| {
+			let deadline = Instant::now() + Duration::from_secs(10);
+			while !done(app) || app.files.stats_waiting() > 0 {
+				assert!(Instant::now() < deadline, "waited for {what}");
+				app.render();
+				// A window's frame: its fit has the views ask about their links.
+				app.ui.begin_layout_batch();
+				app.ui.update(app.ui.now + 16.0);
+				stencil_ui::finish_layout_with(
+					app,
+					|app| &mut app.ui,
+					|app| {
+						let now = app.ui.now;
+						app.fit(now);
+					},
+				);
+				app.drain_deferred();
+				file::poll(app);
+				std::thread::sleep(Duration::from_millis(2));
+			}
+		};
+		let told = |app: &Tern, name: &str| {
+			let stats = &app.surface_reads.stats;
+			let stated = stats
+				.iter()
+				.find(|s| s.file.as_ref().is_some_and(|f| f.path.ends_with(name)));
+			stated.and_then(|s| Some((s.told?, s.follow.is_some())))
+		};
+		until(&mut app, "both answers", &|app| {
+			["src/gone.rs", "none/gone.rs"]
+				.iter()
+				.all(|name| told(app, name).is_some())
+		});
+		assert_eq!(told(&app, "src/gone.rs"), Some((FileKind::Missing, true)));
+		assert_eq!(
+			told(&app, "none/gone.rs"),
+			Some((FileKind::Missing, false)),
+			"the hub would look at it every second"
+		);
+
+		// It comes, then goes together with its folder.
+		std::fs::write(dir.path().join("src/gone.rs"), "x").expect("the file");
+		until(&mut app, "the file", &|app| told(app, "src/gone.rs") == Some((FileKind::File, true)));
+		std::fs::remove_dir_all(dir.path().join("src")).expect("the folder");
+		until(&mut app, "the file to go", &|app| {
+			told(app, "src/gone.rs") == Some((FileKind::Missing, false))
+		});
 	}
 
 	#[cfg(unix)]
