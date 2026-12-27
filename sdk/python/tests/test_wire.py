@@ -6,6 +6,7 @@ import pytest
 
 from tern_sdk import wire
 from tern_sdk.input import DA1, Clipboard, InputParser
+from tern_sdk.keys import Key, KeyDecoder
 
 
 def test_absent_fields_are_omitted_and_null_kept_where_it_means_something() -> None:
@@ -249,3 +250,38 @@ def test_complete_oversized_clipboard_packet_in_one_feed_matches_tsp_delivery(mo
     body = b"x" * 200
     parser = InputParser()
     assert parser.feed(b"\x1b]5522;" + body + b"\x1b\\ok") == [Clipboard(body), b"ok"]
+
+
+def test_chunks_cut_around_long_parameters_in_one_look(monkeypatch: pytest.MonkeyPatch) -> None:
+    looks = 0
+    leads = wire._leads_with_parameter
+
+    def counted(body: bytes, at: int) -> bool:
+        nonlocal looks
+        looks += 1
+        return leads(body, at)
+
+    monkeypatch.setattr(wire, "_leads_with_parameter", counted)
+    limit = 1000
+    body = b"a" * (limit + 10) + b"=" + b"b" * limit + b";"
+    for prefix, want in ((b"", [1010, 1000, 2]), ('{"é'.encode(), [2, 1012, 1000, 2])):
+        pieces = list(wire.chunks(prefix + body, limit))
+        assert [len(p) for p in pieces] == want
+        assert b"".join(pieces) == prefix + body
+    assert looks <= 12
+
+
+@pytest.mark.parametrize("held", [b"\x1b[1111", b"\x1b[1 !!"])
+def test_an_incomplete_csi_is_read_once(held: bytes) -> None:
+    for reader in (InputParser(), KeyDecoder()):
+        reader.feed(held)
+        reader._buf[3] = 0x41  # a final byte among those already read goes unseen
+        assert reader.feed(held[-1:]) == []
+        assert len(reader._buf) == len(held) + 1
+        reader.feed(b"A")
+        assert not reader._buf
+    parser, keys = InputParser(), KeyDecoder()
+    parser.feed(held + b"!A")
+    assert parser.feed(b"\x1b[?1c") == [DA1]
+    keys.feed(held + b"!A")
+    assert keys.feed(b"\x1b[1;5A") == [Key("up", ctrl=True)]

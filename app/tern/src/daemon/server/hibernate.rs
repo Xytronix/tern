@@ -884,6 +884,32 @@ fn screen_has_acp_session(screen: &Screen, expected: &str) -> bool {
 	screen_user_var(screen, ACP_SESSION_VAR).and_then(state::acp_session) == Some(expected)
 }
 
+/// Whether the live dock reports work that outlasts the foreground turn.
+fn has_background_jobs(surface: &Surface) -> bool {
+	if surface.state() != SurfaceState::Live {
+		return false;
+	}
+	let doc = surface.doc();
+	let Some(dock) = doc
+		.get("dock")
+		.filter(|n| n.parent() == Some(doc.root().id()))
+	else {
+		return false;
+	};
+	doc.children(dock)
+		.filter(|node| node.role() == Some("omp.hud.jobs"))
+		.flat_map(|jobs| doc.children(jobs))
+		.any(|row| {
+			// A producer may omit status: the job-lines protocol only lists active
+			// work.
+			row.role() == Some("omp.hud.job")
+				&& matches!(
+					row.prop("status").and_then(serde_json::Value::as_str),
+					None | Some("queued" | "running")
+				)
+		})
+}
+
 /// Positive proof that `pid` is still the original shell executable (not
 /// exited, PID-reused, or replaced via `exec`).
 fn is_same_shell(pid: Option<u32>, started: Option<u64>, program: &str) -> bool {
@@ -1137,6 +1163,7 @@ impl Daemon {
 			return Some("no such pane");
 		};
 		let surfaces = p.term.screen().surfaces();
+		let inline = surfaces.active_inline();
 		let blocked = [
 			(!p.sleep.is_awake(), "it sleeps or is changing"),
 			(p.window == QUICK_WINDOW, "it is in the quick terminal"),
@@ -1150,9 +1177,8 @@ impl Daemon {
 			(self.waits.iter().any(|w| w.pane == pane), "a script waits on it"),
 			(p.password_input(), "its program asks for a password"),
 			(
-				surfaces
-					.active_inline()
-					.and_then(|s| s.composer_draft())
+				inline
+					.and_then(Surface::composer_draft)
 					.is_some_and(|d| d.has_attachments),
 				"its composer holds attachments",
 			),
@@ -1193,7 +1219,15 @@ impl Daemon {
 				"its surface is suspended",
 			),
 		];
-		idle.iter().find(|(on, _)| *on).map(|&(_, reason)| reason)
+		idle
+			.iter()
+			.find(|(on, _)| *on)
+			.map(|&(_, reason)| reason)
+			.or_else(|| {
+				inline
+					.is_some_and(has_background_jobs)
+					.then_some("it runs background jobs")
+			})
 	}
 
 	/// Can this host verify the foreground job both before and after sleep?

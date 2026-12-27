@@ -222,6 +222,50 @@ fn layers_rank_in_declaration_order_below_unlayered_rules() {
 }
 
 #[test]
+fn sibling_sublayers_rank_in_declaration_order_within_their_parent() {
+	let mut doc = doc_with(
+		"@layer a.first, a.second, b;
+		 @layer b { .p { color: rgb(3,0,0) } }
+		 @layer a.second { .p, .q { color: rgb(2,0,0) } }
+		 @layer a.first { .p, .q { color: rgb(1,0,0) } }",
+	);
+	let body = doc.body();
+	let p = el(&mut doc, body, Tag::Div, "p");
+	let q = el(&mut doc, body, Tag::Div, "q");
+	assert_eq!(rgba(style(&mut doc, p).color(Property::Color))[0], 3, "`b` beats all of `a`");
+	assert_eq!(rgba(style(&mut doc, q).color(Property::Color))[0], 2, "`second` beats `first`");
+}
+
+#[test]
+fn deep_layers_rank_in_constant_stack() {
+	stencil_thread::Builder::new("deep-layers", stencil_thread::Qos::User)
+		.stack_size(256 * 1024)
+		.spawn(|| {
+			let deep = vec!["a"; 20_000].join(".");
+			let mut doc = doc_with(&format!(
+				"@layer {deep} {{ .x {{ color: rgb(1,0,0) }} .y {{ color: rgb(1,0,0) !important }} }}
+				 @layer a.a {{ .x, .y {{ color: rgb(2,0,0) }} }}"
+			));
+			let body = doc.body();
+			let x = el(&mut doc, body, Tag::Div, "x");
+			let y = el(&mut doc, body, Tag::Div, "y");
+			assert_eq!(
+				rgba(style(&mut doc, x).color(Property::Color))[0],
+				2,
+				"an outer layer beats the layers nested in it"
+			);
+			assert_eq!(
+				rgba(style(&mut doc, y).color(Property::Color))[0],
+				1,
+				"!important in the innermost layer beats the outer one"
+			);
+		})
+		.expect("spawning the layer thread")
+		.join()
+		.expect("ranking 20000 nested layers");
+}
+
+#[test]
 fn text_fields_get_spelling_error_and_custom_highlight_styles() {
 	let mut doc = doc_with(
 		".f{color:rgb(1,0,0);--paint:rgb(0,0,7)}
