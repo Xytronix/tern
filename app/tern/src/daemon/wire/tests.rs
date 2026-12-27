@@ -376,6 +376,7 @@ fn every_message_round_trips_through_a_frame() {
 			},
 		},
 		Request::PushRevoke { grant: String::from("EBESExQVFhcYGRobHB0eHw") },
+		Request::ActFor { identity: super::super::identity::Identity::local() },
 		Request::Presence { active: true },
 		Request::Presence { active: false },
 		Request::SharedHosts,

@@ -38,6 +38,7 @@ versions (`src/changelog.rs`).
 - Making a terminal pane shorter or narrower could move the cursor or shell prompt to the wrong line
 - Mermaid diagrams could become unreadable in floating panels
 - Pressing Escape while a statusbar widget card was open sent Escape to the focused terminal instead of closing the card
+- Panes a Tailscale user started through the `tern web serve` scripting API named you instead of them in `tern whoami`
 
 #### omp & agent chats
 
@@ -45,6 +46,10 @@ versions (`src/changelog.rs`).
 - An approval's Needs you card could offer a text reply instead of Allow and Deny until you switched panes
 - Links to missing files could open an empty new file, most often on remote hosts. They are now dimmed, and clicking one lists files with the same name or a deleted file's last version
 - Folder links on remote hosts showed an error instead of opening the folder
+
+#### Linux
+
+- Pages that animate with view transitions could close Tern when browser blocks used WebKitGTK (2.52.6 and other versions that can turn them off)
 
 ## 1.0.4
 

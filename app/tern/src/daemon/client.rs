@@ -2810,6 +2810,15 @@ impl Client {
 		}
 	}
 
+	/// Has the panes this script starts from here on belong to `identity`
+	/// ([`Request::ActFor`]).
+	#[cfg(native)]
+	pub(in crate::daemon) fn act_for(&self, identity: &Identity) {
+		self
+			.shared
+			.send(&Request::ActFor { identity: identity.clone() });
+	}
+
 	/// Tells the host whether this phone's app is in front
 	/// ([`Request::Presence`]): one that left looks at nothing, so the host
 	/// pushes what its panes ask instead of waiting for it to answer.

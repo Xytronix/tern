@@ -288,6 +288,9 @@ impl From<&Request> for pb::Request {
 				Kind::PushRevoke(request::PushRevoke { grant: grant.clone() })
 			},
 			&Request::Presence { active } => Kind::Presence(request::Presence { active }),
+			Request::ActFor { identity } => {
+				Kind::ActFor(request::ActFor { identity: Some(pb::Identity::from(identity)) })
+			},
 			Request::SharedHosts => Kind::SharedHosts(request::SharedHosts {}),
 			Request::WidgetAction { plugin, widget, row, act, value } => {
 				Kind::WidgetAction(request::WidgetAction {
@@ -575,6 +578,7 @@ impl TryFrom<pb::Request> for Request {
 				grant: m.grant.ok_or(DecodeError::Malformed)?.try_into()?,
 			},
 			Kind::PushRevoke(m) => Self::PushRevoke { grant: m.grant },
+			Kind::ActFor(m) => Self::ActFor { identity: identity_of(m.identity)? },
 			Kind::Presence(m) => Self::Presence { active: m.active },
 			Kind::SharedHosts(_) => Self::SharedHosts,
 			Kind::WidgetAction(m) => Self::WidgetAction {

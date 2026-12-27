@@ -46,7 +46,7 @@ use stencil_term::{CaptureFormat, Mods, MouseAction, MouseButton};
 
 use super::{
 	client::{Client, EventFeed, Update},
-	identity::{PANE_ENV, PANE_SOCKET_ENV, WINDOW_KEY_ENV},
+	identity::{Identity, PANE_ENV, PANE_SOCKET_ENV, WINDOW_KEY_ENV},
 	open::{self, Target, Watch},
 	wire::{self, ClientInfo, ClientKind, Events, Inspect, PaneInfo, ProcessInfo, Spawn, Until},
 };
@@ -496,6 +496,8 @@ pub struct Script {
 	socket:           PathBuf,
 	/// The window key this script connected for.
 	key:              String,
+	/// Whom it acts for ([`Self::act_for`]; `None`: the daemon's own user).
+	identity:         Option<Identity>,
 	/// The next id of this connection's block.
 	next:             u64,
 	/// The structure as loaded, then as edited.
@@ -617,6 +619,7 @@ impl Script {
 			client,
 			socket: socket.to_path_buf(),
 			key: window.to_owned(),
+			identity: None,
 			next: welcome.ids,
 			structure: Structure::default(),
 			panes: Vec::new(),
@@ -635,7 +638,19 @@ impl Script {
 	/// # Errors
 	/// When the daemon no longer answers.
 	pub fn in_window(&self, window: &str) -> io::Result<Self> {
-		Self::connect_in(&self.socket, window)
+		let mut script = Self::connect_in(&self.socket, window)?;
+		if let Some(identity) = &self.identity {
+			script.act_for(identity.clone());
+		}
+		Ok(script)
+	}
+
+	/// Acts for `identity`, whom the web server authenticated: the panes it
+	/// starts from here on, in other windows too ([`Self::in_window`]), carry
+	/// their name. A daemon older than the request keeps its own user's.
+	pub fn act_for(&mut self, identity: Identity) {
+		self.client.act_for(&identity);
+		self.identity = Some(identity);
 	}
 
 	/// The window key this script connected for.
@@ -1440,7 +1455,7 @@ impl Script {
 					.into_owned(),
 			));
 		}
-		let mut to = Self::connect_in(&self.socket, key)?;
+		let mut to = self.in_window(key)?;
 		to.check_window(key)?;
 		let new_tab = to.id();
 		let new_space = to.id();

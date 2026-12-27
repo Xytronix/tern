@@ -876,6 +876,11 @@ message Request {
     uint64 id = 1;
     tern.daemon.PushGrant grant = 2;
   }
+  // Whom a local script acts for, as the web server authenticated them: the
+  // panes it starts from here on are theirs. Ignored from any other client.
+  message ActFor {
+    Identity identity = 1;
+  }
   // The daemon forgets grant `grant` (its id) and pushes with it no more
   // (level 50). Only a client the network service authenticated may say
   // it.
@@ -1134,6 +1139,8 @@ message Request {
     // Level 96.
     FollowViewers follow_viewers = 94;
     Viewed viewed = 95;
+    // Level 99.
+    ActFor act_for = 96;
   }
   // 71: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 23, 29, 71;

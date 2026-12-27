@@ -1188,6 +1188,35 @@ fn every_protocol_level_is_welcomed_and_only_the_network_service_names_a_remote_
 }
 
 #[test]
+fn only_a_local_script_says_whom_it_acts_for() {
+	let (_wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let person = |name: &str| {
+		Identity::chain(Vec::new(), Hop::new(name, Method::Tailscale, "100.64.0.9", "box", "me"))
+	};
+	let (verified, claimed) = (person("alice@github"), person("mallory@github"));
+	let cases = [
+		(1, ClientKind::Cli, None, claimed.clone()),
+		(2, ClientKind::Window, None, daemon.local.clone()),
+		// A peer of the network service, whatever it says it is.
+		(3, ClientKind::Cli, Some(verified.clone()), verified),
+	];
+	for (id, kind, identity, expected) in cases {
+		let _replies = join(&mut daemon, id);
+		daemon.note(Note::Request(id, Request::Hello {
+			version: wire::VERSION,
+			identity,
+			kind,
+			window: String::new(),
+			fresh: false,
+			every: false,
+		}));
+		daemon.note(Note::Request(id, Request::ActFor { identity: claimed.clone() }));
+		assert_eq!(daemon.clients[&id].conn.identity, expected, "client {id}, {kind:?}");
+	}
+}
+
+#[test]
 fn a_script_that_used_no_ids_hands_its_block_back() {
 	let (_wakeup, notes) = channel().expect("channel");
 	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
