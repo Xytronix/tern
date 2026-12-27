@@ -75,7 +75,14 @@ fn full(then: i64, zone: &TimeZone, hour12: bool) -> String {
 	tr!("clock.date_time", date = calendar::long(then.date()), time = time)
 }
 
-/// Ms from `now` until `then`'s text next changes, `None` when it never does.
+/// The midnight (Unix ms) that ends `today`.
+fn midnight(today: &Zoned) -> Option<i64> {
+	let next = today.tomorrow().ok()?.start_of_day().ok()?;
+	Some(next.timestamp().as_millisecond())
+}
+
+/// Ms from `now` until `then`'s text next changes, `None` for one of another
+/// day, which at most gains its year at a new one.
 fn wait(then: i64, now: i64, zone: &TimeZone) -> Option<i64> {
 	if now.saturating_sub(then) < HOUR {
 		return Some(MINUTE - now.saturating_sub(then) % MINUTE);
@@ -84,13 +91,14 @@ fn wait(then: i64, now: i64, zone: &TimeZone) -> Option<i64> {
 	if at(then).to_zoned(zone.clone()).date() != today.date() {
 		return None;
 	}
-	let midnight = today.tomorrow().ok()?.start_of_day().ok()?;
-	Some(midnight.timestamp().as_millisecond().saturating_sub(now))
+	Some(midnight(&today)?.saturating_sub(now))
 }
 
 /// What the texts on screen were written for.
 struct Drawn {
-	/// When they were written, and when the first of them changes (Unix ms).
+	/// When they were written, and when the first of them changes (Unix ms): no
+	/// later than midnight, as a new year adds the old one to those of other
+	/// days, which ask for no wakeup.
 	span:   std::ops::Range<i64>,
 	zone:   TimeZone,
 	/// The language's revision ([`stencil_i18n::revision`]).
@@ -189,7 +197,7 @@ impl Agos {
 			.as_ref()
 			.is_some_and(|d| d.span.contains(&wall) && d.zone == zone && d.locale == locale);
 		if fresh || !current {
-			let mut due = i64::MAX;
+			let mut due = midnight(&at(wall).to_zoned(zone.clone())).unwrap_or(i64::MAX);
 			for &(el, then) in self.map.values() {
 				self.write(ui, el, then, wall, &zone);
 				due = due.min(wait(then, wall, &zone).map_or(i64::MAX, |ms| wall.saturating_add(ms)));
@@ -311,6 +319,30 @@ mod tests {
 		assert_eq!(ui.text_content(el), "14:32");
 		agos.tick_at(&mut ui, 1.0, now, zone("America/Los_Angeles"));
 		assert_eq!(ui.text_content(el), "05:32");
+	}
+
+	#[test]
+	fn a_moment_of_another_day_gains_its_year_once_that_year_is_over() {
+		let mut ui = Document::new();
+		ui.set_viewport(200.0, 100.0, 1.0);
+		let el = ui.create(stencil_ui::Tag::Div);
+		ui.set_attr(el, "style", "height: 20px");
+		let body = ui.body();
+		ui.append(body, el);
+		ui.update(0.0);
+		let mut agos = Agos::default();
+		agos
+			.map
+			.insert("a".to_owned(), (el, ms("2026-12-24T13:32:00Z")));
+		for (now, reads) in [
+			("2026-12-26T12:00:00Z", "Dec 24, 14:32"),
+			("2026-12-31T22:59:59Z", "Dec 24, 14:32"),
+			("2026-12-31T23:00:00Z", "Dec 24, 2026, 14:32"),
+		] {
+			let due = agos.tick_at(&mut ui, 0.0, ms(now), zone("Europe/Amsterdam"));
+			assert_eq!(due, None, "no wakeup of its own at {now}");
+			assert_eq!(ui.text_content(el), reads, "at {now}");
+		}
 	}
 
 	#[test]
