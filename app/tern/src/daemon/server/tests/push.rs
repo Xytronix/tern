@@ -1144,14 +1144,16 @@ fn a_failure_before_a_finished_turn_is_told_by_no_state_that_says_finished() {
 		let (wakeup, mut daemon, _given, _phone) = asking(given);
 		let now = Instant::now();
 		written(&mut daemon, 7, FAILED);
+		let mut told = Vec::new();
 		if first.is_some() {
 			daemon.push_due(now);
+			// On its way, or the next state would take its place.
+			told.push(heard_as(&next_post(&posts)).to_owned());
 		}
 		written(&mut daemon, 7, WORKING);
 		written(&mut daemon, 7, DONE);
 		daemon.push_due(now);
 		drop(go);
-		let mut told = Vec::new();
 		let until = Instant::now() + Duration::from_secs(3);
 		while Instant::now() < until {
 			if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
