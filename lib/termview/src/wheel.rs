@@ -71,7 +71,7 @@ pub fn coast(ui: &mut Document, grid: &mut Grid, term: &mut Terminal) {
 	let decay = rate.powf(dt);
 	let travel = c.speed * (1.0 - decay) / -rate.ln();
 	c.speed *= decay;
-	let live = grid.mouse.reaches(term);
+	let live = reaches(c.epoch, term);
 	let taken = scroll_by(ui, grid, term, &c.lift, travel, true, live);
 	// At an end, the band takes the rest of the flick and springs back.
 	if taken && c.speed.abs() >= stop && grid.scrolling.band.over == 0.0 {
@@ -89,15 +89,28 @@ pub fn began(doc: &mut Document, root: NodeId, ev: &Event) {
 	}
 }
 
-/// Surface content under the pointer hears of a trackpad scroll as a swipe:
-/// stale when the link was lost since the fingers began it
-/// ([`Grid::take_stale_gesture`]).
+/// Surface content under the pointer hears of a trackpad scroll, or of fingers
+/// that never scroll, as a swipe: stale when the link was lost since the
+/// fingers began it ([`Grid::take_stale_gesture`]).
 pub fn swiped(doc: &mut Document, root: NodeId, ev: &Event) {
-	if ev.swipe_kind == SwipeKind::Scroll {
-		lend(doc, root, |grid, _, term| {
-			grid.mouse.stale |= term.is_some_and(|term| !reaches(grid.scrolling.epoch, term));
-		});
-	}
+	lend(doc, root, |grid, _, term| {
+		let Some(term) = term else {
+			return;
+		};
+		let scrolling = &mut grid.scrolling;
+		let began = match ev.swipe_kind {
+			SwipeKind::Scroll => scrolling.epoch,
+			SwipeKind::Fingers => {
+				// One made at once arrives as its end alone.
+				if ev.phase == ScrollPhase::Began || !scrolling.swiping {
+					scrolling.swipe = term.link_epoch();
+				}
+				scrolling.swiping = matches!(ev.phase, ScrollPhase::Began | ScrollPhase::Changed);
+				scrolling.swipe
+			},
+		};
+		grid.mouse.stale |= !reaches(began, term);
+	});
 }
 
 /// Wheel: reported to a program tracking the mouse, else scrolls the

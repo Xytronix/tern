@@ -1068,6 +1068,22 @@ fn set_changed(ui: &mut UiDoc, el: NodeId, r: Props<'_>, resettable: bool) {
 	);
 }
 
+/// The program never heard of the change to a row of `node`: the row is drawn
+/// from the document again ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
+	let row = event.get("item").and_then(Value::as_str);
+	let Some((m, row)) = st.nodes.get_mut(node.id()).zip(row) else {
+		return false;
+	};
+	let pf = m.state::<Pf>();
+	let Some((_, drawn)) = pf.rows.get_mut(row) else {
+		return false;
+	};
+	*drawn = Value::Null;
+	pf.props.clear();
+	true
+}
+
 /// Whether row `el` was drawn with the same frame as `r` marking `terms`
 /// ([`frame_sig`]).
 fn same_frame(ui: &UiDoc, el: NodeId, r: Props<'_>, terms: &[String]) -> bool {

@@ -42,6 +42,7 @@ use crate::{
 	view::{
 		Tern, file, menus,
 		phone_sheet::{self, Detent, Dismiss, Spec},
+		presses,
 		touch::{self, Haptic},
 	},
 };
@@ -526,9 +527,10 @@ fn cd(app: &mut Tern, dir: &std::path::Path) {
 		return;
 	}
 	let line = format!("cd {}\r", crate::browse::insert_text(&pane.dir.path, &[dir.to_path_buf()]));
-	if let Some(term) = app.session.pane_mut(id).and_then(|p| p.term.as_mut()) {
-		term.write(line.as_bytes());
-	}
+	let Some(term) = presses::reach(app, id) else {
+		return;
+	};
+	term.write(line.as_bytes());
 	super::close(app);
 	touch::haptic(app, Haptic::Success);
 }

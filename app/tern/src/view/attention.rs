@@ -1085,15 +1085,15 @@ fn entry_page(app: &mut Tern, page: NodeId, row: &Row) {
 pub(super) fn run_in(app: &mut Tern, pane: u64, line: &str) {
 	phone_sheet::close(app);
 	app.session.focus(pane);
+	// What a lost link holds back, or a sleeping pane, is typed later, to
+	// whatever runs then.
+	let reached = super::presses::reach(app, pane).is_some_and(|t| !t.deferring_input());
 	let Some(p) = app.session.pane_mut(pane) else {
 		app.render();
 		return;
 	};
-	// What a lost link holds back, or a sleeping pane, is typed later, to
-	// whatever runs then.
 	let term = p.term.as_ref();
-	let ready =
-		!p.hibernated && !p.waking && term.is_some_and(|t| !t.deferring_input() && !t.input_held());
+	let ready = reached && !p.hibernated && !p.waking;
 	// A program that rests between turns takes input too. After a reattach
 	// the screen alone knows of a command its shell started without naming it.
 	// Even without shell marks a program can own the screen or ask for a

@@ -38,7 +38,7 @@ use tern_icons::Icon;
 use super::{Card, Plain, Tern};
 use crate::{
 	session::{Pane, duration},
-	view::widgets::face::Cx,
+	view::{presses, widgets::face::Cx},
 	widgets::{Builtin, Placed},
 };
 
@@ -438,15 +438,16 @@ fn last_line(p: &Pane) -> Option<String> {
 }
 
 /// Puts `line` on pane `pane`'s prompt in place of what is typed there and
-/// runs it, when its shell waits at the prompt.
+/// runs it, when its shell waits at the prompt and its link was not lost
+/// since the press ([`presses::reach`]).
 fn run_again(app: &mut Tern, pane: u64, line: &str) {
-	let Some(p) = app.session.pane_mut(pane) else {
+	let Some(p) = app.session.pane(pane) else {
 		return;
 	};
 	if p.commands.running.is_some() || p.exited.is_some() {
 		return;
 	}
-	let Some(term) = p.term.as_mut() else {
+	let Some(term) = presses::reach(app, pane) else {
 		return;
 	};
 	tracing::debug!(pane, "run card runs a command again");
@@ -462,7 +463,7 @@ fn interrupt(app: &mut Tern) {
 	let Some(pane) = app.session.focus_id() else {
 		return;
 	};
-	if let Some(term) = app.session.pane_mut(pane).and_then(|p| p.term.as_mut()) {
+	if let Some(term) = presses::reach(app, pane) {
 		tracing::debug!(pane, "run card interrupts the command");
 		term.write(b"\x03");
 	}
@@ -621,6 +622,57 @@ fn clock_time(at: Timestamp) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[cfg(desktop)]
+	use crate::{
+		settings::Settings,
+		view::surface::lost_link::{Chat, STALE},
+	};
+
+	/// Run again and Interrupt act on what the pane runs now, not on what runs
+	/// there once a lost link is back.
+	#[test]
+	#[cfg(desktop)]
+	fn the_run_cards_buttons_are_dropped_with_the_link() {
+		let again = [CLEAR_LINE, b"make", b"\r"].concat();
+		let stop = b"\x03".to_vec();
+		for (running, selector, want) in [
+			(false, ".wgc-foot .wgc-btn:not([hidden])", &again),
+			(false, ".wgc-run-row .wgc-act", &again),
+			(true, ".wgc-foot .wgc-btn.danger", &stop),
+		] {
+			let widgets = vec![Placed::new(Builtin::Run.id())];
+			let mut chat = Chat::shell(Settings { widgets, ..Settings::default() }, false);
+			let id = chat.app.session.focus_id().expect("a pane");
+			let commands = &mut chat.app.session.pane_mut(id).expect("the pane").commands;
+			for _ in 0..2 {
+				commands.ran.push_front(crate::session::Ran {
+					line:   "make".into(),
+					status: 0,
+					took:   Duration::from_secs(1),
+					at:     stencil_time::clock::now(),
+					row:    None,
+				});
+			}
+			commands.last = Some(crate::session::Finished {
+				line:   "make".into(),
+				status: 0,
+				took:   Duration::from_secs(1),
+			});
+			commands.running = running.then(|| crate::session::Running {
+				line:    "make".into(),
+				started: web_time::Instant::now(),
+			});
+			(0..5).for_each(|_| chat.frame());
+			assert!(super::super::open(&mut chat.app, Builtin::Run.id()), "the card opens");
+			(0..5).for_each(|_| chat.frame());
+			chat.said();
+			for (before, during) in STALE {
+				let (keys, _) = chat.click(selector, before, during);
+				assert_eq!(keys, b"", "{selector}: {before}, {during}");
+			}
+			assert_eq!(&chat.click(selector, 0, 0).0, want, "{selector}: the link is up");
+		}
+	}
 
 	#[test]
 	fn run_card_names_how_commands_ended() {

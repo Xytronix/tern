@@ -317,9 +317,11 @@ fn skin() -> PagerSkin {
 #[derive(Default)]
 struct Pager {
 	/// The props last drawn.
-	model: Model,
+	model:  Model,
 	/// The page shown.
-	page:  usize,
+	page:   usize,
+	/// The page shown before the last step.
+	before: usize,
 }
 
 impl Pager {
@@ -435,6 +437,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	// The program's page wins when it changes; the user's click holds until.
 	if pass.first || model.page != pg.model.page {
 		pg.page = model.page;
+		pg.before = model.page;
 	}
 	pg.page = model.clamp(pg.page);
 	pg.model = model;
@@ -444,6 +447,17 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	} else {
 		ui.patch_component::<KitPager<()>>(el, props);
 	}
+}
+
+/// The program never heard of `node`'s last step: back to the page before it
+/// ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node) -> bool {
+	let Some(m) = st.nodes.get_mut(node.id()) else {
+		return false;
+	};
+	let pg = m.state::<Pager>();
+	pg.page = pg.before;
+	true
 }
 
 /// The kind's page boundary: a step or pill pages at once (the shown page
@@ -465,7 +479,7 @@ fn actioned(st: &mut State, ui: &mut Document, id: &str, el: NodeId, action: &Pa
 			if to == pg.page {
 				return true;
 			}
-			pg.page = to;
+			pg.before = std::mem::replace(&mut pg.page, to);
 			let props = KitPager::<()>::default().face(Some(pg.face()));
 			ui.patch_component::<KitPager<()>>(el, props);
 			st.event(json!({ "ev": "change", "id": id, "value": to }));

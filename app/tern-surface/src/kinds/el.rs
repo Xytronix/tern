@@ -668,6 +668,29 @@ fn click_label(st: &mut State, ui: &mut UiDoc, label: NodeId, ev: &mut Event) {
 	}
 }
 
+/// The program never heard of control `node`'s flip: a checkbox flips back, a
+/// radio group reads as the document says ([`super::undo`]).
+pub fn undo(st: &mut State, doc: &Document, node: &Node, event: &Value) -> bool {
+	let (Some(c), Some(on)) = (control(node), event.get("checked").and_then(Value::as_bool)) else {
+		return false;
+	};
+	if c.check != Check::Radio {
+		st.local.checks.insert(c.key.into_owned(), !on);
+		return true;
+	}
+	for peer in group(doc, node, &c) {
+		if let Some(pc) = control(peer) {
+			st.local.checks.remove(&pc.key);
+		}
+		if let Some(m) = st.nodes.get_mut(peer.id()) {
+			m.version = None;
+		}
+		st.redraw(peer.id());
+	}
+	st.local.checks.remove(&c.key);
+	true
+}
+
 /// Reports control `node`'s flip (resolved on the sync after the click):
 /// a checked radio unchecks its group, then `change` with the form's values.
 pub fn changed(cx: &mut Cx<'_>, node: &Node) {

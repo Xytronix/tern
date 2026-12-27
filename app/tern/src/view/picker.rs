@@ -2732,6 +2732,9 @@ fn insert(app: &mut Tern, pane: u64, origin: &Path, target: PathBuf) {
 /// Moves pane `pane`'s agent session to `dir` (omp's `/move` or an agent chat's
 /// `session.move`); wakes a sleeping pane and queues the move for it.
 fn move_session(app: &mut Tern, pane: u64, dir: &Path) {
+	if super::presses::reach(app, pane).is_none() {
+		return;
+	}
 	let dir = dir.to_string_lossy();
 	let deferred = {
 		let Tern { session, stage, .. } = app;

@@ -74,7 +74,7 @@ use self::card::{CardNodes, Face, Primary};
 use super::{
 	Tern, banners,
 	commands::Command,
-	inbox, menus, phone,
+	inbox, menus, phone, presses,
 	reactive::{self, Change, Phase, Reaction},
 	stage, summon, tabbar, vtabs,
 };
@@ -1500,7 +1500,7 @@ fn submit(app: &mut Tern, shelf: Shelf, front: Key) {
 		return;
 	};
 	let text = app.ui.input_value(field).to_owned();
-	if text.is_empty() || !armed(app, shelf, front) {
+	if text.is_empty() || !armed(app, shelf, front) || presses::reach(app, front.pane()).is_none() {
 		return;
 	}
 	let now = app.ui.now;
@@ -1617,9 +1617,12 @@ fn later_group(app: &mut Tern, shelf: Shelf, group: Group) {
 
 /// Runs `act` for card `front` (every item it folds).
 fn run(app: &mut Tern, shelf: Shelf, front: Key, act: Act) {
-	let keys = surface(app, shelf).keys_of(front);
+	let mut keys = surface(app, shelf).keys_of(front);
 	let pane = front.pane();
 	let now = app.ui.now;
+	if matches!(act, Act::Answer(_) | Act::AllowAll | Act::SendReturn) {
+		keys.retain(|key| presses::reach(app, key.pane()).is_some());
+	}
 	match act {
 		Act::Answer(answer) => {
 			for k in keys {

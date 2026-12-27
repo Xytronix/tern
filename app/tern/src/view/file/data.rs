@@ -50,8 +50,8 @@ pub(super) fn run_script(app: &mut Tern, block: u64, script: &str, command: &str
 			.filter(|p| p.alive() && p.term.is_some())
 		{
 			let busy = p.commands.running.is_some() || app.files.runs[i].pending.is_some();
-			if !busy {
-				let moved = p.dir.path != cwd;
+			let moved = p.dir.path != cwd;
+			if !busy && crate::view::presses::reach(app, pane).is_some() {
 				app.files.runs[i].pending = Some(line(command, moved.then_some(cwd)));
 			}
 			app.session.focus(pane);
@@ -213,7 +213,8 @@ fn sync_runs(app: &mut Tern) {
 			if !pane.at_prompt() {
 				return true;
 			}
-			let Some(term) = pane.term.as_mut() else {
+			// Typed once the shell is there to take it, not into a lost link.
+			let Some(term) = pane.term.as_mut().filter(|term| !term.input_held()) else {
 				return true;
 			};
 			term.write(format!("{line}\r").as_bytes());

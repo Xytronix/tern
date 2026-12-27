@@ -1341,6 +1341,13 @@ impl InputState {
 		self.press.map(|press| (press.pointer, press.pos))
 	}
 
+	/// Whether the press pointer `id` made is still under way, beside another
+	/// finger's on a control of its own too.
+	pub fn pressed_by(&self, id: u32) -> bool {
+		self.press.is_some_and(|press| press.pointer.id == id)
+			|| self.lanes.iter().any(|lane| lane.pressed_by(id))
+	}
+
 	/// The last pointer position in viewport CSS px (`None` after the
 	/// pointer left the window).
 	pub const fn pointer(&self) -> Option<gfx::Vec2> {

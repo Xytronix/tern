@@ -225,6 +225,7 @@ impl Tern {
 			}
 			task(self);
 		}
+		self.input.presses.settled();
 		// Owner invalidations and changed contexts can arrive via a worker,
 		// timer, action or ordinary document frame without a Tern::render.
 		{

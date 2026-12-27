@@ -602,6 +602,9 @@ fn approval(s: &Session, pane: u64) -> Option<Prompt> {
 /// Answers the approval pane `pane` waits on from its notification; false
 /// when it no longer asks.
 fn answer_approval(app: &mut Tern, pane: u64, answer: Answer) -> bool {
+	if super::presses::reach(app, pane).is_none() {
+		return false;
+	}
 	let Some(asked) = approval(&app.session, pane) else {
 		return false;
 	};

@@ -164,6 +164,7 @@ pub mod place;
 pub mod plugins;
 pub mod power_off;
 pub mod prefs;
+mod presses;
 pub mod procs;
 pub mod profiler;
 #[cfg(native)]
@@ -741,6 +742,8 @@ pub struct Input {
 	/// Paste shows for a paste one of Tern's controls asked for, the finger
 	/// that tapped the control having lifted by then.
 	pub pressed_at: Option<stencil_ui::gfx::Vec2>,
+	/// Which stretch of the panes' links each press began in ([`presses`]).
+	pub presses:    presses::Presses,
 	/// The pane whose grid's input field shows its composer to the host's
 	/// text system ([`composer::publish`]).
 	pub host_text:  Option<u64>,

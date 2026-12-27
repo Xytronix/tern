@@ -116,6 +116,14 @@ fn viewing(app: &Tern) -> Option<Viewing> {
 	View::viewing(surface)
 }
 
+/// Whether the tap being acted on may still ask something of the focused
+/// pane's omp ([`super::presses::reach`]).
+fn reached(app: &mut Tern) -> bool {
+	app.session
+		.focus_id()
+		.is_some_and(|pane| super::presses::reach(app, pane).is_some())
+}
+
 /// Runs `f` on the focused pane's live omp view; re-renders when it acted.
 fn with_view(app: &mut Tern, f: impl FnOnce(&mut View, &mut Document) -> bool) -> bool {
 	let Some(pane) = app.session.focus_id() else {
@@ -226,7 +234,7 @@ pub fn actions(app: &mut Tern, page: NodeId) {
 			.on_click(|doc| {
 				crate::view::defer(doc, |app| {
 					phone_sheet::close(app);
-					if with_view(app, |v, _| v.interrupt()) {
+					if reached(app) && with_view(app, |v, _| v.interrupt()) {
 						touch::haptic(app, Haptic::Rigid);
 					}
 				})
@@ -298,7 +306,9 @@ fn kill_page(app: &mut Tern, agent: String) {
 					let name = name.clone();
 					crate::view::defer(doc, move |app| {
 						phone_sheet::close(app);
-						with_view(app, |v, _| v.kill(&name));
+						if reached(app) {
+							with_view(app, |v, _| v.kill(&name));
+						}
 					});
 				})
 				.mount(ui, group);

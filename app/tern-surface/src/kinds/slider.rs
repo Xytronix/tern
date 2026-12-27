@@ -139,6 +139,16 @@ fn send_input(st: &mut State, id: &str, moved: Option<[f64; 2]>) {
 	st.dirty = true;
 }
 
+/// The program never heard of `node`'s last drag: the slider goes back to where
+/// it began ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node) -> bool {
+	let Some(m) = st.nodes.get_mut(node.id()) else {
+		return false;
+	};
+	m.state::<Live>().slider.undo();
+	true
+}
+
 /// Builds or patches a slider.
 pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	let root = m.el;

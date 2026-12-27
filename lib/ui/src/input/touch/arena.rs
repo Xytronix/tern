@@ -31,6 +31,10 @@ impl Lane {
 		std::mem::swap(&mut lane.hold, &mut state.hold);
 	}
 
+	pub(crate) fn pressed_by(&self, pointer: u32) -> bool {
+		self.press.is_some_and(|press| press.pointer.id == pointer)
+	}
+
 	pub(crate) fn active(&self, n: NodeId) -> bool {
 		self.active.contains(&n)
 	}

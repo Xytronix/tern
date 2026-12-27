@@ -261,6 +261,9 @@ fn perform(app: &mut Tern, source: Source, verb: Verb, id: &str) {
 	if app.session.focus_id() != Some(pane) {
 		return;
 	}
+	if super::presses::reach(app, pane).is_none() {
+		return;
+	}
 	let Some((term, views)) = app
 		.session
 		.pane_mut(pane)
@@ -274,10 +277,7 @@ fn perform(app: &mut Tern, source: Source, verb: Verb, id: &str) {
 		return;
 	};
 	let doc = surface.doc();
-	if doc.epoch().instance() != source.instance
-		|| !surface.listens()
-		|| term.input_held()
-		|| doc.has_blocking_overlay()
+	if doc.epoch().instance() != source.instance || !surface.listens() || doc.has_blocking_overlay()
 	{
 		return;
 	}

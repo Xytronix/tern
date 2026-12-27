@@ -30,13 +30,17 @@ impl Grid {
 	/// while it was: what surface content makes of it is not for what the
 	/// program shows now.
 	pub fn take_stale_gesture(&mut self, ui: &Document, term: &Terminal) -> bool {
-		std::mem::take(&mut self.mouse.stale) || self.stale_press(ui, term)
+		std::mem::take(&mut self.mouse.stale) || self.stale_press(ui, term, None)
 	}
 
-	/// Whether the press under way began before the link was last lost, or while
-	/// it was.
-	fn stale_press(&self, ui: &Document, term: &Terminal) -> bool {
-		self.mouse.press.is_some() && ui.input().pressed().is_some() && !self.mouse.reaches(term)
+	/// Whether a press under way, `pointer`'s if given, began before the link
+	/// was last lost, or while it was.
+	fn stale_press(&self, ui: &Document, term: &Terminal, pointer: Option<u32>) -> bool {
+		self.mouse.presses.iter().any(|&(id, epoch)| {
+			pointer.is_none_or(|pointer| pointer == id)
+				&& !reaches(epoch, term)
+				&& ui.input().pressed_by(id)
+		})
 	}
 
 	/// Whether [`Self::take_stale_gesture`] has one that ended to tell of.
@@ -265,22 +269,29 @@ pub fn began(doc: &mut Document, root: NodeId, ev: &Event) {
 	{
 		return;
 	}
-	lend(doc, root, |grid, _, term| {
-		grid.mouse.press = Some(ev.pointer.id);
-		grid.mouse.epoch = term.and_then(|term| term.link_epoch());
+	lend(doc, root, |grid, ui, term| {
+		let epoch = term.and_then(|term| term.link_epoch());
+		// One let go of outside the grid is over too.
+		grid
+			.mouse
+			.presses
+			.retain(|&(id, _)| id != ev.pointer.id && ui.input().pressed_by(id));
+		grid.mouse.presses.push((ev.pointer.id, epoch));
 	});
 }
 
 /// The press [`began`] noted ends, before anything acts on its release.
 pub fn ended(doc: &mut Document, root: NodeId, ev: &Event) {
 	lend(doc, root, |grid, _, term| {
-		if grid
+		if let Some(i) = grid
 			.mouse
-			.press
-			.take_if(|id| *id == ev.pointer.id)
-			.is_some()
+			.presses
+			.iter()
+			.position(|(id, _)| *id == ev.pointer.id)
 		{
-			grid.mouse.stale |= term.is_some_and(|term| !grid.mouse.reaches(term));
+			let (_, epoch) = grid.mouse.presses.swap_remove(i);
+			grid.mouse.epoch = epoch;
+			grid.mouse.stale |= term.is_some_and(|term| !reaches(epoch, term));
 		}
 	});
 }
@@ -677,7 +688,7 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 			let start = touch.start;
 			touch.panned |= Vec2::new(ev.x, ev.y).distance(start) > ui.host_config().tuning.touch_slop;
 			if touch.panned {
-				let live = grid.mouse.reaches(term);
+				let live = grid.mouse.reaches(ev.pointer.id, term);
 				scroll_by(ui, grid, term, ev, dy, true, live);
 			}
 			return;
@@ -718,7 +729,7 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		}
 		// The rest of a drag the link was lost under is not for what the program
 		// shows now: only its release still goes, so that no button stays down.
-		if grid.stale_press(ui, term) {
+		if grid.stale_press(ui, term, Some(ev.pointer.id)) {
 			return;
 		}
 		if let Some((cell, px)) = grid.cell_at(ui, term, ev.x, ev.y) {
@@ -860,13 +871,18 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 			// Its steps are momentum: an end bounces it once.
 			let mut lift = ev.clone();
 			lift.momentum = ScrollPhase::Changed;
-			grid.fingers.coast = Some(Coast { speed: t.speed, last: ui.now, lift });
+			grid.fingers.coast = Some(Coast {
+				speed: t.speed,
+				last: ui.now,
+				lift,
+				epoch: grid.mouse.epoch(ev.pointer.id),
+			});
 		}
 		// A tap clicks where it landed in a program tracking the mouse
 		// (the finger's press went unreported: it might have panned).
 		if tap
 			&& let Some(term) = term.as_deref_mut()
-			&& grid.mouse.reaches(term)
+			&& grid.mouse.reaches(ev.pointer.id, term)
 			&& term.screen().mouse_reporting()
 			&& let Some((at, px)) = grid.cell_at(ui, term, ev.x, ev.y)
 		{
@@ -898,7 +914,7 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 			&& ev.button == PointerButton::Primary
 			&& ev.mods == Modifiers::default()
 			&& let Some(term) = term.as_deref_mut()
-			&& grid.mouse.reaches(term)
+			&& grid.mouse.reaches(ev.pointer.id, term)
 			&& let Some((at, _)) = grid.range_at(ui, term, ev.x, ev.y)
 			&& let Some(delta) = term.screen().input_distance_range(at)
 			&& delta != 0

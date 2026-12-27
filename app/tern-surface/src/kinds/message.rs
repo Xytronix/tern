@@ -297,6 +297,21 @@ fn patch(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, p: Props<'_>, avatar: bo
 	}
 }
 
+/// The program never heard of the reaction toggled on `node`: its chip flips
+/// back ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
+	let (Some(text), Some(on)) =
+		(event.get("value").and_then(Value::as_str), event.get("on").and_then(Value::as_bool))
+	else {
+		return false;
+	};
+	st.local.checks.insert(local_key(node).part(text), !on);
+	if let Some(m) = st.nodes.get_mut(node.id()) {
+		m.state::<Msg>().props.clear();
+	}
+	true
+}
+
 /// The `reactions` prop: entries without text are dropped.
 fn reactions(p: Props<'_>) -> Vec<Reaction> {
 	p.arr("reactions")

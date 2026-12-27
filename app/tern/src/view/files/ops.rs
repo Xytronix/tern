@@ -1094,7 +1094,7 @@ pub fn cd_here(app: &mut Tern) {
 		return;
 	}
 	let line = format!("cd {}\r", crate::browse::insert_text(&pane.dir.path, &[dir]));
-	if let Some(term) = app.session.pane_mut(id).and_then(|p| p.term.as_mut()) {
+	if let Some(term) = crate::view::presses::reach(app, id) {
 		term.write(line.as_bytes());
 	}
 	app.render();

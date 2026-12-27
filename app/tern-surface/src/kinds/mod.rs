@@ -23,10 +23,11 @@
 //!   `m.kids` to exactly those ids; the view drops the rest.
 //! - Kind state lives in `m.state::<T>()`.
 
+use serde_json::Value;
 use stencil_term::{Kind, Node};
 use stencil_ui::{Document, NodeId, Tag};
 
-use crate::view::{Cx, Mounted, Pass};
+use crate::view::{Cx, Mounted, Pass, State};
 
 pub mod ask_phone;
 pub mod attachment;
@@ -91,6 +92,25 @@ pub mod trace;
 pub mod viewer;
 pub mod web;
 pub mod work;
+
+/// Takes back what `event`, which the program never heard, changed in the
+/// control `node` on this side; true when it draws again. An open selection (a
+/// table's picks, a calendar's range, a form's answers) stays the user's.
+pub fn undo(st: &mut State, doc: &stencil_term::Document, node: &Node, event: &Value) -> bool {
+	if event.get("ev").and_then(Value::as_str) != Some("change") {
+		return false;
+	}
+	match node.kind() {
+		Kind::El => el::undo(st, doc, node, event),
+		Kind::Switch => switch::undo(st, node, event),
+		Kind::Message => message::undo(st, node, event),
+		Kind::Carousel => carousel::undo(st, node),
+		Kind::Pager => pager::undo(st, node),
+		Kind::Prefs => prefs::undo(st, node, event),
+		Kind::Slider => slider::undo(st, node),
+		_ => false,
+	}
+}
 
 /// How a kind's children are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

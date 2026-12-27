@@ -36,7 +36,7 @@ versions (`src/changelog.rs`).
 - Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
 - A malformed TIFF image could crash Tern by running it out of memory
 - While a host reconnected, pasted text could arrive before what was typed ahead of it, and large pastes could be lost
-- Taps, clicks, drags and scrolls in a terminal or chat could reach its program after a host reconnected
+- Taps, clicks and scrolls in a terminal or chat, and buttons such as Stop and Run again, could reach a program after its host reconnected
 
 #### omp & agent chats
 
@@ -52,7 +52,6 @@ versions (`src/changelog.rs`).
 
 - Checking a new host's key showed its heading and explanation as one block of plain text, partly in English
 - The warning about a host key that doesn't match could be hidden behind the buttons on small phones
-- The + button was cut off on narrow phones while a host reconnected
 - A failed host's notice you swiped away came back after a look at another host
 
 ## 1.0.5

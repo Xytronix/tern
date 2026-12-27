@@ -96,7 +96,7 @@ use tern_surface::{
 	view::DoubleLeft,
 };
 
-use super::{Tern, fixture::Fixture, lightbox, menus, runs, surface_media};
+use super::{Tern, fixture::Fixture, lightbox, menus, presses, runs, surface_media};
 #[cfg(native)]
 use crate::session::Pane;
 use crate::{
@@ -1557,9 +1557,16 @@ impl Views {
 					Output::Event(event) if waits && sends(term.screen().surfaces(), m.key, &event) => {
 						m.send = Some(event);
 					},
-					Output::Event(_) if stale => {},
 					Output::Event(event)
-						if spanned && acts(&event) && !sends(term.screen().surfaces(), m.key, &event) => {},
+						if stale
+							|| spanned
+								&& acts(&event)
+								&& !sends(term.screen().surfaces(), m.key, &event) =>
+					{
+						if let Some(surface) = term.screen().surfaces().get(m.key) {
+							m.view.undo(ui, surface.doc(), &event);
+						}
+					},
 					// A tap standing in for keys is no typing to keep either.
 					Output::Escape | Output::Press(_) if stale || spanned => {},
 					// Clicks, and splits let go of (`change`), go to the
@@ -3052,6 +3059,10 @@ pub fn phone_pop(app: &mut Tern, pane: u64, levels: usize) {
 		app.render();
 		return;
 	}
+	// A tap, not typing to keep while the link is lost.
+	if presses::reach(app, pane).is_none() {
+		return;
+	}
 	let Tern { session, stage, .. } = app;
 	let Some(term) = session.pane(pane).and_then(|p| p.term.as_ref()) else {
 		return;
@@ -3064,13 +3075,7 @@ pub fn phone_pop(app: &mut Tern, pane: u64, levels: usize) {
 		return;
 	};
 	if rewinding {
-		// A tap, not typing to keep while the link is lost.
-		if let Some(term) = app
-			.session
-			.pane_mut(pane)
-			.and_then(|p| p.term.as_mut())
-			.filter(|term| !term.input_held())
-		{
+		if let Some(term) = app.session.pane_mut(pane).and_then(|p| p.term.as_mut()) {
 			let _ = term.press(stencil_term::Key::Escape, stencil_term::Mods::EMPTY);
 		}
 		app.render();
@@ -3349,7 +3354,7 @@ pub(super) mod hold;
 #[cfg(test)]
 mod left_taps;
 #[cfg(all(test, desktop))]
-mod lost_link;
+pub(in crate::view) mod lost_link;
 
 /// Escape closes the focused pane's open surface popovers; whether any was
 /// open.
@@ -3618,6 +3623,25 @@ enum Detail {
 	Line,
 }
 
+/// The action `act` picked in the menu of pane `pane`'s surface `key`. The
+/// menu lies outside the pane's grid, which judges the gestures on it, so its
+/// clicks are checked here ([`presses::reach`]).
+fn menu_chosen(
+	app: &mut Tern,
+	pane: u64,
+	key: SurfaceId,
+	node: &str,
+	item: Option<&str>,
+	act: &str,
+) {
+	if presses::reach(app, pane).is_some()
+		&& let Some(views) = app.stage.surfaces_only_mut(pane)
+	{
+		views.menu_chosen(key, node, item, act);
+	}
+	app.render();
+}
+
 /// Kit menu items for a surface node's context-menu `items`: icons, keycaps,
 /// checks, radios, disabled and danger rows, separators, titles and
 /// submenus; a detail line shows as `detail` says. Choosing one answers
@@ -3643,12 +3667,7 @@ fn kit_menu(
 					.join(", ");
 				let choose = |act: String| {
 					let (node, item) = (node.to_owned(), item.map(str::to_owned));
-					move |app: &mut Tern| {
-						if let Some(views) = app.stage.surfaces_only_mut(pane) {
-							views.menu_chosen(key, &node, item.as_deref(), &act);
-						}
-						app.render();
-					}
+					move |app: &mut Tern| menu_chosen(app, pane, key, &node, item.as_deref(), &act)
 				};
 				let buttons = entry
 					.actions
@@ -3691,10 +3710,7 @@ fn kit_menu(
 						.on_click(move |doc: &mut Document| {
 							let (node, item, act) = (node.clone(), item.clone(), act.clone());
 							super::defer(doc, move |app| {
-								if let Some(views) = app.stage.surfaces_only_mut(pane) {
-									views.menu_chosen(key, &node, item.as_deref(), &act);
-								}
-								app.render();
+								menu_chosen(app, pane, key, &node, item.as_deref(), &act);
 							});
 						});
 					if let Some(icon) = entry.icon.as_deref().and_then(tern_surface::icons::named) {

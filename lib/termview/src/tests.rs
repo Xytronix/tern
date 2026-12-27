@@ -415,7 +415,7 @@ fn a_flick_coasts_on_every_frame_of_a_display_a_hair_faster_than_120_hz() {
 	let mut lift = Event::new(EventKind::PointerUp, grid.root);
 	lift.momentum = ScrollPhase::Changed;
 	// Toward the history, as a finger flicking down throws it.
-	grid.fingers.coast = Some(Coast { speed: -2.0, last: doc.now, lift });
+	grid.fingers.coast = Some(Coast { speed: -2.0, last: doc.now, lift, epoch: None });
 	let (mut at, mut now) = (grid.view.scroll, doc.now);
 	for frame in 0..24 {
 		now += 8.327;
@@ -476,7 +476,7 @@ fn back_to_the_end_stops_a_coasting_flick() {
 		};
 		let mut lift = Event::new(EventKind::PointerUp, grid.root);
 		lift.momentum = ScrollPhase::Changed;
-		grid.fingers.coast = Some(Coast { speed: -2.0, last: doc.now, lift });
+		grid.fingers.coast = Some(Coast { speed: -2.0, last: doc.now, lift, epoch: None });
 		frames(&mut doc, &mut grid, &mut term, 12);
 		assert!(!grid.follows(), "the flick scrolled back");
 		assert!(grid.fingers.coast.is_some(), "and coasts on");

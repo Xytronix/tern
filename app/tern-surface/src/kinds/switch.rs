@@ -23,7 +23,7 @@
 //! stays the owner. Disabled switches and surfaces that do not listen take
 //! clicks without flipping (the kit's optimistic flip is redrawn away).
 
-use serde_json::json;
+use serde_json::{Value, json};
 use stencil_i18n::tr;
 use stencil_kit::{Switch, SwitchAction, SwitchLayout, SwitchSkin};
 use stencil_term::Node;
@@ -31,7 +31,7 @@ use stencil_term::Node;
 use crate::{
 	kinds::button::disabled,
 	props::Props,
-	view::{Cx, LocalKey, Mounted, Pass, local_key},
+	view::{Cx, LocalKey, Mounted, Pass, State, local_key},
 };
 
 /// What a switch shows besides its state.
@@ -94,6 +94,15 @@ fn skin() -> SwitchSkin {
 			"sf-switch-opt".to_owned(),
 		],
 	}
+}
+
+/// The program never heard of `node`'s flip: it flips back ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
+	let Some(on) = event.get("value").and_then(Value::as_bool) else {
+		return false;
+	};
+	st.local.checks.insert(local_key(node).into_owned(), !on);
+	true
 }
 
 /// Builds or patches a `switch` node on the kit's retained [`Switch`].

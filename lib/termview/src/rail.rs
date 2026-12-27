@@ -153,7 +153,7 @@ pub fn moved(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 				}
 			}
 			if finger.panned {
-				let live = grid.mouse.reaches(term);
+				let live = grid.mouse.reaches(ev.pointer.id, term);
 				super::wheel::scroll_by(doc, grid, term, ev, dy, true, live);
 			}
 		}

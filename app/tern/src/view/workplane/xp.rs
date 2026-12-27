@@ -963,6 +963,9 @@ fn find<'d>(
 /// Shows subagent `agent` in sheet `sheet`'s omp, as a click on its crumb
 /// does (`focus:<id>` on the composer).
 fn show_agent(app: &mut Tern, sheet: u64, agent: &str) {
+	if crate::view::presses::reach(app, sheet).is_none() {
+		return;
+	}
 	let Tern { session, stage, .. } = app;
 	let Some(term) = session.pane(sheet).and_then(|p| p.term.as_ref()) else {
 		return;
@@ -990,6 +993,9 @@ fn show_agent(app: &mut Tern, sheet: u64, agent: &str) {
 /// Takes sheet `sheet`'s omp home from the subagent it shows, as its
 /// viewing row's way back does.
 fn go_home(app: &mut Tern, sheet: u64) {
+	if crate::view::presses::reach(app, sheet).is_none() {
+		return;
+	}
 	let Tern { session, stage, .. } = app;
 	let Some(term) = session.pane(sheet).and_then(|p| p.term.as_ref()) else {
 		return;

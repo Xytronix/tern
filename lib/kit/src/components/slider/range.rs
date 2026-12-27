@@ -251,6 +251,8 @@ pub struct RangeSlider {
 	prop:      Option<[f64; 2]>,
 	/// The value the user set, until the program's value changes.
 	local:     Option<[f64; 2]>,
+	/// [`Self::local`] before the last drag.
+	before:    Option<[f64; 2]>,
 	/// The drag under way.
 	drag:      Option<Drag>,
 }
@@ -455,6 +457,7 @@ impl RangeSlider {
 		let first = self.prop.is_none();
 		if self.prop != Some(prop) || self.spec.range != spec.range {
 			self.local = None;
+			self.before = None;
 		}
 		self.prop = Some(prop);
 		if let Some(local) = &mut self.local {
@@ -520,7 +523,7 @@ impl RangeSlider {
 		};
 		self.drag = Some(Drag { thumb, from: vals });
 		let next = moved(self.spec.range, vals, thumb, v);
-		self.local = Some(next);
+		self.before = self.local.replace(next);
 		if let Some(dom) = self.dom {
 			ui.set_pointer_capture(dom.track);
 		}
@@ -555,6 +558,11 @@ impl RangeSlider {
 		draw(ui, self);
 		let vals = self.shown();
 		(vals != drag.from).then_some(vals)
+	}
+
+	/// Takes the last drag back; the next [`Self::sync`] draws it.
+	pub const fn undo(&mut self) {
+		self.local = self.before;
 	}
 
 	/// Whether this slider currently has two thumbs.

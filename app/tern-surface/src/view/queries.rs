@@ -228,6 +228,28 @@ impl View {
 		}
 	}
 
+	/// The host kept `event` from the program, whose document is `doc` (its
+	/// link was lost since the gesture began): the control that sent it shows
+	/// again what the program last heard of it ([`kinds::undo`]).
+	pub fn undo(&mut self, ui: &mut stencil_ui::Document, doc: &Document, event: &Value) {
+		let mut st = self.st.borrow_mut();
+		let Some(node) = event
+			.get("id")
+			.and_then(Value::as_str)
+			.and_then(|id| doc.get(id))
+		else {
+			return;
+		};
+		if kinds::undo(&mut st, doc, node, event) {
+			if let Some(m) = st.nodes.get_mut(node.id()) {
+				m.version = None;
+			}
+			st.redraw(node.id());
+			let now = ui.now;
+			ui.wake_at(now);
+		}
+	}
+
 	/// The host's answer to an [`Output::Menu`]: runs action `act` on
 	/// `node` (on its row `item`, as the menu named it), resolved on the
 	/// next sync.

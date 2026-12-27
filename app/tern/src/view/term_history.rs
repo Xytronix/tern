@@ -34,7 +34,7 @@ use stencil_ui::{
 use tern_icons::Icon;
 
 use super::{
-	Tern, menus, phone, phone_sheet,
+	Tern, menus, phone, phone_sheet, presses,
 	touch::{self, Haptic},
 };
 use crate::session::hosts::{HostId, host_of};
@@ -410,7 +410,8 @@ fn tapped(doc: &mut Document, list: NodeId, line: &str) {
 }
 
 /// Puts `line` on the prompt of the sheet's pane in place of what was typed
-/// there, and with `run` presses Return; the sheet closes.
+/// there, and with `run` presses Return; the sheet closes. Not across a lost
+/// link ([`presses::reach`]).
 fn stage(app: &mut Tern, line: &str, run: bool) {
 	let Some(pane) = app.history.sheet.as_ref().map(|s| s.pane) else {
 		return;
@@ -421,10 +422,10 @@ fn stage(app: &mut Tern, line: &str, run: bool) {
 	if run {
 		bytes.push(b'\r');
 	}
-	if let Some(term) = app.session.pane_mut(pane).and_then(|p| p.term.as_mut()) {
+	if let Some(term) = presses::reach(app, pane) {
 		term.write(&bytes);
+		touch::haptic(app, Haptic::Light);
 	}
-	touch::haptic(app, Haptic::Light);
 	app.render();
 }
 

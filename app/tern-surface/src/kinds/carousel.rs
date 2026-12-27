@@ -124,6 +124,8 @@ struct Carousel {
 	prop:   Option<usize>,
 	/// Where the user moved to, until the program changes `index`.
 	local:  Option<usize>,
+	/// [`Self::local`] before the last move.
+	before: Option<usize>,
 	/// The slide shown.
 	shown:  usize,
 	/// The strip's mounted thumbnail keys ([`media::thumb`]).
@@ -237,6 +239,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	let prop = p.count("index").unwrap_or(0);
 	if c.prop.is_some_and(|old| old != prop) {
 		c.local = None;
+		c.before = None;
 	}
 	c.prop = Some(prop);
 	c.looped = p.flag("loop");
@@ -444,11 +447,24 @@ fn go(st: &mut State, ui: &mut Document, id: &str, to: To) {
 	let Some(next) = target(to, c.shown, c.slides.len(), c.looped).filter(|&n| n != c.shown) else {
 		return;
 	};
+	c.before = c.local;
 	c.local = Some(next);
 	c.shown = next;
 	draw(ui, c);
 	st.event(json!({ "ev": "change", "id": id, "value": next }));
 	st.dirty = true;
+}
+
+/// The program never heard of `node`'s last move: back to the slide before it
+/// ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node) -> bool {
+	let Some(m) = st.nodes.get_mut(node.id()) else {
+		return false;
+	};
+	let c = m.state::<Carousel>();
+	c.local = c.before;
+	c.props.clear();
+	true
 }
 
 /// How far a swipe's full progress pulls the track, in slides.

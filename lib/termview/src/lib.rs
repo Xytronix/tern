@@ -1292,6 +1292,12 @@ struct Scrolling {
 	/// The link's stretch the last trackpad scroll began in
 	/// ([`Terminal::link_epoch`]).
 	epoch:     Option<u64>,
+	/// The one a swipe of fingers that never scroll began in
+	/// ([`SwipeKind::Fingers`](stencil_ui::SwipeKind::Fingers)), while it goes
+	/// on ([`Self::swiping`]).
+	swipe:     Option<u64>,
+	/// Such a swipe goes on.
+	swiping:   bool,
 }
 
 /// Surface content: the blocks, the overlay layer and the cover.
@@ -1423,10 +1429,10 @@ struct Mouse {
 	auto:          bool,
 	/// The button reported to the program as held (mouse tracking).
 	held:          Option<MouseButton>,
-	/// The pointer whose press or touch is under way, wherever in the grid.
-	press:         Option<u32>,
-	/// The link's stretch the last press or touch began in
-	/// ([`Terminal::link_epoch`]).
+	/// The presses and touches under way, wherever in the grid: each one's
+	/// pointer and the link's stretch it began in ([`Terminal::link_epoch`]).
+	presses:       Vec<(u32, Option<u64>)>,
+	/// The link's stretch the press that ended last began in.
 	epoch:         Option<u64>,
 	/// A gesture that just ended began before the link was last lost, or while
 	/// it was ([`Grid::take_stale_gesture`]).
@@ -1434,10 +1440,20 @@ struct Mouse {
 }
 
 impl Mouse {
-	/// Whether the gesture the last press began may still act on the program:
-	/// its link was not lost since.
-	fn reaches(&self, term: &Terminal) -> bool {
-		reaches(self.epoch, term)
+	/// The link's stretch the gesture of `pointer` began in: its press under
+	/// way, or the one that just ended.
+	fn epoch(&self, pointer: u32) -> Option<u64> {
+		self
+			.presses
+			.iter()
+			.find(|(id, _)| *id == pointer)
+			.map_or(self.epoch, |(_, epoch)| *epoch)
+	}
+
+	/// Whether the gesture of `pointer` may still act on the program: its link
+	/// was not lost since the press.
+	fn reaches(&self, pointer: u32, term: &Terminal) -> bool {
+		reaches(self.epoch(pointer), term)
 	}
 }
 
@@ -1648,6 +1664,8 @@ struct Coast {
 	last:  f64,
 	/// The lift, whose position and modifiers each step scrolls with.
 	lift:  Event,
+	/// The link's stretch the flick's press began in.
+	epoch: Option<u64>,
 }
 
 /// How long a finger may rest before lifting and still flick (ms).

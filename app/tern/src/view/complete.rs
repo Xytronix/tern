@@ -236,7 +236,14 @@ pub fn mount(app: &mut Tern) {
 	});
 	ui.on_action::<ListboxAction>(list.root(), |doc, action| {
 		if let ListboxAction::Activate(i, _) = *action {
-			super::defer(doc, move |app| accept(app, i));
+			super::defer(doc, move |app| {
+				// A tap, not typing to keep while the link is lost.
+				if let Some(pane) = app.complete.open.as_ref().map(|o| o.pane)
+					&& super::presses::reach(app, pane).is_some()
+				{
+					accept(app, i);
+				}
+			});
 		}
 		true
 	});

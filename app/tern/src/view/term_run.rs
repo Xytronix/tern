@@ -38,7 +38,7 @@ use tern_icons::Icon;
 use super::{
 	Tern,
 	guard::{self, Target},
-	phone,
+	phone, presses,
 	reactive::{self, Change, Phase, Reaction},
 	touch::{self, Haptic},
 };
@@ -699,13 +699,14 @@ impl Signal {
 }
 
 /// Writes `signal`'s control byte to pane `id`'s program, as the key row's
-/// ctrl chord would (a light impact).
+/// ctrl chord would (a light impact). Not across a lost link
+/// ([`presses::reach`]).
 fn send(app: &mut Tern, id: u64, signal: Signal) {
-	tracing::debug!(id, ?signal, "phone stop sends a control key");
-	if let Some(term) = app.session.pane_mut(id).and_then(|p| p.term.as_mut()) {
+	if let Some(term) = presses::reach(app, id) {
+		tracing::debug!(id, ?signal, "phone stop sends a control key");
 		term.write(&[signal.byte()]);
+		touch::haptic(app, Haptic::Light);
 	}
-	touch::haptic(app, Haptic::Light);
 	app.render();
 }
 

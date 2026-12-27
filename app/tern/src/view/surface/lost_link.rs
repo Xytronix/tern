@@ -10,7 +10,7 @@ use std::sync::{
 use serde_json::{Value, json};
 use stencil_math::Vec2;
 use stencil_term::{Inbox, Link, Terminal};
-use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton, ScrollPhase};
+use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton, PointerType, ScrollPhase};
 
 use crate::{
 	session::Session,
@@ -48,12 +48,12 @@ impl Link for Flaky {
 	fn clear(&mut self) {}
 }
 
-/// A window showing a chat on a [`Flaky`] link.
-struct Chat {
-	app:   Tern,
-	turns: Arc<AtomicU64>,
-	sent:  flume::Receiver<Vec<u8>>,
-	now:   f64,
+/// A window showing a chat, or a plain shell, on a [`Flaky`] link.
+pub(in crate::view) struct Chat {
+	pub app: Tern,
+	turns:   Arc<AtomicU64>,
+	sent:    flume::Receiver<Vec<u8>>,
+	now:     f64,
 }
 
 impl Chat {
@@ -66,7 +66,16 @@ impl Chat {
 	}
 
 	fn showing(on_phone: bool, screen: stencil_term::Screen) -> Self {
-		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		Self::set_up(Settings::default(), on_phone, screen)
+	}
+
+	/// A shell pane, plain.
+	pub fn shell(settings: Settings, on_phone: bool) -> Self {
+		Self::set_up(settings, on_phone, stencil_term::Screen::new(80, 24))
+	}
+
+	fn set_up(settings: Settings, on_phone: bool, screen: stencil_term::Screen) -> Self {
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 		app.session.set_wake(stencil_thread::Wake::Noop);
 		if on_phone {
 			app.ui.set_viewport(390.0, 844.0, 1.0);
@@ -90,7 +99,7 @@ impl Chat {
 		chat
 	}
 
-	fn frame(&mut self) {
+	pub fn frame(&mut self) {
 		self.app.render();
 		self.now += 100.0;
 		frame_at(&mut self.app, self.now);
@@ -98,7 +107,7 @@ impl Chat {
 	}
 
 	/// The link is lost, or back.
-	fn turn(&mut self) {
+	pub fn turn(&mut self) {
 		self.turns.fetch_add(1, Ordering::Relaxed);
 		self.frame();
 	}
@@ -117,13 +126,17 @@ impl Chat {
 	}
 
 	fn down(&mut self, at: Vec2) {
+		self.press(at, Pointer::MOUSE, PointerButton::Primary);
+	}
+
+	fn press(&mut self, at: Vec2, pointer: Pointer, button: PointerButton) {
 		self.input(InputEvent::PointerDown {
-			x:       at.x,
-			y:       at.y,
-			button:  PointerButton::Primary,
-			clicks:  1,
-			pointer: Pointer::MOUSE,
-			mods:    Modifiers::default(),
+			x: at.x,
+			y: at.y,
+			button,
+			clicks: 1,
+			pointer,
+			mods: Modifiers::default(),
 		});
 	}
 
@@ -137,12 +150,16 @@ impl Chat {
 	}
 
 	fn up(&mut self, at: Vec2) {
+		self.release(at, Pointer::MOUSE, PointerButton::Primary);
+	}
+
+	fn release(&mut self, at: Vec2, pointer: Pointer, button: PointerButton) {
 		self.input(InputEvent::PointerUp {
-			x:       at.x,
-			y:       at.y,
-			button:  PointerButton::Primary,
-			pointer: Pointer::MOUSE,
-			mods:    Modifiers::default(),
+			x: at.x,
+			y: at.y,
+			button,
+			pointer,
+			mods: Modifiers::default(),
 		});
 		// A frame of the document alone may come before the window's.
 		self.now += 1.0;
@@ -152,7 +169,7 @@ impl Chat {
 
 	/// What reached the program since the last call: the keys pressed for it,
 	/// and its events but those the view sends on its own.
-	fn said(&self) -> (Vec<u8>, Vec<String>) {
+	pub fn said(&self) -> (Vec<u8>, Vec<String>) {
 		let (mut keys, mut events) = (Vec::new(), Vec::new());
 		for bytes in self.sent.drain() {
 			if !bytes.starts_with(b"\x1b_tsp;") {
@@ -172,7 +189,7 @@ impl Chat {
 
 	/// Clicks what `selector` matches, the link turning `before` the press and
 	/// `during` it, then back up: what reached the program.
-	fn click(&mut self, selector: &str, before: usize, during: usize) -> (Vec<u8>, Vec<String>) {
+	pub fn click(&mut self, selector: &str, before: usize, during: usize) -> (Vec<u8>, Vec<String>) {
 		(0..before).for_each(|_| self.turn());
 		let at = self.at(selector);
 		self.down(at);
@@ -188,7 +205,7 @@ impl Chat {
 
 /// The turns of the link that make a click stale: lost and back under it, lost
 /// before it and back under it, lost before it and back after it.
-const STALE: [(usize, usize); 3] = [(0, 2), (1, 1), (1, 0)];
+pub(in crate::view) const STALE: [(usize, usize); 3] = [(0, 2), (1, 1), (1, 0)];
 
 #[test]
 fn no_event_of_a_click_that_spans_a_loss_reaches_the_program() {
@@ -246,6 +263,8 @@ fn a_tap_that_presses_keys_is_dropped_with_the_link() {
 	};
 	for (selector, want) in [
 		(".sf-ov-done", &b"\x1b"[..]),
+		// In the top bar, outside the pane's grid.
+		("#tn-ph-back", b"\x1b"),
 		(".sf-rw-step", b"\x1b[A"),
 		(".sf-rw-pill:not(.sf-on)", b"\x1b["),
 	] {
@@ -317,30 +336,35 @@ fn a_card_thrown_across_a_loss_does_nothing() {
 	}
 }
 
-/// Two fingers that began to swipe a carousel before a loss move no slide of
-/// the program's after it.
+/// Fingers that began to swipe a carousel before a loss move no slide of the
+/// program's after it: two that scroll, or three that never do.
 #[test]
 fn a_trackpad_swipe_across_a_loss_moves_no_slide() {
 	let slide =
 		|n: usize| json!({"id": format!("i{n}"), "k": "text", "p": {"text": format!("Slide {n}")}});
 	let ops = json!([["add", "deck", "main", null, {"id": "deck", "k": "carousel",
 		"p": {"index": 0}, "c": [slide(0), slide(1), slide(2)]}]]);
-	for lost in [true, false] {
+	for (three, lost) in [(false, true), (false, false), (true, true), (true, false)] {
 		let mut chat = Chat::new(false, &ops);
-		let at = chat.at("[data-id='i0']");
+		let Vec2 { x, y } = chat.at("[data-id='i0']");
 		let step = |chat: &mut Chat, dx: f32, phase| {
-			chat.input(InputEvent::Wheel {
-				x: at.x,
-				y: at.y,
-				dx,
-				dy: 0.0,
-				precise: true,
-				phase,
-				momentum: ScrollPhase::None,
-				mods: Modifiers::default(),
+			chat.input(if three {
+				// Where the fingers go, not what they scroll.
+				InputEvent::FingerSwipe { x, y, dx: -dx, dy: 0.0, phase }
+			} else {
+				InputEvent::Wheel {
+					x,
+					y,
+					dx,
+					dy: 0.0,
+					precise: true,
+					phase,
+					momentum: ScrollPhase::None,
+					mods: Modifiers::default(),
+				}
 			});
 		};
-		step(&mut chat, 10.0, ScrollPhase::Began);
+		step(&mut chat, if three { 0.0 } else { 10.0 }, ScrollPhase::Began);
 		for _ in 0..4 {
 			step(&mut chat, 60.0, ScrollPhase::Changed);
 		}
@@ -352,6 +376,136 @@ fn a_trackpad_swipe_across_a_loss_moves_no_slide() {
 		step(&mut chat, 0.0, ScrollPhase::Ended);
 		chat.frame();
 		let (_, events) = chat.said();
-		assert_eq!(events.is_empty(), lost, "{events:?}");
+		assert_eq!(events.is_empty(), lost, "three fingers: {three}: {events:?}");
+	}
+}
+
+/// Every finger is judged by its own press: one that went down before a loss
+/// does nothing, though another came down after it.
+#[test]
+fn a_tap_that_spans_a_loss_is_dropped_beside_a_newer_one() {
+	let button = |id: &str| {
+		json!({"id": id, "k": "button", "p": {
+			"role": format!("test.{id}"), "text": id, "actions": {"click": id},
+		}})
+	};
+	let ops = json!([["add", "extra", "dock", null, {"id": "extra", "k": "col",
+		"c": [button("old"), button("new")]}]]);
+	let mut chat = Chat::new(true, &ops);
+	let finger = |id| Pointer { id, kind: PointerType::Touch, ..Pointer::MOUSE };
+	let (old, new) = (chat.at("[data-id='old']"), chat.at("[data-id='new']"));
+	chat.press(old, finger(1), PointerButton::Primary);
+	chat.turn();
+	chat.turn();
+	chat.press(new, finger(2), PointerButton::Primary);
+	chat.release(old, finger(1), PointerButton::Primary);
+	assert_eq!(chat.said(), (Vec::new(), Vec::new()), "the older press");
+	chat.release(new, finger(2), PointerButton::Primary);
+	assert_eq!(chat.said().1, ["action"], "the newer one");
+}
+
+/// A surface's context menu lies on the window, outside the pane's grid.
+#[test]
+fn a_menu_row_picked_across_a_loss_does_nothing() {
+	let ops = json!([["add", "job", "main", null, {"id": "job", "k": "text",
+		"p": {"text": "api", "actions": {"menu": ["restart"]}}}]]);
+	for (before, during) in STALE.into_iter().chain([(0, 0)]) {
+		let mut chat = Chat::new(false, &ops);
+		let at = chat.at("[data-id='job']");
+		chat.press(at, Pointer::MOUSE, PointerButton::Secondary);
+		chat.release(at, Pointer::MOUSE, PointerButton::Secondary);
+		(0..5).for_each(|_| chat.frame());
+		chat.said();
+		let (_, events) = chat.click(".mi[role='menuitem']", before, during);
+		let live = before + during == 0;
+		assert_eq!(events, if live { vec!["action"] } else { Vec::new() }, "{before}, {during}");
+	}
+}
+
+/// The phone's Stop pill and the rows it opens interrupt what runs now, not
+/// what runs once a lost link is back; a key typed meanwhile is still written,
+/// for the link to hold.
+#[test]
+fn stop_is_dropped_with_the_link_and_typing_is_not() {
+	let mut chat = Chat::shell(Settings::default(), true);
+	let pane = chat.app.session.focus_id().expect("a pane");
+	chat
+		.app
+		.session
+		.pane_mut(pane)
+		.expect("the pane")
+		.commands
+		.running =
+		Some(crate::session::Running { line: "make".into(), started: web_time::Instant::now() });
+	(0..5).for_each(|_| chat.frame());
+	chat.said();
+	for (before, during) in STALE {
+		let (keys, _) = chat.click(".ta-stop-pill", before, during);
+		assert_eq!(keys, b"", "{before}, {during}");
+	}
+	assert_eq!(chat.click(".ta-stop-pill", 0, 0).0, b"\x03", "the link is up");
+
+	chat.turn();
+	chat.app.stage.lend_terms(&mut chat.app.session);
+	crate::view::extrakeys::press_key(&mut chat.app, stencil_ui::Key::Char('a'));
+	deliver(&mut chat.app);
+	assert_eq!(chat.said().0, b"a", "typed while it is lost");
+}
+
+/// A control shows what the program knows again once its change was dropped, so
+/// that the next click asks for the change anew.
+#[test]
+fn a_control_whose_change_was_dropped_shows_the_programs_value() {
+	let slide =
+		|n: usize| json!({"id": format!("i{n}"), "k": "text", "p": {"text": format!("Slide {n}")}});
+	let controls = [
+		(json!({"k": "switch", "p": {"label": "Fast", "on": false}}), "[role='switch']"),
+		(json!({"k": "el", "p": {"tag": "input", "type": "checkbox"}}), "[data-id='it']"),
+		(json!({"k": "slider", "p": {"min": 0, "max": 100, "value": 0}}), ".sf-slider-track"),
+		(
+			json!({"k": "pager", "p": {"page": 1, "size": 10, "total": 50}}),
+			"[data-id='it'] [role='button']:not([aria-disabled='true'])",
+		),
+		(
+			json!({"k": "carousel", "p": {"index": 0}, "c": [slide(0), slide(1), slide(2)]}),
+			".sf-carousel-arrow.next",
+		),
+		(
+			json!({"k": "message", "p": {"author": "Ada", "text": "Hi",
+				"reactions": [{"text": "+1", "count": 1}]}}),
+			".sf-msg-react",
+		),
+		(
+			json!({"k": "prefs", "p": {"pages": [{"id": "p", "label": "Page"}], "page": "p",
+			"sections": [{"id": "s", "title": "Section", "rows": [
+				{"id": "r", "label": "Row", "control": {"k": "switch", "on": false}},
+			]}]}}),
+			".pf-sw",
+		),
+	];
+	for (mut node, selector) in controls {
+		node["id"] = json!("it");
+		let mut chat = Chat::new(false, &json!([["add", "it", "main", null, node]]));
+		let look = |chat: &Chat| {
+			let ui = &chat.app.ui;
+			let root = ui.query_all("[data-id='it']").expect("a selector")[0];
+			let states: Vec<String> = ui
+				.query_all("[data-id='it'], [data-id='it'] *")
+				.expect("a selector")
+				.into_iter()
+				.flat_map(|n| ["aria-checked", "aria-valuenow", "checked"].map(|name| ui.attr(n, name)))
+				.flatten()
+				.filter_map(|value| value.text().map(|text| text.into_owned()))
+				.collect();
+			(ui.text_content(root), states)
+		};
+		let was = look(&chat);
+		for (before, during) in STALE {
+			assert_eq!(chat.click(selector, before, during).1, [""; 0], "{selector}");
+			chat.frame();
+			assert_eq!(look(&chat), was, "{selector}: {before}, {during}");
+		}
+		assert_eq!(chat.click(selector, 0, 0).1, ["change"], "{selector}");
+		assert_ne!(look(&chat), was, "{selector}: the link is up");
 	}
 }

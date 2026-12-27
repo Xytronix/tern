@@ -57,6 +57,7 @@ pub fn mount(app: &mut Tern) {
 		register(ui, body, slot, node);
 	}
 	app.regions = Regions { sidebar, panel };
+	super::presses::install(app);
 	super::keys::install(app);
 	super::sidebar::mount(app);
 	super::stage::mount(app);
