@@ -213,6 +213,21 @@ impl View {
 		std::mem::take(&mut self.st.borrow_mut().out)
 	}
 
+	/// The host kept the last gesture from the program (its link was lost since
+	/// it began): what the gesture has yet to ask for is dropped too, and what
+	/// it showed ahead of the program's answer reads as the document says again.
+	pub fn discard_gesture(&mut self, ui: &mut stencil_ui::Document) {
+		let mut st = self.st.borrow_mut();
+		let st = &mut *st;
+		st.chrome.note_key = false;
+		st.chrome.swipe.discard();
+		if st.chrome.rewind.discard() {
+			st.dirty = true;
+			let now = ui.now;
+			ui.wake_at(now);
+		}
+	}
+
 	/// The host's answer to an [`Output::Menu`]: runs action `act` on
 	/// `node` (on its row `item`, as the menu named it), resolved on the
 	/// next sync.

@@ -33,7 +33,7 @@ use std::{
 
 use serde_json::json;
 use stencil_i18n::tr;
-use stencil_term::{Document, Kind, Node};
+use stencil_term::{Document, Key, Kind, Node};
 use stencil_ui::{
 	Document as UiDoc, Event, EventKind, InlineStyle, Modifiers, NodeId, PointerButton,
 	ScrollBehavior, ScrollBlock, Tag, css::Length, input::EditMenu,
@@ -506,12 +506,14 @@ fn run(st: &mut State, ui: &mut UiDoc, rc: &Rc<RefCell<Inner>>, p: Parts, act: &
 		Act::Note { toc, item } => {
 			// omp notes the section its Contents has selected on `a`.
 			st.event(json!({ "ev": "select", "id": toc, "item": item }));
+			st.chrome.note_key = true;
 			let weak = rc.borrow().state.clone();
 			ui.after_for(p.el, NOTE_KEY_MS, move |ui| {
 				if let Some(rc) = weak.upgrade()
 					&& let Ok(mut st) = rc.try_borrow_mut()
+					&& std::mem::take(&mut st.chrome.note_key)
 				{
-					st.out.push(Output::Typed("a".to_owned()));
+					st.out.push(Output::Press(vec![Key::Char('a')]));
 					st.dirty = true;
 				}
 				let now = ui.now;

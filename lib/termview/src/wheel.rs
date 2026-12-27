@@ -2,6 +2,7 @@
 //! programs, the rubber band past the ends and a flick's coast.
 
 use stencil_term::{SurfaceMode, SurfaceState};
+use stencil_ui::SwipeKind;
 
 use super::*;
 
@@ -78,6 +79,27 @@ pub fn coast(ui: &mut Document, grid: &mut Grid, term: &mut Terminal) {
 	}
 }
 
+/// Fingers begin a scroll on a trackpad: keeps the stretch of the link it is
+/// made in, which its momentum belongs to as well.
+pub fn began(doc: &mut Document, root: NodeId, ev: &Event) {
+	if ev.phase == ScrollPhase::Began {
+		lend(doc, root, |grid, _, term| {
+			grid.scrolling.epoch = term.and_then(|term| term.link_epoch());
+		});
+	}
+}
+
+/// Surface content under the pointer hears of a trackpad scroll as a swipe:
+/// stale when the link was lost since the fingers began it
+/// ([`Grid::take_stale_gesture`]).
+pub fn swiped(doc: &mut Document, root: NodeId, ev: &Event) {
+	if ev.swipe_kind == SwipeKind::Scroll {
+		lend(doc, root, |grid, _, term| {
+			grid.mouse.stale |= term.is_some_and(|term| !reaches(grid.scrolling.epoch, term));
+		});
+	}
+}
+
 /// Wheel: reported to a program tracking the mouse, else scrolls the
 /// scrollback by pixels or whole lines, or sends arrow keys to a full-screen
 /// program (alternate screen).
@@ -100,7 +122,13 @@ pub fn wheel(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		ev.prevent();
 		ev.stop();
 		grid.fingers.coast = None;
-		let live = !term.input_held();
+		// A wheel's notches are each their own; a trackpad's travel and momentum
+		// belong to the scroll the fingers began.
+		let live = if ev.phase == ScrollPhase::None && ev.momentum == ScrollPhase::None {
+			!term.input_held()
+		} else {
+			reaches(grid.scrolling.epoch, term)
+		};
 		scroll_by(ui, grid, term, ev, ev.delta[1], ev.precise, live);
 	});
 }

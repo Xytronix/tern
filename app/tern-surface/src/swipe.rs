@@ -190,6 +190,16 @@ impl Held {
 	}
 }
 
+impl Swipes {
+	/// The throw is not for the program: its action never runs, and the node
+	/// comes back as one the program keeps.
+	pub(crate) fn discard(&mut self) {
+		if let Some(t) = &mut self.thrown {
+			t.act = None;
+		}
+	}
+}
+
 /// A thrown node, flying off and then waiting for the program to remove it.
 struct Thrown {
 	/// The node's id.

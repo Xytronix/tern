@@ -1557,7 +1557,8 @@ impl Terminal {
 	/// goes nowhere: it would act on whatever the program shows by the time the
 	/// link is back. So do the drag and the release of a button pressed
 	/// meanwhile, even once the link is back; the release of one pressed before
-	/// is still written.
+	/// is still written, and what else its drag reports is the embedder's to
+	/// drop ([`Self::link_epoch`]).
 	pub fn mouse(&mut self, event: &MouseEvent) -> bool {
 		let tracking = self.screen().mouse_tracking();
 		let encoding = self.screen().mouse_encoding();

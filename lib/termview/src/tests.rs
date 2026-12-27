@@ -6,7 +6,7 @@ use std::sync::{
 use parking_lot::Mutex;
 use stencil_math::Vec2;
 use stencil_ui::{
-	Key, PointerType, Tag,
+	InputEvent, Key, PointerType, Tag,
 	color::{Rgba, Rgba8},
 };
 
@@ -871,6 +871,23 @@ impl stencil_term::Link for Flaky {
 	fn clear(&mut self) {}
 }
 
+/// A press, move or release at `at`, as the window hands it to the document.
+fn pointer_input(
+	doc: &mut Document,
+	kind: EventKind,
+	button: PointerButton,
+	pointer: PointerType,
+	at: Vec2,
+) {
+	let (x, y, mods) = (at.x, at.y, Modifiers::default());
+	let pointer = stencil_ui::Pointer { kind: pointer, ..stencil_ui::Pointer::MOUSE };
+	doc.handle_input(match kind {
+		EventKind::PointerDown => InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods },
+		EventKind::PointerMove => InputEvent::PointerMove { x, y, pointer, mods },
+		_ => InputEvent::PointerUp { x, y, button, pointer, mods },
+	});
+}
+
 /// A grid on a [`Flaky`] program that said `output`: the document, the grid,
 /// the link's count and what reached the program.
 struct FlakyGrid {
@@ -911,17 +928,22 @@ impl FlakyGrid {
 	}
 
 	fn point(&mut self, kind: EventKind, pointer: PointerType, at: Vec2, time: f64) {
-		let root = self.handle.root();
-		let mut ev = Event::new(kind, root);
-		ev.button = PointerButton::Primary;
-		ev.pointer.kind = pointer;
-		ev.clicks = 1;
-		(ev.x, ev.y, ev.time) = (at.x, at.y, time);
-		match kind {
-			EventKind::PointerDown => pointerdown(&mut self.doc, root, &mut ev),
-			EventKind::PointerMove => pointermove(&mut self.doc, root, &mut ev),
-			_ => pointerup(&mut self.doc, root, &ev),
-		}
+		self.doc.update(time);
+		pointer_input(&mut self.doc, kind, PointerButton::Primary, pointer, at);
+	}
+
+	/// A step of a scroll of two fingers on the trackpad, or its momentum.
+	fn wheel(&mut self, at: Vec2, dy: f32, phase: ScrollPhase, momentum: ScrollPhase) {
+		self.doc.handle_input(InputEvent::Wheel {
+			x: at.x,
+			y: at.y,
+			dx: 0.0,
+			dy,
+			precise: true,
+			phase,
+			momentum,
+			mods: Modifiers::default(),
+		});
 	}
 
 	fn cell(&mut self, row: u16, col: u16) -> Vec2 {
@@ -1001,6 +1023,62 @@ fn an_offline_prompt_click_moves_nothing() {
 	}
 }
 
+/// A trackpad scroll begun before the link was lost, or while it was, does not
+/// scroll the program once it is back, neither under the fingers nor by its
+/// momentum. The next one does.
+#[test]
+fn a_trackpad_scroll_across_the_reconnect_is_dropped() {
+	use ScrollPhase::{Began, Changed, Ended, None};
+	// A full-screen program scrolls by arrow keys, one that tracks the mouse by
+	// reports.
+	for modes in ["\x1b[?1049h", "\x1b[?1049h\x1b[?1000;1006h"] {
+		for (before, during, live) in [(0, 0, true), (0, 2, false), (1, 1, false)] {
+			let mut g = FlakyGrid::new(modes.as_bytes());
+			let at = g.cell(5, 5);
+			(0..before).for_each(|_| g.turn());
+			g.wheel(at, 0.0, Began, None);
+			g.wheel(at, 40.0, Changed, None);
+			assert_eq!(g.said().is_empty(), before == 1, "nothing while it is lost");
+			(0..during).for_each(|_| g.turn());
+			g.wheel(at, 40.0, Changed, None);
+			g.wheel(at, 0.0, Ended, None);
+			assert_eq!(!g.said().is_empty(), live, "fingers: {before}, {during}");
+			g.wheel(at, 40.0, None, Began);
+			g.wheel(at, 40.0, None, Changed);
+			g.wheel(at, 0.0, None, Ended);
+			assert_eq!(!g.said().is_empty(), live, "momentum: {before}, {during}");
+			g.wheel(at, 0.0, Began, None);
+			g.wheel(at, 40.0, Changed, None);
+			assert_ne!(g.said(), "", "the next one scrolls");
+		}
+	}
+}
+
+/// The rest of a drag the link was lost under goes nowhere, its release aside:
+/// no button stays down in the program. The next drag is whole.
+#[test]
+fn a_mouse_drag_across_the_reconnect_only_lets_go() {
+	// Programs that hear of drags, and of every motion.
+	for mode in [1002, 1003] {
+		let mut g = FlakyGrid::new(format!("\x1b[?{mode};1006h").as_bytes());
+		let (from, to) = (g.cell(2, 3), g.cell(2, 9));
+		let mut drag = |down: usize, during: usize| {
+			g.said();
+			(0..down).for_each(|_| g.turn());
+			g.point(EventKind::PointerDown, PointerType::Mouse, from, 0.0);
+			(0..during).for_each(|_| g.turn());
+			g.point(EventKind::PointerMove, PointerType::Mouse, to, 10.0);
+			g.point(EventKind::PointerUp, PointerType::Mouse, to, 20.0);
+			g.said()
+		};
+		let whole = "\x1b[<0;4;3M\x1b[<32;10;3M\x1b[<0;10;3m";
+		assert_eq!(drag(0, 0), whole);
+		assert_eq!(drag(0, 2), "\x1b[<0;4;3M\x1b[<0;10;3m", "lost and back under it");
+		assert_eq!(drag(1, 1), "", "pressed while lost");
+		assert_eq!(drag(0, 0), whole);
+	}
+}
+
 /// A [`Recorder`] whose link is lost while the flag is set.
 struct Lossy(Recorder, Arc<AtomicBool>);
 
@@ -1059,18 +1137,7 @@ fn a_press_dropped_with_the_link_is_neither_dragged_nor_released() {
 			.unwrap()
 	};
 	let (from, to) = (at(3), at(6));
-	let mut mouse = |kind, button, at: Vec2| {
-		let mut ev = Event::new(kind, root);
-		ev.button = button;
-		ev.clicks = 1;
-		ev.x = at.x;
-		ev.y = at.y;
-		match kind {
-			EventKind::PointerDown => pointerdown(&mut doc, root, &mut ev),
-			EventKind::PointerMove => pointermove(&mut doc, root, &mut ev),
-			_ => pointerup(&mut doc, root, &ev),
-		}
-	};
+	let mut mouse = |kind, button, at| pointer_input(&mut doc, kind, button, PointerType::Mouse, at);
 	let (left, right) = (PointerButton::Primary, PointerButton::Secondary);
 	let said = || String::from_utf8(std::mem::take(&mut *sent.lock())).unwrap();
 
@@ -1246,8 +1313,8 @@ fn shift_arrows_select_at_the_shell_but_reach_raw_programs_unmodified() {
 	let handle = GridHandle::mount(&mut doc, body, term.clone());
 	let root = handle.root();
 	doc.set_style(root, "width:800px;height:600px");
-	doc.update(0.0);
 	handle.with_grid(&mut doc, |grid, doc| {
+		grid.set_options(doc, Options { keyboard: Keyboard::Linux, ..Options::default() });
 		grid.adopt_cell(doc, Cell(Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 }));
 		grid.draw(doc, &mut term.borrow_mut());
 	});
@@ -1255,13 +1322,9 @@ fn shift_arrows_select_at_the_shell_but_reach_raw_programs_unmodified() {
 	let at = handle
 		.with_grid(&mut doc, |grid, doc| grid.cell_rect(doc, 0, 3, 1).unwrap().center())
 		.unwrap();
-	let mut click = Event::new(EventKind::PointerDown, root);
-	click.button = PointerButton::Primary;
-	click.clicks = 1;
-	click.x = at.x;
-	click.y = at.y;
-	pointerdown(&mut doc, root, &mut click);
-	pointerup(&mut doc, root, &click);
+	for kind in [EventKind::PointerDown, EventKind::PointerUp] {
+		pointer_input(&mut doc, kind, PointerButton::Primary, PointerType::Mouse, at);
+	}
 	assert_eq!(sent.lock().as_slice(), b"\x1b[D\x1b[D");
 	sent.lock().clear();
 	let input = handle.get(&doc).unwrap().input();

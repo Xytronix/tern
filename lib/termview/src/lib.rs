@@ -1289,6 +1289,9 @@ struct Scrolling {
 	wheel_end: bool,
 	/// A glide to a mark under way.
 	glide:     Option<Glide>,
+	/// The link's stretch the last trackpad scroll began in
+	/// ([`Terminal::link_epoch`]).
+	epoch:     Option<u64>,
 }
 
 /// Surface content: the blocks, the overlay layer and the cover.
@@ -1420,20 +1423,28 @@ struct Mouse {
 	auto:          bool,
 	/// The button reported to the program as held (mouse tracking).
 	held:          Option<MouseButton>,
+	/// The pointer whose press or touch is under way, wherever in the grid.
+	press:         Option<u32>,
 	/// The link's stretch the last press or touch began in
 	/// ([`Terminal::link_epoch`]).
 	epoch:         Option<u64>,
-	/// The press just let go on surface content began before the link was last
-	/// lost, or while it was ([`Grid::take_stale_click`]).
-	stale_click:   bool,
+	/// A gesture that just ended began before the link was last lost, or while
+	/// it was ([`Grid::take_stale_gesture`]).
+	stale:         bool,
 }
 
 impl Mouse {
 	/// Whether the gesture the last press began may still act on the program:
 	/// its link was not lost since.
 	fn reaches(&self, term: &Terminal) -> bool {
-		self.epoch.is_some() && self.epoch == term.link_epoch()
+		reaches(self.epoch, term)
 	}
+}
+
+/// Whether a gesture begun in the link's stretch `epoch` may still act on the
+/// program.
+fn reaches(epoch: Option<u64>, term: &Terminal) -> bool {
+	epoch.is_some() && epoch == term.link_epoch()
 }
 
 /// Fingers on the grid: pans, flicks, touch selection and controls.
@@ -1800,6 +1811,16 @@ impl Grid {
 		doc.append_text(chip, &stencil_i18n::tr!("grid.copied"));
 		let pill_icon = IconHandle::mount(Icon::ArrowDown, doc, pill).root;
 		doc.insert_before(pill, pill_icon, Some(back));
+		// Surface content may keep a gesture's events to itself, but what it
+		// makes of them is for the same program.
+		doc.on_capture_event(root, EventKind::PointerDown, move |doc, ev| {
+			pointer::began(doc, root, ev);
+		});
+		for kind in [EventKind::PointerUp, EventKind::PointerCancel] {
+			doc.on_capture_event(root, kind, move |doc, ev| pointer::ended(doc, root, ev));
+		}
+		doc.on_capture_event(root, EventKind::Wheel, move |doc, ev| wheel::began(doc, root, ev));
+		doc.on_capture_event(root, EventKind::Swipe, move |doc, ev| wheel::swiped(doc, root, ev));
 		doc.on_event(root, EventKind::PointerDown, move |doc, ev| pointerdown(doc, root, ev));
 		doc.on_event(root, EventKind::PointerMove, move |doc, ev| pointermove(doc, root, ev));
 		doc.on_event(root, EventKind::PointerUp, move |doc, ev| pointerup(doc, root, ev));

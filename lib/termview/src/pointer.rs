@@ -25,11 +25,23 @@ pub fn shown_scale(ui: &Document, node: NodeId) -> f32 {
 }
 
 impl Grid {
-	/// Whether the last release on surface content ended a press made before the
-	/// link to the program was last lost, or while it was: its click is not for
-	/// what the program shows now. Answers once.
-	pub const fn take_stale_click(&mut self) -> bool {
-		std::mem::replace(&mut self.mouse.stale_click, false)
+	/// Whether a gesture ended since this was last asked, or a press is still
+	/// under way, that began before the link to the program was last lost, or
+	/// while it was: what surface content makes of it is not for what the
+	/// program shows now.
+	pub fn take_stale_gesture(&mut self, ui: &Document, term: &Terminal) -> bool {
+		std::mem::take(&mut self.mouse.stale) || self.stale_press(ui, term)
+	}
+
+	/// Whether the press under way began before the link was last lost, or while
+	/// it was.
+	fn stale_press(&self, ui: &Document, term: &Terminal) -> bool {
+		self.mouse.press.is_some() && ui.input().pressed().is_some() && !self.mouse.reaches(term)
+	}
+
+	/// Whether [`Self::take_stale_gesture`] has one that ended to tell of.
+	pub const fn stale_gesture(&self) -> bool {
+		self.mouse.stale
 	}
 
 	/// How many viewport px a laid-out px of the cells covers
@@ -242,6 +254,37 @@ const fn mouse_button(button: PointerButton) -> MouseButton {
 	}
 }
 
+/// A press begins anywhere in the grid: keeps the stretch of the link it is
+/// made in ([`Mouse::reaches`]).
+pub fn began(doc: &mut Document, root: NodeId, ev: &Event) {
+	// Another finger that joins a gesture begins none.
+	if doc
+		.input()
+		.pressed_pointer()
+		.is_some_and(|(pointer, _)| pointer.id != ev.pointer.id)
+	{
+		return;
+	}
+	lend(doc, root, |grid, _, term| {
+		grid.mouse.press = Some(ev.pointer.id);
+		grid.mouse.epoch = term.and_then(|term| term.link_epoch());
+	});
+}
+
+/// The press [`began`] noted ends, before anything acts on its release.
+pub fn ended(doc: &mut Document, root: NodeId, ev: &Event) {
+	lend(doc, root, |grid, _, term| {
+		if grid
+			.mouse
+			.press
+			.take_if(|id| *id == ev.pointer.id)
+			.is_some()
+		{
+			grid.mouse.stale |= term.is_some_and(|term| !grid.mouse.reaches(term));
+		}
+	});
+}
+
 /// Press on the grid: focuses it; reports the press to a program tracking
 /// the mouse (unless shift is held), opens a URL on ⌘-click, else the
 /// primary button selects (double-click: word, triple: line, shift:
@@ -268,7 +311,6 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		grid.scrolling.motion.clear();
 		grid.scrolling.glide = None;
 		grid.fingers.coast = None;
-		grid.mouse.epoch = term.as_deref().and_then(Terminal::link_epoch);
 		grid.typing.selection = None;
 		grid.mouse.lens_press = None;
 		// The touch selection's handles and the host's menu over them.
@@ -674,6 +716,11 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		if grid.mouse.lens_press.is_some() {
 			return;
 		}
+		// The rest of a drag the link was lost under is not for what the program
+		// shows now: only its release still goes, so that no button stays down.
+		if grid.stale_press(ui, term) {
+			return;
+		}
 		if let Some((cell, px)) = grid.cell_at(ui, term, ev.x, ev.y) {
 			let _ = term.mouse(&MouseEvent {
 				action: MouseAction::Motion,
@@ -796,10 +843,6 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 		}
 		grid.mouse.lens_press = None;
 		let surface = std::mem::take(&mut grid.mouse.surface_press);
-		grid.mouse.stale_click = surface
-			&& term
-				.as_deref()
-				.is_some_and(|term| !grid.mouse.reaches(term));
 		let surface_deferred = surface && PagedCopy::defer_primary(ui, grid.root);
 		// Surface text the press selected (a drag, or a finger's long press:
 		// no tap).

@@ -18,7 +18,7 @@ mod folds;
 mod select;
 
 /// A frame at `t` ms, as a window draws it; whether it asks for another.
-fn frame_at(app: &mut Tern, t: f64) -> bool {
+pub(in crate::view) fn frame_at(app: &mut Tern, t: f64) -> bool {
 	let ticked = stencil_window::Doc::tick(app, t);
 	stencil_window::update(app, t) || ticked
 }
@@ -100,7 +100,7 @@ fn a_tab_never_shown_warms_up_while_the_window_rests() {
 
 /// Delivers the Focus/Blur events focus moves queued, then the frame's
 /// deferred hooks, as a frame does.
-fn deliver(app: &mut Tern) {
+pub(in crate::view) fn deliver(app: &mut Tern) {
 	app.ui.dispatch_pending();
 	app.drain_deferred();
 }
@@ -136,14 +136,14 @@ fn chat_surface(turns: usize) -> Vec<u8> {
 }
 
 /// A screen its program drew [`chat_surface`] of `turns` turns on.
-fn chat_screen(turns: usize) -> stencil_term::Screen {
+pub(in crate::view) fn chat_screen(turns: usize) -> stencil_term::Screen {
 	let mut screen = surface_screen();
 	screen.feed(&chat_surface(turns));
 	screen
 }
 
 /// An empty screen that draws surfaces.
-fn surface_screen() -> stencil_term::Screen {
+pub(in crate::view) fn surface_screen() -> stencil_term::Screen {
 	let mut screen = stencil_term::Screen::with_config(80, 24, surface_config());
 	screen.set_surface_env(stencil_term::SurfaceEnv {
 		enabled: true,
@@ -1524,11 +1524,11 @@ fn a_shown_chat_that_adopts_its_surface_keeps_its_frame_credits() {
 fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
 	use std::sync::{
 		Arc,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicBool, Ordering},
 	};
 
 	/// A link that is lost while its flag is set.
-	struct Lossy(flume::Sender<Vec<u8>>, Arc<AtomicBool>, Arc<AtomicU64>);
+	struct Lossy(flume::Sender<Vec<u8>>, Arc<AtomicBool>);
 	impl stencil_term::Link for Lossy {
 		fn write(&mut self, bytes: &[u8]) {
 			self.0.send(bytes.to_vec()).unwrap();
@@ -1536,10 +1536,6 @@ fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
 
 		fn holds_input(&self) -> bool {
 			self.1.load(Ordering::Relaxed)
-		}
-
-		fn epoch(&self) -> u64 {
-			self.2.load(Ordering::Relaxed)
 		}
 
 		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
@@ -1569,10 +1565,9 @@ fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
 	screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
 	let (tx, rx) = flume::unbounded();
 	let lost = Arc::new(AtomicBool::new(false));
-	let losses = Arc::new(AtomicU64::new(0));
 	app.session.pane_mut(pane).unwrap().term = Some(stencil_term::Terminal::remote(
 		screen,
-		Lossy(tx, Arc::clone(&lost), Arc::clone(&losses)),
+		Lossy(tx, Arc::clone(&lost)),
 		&stencil_term::Inbox::new(),
 	));
 	app.render();
@@ -1608,39 +1603,9 @@ fn send_pressed_while_the_link_is_lost_goes_once_when_it_is_back() {
 		t += 100.0;
 	}
 	assert_eq!(actions(), ["send"]);
-
-	// A press the link was lost under: its release clicks nothing.
-	let allow = app.ui.query_all("[data-role='test.allow']").unwrap()[0];
-	for (lossy, want) in [(true, &[][..]), (false, &["allow"][..])] {
-		let c = app.ui.rect(allow).raw().center();
-		let (button, pointer, mods) = (PointerButton::Primary, Pointer::MOUSE, Modifiers::default());
-		app.stage.lend_terms(&mut app.session);
-		app.ui.handle_input(InputEvent::PointerDown {
-			x: c.x,
-			y: c.y,
-			button,
-			clicks: 1,
-			pointer,
-			mods,
-		});
-		app.stage.reclaim_terms(&mut app.session);
-		deliver(&mut app);
-		if lossy {
-			losses.fetch_add(1, Ordering::Relaxed);
-		}
-		app.stage.lend_terms(&mut app.session);
-		app.ui
-			.handle_input(InputEvent::PointerUp { x: c.x, y: c.y, button, pointer, mods });
-		app.stage.reclaim_terms(&mut app.session);
-		deliver(&mut app);
-		app.render();
-		frame_at(&mut app, t);
-		t += 100.0;
-		assert_eq!(actions(), want, "lost under the press: {lossy}");
-	}
 }
 
-fn captured_events(bytes: &[u8]) -> Vec<serde_json::Value> {
+pub(in crate::view) fn captured_events(bytes: &[u8]) -> Vec<serde_json::Value> {
 	std::str::from_utf8(bytes)
 		.unwrap()
 		.split("\x1b_tsp;e;")

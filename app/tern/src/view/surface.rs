@@ -890,6 +890,17 @@ fn wakes(event: &Value) -> bool {
 	)
 }
 
+/// Whether a click, a drag or a swipe can make `event`: what the user has the
+/// program do, not what a view says of itself (an edit, a scroll, the focus).
+fn acts(event: &Value) -> bool {
+	match event.get("ev").and_then(Value::as_str) {
+		// What was typed into a document or a field, not a control's value.
+		Some("change") => event.get("text").or_else(|| event.get("caret")).is_none(),
+		Some("input" | "toggle" | "uncomment") => true,
+		_ => wakes(event),
+	}
+}
+
 /// Whether `event` of surface `key` presses its prompt composer's Send.
 fn sends(surfaces: &stencil_term::Surfaces, key: SurfaceId, event: &Value) -> bool {
 	event.get("ev").and_then(Value::as_str) == Some("action")
@@ -1464,6 +1475,9 @@ impl Views {
 		asks: &mut Vec<Ask>,
 	) {
 		asks.append(&mut self.parted);
+		// The link was lost since the gesture that just ended, or still goes on,
+		// began: it goes nowhere either, unless it sends the user's own draft.
+		let spanned = grid.take_stale_gesture(ui, term);
 		if self.mounted.is_empty() && term.screen().surfaces().live_id().is_none() {
 			return;
 		}
@@ -1478,9 +1492,6 @@ impl Views {
 		let mut typed = String::new();
 		let mut escape = false;
 		let mut presses = Vec::new();
-		// The link was lost between the press on a surface and its release: its
-		// click goes nowhere either, unless it sends the user's own draft.
-		let spanned = grid.take_stale_click();
 		for m in &mut self.mounted {
 			let Some(surface) = term.screen().surfaces().get(m.key) else {
 				continue;
@@ -1529,6 +1540,9 @@ impl Views {
 			// often it is pressed, and goes after the draft's edits if the
 			// composer still offers it.
 			let stale = term.input_held();
+			if stale || spanned {
+				m.view.discard_gesture(ui);
+			}
 			let waits = stale || m.view.unsent();
 			let send = if waits {
 				None
@@ -1545,12 +1559,9 @@ impl Views {
 					},
 					Output::Event(_) if stale => {},
 					Output::Event(event)
-						if spanned
-							&& matches!(
-								event.get("ev").and_then(Value::as_str),
-								Some("action" | "change")
-							)
-							&& !sends(term.screen().surfaces(), m.key, &event) => {},
+						if spanned && acts(&event) && !sends(term.screen().surfaces(), m.key, &event) => {},
+					// A tap standing in for keys is no typing to keep either.
+					Output::Escape | Output::Press(_) if stale || spanned => {},
 					// Clicks, and splits let go of (`change`), go to the
 					// canvas's owner.
 					Output::Event(event) if canvas => {
@@ -2715,6 +2726,7 @@ impl Views {
 		}
 		if self.fit_pending
 			|| ui.needs_flush()
+			|| grid.get(ui).is_some_and(Grid::stale_gesture)
 			|| (sizing == Sizing::Live && term.size_untold())
 			|| !self.parted.is_empty()
 			|| self.mounted.iter().any(|m| {
@@ -3052,7 +3064,13 @@ pub fn phone_pop(app: &mut Tern, pane: u64, levels: usize) {
 		return;
 	};
 	if rewinding {
-		if let Some(term) = app.session.pane_mut(pane).and_then(|p| p.term.as_mut()) {
+		// A tap, not typing to keep while the link is lost.
+		if let Some(term) = app
+			.session
+			.pane_mut(pane)
+			.and_then(|p| p.term.as_mut())
+			.filter(|term| !term.input_held())
+		{
 			let _ = term.press(stencil_term::Key::Escape, stencil_term::Mods::EMPTY);
 		}
 		app.render();
@@ -3330,6 +3348,8 @@ pub fn leave_agent(app: &mut Tern, press: &KeyPress) -> bool {
 pub(super) mod hold;
 #[cfg(test)]
 mod left_taps;
+#[cfg(all(test, desktop))]
+mod lost_link;
 
 /// Escape closes the focused pane's open surface popovers; whether any was
 /// open.

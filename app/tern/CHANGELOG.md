@@ -36,7 +36,7 @@ versions (`src/changelog.rs`).
 - Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
 - A malformed TIFF image could crash Tern by running it out of memory
 - While a host reconnected, pasted text could arrive before what was typed ahead of it, and large pastes could be lost
-- Taps, swipes and clicks in a terminal could reach its program after a host reconnected
+- Taps, clicks, drags and scrolls in a terminal or chat could reach its program after a host reconnected
 
 #### omp & agent chats
 

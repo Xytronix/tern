@@ -2272,6 +2272,9 @@ pub(crate) struct Chrome {
 	pub(crate) agents:         crate::agents::Agents,
 	/// The phone's rewind controls ([`crate::rewind`]), while drawn.
 	pub(crate) rewind:         crate::rewind::Rewind,
+	/// The key that has omp note the plan section just selected is due
+	/// ([`kinds::panels_phone`]).
+	pub(crate) note_key:       bool,
 	/// The dock's tray node, while drawn ([`crate::tray`]).
 	pub(crate) tray:           Option<String>,
 	/// The regions tell the tray of presses outside it ([`crate::tray`]).

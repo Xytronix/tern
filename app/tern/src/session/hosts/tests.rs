@@ -285,11 +285,6 @@ fn a_waking_cloud_host_keeps_holding() {
 	assert!(held(&s), "the next attempt changes nothing");
 	s.link_changed(id, LinkState::Connected);
 	assert!(!held(&s));
-
-	// Connected afresh after a failure: not the stretch a finger went down in.
-	let epoch = |s: &Session, id| s.host(id).unwrap().link.client().unwrap().epoch();
-	let again = host_of(daemon.relaunched().attach(&mut s, "can@devbox"));
-	assert_ne!(epoch(&s, again), epoch(&s, id));
 }
 
 #[test]

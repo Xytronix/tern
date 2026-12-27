@@ -77,12 +77,7 @@ pub fn down(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 		doc.set_state(root, node);
 		return false;
 	}
-	let mut epoch = None;
-	node
-		.source
-		.with_term(&mut |term| epoch = term.and_then(|term| term.link_epoch()));
 	let grid = &mut node.grid;
-	grid.mouse.epoch = epoch;
 	grid.scrolling.glide = None;
 	grid.scrolling.motion.clear();
 	grid.fingers.coast = None;

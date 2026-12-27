@@ -90,6 +90,8 @@ pub struct Rewind {
 	fork:              Option<usize>,
 	/// The outlined wire node, whether its block is mounted or not.
 	pub(crate) picked: Option<String>,
+	/// [`Self::fork`] is the pill last tapped.
+	tapped:            bool,
 	/// The document version the pick and fork were read at.
 	seen:              Option<EpochId>,
 	/// A stepper pressed since the last sync, which forwards its key to omp.
@@ -100,6 +102,18 @@ pub struct Rewind {
 	pills:             Option<Pills>,
 	/// The strip stacked as a deck.
 	deck:              Option<Deck>,
+}
+
+impl Rewind {
+	/// The program never hears of the pill last tapped: the active branch is
+	/// read from the document again. Whether one was.
+	pub(crate) fn discard(&mut self) -> bool {
+		let tapped = std::mem::take(&mut self.tapped);
+		if tapped {
+			self.seen = None;
+		}
+		tapped
+	}
 }
 
 /// A fork's strip stacked as a deck of its branch columns.
@@ -207,6 +221,7 @@ pub fn sync(cx: &mut Cx<'_>) -> bool {
 			}
 		}
 		cx.st.chrome.rewind.seen = Some(epoch);
+		cx.st.chrome.rewind.tapped = false;
 		cx.st.chrome.rewind.fork = strip.map(|s| {
 			doc.children(s)
 				.filter(|n| role(n) == Some(BRANCH))
@@ -512,6 +527,7 @@ fn mount_pill(doc: &mut stencil_ui::Document, rc: &Rc<RefCell<State>>, i: usize)
 		st.out.push(Output::Haptic(Haptic::Selection));
 		// Tinted at once; omp's redraw confirms it.
 		st.chrome.rewind.fork = Some(i);
+		st.chrome.rewind.tapped = true;
 		if let Some(pills) = &st.chrome.rewind.pills {
 			draw_active(doc, &pills.nodes, Some(i));
 		}
