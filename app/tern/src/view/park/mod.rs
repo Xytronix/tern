@@ -209,6 +209,12 @@ impl Reaction for View {
 	}
 }
 
+/// Whether pane `pane` is parked with its face in sight
+/// ([`super::stage::keep_whole`]).
+pub(in crate::view) fn shows_face(app: &Tern, pane: u64) -> bool {
+	app.session.parked(pane) && face::shown(app, pane)
+}
+
 pub(in crate::view) fn install(app: &mut Tern) {
 	reactive::install::<View>(&mut app.ui, app.park.root(), ());
 }

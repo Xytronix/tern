@@ -9,7 +9,7 @@
 //! preset's, else Tern's default (a ⌘ chord on Apple keyboards, kitty's
 //! Ctrl+Shift one on PCs).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use stencil_i18n::Locale;
 use stencil_macros::keymap;
@@ -21,7 +21,7 @@ use tern_surface::Chat;
 use super::{Tern, find, hosts, keymap, menus, palette, picker, prefs, theme_picker, vtabs};
 use crate::{
 	layout::{Axis, Corner, Dir, Share},
-	session::Scroll,
+	session::{Pane, Scroll},
 	settings::{
 		self, BlockKind, FocusEdge, Headings, Layout, MarkdownColors, PaneHeaders, TabOrientation,
 		ThemePref, prompt::Part as PromptPart,
@@ -34,6 +34,26 @@ pub const DOCS_URL: &str = "https://docs.stencil.so/tern/";
 
 /// The Custom Syntax Highlighting guide: how to give Tern a language.
 pub const SYNTAXES_GUIDE_URL: &str = "https://docs.stencil.so/tern/guides/syntaxes.html";
+
+/// The tracked path on the pane's host, not the label drawn in the prompt.
+fn working_directory(pane: &Pane) -> Option<&Path> {
+	let path = pane.dir.path.as_path();
+	(!path.is_empty()).then_some(path)
+}
+
+/// Copies the named pane's working directory and confirms it in the window.
+pub(super) fn copy_working_directory(app: &mut Tern, id: u64) {
+	let Some(path) = app.session.pane(id).and_then(working_directory) else {
+		return;
+	};
+	let path = path.to_string_lossy().into_owned();
+	stencil_kit::toast(
+		&mut app.ui,
+		&stencil_i18n::tr!("core.command_feedback.copied_working_directory"),
+		&path,
+	);
+	app.ui.copy(path);
+}
 
 /// An app command.
 #[keymap(
@@ -808,7 +828,7 @@ pub enum Command {
 		keywords = "core.command_keywords.open_syntaxes_folder",
 	)]
 	OpenSyntaxesFolder,
-	/// Close the focused pane, or the window when no tab is open.
+	/// Close the focused pane, taking the desktop window with its final tab.
 	#[key(label = "core.commands.close_pane", icon = Icon::X)]
 	ClosePane,
 	/// Close the active tab (with the tabs picked with it,
@@ -850,6 +870,9 @@ pub enum Command {
 	/// what `tern capture`, `tern process` and `tern wait` take on its host).
 	#[key(label = "core.commands.copy_pane_id", icon = Icon::Copy)]
 	CopyPaneId,
+	/// Copy the focused pane's full working directory path.
+	#[key(label = "core.commands.copy_working_directory", icon = Icon::Copy)]
+	CopyWorkingDirectory,
 	/// Record the focused pane's output and upload it to live.omp.sh, or
 	/// stop recording it (`record`).
 	#[key(
@@ -1960,6 +1983,7 @@ impl Command {
 				.focus_id()
 				.and_then(|id| app.session.pane(id))
 				.is_some_and(|p| p.term.is_some()),
+			Self::CopyWorkingDirectory => app.session.focused().and_then(working_directory).is_some(),
 			// The devtools' meter.
 			Self::Fps => cfg!(feature = "devtools"),
 			// A desktop window, which keeps and sends reports; one
@@ -2225,8 +2249,7 @@ impl Command {
 			Self::SplitRight => s.split(Axis::Row),
 			Self::SplitDown => s.split(Axis::Column),
 			Self::ClosePane => {
-				let pane = s.focus_id().map(super::guard::Target::Pane);
-				super::guard::close_or_window(app, pane);
+				super::guard::close_focused(app);
 				return;
 			},
 			Self::CloseTab => {
@@ -2603,6 +2626,12 @@ impl Command {
 						&stencil_i18n::tr!("core.command_feedback.copied_pane_id"),
 						&native,
 					);
+				}
+			},
+			Self::CopyWorkingDirectory => {
+				palette::close(app);
+				if let Some(id) = app.session.focus_id() {
+					copy_working_directory(app, id);
 				}
 			},
 			Self::RecordPane => {

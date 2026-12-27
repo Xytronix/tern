@@ -186,7 +186,7 @@ pub fn options() -> WindowOptions {
 /// Makes window `app` the quick terminal: its state, Summon's foot and
 /// earlier pill, and a Files pane of its own, hidden.
 pub fn mount(app: &mut Tern) {
-	app.tree.own = Some(false);
+	app.session.land_files_open(false);
 	let ui = &mut app.ui;
 	let root = ui.root();
 	ui.attach_component_sheets(root, "tn-quick", &[QUICK]);
@@ -1015,7 +1015,9 @@ mod tests {
 		assert!(!files::is_open(&app));
 		files::toggle(&mut app);
 		assert!(files::is_open(&app));
-		assert!(app.session.settings.file_tree.open, "the other windows' setting");
+		files::toggle(&mut app);
+		assert!(!files::is_open(&app));
+		assert!(app.session.settings.file_tree.open, "what other windows start with");
 	}
 
 	fn display(frame: Rect, work_area: Rect, primary: bool) -> Display {

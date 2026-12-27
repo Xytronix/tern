@@ -625,7 +625,14 @@ fn dirty(app: &mut Tern) -> (Option<u64>, Vec<Candidate>) {
 			continue;
 		}
 		let f = &app.thumbs.frames[at];
-		if !fresh(app, f) {
+		// Its last picture stands until its panes' screens load again
+		// ([`super::stage::keep_whole`]).
+		let loading = f.panes.iter().any(|&(id, _)| {
+			app.session
+				.pane(id)
+				.is_some_and(crate::session::Pane::outlined)
+		});
+		if !loading && !fresh(app, f) {
 			dirty.push(Candidate { tab: id, visible, missing: f.image.is_none(), taken: f.taken });
 		}
 	}
@@ -637,6 +644,7 @@ pub fn schedule(app: &mut Tern) {
 	if !peek::resting(app) || app.thumbs.job.is_some() || app.thumbs.wake.is_some() {
 		return;
 	}
+	super::stage::keep_whole(app);
 	let (_, candidates) = dirty(app);
 	if candidates.is_empty() {
 		return;
@@ -823,8 +831,9 @@ pub fn open(app: &mut Tern) {
 /// once more, out of sight, and the next paint records each ([`develop`]).
 /// The stage calls it as the tab leaves; [`open`] for the tab the overlay
 /// covers. A tab with pictures in picture, a browser page or sheets on a
-/// Workplane is left to the darkroom, which draws those; a newer take of
-/// the tab replaces one in flight.
+/// Workplane is left to the darkroom, which draws those, and so is one with
+/// a screen still loading ([`crate::session::Pane::outlined`]), whose last
+/// picture stands; a newer take of the tab replaces one in flight.
 pub fn take(app: &mut Tern, tab: u64, panes: &[(u64, Rect)]) {
 	let Some(shape) = app
 		.thumbs
@@ -846,6 +855,10 @@ pub fn take(app: &mut Tern, tab: u64, panes: &[(u64, Rect)]) {
 			app.stage
 				.registered::<stencil_kit::browser::Browser>(id)
 				.is_some()
+				|| app
+					.session
+					.pane(id)
+					.is_some_and(crate::session::Pane::outlined)
 		}) {
 		return;
 	}

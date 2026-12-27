@@ -14,7 +14,7 @@
 
 use stencil_platform::WebPixels;
 use stencil_ui::{
-	Document, NodeId, PaintCx, Painted, Tag,
+	AttrValue, Document, NodeId, PaintCx, Painted, Tag,
 	gfx::{self, ImageData, ImageFormat},
 };
 
@@ -107,7 +107,17 @@ pub fn show(doc: &mut Document, node: NodeId, pixels: WebPixels) {
 		doc.remove_image(old);
 	}
 	sync(doc, node);
-	repaint(doc, node);
+	// A replacement frame stretches over the same box. It changes no
+	// geometry or accessible content; sync records any tree or style edits.
+	// Keep normal invalidation for a first frame or an app-exposed screen.
+	if old.is_some()
+		&& let Some((screen, _)) = doc.web_slot(node).and_then(|s| s.screen)
+		&& matches!(doc.attr(screen, "aria-hidden"), Some(AttrValue::Str(v)) if v == "true")
+	{
+		doc.mark_repaint(screen);
+	} else {
+		repaint(doc, node);
+	}
 }
 
 /// Makes element `node`'s screen, last in it.

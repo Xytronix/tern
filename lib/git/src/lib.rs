@@ -65,7 +65,10 @@ pub mod undo;
 mod wire;
 pub mod worker;
 
-use std::path::PathBuf;
+use std::{
+	io,
+	path::{Component, Path, PathBuf},
+};
 
 #[cfg(desktop)]
 pub use run::{base_command, discover, run};
@@ -274,8 +277,42 @@ pub struct Repo {
 }
 
 impl Repo {
-	/// An absolute path for repository-relative `path`.
-	pub fn abs(&self, path: &str) -> PathBuf {
-		self.root.join(path)
+	/// The absolute path of worktree file `path` (repository-relative), to
+	/// read or delete it.
+	///
+	/// Like git, never through a symlink: `path` may name one, but nothing
+	/// beyond it is in the worktree.
+	///
+	/// # Errors
+	/// [`io::ErrorKind::InvalidInput`] when `path` is empty, absolute or has a
+	/// `.` or `..` part; [`io::ErrorKind::NotFound`] when a folder on the way
+	/// is a symlink (git reports the files it had there as deleted).
+	pub fn abs(&self, path: &str) -> io::Result<PathBuf> {
+		let outside = |kind| {
+			let root = self.root.display();
+			let root = stencil_i18n::Arg::display(&root);
+			io::Error::new(kind, tr!("error.path-outside", path = path, root = root))
+		};
+		let mut abs = self.root.clone();
+		let mut parts = Path::new(path).components().peekable();
+		// `components` skips every `.` part but a leading one.
+		if parts.peek().is_none() || path.split(std::path::is_separator).any(|part| part == ".") {
+			return Err(outside(io::ErrorKind::InvalidInput));
+		}
+		while let Some(part) = parts.next() {
+			let Component::Normal(name) = part else {
+				return Err(outside(io::ErrorKind::InvalidInput));
+			};
+			abs.push(name);
+			// On Windows a later part can be a drive (`a/C:/b`), which `push`
+			// jumps to.
+			if !abs.starts_with(&self.root) {
+				return Err(outside(io::ErrorKind::InvalidInput));
+			}
+			if parts.peek().is_some() && abs.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+				return Err(outside(io::ErrorKind::NotFound));
+			}
+		}
+		Ok(abs)
 	}
 }

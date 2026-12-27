@@ -4998,6 +4998,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-cf-network"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b4c9e30e636e2cd7d7414f320af2e0aa86f686adfc6f1bbe50b92366e4309c8"
+dependencies = [
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-cloud-kit"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8064,6 +8073,7 @@ dependencies = [
  "stencil-av",
  "stencil-cache",
  "stencil-cfg",
+ "stencil-checkout",
  "stencil-code",
  "stencil-color",
  "stencil-data",
@@ -8578,6 +8588,7 @@ name = "stencil-media"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
+ "stencil-checkout",
  "stencil-color",
  "stencil-css",
  "stencil-gfx",
@@ -8728,6 +8739,7 @@ dependencies = [
  "flume",
  "libc",
  "objc2",
+ "objc2-cf-network",
  "objc2-core-foundation",
  "objc2-foundation",
  "objc2-system-configuration",
@@ -8861,6 +8873,7 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-bindgen-test",
  "wayland-backend",
  "wayland-client",
  "wayland-cursor",
@@ -9818,6 +9831,7 @@ dependencies = [
  "flate2",
  "flume",
  "getrandom 0.4.3",
+ "indexmap 2.14.2",
  "jiff",
  "js-sys",
  "libc",
@@ -10132,6 +10146,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "stencil-cfg",
+ "stencil-checkout",
  "stencil-diagram-view",
  "stencil-encoding",
  "stencil-hash",

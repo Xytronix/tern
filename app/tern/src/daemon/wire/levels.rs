@@ -225,7 +225,9 @@ use super::*;
 /// (`crate::files::wire::Request::Recover`, [`RECOVER_LEVEL`]).
 /// 102: windows tell the file hub what they renamed, and its buffers follow
 /// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
-/// 103: windows draw past moments (the surface feature `ago`), which
+/// 103: a live screen carries the chunked message its program is in the
+/// middle of ([`SURFACE_CHUNKS_LEVEL`]).
+/// 104: windows draw past moments (the surface feature `ago`), which
 /// daemons leave out while a window below [`AGO_LEVEL`] is attached, and
 /// daemons say what their clock reads ([`Reply::Welcome`]'s `now_ms`) and
 /// when output was written ([`Reply::Output`]'s `at_ms`).
@@ -235,7 +237,7 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 103;
+pub const VERSION: u32 = 104;
 
 /// The first level whose windows draw past moments (the surface feature
 /// `ago`).
@@ -243,7 +245,14 @@ pub const VERSION: u32 = 103;
 /// An older one draws them as running timers, so while one is attached
 /// daemons leave `ago` out of what they tell programs, which then send the
 /// time as text.
-pub const AGO_LEVEL: u32 = 103;
+pub const AGO_LEVEL: u32 = 104;
+
+/// The first level whose daemons send a live screen with the chunked surface
+/// message it half received.
+///
+/// A phone asks for whole screens over and over, as its chats show, only of
+/// these: an older one's, taken between two chunks, would lose that frame.
+pub const SURFACE_CHUNKS_LEVEL: u32 = 103;
 
 /// The first level whose daemons have open files follow a rename
 /// (`crate::files::wire::Request::Moved`). An older one is told nothing.

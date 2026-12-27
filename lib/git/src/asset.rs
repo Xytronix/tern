@@ -288,7 +288,7 @@ impl Known {
 			None => return Content::Missing,
 			Some(size) if size > MAX_FILE_BYTES => return Content::Large(size),
 			Some(_) => match &self.source {
-				Source::Worktree(path) => fs::read(repo.abs(path)).ok().map(Cow::Owned),
+				Source::Worktree(path) => repo.abs(path).and_then(fs::read).ok().map(Cow::Owned),
 				Source::Blob(_) => self.bytes.as_deref().map(Cow::Borrowed),
 				Source::None => None,
 			},
@@ -417,13 +417,13 @@ impl Sides {
 				known.size = match &known.source {
 					Source::None => Size::Missing,
 					Source::Worktree(path) => {
-						Size::of(fs::metadata(repo.abs(path)).ok().map(|m| m.len()))
+						Size::of(repo.abs(path).and_then(fs::metadata).ok().map(|m| m.len()))
 					},
 					Source::Blob(_) => Size::Unknown,
 				};
 			}
 		}
-		if self.untracked.is_none() && fs::symlink_metadata(repo.abs(&req.path)).is_err() {
+		if self.untracked.is_none() && repo.abs(&req.path).and_then(fs::symlink_metadata).is_err() {
 			self.untracked = Some(false);
 		}
 		let pending = [self.old.size, self.new.size].map(|size| size == Size::Unknown);

@@ -458,10 +458,6 @@ pub struct TreeView {
 	width:        Option<(u16, bool)>,
 	/// Shown (the stage's margin changes at once: [`sync_width`]).
 	open:         bool,
-	/// The pane's on state when this window keeps its own apart from the
-	/// setting: the quick terminal's, hidden as it opens whatever the other
-	/// windows show ([`super::quick::mount`]).
-	pub own:      Option<bool>,
 	/// The pane's views in the title bar over it.
 	pub band:     band::Band,
 	/// The slide in or out under way.
@@ -577,14 +573,10 @@ pub fn has_focus(app: &Tern) -> bool {
 			.is_some_and(|f| f == app.tree.root || app.ui.ancestors(f).any(|a| a == app.tree.root))
 }
 
-/// Whether the pane is on (what the toggles show: the window's own state
-/// when it keeps one, [`TreeView::own`], else the setting); it shows unless
-/// [`unreadable`].
+/// Whether the pane is on in this window (what the toggles show); it shows
+/// unless [`unreadable`].
 pub const fn is_open(app: &Tern) -> bool {
-	match app.tree.own {
-		Some(open) => open,
-		None => app.session.settings.file_tree.open,
-	}
+	app.session.files_open()
 }
 
 /// Whether the Files tab follows a folder it can't show
@@ -810,13 +802,11 @@ pub fn toggle(app: &mut Tern) {
 	app.render();
 }
 
-/// Shows or hides the pane, keeping the setting (a window with a state of its
-/// own keeps that instead: [`TreeView::own`]).
+/// Shows or hides this window's pane; the next new window starts the same
+/// (the quick terminal's choice stays its own).
 pub fn set_open(app: &mut Tern, open: bool) {
-	if let Some(own) = &mut app.tree.own {
-		*own = open;
-		app.render();
-	} else if app.session.settings.file_tree.open != open {
+	app.session.set_files_open(open);
+	if !app.is_quick() && app.session.settings.file_tree.open != open {
 		app.session.settings.file_tree.open = open;
 		app.session.save_settings();
 	}
@@ -1115,6 +1105,11 @@ fn sync_width(app: &mut Tern, open: bool) {
 	app.ui
 		.style(root)
 		.var("--ft-w", Length::Px(f32::from(width)));
+	if app.session.take_files_landing() {
+		// As if the window had opened this way: no old place to slide from.
+		app.tree.width = None;
+		app.tree.open = open;
+	}
 	if app.tree.width == Some(want) && app.tree.open == open {
 		return;
 	}
@@ -1957,6 +1952,27 @@ mod tests {
 	use crate::{session::Session, settings::Settings};
 
 	#[test]
+	fn each_window_shows_or_hides_its_own_pane() {
+		let window =
+			|settings: Settings| Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		// Headless sessions don't publish their saves: do it for them.
+		let toggled = |app: &mut Tern, other: &mut Tern| {
+			toggle(app);
+			crate::settings::publish(&app.session.settings);
+			assert!(other.session.follow_saved().is_some(), "the other window takes the save on");
+		};
+		let (mut a, mut b) = (window(Settings::default()), window(Settings::default()));
+
+		toggled(&mut a, &mut b);
+		assert_eq!((is_open(&a), is_open(&b)), (true, false));
+		assert!(is_open(&window(a.session.settings.clone())), "a new window starts the same");
+
+		toggled(&mut b, &mut a);
+		toggled(&mut a, &mut b);
+		assert_eq!((is_open(&a), is_open(&b)), (false, true));
+	}
+
+	#[test]
 	fn first_open_slides_but_restoring_an_open_pane_does_not() {
 		for restored in [false, true] {
 			let mut settings = Settings::default();
@@ -1983,6 +1999,41 @@ mod tests {
 					"Files should slide: {start:?} → {mid:?} → {end:?}"
 				);
 			}
+		}
+	}
+
+	/// A launch draws the window before its saved structure comes: what that
+	/// says of the pane shows in one frame, and only toggles slide.
+	#[test]
+	fn a_saved_pane_that_comes_after_the_first_frame_lands_at_once() {
+		for open in [true, false] {
+			let mut settings = Settings::default();
+			settings.file_tree.open = !open;
+			let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+			app.ui.update(0.0);
+			app.ui.update(1000.0);
+			let place = |app: &mut Tern| {
+				let pane = app.tree.root;
+				let shown = mounted(app) && app.ui.rendered(pane);
+				let stage = app.ui.rect(app.stage.root()).raw();
+				(shown.then(|| app.ui.rect(pane).raw().x), stage.x, stage.w)
+			};
+			let before = place(&mut app);
+
+			app.session.land_files_open(open);
+			app.render();
+			app.ui.update(1000.0);
+			let landed = place(&mut app);
+			assert_ne!(landed, before);
+			assert_eq!(landed.0.is_some(), open);
+			for now in [1100.0, 2000.0] {
+				app.ui.update(now);
+				assert_eq!(place(&mut app), landed, "open: {open}, at {now} ms");
+			}
+
+			toggle(&mut app);
+			app.ui.update(2000.0);
+			assert!(app.tree.slide.is_some(), "a toggle still slides");
 		}
 	}
 }
