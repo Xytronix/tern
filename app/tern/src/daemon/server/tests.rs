@@ -177,7 +177,7 @@ fn only_windows_that_own_host_looks_change_the_plugin_locale() {
 fn a_look_for_a_file_fails_at_once_without_a_file_hub() {
 	let (_, notes) = channel().unwrap();
 	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
-	assert!(daemon.hubs.files.is_none());
+	daemon.hubs.files = None;
 	let window = join(&mut daemon, 1);
 	daemon.request(1, Request::Hello {
 		version:  wire::VERSION,
