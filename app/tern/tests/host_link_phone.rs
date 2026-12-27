@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use stencil_harness::{Session, Viewport};
 use stencil_math::Vec2;
-use stencil_ui::{NodeId, css::Property};
+use stencil_ui::{InputEvent, Modifiers, NodeId, Pointer, PointerButton, css::Property};
 use tern::view::Tern;
 
 const LOST: &str = "remote state devbox reconnecting in 60 the network went away";
@@ -496,4 +496,51 @@ fn a_tap_on_a_program_told_of_its_focus_is_not_typing() {
 	// The report was held all the same, ahead of the key.
 	run(&mut session, "remote state devbox connected");
 	run(&mut session, "expect \"^[[Ik\"");
+}
+
+#[test]
+fn a_mouse_that_drags_a_failed_hosts_bar_away_opens_no_menu() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	run(&mut session, "remote state devbox failed the host refused");
+	run(&mut session, "wait 700");
+	let words = seen(&mut session, ".lk-tx")[0];
+	let at = center(&mut session, words);
+	let (pointer, mods) = (Pointer::MOUSE, Modifiers::default());
+	let button = PointerButton::Primary;
+	let release = |session: &mut Session<Tern>, by: f32| {
+		let ui = &mut session.app().ui;
+		let (x, y) = (at.x, at.y);
+		ui.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		for step in 1..=8 {
+			let y = by.mul_add(step as f32 / 8.0, y);
+			ui.handle_input(InputEvent::PointerMove { x, y, pointer, mods });
+		}
+		ui.handle_input(InputEvent::PointerUp { x, y: y + by, button, pointer, mods });
+		run(session, "wait 900");
+	};
+	release(&mut session, -20.0);
+	assert!(seen(&mut session, ".mi").is_empty(), "a short drag springs back, no more");
+	release(&mut session, -40.0);
+	assert!(notice(&mut session, "the host refused").is_none(), "dragged away");
+	assert!(seen(&mut session, ".mi").is_empty(), "and no menu opened");
+	assert!(says(&mut session, ".ph-link").contains("devbox"));
+
+	run(&mut session, "remote state devbox connecting");
+	run(&mut session, "wait 400");
+	run(&mut session, "remote state devbox failed no route to it");
+	run(&mut session, "wait 700");
+	release(&mut session, 0.0);
+	assert!(!seen(&mut session, ".mi").is_empty(), "a click still opens it");
+}
+
+#[test]
+fn the_title_of_a_dismissed_failure_speaks_the_users_language() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	run(&mut session, "locale de");
+	run(&mut session, "remote state devbox failed the host refused");
+	run(&mut session, "wait 700");
+	dismiss(&mut session, "the host refused");
+	assert!(says(&mut session, ".ph-link").contains("getrennt"));
 }

@@ -15,7 +15,7 @@
 //!   the held keys.
 //! - **A swipe up** hides the bar of a failed host until something is typed
 //!   there or it fails anew, whatever host is looked at in between; the title's
-//!   line then says "devbox · offline" in its place.
+//!   line then says "devbox · disconnected" in its place.
 //!
 //! When the link is back the bar goes: the held keys type out, and a retry
 //! that brought it back plays a success haptic.
@@ -351,7 +351,7 @@ fn controls(app: &mut Tern, win: NodeId, connection: Option<(HostId, u64, f64)>)
 	ui!(retain ui, sub =>
 		<span class="ph-link" aria-live="polite">
 			if hid {
-				{name}" · offline"
+				{name}" · "{tr!("stage.link.disconnected")}
 			}
 		</span>
 	);
@@ -475,6 +475,11 @@ fn bar_move(doc: &mut Document, ev: &mut Event) {
 	let dy = ev.y - y0;
 	let y = if dy > 0.0 { dy * 0.2 } else { dy };
 	let bar = ev.current;
+	// A finger past the slop clicks nothing; nor does a mouse here, or the bar
+	// it drags away would open its menu too.
+	if dy.abs() > doc.host_config().tuning.touch_slop {
+		doc.deny_click();
+	}
 	doc.add_class(bar, "held");
 	doc.style(bar).set(P::Transform, Transform::translate_y(y));
 }
