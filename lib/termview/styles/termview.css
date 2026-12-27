@@ -7,7 +7,9 @@
    measures the cell again, and the next paint shapes the rows again, when
    the font size, the family or the weight changes); --tv-font-bold,
    --tv-font-italic and --tv-font-bold-italic, when set, name the families
-   those runs shape with ahead of --tv-font; --tv-thicken, when set, thickens
+   those runs shape with ahead of --tv-font, or draw them as regular text
+   when none; --tv-font-synthesis: none keeps italic text upright where its
+   font has no italic; --tv-thicken, when set, thickens
    the cells' text by that -stencil-font-thicken strength. It is the host's
    Thicken text: the code and program output views in the terminal's face
    (surface code, diff, shell and json rows, the editor's text, notebook
@@ -1505,6 +1507,16 @@ html.tn-phone {
 /* a row too narrow even for the shortened directory clips git first */
 .tv-pb-chip.k-dir {
 	flex-shrink: 0;
+}
+.tv-pb:not(.past) button.tv-pb-chip.k-dir {
+	pointer-events: auto;
+	cursor: pointer;
+	&:hover {
+		background: var(--fill-3);
+	}
+	&:active {
+		background: var(--fill-4);
+	}
 }
 .tv-pb-t .sp {
 	margin-left: 0.6em;

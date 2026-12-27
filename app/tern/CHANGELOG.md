@@ -15,14 +15,121 @@ versions (`src/changelog.rs`).
 
 ### Added
 
+- **Copy working directory**: copy the focused pane's full path from the palette, its menu or a shortcut you set, or click the directory in the Native prompt
+- Relayout on close setting (Settings › General › Tabs and splits): re-arrange remaining blocks into an even layout when closing one leaves fewer than the set count (off by default)
+- **Markdown Contents**: jump between nested headings in Rendered or Source view and see which section you're editing
+- **Find uses from a definition**: ⌘/Ctrl-click or F12 on a symbol's definition lists its uses without the declaration
+- **Turn off bold and italics**: switches beside the Bold, Italic and Bold italic fonts draw that terminal text in the regular font (Settings › Appearance › Text)
 - **Failed turns only**: Settings › Agents › Notifications › Turn finished now offers Off, Failures only and All turns
-
-### Fixed
+- Settings › Appearance › Text › Synthetic italics: turn off to keep italic terminal text upright when its font has no italic
 
 #### iOS & Android
 
+- Pull a hidden picture-in-picture block inward from either screen edge and release to bring it back, or tap its edge tab as before
+
+#### Plugins
+
+- Columns can sit side by side on a computer and stack on a phone showing the same block, with a `basis` such as `"60ch"` in a wrapping row
+
+### Changed
+
+- **Hibernation on by default**: idle omp and ACP chats sleep to free memory and wake when you return (macOS and Linux; Settings › Agents › Hibernate idle panes)
+- **One project name**: rename a new window's first tab once to update the tab, session and window together
+- Close block shortcuts close the focused pane, then its tab if empty, and the window if it was the last tab
+- Browser automation allowlists now restrict navigation to HTTP and HTTPS and enforce host restrictions on network loads more strictly.
+- Remote hosts honor `no-port-forwarding` in `authorized_keys`: logging in with such a key loads browser blocks' pages from your machine, not through the host
+- A third block in a tab now stacks below the right one and leaves the left one at full height, instead of taking a row across the bottom
+- In many themes, running dots, timers and progress are blue or cyan instead of orange, so they no longer look like warnings
+- Terminals use less memory for their scrollback, most of all when it holds many links
+
+#### iOS & Android
+
+- On Android, scrolling and dragging follow your finger more closely
+
+#### macOS
+
+- Browser blocks parked by scripts keep running without sending every frame to the window
+
+#### omp & agent chats
+
+- Code blocks in the Reader and Spine chat styles show their language as an icon in its GitHub color, and Copy and Run as icons that slide out on hover in Spine
+
+#### Tabs
+
+- Working tabs have a color of their own, easy to tell from failed or waiting ones, and an agent that finished out of sight keeps a green check until you view it
+- **Show agent activity in tabs** also shows failed agents, says the state when an agent gives no text or step, and covers every block of a split tab
+- The Agents widget and omp's agent tray show working in the same color as tabs
+
+### Fixed
+
+- The Laravel version prompt reads the installed framework version without running project code, and prompt segments skip special files
+- Toggling, resizing or moving the Files sidebar, side tab bar, widget bar, Agent Inspector or parked pile in one window changed every other window; each window now keeps its own, also after a relaunch
+- On a shared computer, another user could run code in your account when you opened a binary with IDA, Ghidra or Binary Ninja
+- Deleting or discarding files in a git block could remove files outside the repository through a folder that had become a symlink
+- Git branch names and revisions that start with a dash could be read as command options, and Git Undo accepted malformed branch records
+- Opening `.gitattributes` or `.gitignore` files with complex macros or wildcard patterns could freeze the editor or exhaust memory
+- Encrypted PDFs that declare a longer key than their encryption uses failed to open
+- Opening a malformed PDF whose bookmarks or links point back at themselves crashed Tern
+- Binary property lists that are too large or deeply nested now show basic file information instead of stalling the preview
+- Edit Cell crashed Tern on deeply nested XML instead of reporting an error
+- Opening Word documents with oversized tables or too much content could run Tern out of memory instead of showing an error
+- Opening an email with thousands of forwarded messages nested inside each other crashed Tern
+- In SQLite, declining a commit could mark a comment instead of the SQL keyword or crash on non-ASCII text
+- Some damaged RAR files could not be listed, or failed to open without saying what was wrong
+- Hovering over a file path followed by a long run of punctuation in the terminal could make Tern pause
+- Task boards could slow down when card text contained many unmatched brackets or backticks
+- Pasting a long query into Manual search could freeze Tern; searches over 16 distinct words or 4096 bytes now return no results
+- Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
+- A malformed TIFF image could crash Tern by running it out of memory
+- Opening a malformed ELF binary could crash Tern by running it out of memory
+- Opening an oversized Speedscope profile could use gigabytes of memory before Tern turned it down
+- Opening a small, maliciously crafted tar archive could run Tern out of memory
+- Emails with a stray slash inside a link or image tag never finished opening
+- A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
+- In the web client, screen readers could still find a sheet page's buttons after you went back from it
+- On a host shared by several people, one account's unresponsive session daemon could keep everyone else from connecting
+- Damaged saved scrollback could crash Tern when it was saved again after a program had printed very many links
+
+#### Browser blocks
+
+- Video and animations could trigger accessibility updates on every frame even when only the pixels changed
+
+#### iOS & Android
+
+- Tern could run out of memory and close on a phone when the computer had many tabs open
 - The Live Activity alerted each time an agent finished its turn, and again for an approval you had just answered
 - A failed turn could go untold when its agent quit, asked you something or started many jobs right after it
+
+#### macOS
+
+- After an update, Tern could hold on to a second copy of terminal history until the programs it started ended
+- Update checks and tool downloads ignored the web proxies and bypass list in System Settings when Tern was opened from Finder or the Dock
+
+#### Windows
+
+- omp chats in WSL panes came back empty or as a bare shell after an update or restart
+
+#### omp & agent chats
+
+- Antigravity's model picker offered thinking levels the highlighted model doesn't have, and picking it could warn about a missing effort level
+- Long agent chats could freeze or drop frames while receiving large updates or running with Clawdi open
+- Text just typed in omp's composer disappeared for a moment after an arrow key, a paste or a word delete while omp was busy
+- Code blocks in your own messages showed dark or light squares behind their top corners in the Reader chat style
+- The light around an agent working on Carly's prompt ran through green, the color for done, in some themes
+
+#### Plugins
+
+- Overlapping `tern.secrets.set` calls for one name could fail or store a mix of both values when the system keychain was unavailable
+
+#### Remote
+
+- Accounts denied by the host’s login policy can no longer update the system service over the link
+
+#### Tabs
+
+- An agent's failure you had already seen could come back on its tab when the next command in that terminal reported its status
+- A tab didn't show that its agent rang the bell when you had already seen that agent finish
+- A bell replaced a tab's waiting or failed mark, so you could miss that a program needed you
 
 ## 1.0.5
 
@@ -85,6 +192,7 @@ versions (`src/changelog.rs`).
 
 - Plugins and SDK apps could get the wrong characters from Shift, the numeric keypad or accents
 - Plugins could miss finished agents, focus changes and closed panes, or hear of them late
+- Plugin blocks from a remote host could stay blank after reconnecting if the plugin was updated meanwhile
 - Go SDK apps could hang or use a full CPU core once their input closed
 
 #### macOS
