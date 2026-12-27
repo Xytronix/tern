@@ -186,6 +186,7 @@ mod tests {
 			window:   window.to_owned(),
 			fresh:    false,
 			every:    false,
+			native:   false,
 		}));
 	}
 
