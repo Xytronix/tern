@@ -481,6 +481,8 @@ impl PendingOpen {
 pub(super) fn interrupt(app: &mut Tern) {
 	app.links.armed = None;
 	app.links.confirming = false;
+	// Its host may be asked once more what the file is now.
+	super::lost::cancel(app);
 }
 
 /// Ends a clicked link's wait at the next press or key ([`interrupt`]). It
@@ -504,10 +506,6 @@ impl<D: 'static> Extension<D> for Interrupts {
 			_ => false,
 		};
 		if went_on && let Some(app) = doc.any().downcast_mut::<Tern>() {
-			// A double click's second press does not go on from a followed link.
-			if !matches!(event, Event::PointerDown { clicks: 2.., .. }) {
-				super::lost::cancel(app);
-			}
 			// The host counts by time and distance, not by target. Only `press`
 			// can confirm a double click; a scrollbar may keep it altogether.
 			if let Event::PointerDown { button: PointerButton::Primary, clicks: 2, mods, .. } = &event
@@ -517,6 +515,10 @@ impl<D: 'static> Extension<D> for Interrupts {
 				// which selects a word instead.
 				app.links.armed.take_if(|open| open.plain);
 				app.links.confirming = app.links.armed.is_some();
+			} else if matches!(event, Event::PointerDown { clicks: 2.., .. }) {
+				// Nor does a double click's second press end a followed link.
+				app.links.armed = None;
+				app.links.confirming = false;
 			} else {
 				interrupt(app);
 			}

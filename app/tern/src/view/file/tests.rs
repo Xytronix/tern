@@ -2277,6 +2277,83 @@ fn page_focused(app: &mut Tern, page: stencil_ui::NodeId) {
 	app.drain_deferred();
 }
 
+/// [`window_on_a_host`] whose terminal shows the path of a file in `dir`,
+/// that file, and the terminal's pane.
+#[cfg(all(desktop, unix))]
+fn path_on_a_host(dir: &Path) -> (Tern, u64, PathBuf) {
+	let file = dir.join("a.txt");
+	std::fs::write(&file, "a").expect("fixture");
+	let (mut app, pane) = window_on_a_host(dir);
+	app.stage.reclaim_terms(&mut app.session);
+	let mut screen = stencil_term::Screen::new(200, 24);
+	screen.feed(b" ");
+	screen.feed(file.display().to_string().as_bytes());
+	app.session.pane_mut(pane).expect("the pane").term = Some(stencil_term::Terminal::remote(
+		screen,
+		crate::session::tests::Played,
+		&stencil_term::Inbox::new(),
+	));
+	(app, pane, file)
+}
+
+/// Focuses `pane` of [`path_on_a_host`]; a point on its path.
+#[cfg(all(desktop, unix))]
+fn path_point(app: &mut Tern, pane: u64) -> Vec2 {
+	app.session.focus(pane);
+	app.render();
+	// The frame that measures the grid's cells.
+	stencil_window::Doc::tick(app, 16.0);
+	stencil_window::update(app, 16.0);
+	let cell = app
+		.stage
+		.grid(&app.ui, pane)
+		.and_then(|grid| grid.cell_rect(&app.ui, 0, 1, 1))
+		.expect("the first cell of the path");
+	Vec2::new(cell.x + 0.5, cell.center().y)
+}
+
+/// A remote host is asked again once it said a clicked path exists: until
+/// that second answer too, going on to something else opens nothing.
+#[cfg(all(desktop, unix))]
+#[test]
+fn a_followed_path_click_ends_at_a_key_between_the_hosts_answers() {
+	const LINK: Modifiers = Modifiers { primary: true, ..NONE };
+	let dir = tempfile::tempdir().expect("tmp");
+	let dir = dir.path().canonicalize().expect("canonical");
+	let (mut app, pane, file) = path_on_a_host(&dir);
+	let cases = [
+		("nothing", None, true),
+		("a double click's second press", Some(2), true),
+		("a press", Some(1), false),
+		("a key", Some(0), false),
+	];
+	for (what, clicks, opens) in cases {
+		let at = path_point(&mut app, pane);
+		send(&mut app, down(at, 1, LINK));
+		send(&mut app, up(at, LINK));
+		assert!(!crate::view::lost::waiting(&app), "{what}: the first answer is to come");
+		until(&mut app, "the first answer", crate::view::lost::waiting);
+		assert!(app.files.stats_waiting() > 0, "{what}: the second answer is to come");
+		match clicks {
+			None => {},
+			Some(0) => send(&mut app, key_down(Key::Char('a'))),
+			Some(clicks) => send(&mut app, down(at, clicks, NONE)),
+		}
+		until(&mut app, "the second answer", |app| app.files.stats_waiting() == 0);
+		let mut panes = app.session.panes.iter();
+		let opened = panes
+			.find(|p| p.file().is_some_and(|f| f.file.path == file))
+			.map(|p| p.id);
+		assert_eq!(opened.is_some(), opens, "{what}");
+		if let Some(block) = opened {
+			app.session.close_pane(block);
+		}
+		send(&mut app, up(at, NONE));
+		// The modifier is up: the next click asks the host anew.
+		send(&mut app, moved(at, NONE));
+	}
+}
+
 /// A ⌘-click on a path a remote host has not answered about yet opens nothing
 /// once the user did something else.
 #[cfg(all(desktop, unix))]
@@ -2380,33 +2457,12 @@ fn a_waiting_path_click_ends_at_the_next_press_or_key() {
 	];
 	let dir = tempfile::tempdir().expect("tmp");
 	let dir = dir.path().canonicalize().expect("canonical");
-	let file = dir.join("a.txt");
-	std::fs::write(&file, "a").expect("fixture");
-	let (mut app, pane) = window_on_a_host(&dir);
-	app.stage.reclaim_terms(&mut app.session);
-	let mut screen = stencil_term::Screen::new(200, 24);
-	screen.feed(b" ");
-	screen.feed(file.display().to_string().as_bytes());
-	app.session.pane_mut(pane).expect("the pane").term = Some(stencil_term::Terminal::remote(
-		screen,
-		crate::session::tests::Played,
-		&stencil_term::Inbox::new(),
-	));
+	let (mut app, pane, file) = path_on_a_host(&dir);
 	app.session
 		.new_browser("https://example.com/", Where::Beside);
 	let mut wrong = Vec::new();
 	for (what, then, opens) in cases {
-		app.session.focus(pane);
-		app.render();
-		// The frame that measures the grid's cells.
-		stencil_window::Doc::tick(&mut app, 16.0);
-		stencil_window::update(&mut app, 16.0);
-		let cell = app
-			.stage
-			.grid(&app.ui, pane)
-			.and_then(|grid| grid.cell_rect(&app.ui, 0, 1, 1))
-			.expect("the first cell of the path");
-		let at = Vec2::new(cell.x + 0.5, cell.center().y);
+		let at = path_point(&mut app, pane);
 		send(&mut app, down(at, 1, LINK));
 		assert!(crate::view::termlinks::pending(&app), "{what}: the click waits for the host");
 		then(&mut app, at);
