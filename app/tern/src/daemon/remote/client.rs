@@ -40,6 +40,7 @@ use stencil_net::{
 	tls::{self, Presented, TlsOpts},
 };
 use stencil_sshkey::PrivateKey;
+use tern_plugins::catalog::Catalog;
 use tokio::{sync::mpsc, time::Instant};
 
 #[cfg(desktop)]
@@ -1906,6 +1907,12 @@ impl Link {
 						return None;
 					}
 					let state = shared.upgrade()?;
+					// Before the layout, whose panes open the lenses the plugins
+					// claim. None is told too: this daemon may be an older build.
+					let catalog = welcome
+						.plugins
+						.unwrap_or_else(|| Catalog::default().to_json());
+					state.push(Update::Plugins { catalog, plugin: String::new() });
 					// None kept is told too: the window's next edit goes over
 					// none, not over a revision this daemon no longer has.
 					let layout = welcome.layout.unwrap_or_else(|| String::from("{}"));

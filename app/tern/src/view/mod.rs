@@ -788,6 +788,24 @@ pub struct DaemonPrompts {
 }
 
 impl Tern {
+	/// Changes this window's chrome and updates defaults for future windows.
+	pub fn change_chrome(&mut self, change: impl FnOnce(&mut crate::settings::WindowChrome)) {
+		let was = self.session.window_chrome().clone();
+		let mut next = was.clone();
+		change(&mut next);
+		next.clamp();
+		if next == was {
+			return;
+		}
+		self.session.set_window_chrome(next.clone());
+		if !self.is_quick() {
+			let mut defaults = self.session.settings.window_chrome();
+			if defaults.apply_diff(&was, &next) && self.session.settings.set_window_chrome(&defaults) {
+				self.session.save_settings();
+			}
+		}
+	}
+
 	/// Whether this window is a chrome-free embedded terminal.
 	pub const fn is_embed(&self) -> bool {
 		#[cfg(wasm)]
@@ -1607,6 +1625,7 @@ fn handle_term_action(app: &mut Tern, id: u64, action: TermAction) {
 		TermAction::Back => grid_back(app, id),
 		TermAction::Typed => grid_typed(app, id),
 		TermAction::Selected => grid_selected(app, id),
+		TermAction::CopyPromptDirectory => commands::copy_working_directory(app, id),
 		TermAction::OpenUrl { url, mods } => open_url(app, id, &url, mods),
 		TermAction::LinkRested(url) => link_rested(app, id, &url),
 		TermAction::OpenHyperlink { url, mods } => open_hyperlink(app, id, &url, mods),
