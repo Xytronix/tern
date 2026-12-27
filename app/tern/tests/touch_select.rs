@@ -10,6 +10,8 @@ use stencil_harness::{Session, Viewport};
 use stencil_window::Json;
 use tern::view::Tern;
 
+use crate::checkout;
+
 /// Runs control line `line`; panics on an error.
 fn run(session: &mut Session<Tern>, line: &str) -> Option<Json> {
 	let (result, _) = session.control(line);
@@ -43,8 +45,7 @@ fn assert_tappable(session: &mut Session<Tern>, selector: &str) {
 #[test]
 fn a_long_press_selection_in_a_phone_terminal_keeps_the_keyboard_down() {
 	let dir = tempfile::tempdir().expect("fixtures and shots");
-	let here = env!("CARGO_MANIFEST_DIR");
-	let args = vec![String::from("--dir"), String::from(here)];
+	let args = vec![String::from("--dir"), checkout::crate_dir().display().to_string()];
 	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
 	let viewport = Viewport { width: 390.0, height: 844.0, scale: 3.0 };
 	session
@@ -1339,7 +1340,7 @@ fn assert_finger_sized(session: &mut Session<Tern>, selectors: &[&str], when: &s
 #[test]
 fn the_file_bars_controls_are_finger_sized_on_a_narrow_phone() {
 	let dir = tempfile::tempdir().unwrap();
-	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures");
+	let fixtures = checkout::crate_dir().join("goldens/fixtures");
 	let (find, modes) = (".ed-ph-find", ".mode-seg");
 	for (file, controls) in [
 		("files/notes.md", &[find, modes, ".ed-ph-edit"][..]),
@@ -1380,7 +1381,7 @@ fn a_models_navigation_chip_is_a_finger_wide_on_a_narrow_phone() {
 	let mut session = phone(&dir);
 	run(&mut session, "home-indicator 34");
 	run(&mut session, "locale da");
-	let scene = concat!(env!("CARGO_MANIFEST_DIR"), "/goldens/fixtures/files/models/scene.wrl");
+	let scene = checkout::crate_dir().join("goldens/fixtures/files/models/scene.wrl");
 	run(&mut session, &format!("file open {scene:?}"));
 	run(&mut session, "file wait");
 	run(&mut session, "wait 400");
@@ -1479,7 +1480,7 @@ fn a_tables_add_button_comes_and_goes_with_the_table() {
 #[test]
 fn pages_with_an_end_button_keep_it_at_the_file_bars_end() {
 	let dir = tempfile::tempdir().unwrap();
-	let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/fixtures/files");
+	let fixtures = checkout::crate_dir().join("goldens/fixtures/files");
 	for (file, button) in [
 		("notes.md", ".ed-ph-edit"),
 		("icon.svg", ".ed-ph-share"),

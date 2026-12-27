@@ -225,7 +225,9 @@ use super::*;
 /// (`crate::files::wire::Request::Recover`, [`RECOVER_LEVEL`]).
 /// 102: windows tell the file hub what they renamed, and its buffers follow
 /// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
-/// 103: text an input method composed names the program it was composed for,
+/// 103: a live screen carries the chunked message its program is in the
+/// middle of ([`SURFACE_CHUNKS_LEVEL`]).
+/// 104: text an input method composed names the program it was composed for,
 /// and a daemon drops it once another took the pane ([`Request::Composed`],
 /// [`Reply::Snapshot`]'s and [`Reply::Hibernated`]'s `program`). An older
 /// daemon skips the name and takes the text as any input.
@@ -235,7 +237,14 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 103;
+pub const VERSION: u32 = 104;
+
+/// The first level whose daemons send a live screen with the chunked surface
+/// message it half received.
+///
+/// A phone asks for whole screens over and over, as its chats show, only of
+/// these: an older one's, taken between two chunks, would lose that frame.
+pub const SURFACE_CHUNKS_LEVEL: u32 = 103;
 
 /// The first level whose daemons have open files follow a rename
 /// (`crate::files::wire::Request::Moved`). An older one is told nothing.

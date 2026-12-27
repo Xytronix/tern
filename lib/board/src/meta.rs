@@ -1,7 +1,7 @@
 //! Card metadata read from a card's text: tags, a due date and the inline
 //! spans (text, code, links) left to show.
 
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 use crate::Date;
 
@@ -137,8 +137,8 @@ fn ticks(text: &str) -> usize {
 /// Lookahead shared by successive inline candidates in one left-to-right scan.
 #[derive(Default)]
 struct Scan {
-	/// Last backtick run seen at each width, final after the first miss.
-	last:      Vec<usize>,
+	/// Last position per distinct run width, not per byte of the widest run.
+	last:      HashMap<usize, usize>,
 	/// A code span search reached the end of the text.
 	exhausted: bool,
 	/// A link destination search found no more closing parentheses.
@@ -159,7 +159,7 @@ impl Scan {
 		let run = ticks(&text[start..]);
 		// Successful searches consume everything they scan. After the first
 		// failure, only search when another run of this width is known to exist.
-		if self.exhausted && self.last.get(run).is_none_or(|&at| at <= start) {
+		if self.exhausted && self.last.get(&run).is_none_or(|&at| at <= start) {
 			return None;
 		}
 		let from = start + run;
@@ -179,10 +179,7 @@ impl Scan {
 				return Some((Inline::Code(code), at + len));
 			}
 			if !self.exhausted {
-				if self.last.len() <= len {
-					self.last.resize(len + 1, 0);
-				}
-				self.last[len] = at;
+				self.last.insert(len, at);
 			}
 			i = at + len;
 		}

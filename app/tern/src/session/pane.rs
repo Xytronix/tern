@@ -692,7 +692,7 @@ impl Pane {
 	/// programs anew, or took them over, which nothing tells apart. In the same
 	/// run the program's number says whether it is still the one shown.
 	///
-	/// A daemon before protocol level 103 gives no number: any step but falling
+	/// A daemon before protocol level 104 gives no number: any step but falling
 	/// asleep and waking counts as a restart, which a window whose link was down
 	/// hears of in no other way. The window may not have heard of a wake either:
 	/// with a surface, the surface's handle tells that from a restart
@@ -1575,9 +1575,18 @@ impl Pane {
 			&& program::Program::launches_chat(line)
 	}
 
+	/// Whether its terminal is only an outline of its program's screen
+	/// ([`Session::outline_pane`]).
+	pub fn outlined(&self) -> bool {
+		self
+			.term
+			.as_ref()
+			.is_some_and(|term| term.with_screen_summary(|s| s.outline))
+	}
+
 	/// Whether its live surface is a chat session
 	/// ([`stencil_term::Surface::chat`]).
-	pub(super) fn chat_surface(&self) -> bool {
+	pub(crate) fn chat_surface(&self) -> bool {
 		self
 			.term
 			.as_ref()

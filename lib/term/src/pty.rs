@@ -677,6 +677,8 @@ pub struct ScreenSummary<S> {
 	pub editing_id:   Option<crate::SurfaceId>,
 	/// Whether the program requested paste events (`Screen::paste_events`).
 	pub paste_events: bool,
+	/// Only an outline of its program's screen ([`Screen::outline`]).
+	pub outline:      bool,
 	/// The running command draws its frames in the cells
 	/// ([`Screen::command_drew`]).
 	pub drew:         bool,
@@ -710,6 +712,7 @@ impl<'a> ScreenSummary<&'a str> {
 			live_flows,
 			editing_id,
 			paste_events: screen.paste_events(),
+			outline: screen.is_outline(),
 			drew: screen.command_drew(),
 			chat_doc: surfaces
 				.iter()
@@ -733,6 +736,7 @@ impl<S> ScreenSummary<S> {
 			live_flows: self.live_flows,
 			editing_id: self.editing_id,
 			paste_events: self.paste_events,
+			outline: self.outline,
 			drew: self.drew,
 			chat_doc: self.chat_doc,
 			status: self.status,

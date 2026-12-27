@@ -303,6 +303,9 @@ pub(super) struct Attached {
 	/// for that no window shows, for the view to open (the first window,
 	/// as it attaches at launch).
 	reopen:                  StartupWindows,
+	/// Panes (tagged ids) whose whole screens a phone's view uses, in the
+	/// current tab or not ([`Session::keep_whole`]); `None` off a phone.
+	kept_whole:              Option<Vec<u64>>,
 	/// Scrollback pages that came, by pane (tagged id), oldest first: a poll
 	/// puts one on its pane's screen once that has a terminal
 	/// ([`Session::restore_history`]).
@@ -2716,6 +2719,7 @@ impl Session {
 	/// Tells each host's daemon the order of its panes `order` (tagged ids,
 	/// the first `shown` on screen) ([`Client::prioritize`]).
 	fn prioritize(&self, order: &[u64], shown: usize) {
+		let front = &order[..shown];
 		// A window out of sight shows none of them.
 		let shown = if self.window_shown { shown } else { 0 };
 		for host in &self.hosts {
@@ -2729,9 +2733,115 @@ impl Session {
 					.collect()
 			};
 			let shown = of_host(&order[..shown]).len();
-			client.prioritize_layout(&of_host(order), shown);
+			let whole = self
+				.outlines(client)
+				.then(|| self.whole_panes(host.id, front));
+			client.prioritize_layout(&of_host(order), shown, whole.as_deref());
 			if shown > 0 {
 				client.viewed();
+			}
+		}
+	}
+
+	/// Whether the panes of `client`'s daemon that nothing shows are kept as
+	/// outlines: on a phone ([`Self::keep_whole`]), of a host whose every
+	/// session it lists and whose screens can be asked for again at any time
+	/// ([`Client::sends_chunks`]).
+	fn outlines(&self, client: &Client) -> bool {
+		self.attached.kept_whole.is_some() && client.shows_every() && client.sends_chunks()
+	}
+
+	/// The panes of host `host` (its daemon's ids) a phone keeps whole, with
+	/// the tmux panes they mirror: those of `front`, the current tab, and
+	/// those something reads the screen of ([`Self::needs_whole`]).
+	fn whole_panes(&self, host: HostId, front: &[u64]) -> Vec<u64> {
+		self
+			.panes
+			.iter()
+			.filter(|p| host_of(p.id) == host && (front.contains(&p.id) || self.needs_whole(p)))
+			.flat_map(|p| {
+				let mirrors = p.tmux.iter().flat_map(|t| t.mirrors.iter().map(|m| m.id));
+				std::iter::once(p.id).chain(mirrors).map(native)
+			})
+			.collect()
+	}
+
+	/// Whether something reads what pane `pane`'s program draws while the
+	/// pane is out of the current tab: the view ([`Self::keep_whole`]), an
+	/// answer to what it asks, input or a prompt waiting for its composer,
+	/// Carly for its reply, or a plugin's block, which is nothing but its
+	/// surfaces.
+	fn needs_whole(&self, pane: &Pane) -> bool {
+		self
+			.attached
+			.kept_whole
+			.as_ref()
+			.is_none_or(|kept| kept.contains(&pane.id))
+			|| pane.state() == Some(stencil_term::status::State::Blocked)
+			|| pane.waking
+			|| pane.restarting
+			|| pane.handing_over()
+			|| pane.agent.prompt.is_some()
+			|| pane.agent.carly_turn
+			|| pane.plugin.is_some()
+	}
+
+	/// A phone's view uses the whole screens of `panes` (tagged ids), in the
+	/// current tab or not. From the first call on, every other pane's comes
+	/// as its outline, or is cut down to it as the view lets go of it
+	/// ([`Self::outline_pane`]).
+	pub(crate) fn keep_whole(&mut self, panes: Vec<u64>) {
+		if self.attached.kept_whole.as_ref() != Some(&panes) {
+			self.attached.kept_whole = Some(panes);
+			let (order, shown) = self.sync_order();
+			self.prioritize(&order, shown);
+		}
+	}
+
+	/// Whether pane `id`, out of sight on a phone, holds a screen it can
+	/// load again when it shows, and no input for its program that waits.
+	pub(crate) fn can_outline(&self, id: u64) -> bool {
+		self
+			.client_of(id)
+			.filter(|client| self.outlines(client))
+			.zip(self.pane(id))
+			.is_some_and(|(client, pane)| {
+				let whole = |id: u64, term: &Option<stencil_term::Terminal>| {
+					term
+						.as_ref()
+						.is_some_and(|term| !term.deferring_input() && !term.input_held())
+						&& client.can_outline(native(id))
+				};
+				whole(id, &pane.term)
+					|| pane
+						.tmux
+						.iter()
+						.flat_map(|t| &t.mirrors)
+						.any(|m| whole(m.id, &m.term))
+			})
+	}
+
+	/// Cuts pane `id`'s screen, and those of the tmux panes it mirrors, down
+	/// to outlines ([`Client::outline`]) where it can
+	/// ([`Self::can_outline`]): its status, title and end still arrive, and
+	/// its screen loads again as it shows.
+	pub(crate) fn outline_pane(&mut self, id: u64) {
+		if !self.can_outline(id) {
+			return;
+		}
+		let Some(client) = self.client_of(id).cloned() else {
+			return;
+		};
+		let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) else {
+			return;
+		};
+		let mirrors = pane.tmux.iter_mut().flat_map(|t| &mut t.mirrors);
+		let terms = std::iter::once((id, &mut pane.term)).chain(mirrors.map(|m| (m.id, &mut m.term)));
+		for (id, term) in terms {
+			if let Some(term) = term
+				&& client.outline(native(id), term)
+			{
+				self.attached.histories.retain(|(of, ..)| *of != id);
 			}
 		}
 	}

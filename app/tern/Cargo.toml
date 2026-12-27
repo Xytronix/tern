@@ -27,6 +27,7 @@ prost.workspace = true
 dunce.workspace = true
 # Canvas blocks: the canvas editor's view and page points.
 jiff.workspace = true
+indexmap.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

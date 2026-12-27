@@ -284,7 +284,7 @@ message Request {
   }
   // Input for a pane's program.
   message Input {
-    // The program an input method composed the bytes for (level 103).
+    // The program an input method composed the bytes for (level 104).
     message ComposedFor {
       // The daemon's run (`Reply.Panes`' `epoch`).
       uint64 run = 1;
@@ -1444,7 +1444,7 @@ message Reply {
     // Correlates an atomic `Request.RestartPane` reply (level 84).
     uint64 restart_id = 8;
     // The pane's program, counted within the daemon's run: only a
-    // replacement takes the next number (level 103).
+    // replacement takes the next number (level 104).
     uint64 program = 9;
   }
   // A pane's scrollback at width `cols`.
@@ -2033,7 +2033,7 @@ message Reply {
     uint64 instance = 14;
     // Number of scrollback history lines available on disk (level 84).
     uint64 history_lines = 15;
-    // The pane's program, as in `Snapshot` (level 103).
+    // The pane's program, as in `Snapshot` (level 104).
     uint64 program = 16;
   }
   // A sleeping pane started waking (level 84).

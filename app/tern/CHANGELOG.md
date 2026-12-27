@@ -60,6 +60,7 @@ versions (`src/changelog.rs`).
 - Encrypted PDFs that declare a longer key than their encryption uses failed to open
 - Opening a malformed PDF whose bookmarks or links point back at themselves crashed Tern
 - Edit Cell crashed Tern on deeply nested XML instead of reporting an error
+- Opening Word documents with oversized tables or too much content could run Tern out of memory instead of showing an error
 - Opening an email with thousands of forwarded messages nested inside each other crashed Tern
 - In SQLite, declining a commit could mark a comment instead of the SQL keyword or crash on non-ASCII text
 - Some damaged RAR files could not be listed, or failed to open without saying what was wrong
@@ -68,13 +69,20 @@ versions (`src/changelog.rs`).
 - Pasting a long query into Manual search could freeze Tern; searches over 16 distinct words or 4096 bytes now return no results
 - Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
 - A malformed TIFF image could crash Tern by running it out of memory
+- Opening an oversized Speedscope profile could use gigabytes of memory before Tern turned it down
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
+- In the web client, screen readers could still find a sheet page's buttons after you went back from it
 - Text still being composed (Japanese, Chinese, Korean) moved into a question an agent opened, a composer opened over the terminal, the main chat when a subagent's closed, or a restarted pane
 
 #### Browser blocks
 
 - Video and animations could trigger accessibility updates on every frame even when only the pixels changed
+
+#### iOS & Android
+
+- Tern could run out of memory and close on a phone when the computer had many tabs open
+- iOS: text still being composed (Japanese, Chinese, Korean) moved into the prompt you switched to, even on another host
 
 #### macOS
 
@@ -102,10 +110,6 @@ versions (`src/changelog.rs`).
 - An agent's failure you had already seen could come back on its tab when the next command in that terminal reported its status
 - A tab didn't show that its agent rang the bell when you had already seen that agent finish
 - A bell replaced a tab's waiting or failed mark, so you could miss that a program needed you
-
-#### iOS & Android
-
-- iOS: text still being composed (Japanese, Chinese, Korean) moved into the prompt you switched to, even on another host
 
 ## 1.0.5
 
