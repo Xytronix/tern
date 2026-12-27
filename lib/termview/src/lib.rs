@@ -1420,6 +1420,20 @@ struct Mouse {
 	auto:          bool,
 	/// The button reported to the program as held (mouse tracking).
 	held:          Option<MouseButton>,
+	/// The link's stretch the last press or touch began in
+	/// ([`Terminal::link_epoch`]).
+	epoch:         Option<u64>,
+	/// The press just let go on surface content began before the link was last
+	/// lost, or while it was ([`Grid::take_stale_click`]).
+	stale_click:   bool,
+}
+
+impl Mouse {
+	/// Whether the gesture the last press began may still act on the program:
+	/// its link was not lost since.
+	fn reaches(&self, term: &Terminal) -> bool {
+		self.epoch.is_some() && self.epoch == term.link_epoch()
+	}
 }
 
 /// Fingers on the grid: pans, flicks, touch selection and controls.

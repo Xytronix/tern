@@ -1463,6 +1463,9 @@ impl Views {
 		let mut typed = String::new();
 		let mut escape = false;
 		let mut presses = Vec::new();
+		// The link was lost between the press on a surface and its release: its
+		// click goes nowhere either, unless it sends the user's own draft.
+		let spanned = grid.take_stale_click();
 		for m in &mut self.mounted {
 			let Some(surface) = term.screen().surfaces().get(m.key) else {
 				continue;
@@ -1526,6 +1529,13 @@ impl Views {
 						m.send = Some(event);
 					},
 					Output::Event(_) if stale => {},
+					Output::Event(event)
+						if spanned
+							&& matches!(
+								event.get("ev").and_then(Value::as_str),
+								Some("action" | "change")
+							)
+							&& !sends(term.screen().surfaces(), m.key, &event) => {},
 					// Clicks, and splits let go of (`change`), go to the
 					// canvas's owner.
 					Output::Event(event) if canvas => {

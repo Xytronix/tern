@@ -257,6 +257,41 @@ fn reconnecting_displays_resuming_until_link_returns() {
 	assert!(matches!(state, HostState::Reconnecting { attempt: 1, .. }));
 }
 
+/// What is typed while a paused cloud host wakes waits with what was typed
+/// before, until the link is back.
+#[test]
+#[cfg(desktop)]
+fn a_waking_cloud_host_keeps_holding() {
+	let mut s = Session::new(crate::settings::Settings::default(), std::env::temp_dir(), true);
+	let daemon = super::super::attach::tests::failures::Host::new(1);
+	let pane = daemon.attach(&mut s, "can@devbox");
+	let id = host_of(pane);
+	let started = Instant::now();
+	s.host_mut(id).unwrap().cloud_resume.in_flight = Some(started);
+	let held = |s: &Session| s.host(id).unwrap().link.client().unwrap().holds_input();
+	let trying = |attempt| LinkState::Reconnecting { attempt, error: String::from("paused") };
+
+	s.link_changed(id, trying(1));
+	s.daemon
+		.attempts
+		.tx
+		.send(Attempt::Resuming { host: id, started: Some(started) })
+		.unwrap();
+	s.poll_attempts();
+	assert_eq!(s.host(id).unwrap().link.state, HostState::Resuming);
+	assert!(held(&s));
+	s.link_changed(id, trying(2));
+	assert_eq!(s.host(id).unwrap().link.state, HostState::Resuming);
+	assert!(held(&s), "the next attempt changes nothing");
+	s.link_changed(id, LinkState::Connected);
+	assert!(!held(&s));
+
+	// Connected afresh after a failure: not the stretch a finger went down in.
+	let epoch = |s: &Session, id| s.host(id).unwrap().link.client().unwrap().epoch();
+	let again = host_of(daemon.relaunched().attach(&mut s, "can@devbox"));
+	assert_ne!(epoch(&s, again), epoch(&s, id));
+}
+
 #[test]
 #[cfg(desktop)]
 fn finished_resume_restores_latest_attempt_and_ignores_stale_workers() {

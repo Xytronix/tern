@@ -541,6 +541,8 @@ pub enum Update {
 		/// The pane.
 		pane: u64,
 	},
+	/// Input made while the link is lost was not kept: too much waits already.
+	InputRefused,
 	/// A network link's state changed.
 	Link(LinkState),
 	/// A script's browser automation op for this window
@@ -2040,21 +2042,17 @@ impl Client {
 	/// Sends input to a sleeping pane (waking it on the daemon), or holds it
 	/// while input is held across a disconnect.
 	pub fn asleep_input(&self, pane: u64, bytes: &[u8]) {
-		{
-			let mut session = self.shared.session.lock();
-			if session.held.on {
-				session.held.keep(pane, bytes);
-				return;
-			}
-		}
-		self
-			.shared
-			.send(&Request::Input { pane, bytes: Bytes::copy_from_slice(bytes) });
+		self.shared.input(pane, bytes);
 	}
 
 	/// Whether pane input is currently held across a disconnect.
 	pub fn holds_input(&self) -> bool {
 		self.shared.session.lock().held.on
+	}
+
+	/// Which stretch between losses of the link this is ([`Link::epoch`]).
+	pub fn epoch(&self) -> u64 {
+		self.shared.session.lock().held.epoch
 	}
 
 	/// Asks the daemon for image blobs `ids` for pane `pane` (e.g. a frozen
@@ -3164,50 +3162,21 @@ impl Client {
 	/// Holds what is typed into this connection's panes (`on`) while its
 	/// link is lost, instead of queueing it unseen: [`Self::held_keys`]
 	/// counts it and [`Self::drop_held`] forgets it. Holding no longer, the
-	/// link is back: what was held goes out in the order it was typed.
+	/// link is back: what was held goes out in the order it was typed, and
+	/// what is typed until all of it went follows it.
 	pub fn hold_input(&self, on: bool) {
-		let out = {
-			let mut session = self.shared.session.lock();
-			session.held.on = on;
-			if on {
-				return;
-			}
-			std::mem::take(&mut session.held.panes)
-		};
-		for (pane, kept, _) in out {
-			for input in kept {
-				match input {
-					shared::HeldInput::Bytes(bytes) => self
-						.shared
-						.send(&Request::Input { pane, bytes: Bytes::from(bytes) }),
-					shared::HeldInput::Paste(text, flavors) => self.shared.paste(pane, &text, flavors),
-				}
-			}
-		}
+		self.shared.session.lock().held.hold(on);
+		self.shared.replay_held();
 	}
 
 	/// How many keys and pastes are held for pane `pane`'s program.
 	pub fn held_keys(&self, pane: u64) -> u32 {
-		self
-			.shared
-			.session
-			.lock()
-			.held
-			.panes
-			.iter()
-			.find(|(p, ..)| *p == pane)
-			.map_or(0, |(.., keys)| *keys)
+		self.shared.session.lock().held.keys(pane)
 	}
 
 	/// Forgets what was held for pane `pane`'s program: it never goes out.
 	pub fn drop_held(&self, pane: u64) {
-		self
-			.shared
-			.session
-			.lock()
-			.held
-			.panes
-			.retain(|(p, ..)| *p != pane);
+		self.shared.session.lock().held.forget(pane);
 	}
 
 	/// Has a network link whose app just came back to the front (an

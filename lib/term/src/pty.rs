@@ -293,6 +293,12 @@ pub trait Link: Send {
 		false
 	}
 
+	/// Which stretch between losses of the link this is
+	/// ([`Terminal::link_epoch`]).
+	fn epoch(&self) -> u64 {
+		0
+	}
+
 	/// Whether the far end tells the program's live surface the size it
 	/// gives the program (TSP `resize`): a session daemon sizing a pane
 	/// several windows show by one of them. Its [`Terminal::remote`] window
@@ -1093,6 +1099,18 @@ impl Terminal {
 	#[must_use]
 	pub fn input_held(&self) -> bool {
 		matches!(&self.backend, Backend::Remote { link, .. } if link.holds_input())
+	}
+
+	/// Which stretch between losses of the link this is; `None` while it is
+	/// lost. A gesture that began in another one, or in none, is not for what
+	/// the program shows now.
+	#[must_use]
+	pub fn link_epoch(&self) -> Option<u64> {
+		match &self.backend {
+			Backend::Remote { link, .. } => (!link.holds_input()).then(|| link.epoch()),
+			#[cfg(native)]
+			Backend::Pty(_) => Some(0),
+		}
 	}
 
 	/// Whether the far end tells the program's surfaces its size

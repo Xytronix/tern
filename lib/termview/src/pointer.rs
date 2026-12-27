@@ -25,6 +25,13 @@ pub fn shown_scale(ui: &Document, node: NodeId) -> f32 {
 }
 
 impl Grid {
+	/// Whether the last release on surface content ended a press made before the
+	/// link to the program was last lost, or while it was: its click is not for
+	/// what the program shows now. Answers once.
+	pub const fn take_stale_click(&mut self) -> bool {
+		std::mem::replace(&mut self.mouse.stale_click, false)
+	}
+
 	/// How many viewport px a laid-out px of the cells covers
 	/// ([`shown_scale`]).
 	pub(super) fn zoom(&self, ui: &Document) -> f32 {
@@ -261,6 +268,7 @@ pub fn pointerdown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 		grid.scrolling.motion.clear();
 		grid.scrolling.glide = None;
 		grid.fingers.coast = None;
+		grid.mouse.epoch = term.as_deref().and_then(Terminal::link_epoch);
 		grid.typing.selection = None;
 		grid.mouse.lens_press = None;
 		// The touch selection's handles and the host's menu over them.
@@ -627,7 +635,8 @@ pub fn pointermove(doc: &mut Document, root: NodeId, ev: &mut Event) {
 			let start = touch.start;
 			touch.panned |= Vec2::new(ev.x, ev.y).distance(start) > ui.host_config().tuning.touch_slop;
 			if touch.panned {
-				scroll_by(ui, grid, term, ev, dy, true);
+				let live = grid.mouse.reaches(term);
+				scroll_by(ui, grid, term, ev, dy, true, live);
 			}
 			return;
 		}
@@ -787,6 +796,10 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 		}
 		grid.mouse.lens_press = None;
 		let surface = std::mem::take(&mut grid.mouse.surface_press);
+		grid.mouse.stale_click = surface
+			&& term
+				.as_deref()
+				.is_some_and(|term| !grid.mouse.reaches(term));
 		let surface_deferred = surface && PagedCopy::defer_primary(ui, grid.root);
 		// Surface text the press selected (a drag, or a finger's long press:
 		// no tap).
@@ -810,6 +823,7 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 		// (the finger's press went unreported: it might have panned).
 		if tap
 			&& let Some(term) = term.as_deref_mut()
+			&& grid.mouse.reaches(term)
 			&& term.screen().mouse_reporting()
 			&& let Some((at, px)) = grid.cell_at(ui, term, ev.x, ev.y)
 		{
@@ -841,6 +855,7 @@ pub fn pointerup(doc: &mut Document, root: NodeId, ev: &Event) {
 			&& ev.button == PointerButton::Primary
 			&& ev.mods == Modifiers::default()
 			&& let Some(term) = term.as_deref_mut()
+			&& grid.mouse.reaches(term)
 			&& let Some((at, _)) = grid.range_at(ui, term, ev.x, ev.y)
 			&& let Some(delta) = term.screen().input_distance_range(at)
 			&& delta != 0

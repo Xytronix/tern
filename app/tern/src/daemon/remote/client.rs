@@ -966,6 +966,17 @@ impl Transport for Remote {
 		self.enqueue(frame.len(), Outgoing::Frame(frame));
 	}
 
+	fn try_send(&self, request: &Request, size: usize, spare: usize) -> bool {
+		// Encoding copies the payload: not for a frame without room.
+		if !self.queued.has_room(size, spare) {
+			return false;
+		}
+		let frame = request.encode();
+		self
+			.queued
+			.try_push(frame.len(), spare, || self.tx.send(Outgoing::Frame(frame)).is_ok())
+	}
+
 	fn send_git(&self, request: &Request, epoch: u64) {
 		let frame = request.encode();
 		self.enqueue(frame.len(), Outgoing::Git { frame, epoch });
@@ -1757,6 +1768,9 @@ impl Link {
 					Some(Outgoing::Close) | None => return Pumped::Done,
 					Some(outgoing) => {
 						self.queued.took(outgoing.len());
+						if let Some(state) = shared.upgrade() {
+							state.replay_held();
+						}
 						if let Some(frame) = outgoing.current(shared) {
 							if session.frames.send(frame).is_err() {
 								return Pumped::Lost(gone());

@@ -1247,6 +1247,140 @@ fn input_held_while_the_link_is_lost_goes_once_and_in_order() {
 	assert_eq!(drain(&sent), [key(1, b"b")]);
 }
 
+/// A transport whose writer takes frames when told to ([`Self::take`]).
+struct Slow {
+	sent:   Arc<Mutex<Vec<Request>>>,
+	queued: Arc<BoundedQueue>,
+}
+
+impl Transport for Slow {
+	fn send(&self, request: &Request) {
+		self.queued.push(request.encode().len(), || {
+			self.sent.lock().push(request.clone());
+			true
+		});
+	}
+
+	fn try_send(&self, request: &Request, size: usize, spare: usize) -> bool {
+		self.queued.has_room(size, spare)
+			&& self.queued.try_push(request.encode().len(), spare, || {
+				self.sent.lock().push(request.clone());
+				true
+			})
+	}
+
+	fn close(&self) {}
+
+	fn rtt(&self) -> Option<Duration> {
+		None
+	}
+}
+
+fn slow() -> (Client, Arc<Mutex<Vec<Request>>>, Arc<BoundedQueue>) {
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let queued = Arc::new(BoundedQueue::new(SEND_BUDGET));
+	let shared =
+		Arc::new(Shared::new(Slow { sent: Arc::clone(&sent), queued: Arc::clone(&queued) }));
+	shared.welcomed(0, wire::VERSION, None);
+	(Client::from_shared(shared), sent, queued)
+}
+
+/// The writer takes the frame `request` was, and the link goes on.
+fn written(client: &Client, queued: &BoundedQueue, request: &Request) {
+	queued.took(request.encode().len());
+	client.shared.replay_held();
+}
+
+/// A replay that does not fit the transport's budget waits for room: the queue
+/// stays open, leaves room for what else is sent, and all of it arrives in
+/// order.
+#[test]
+fn replay_larger_than_the_queue_loses_nothing() {
+	let (client, sent, queued) = slow();
+	client.hold_input(true);
+	let waiting = Request::Input { pane: 9, bytes: Bytes::from(vec![b'w'; 20 << 20]) };
+	client.shared.send(&waiting);
+	client.shared.send(&waiting);
+	assert_eq!(drain(&sent).len(), 2);
+	let texts = ["a", "b", "c"].map(|c| c.repeat(10 << 20));
+	for text in &texts {
+		client.asleep_input(1, b"k");
+		client.paste(1, text, Vec::new());
+	}
+	client.hold_input(false);
+	assert!(!queued.is_closed(), "the connection goes on");
+	assert!(drain(&sent).is_empty(), "no room yet");
+
+	let mut got = Vec::new();
+	for left in [3, 0] {
+		written(&client, &queued, &waiting);
+		got.extend(drain(&sent));
+		assert_eq!(client.held_keys(1), left);
+		assert!(queued.has_room(shared::HELD_LIMIT, 0));
+	}
+	let want: Vec<Request> = texts
+		.iter()
+		.flat_map(|text| {
+			[Request::Input { pane: 1, bytes: Bytes::from_static(b"k") }, Request::Paste {
+				pane:    1,
+				text:    text.clone(),
+				flavors: Vec::new(),
+			}]
+		})
+		.collect();
+	assert!(got == want, "all of it, in order");
+}
+
+/// More than may wait is refused whole and told, once until the window hears
+/// it; dropping what waits makes room again.
+#[test]
+fn held_input_over_the_limit_is_refused_visibly() {
+	let (client, sent) = recording(wire::VERSION, None);
+	client.hold_input(true);
+	client.paste(1, &"a".repeat(shared::HELD_LIMIT - 1), Vec::new());
+	assert!(client.updates().is_empty());
+	client.paste(2, "", vec![("image/png".into(), vec![0; 2])]);
+	client.asleep_input(2, b"xy");
+	assert_eq!(client.updates(), [Update::InputRefused]);
+	assert_eq!((client.held_keys(1), client.held_keys(2)), (1, 0));
+	client.asleep_input(2, b"z");
+	assert!(client.updates().is_empty(), "this one still fits");
+
+	client.drop_held(1);
+	client.paste(2, "again", Vec::new());
+	client.hold_input(false);
+	assert!(client.updates().is_empty());
+	assert_eq!(drain(&sent), [
+		Request::Input { pane: 2, bytes: Bytes::from_static(b"z") },
+		Request::Paste { pane: 2, text: "again".into(), flavors: Vec::new() },
+	]);
+}
+
+/// Keys typed once the link is back, while what was held is still on its way
+/// out, follow it.
+#[test]
+fn typing_during_replay_stays_behind_it() {
+	let (client, sent, queued) = slow();
+	let mut live = PaneLink { pane: 1, shared: Arc::clone(&client.shared) };
+	client.hold_input(true);
+	let waiting = Request::Input { pane: 9, bytes: Bytes::from(vec![b'w'; 40 << 20]) };
+	client.shared.send(&waiting);
+	live.write(b"first");
+	client.hold_input(false);
+	live.write(b" second");
+	live.paste("third", Vec::new());
+	assert_eq!(drain(&sent).len(), 1, "only what waited before");
+	written(&client, &queued, &waiting);
+	live.write(b"fourth");
+	let key = |bytes: &'static [u8]| Request::Input { pane: 1, bytes: Bytes::from_static(bytes) };
+	assert_eq!(drain(&sent), [
+		key(b"first"),
+		key(b" second"),
+		Request::Paste { pane: 1, text: "third".into(), flavors: Vec::new() },
+		key(b"fourth"),
+	]);
+}
+
 #[test]
 fn sleeping_paste_preserves_non_text_clipboard_data() {
 	let (client, sent) = recording(wire::HIBERNATE_LEVEL, None);

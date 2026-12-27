@@ -21,7 +21,8 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- While a host reconnected, pasted text could arrive before what was typed ahead of it, and swipes and clicks in a full-screen program reached it later
+- While a host reconnected, pasted text could arrive before what was typed ahead of it, and large pastes could be lost
+- Taps, swipes and clicks in a terminal could reach its program after a host reconnected
 
 #### iOS & Android
 

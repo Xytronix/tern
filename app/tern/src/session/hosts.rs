@@ -531,12 +531,12 @@ impl HostLink {
 		}
 	}
 
-	/// Has its client hold what is typed into its panes while the link is
-	/// lost (stalled, reconnecting or failed: the views count it and offer
-	/// to drop it), and send it once the link is back.
+	/// Has its client hold what is typed into its panes until the link is
+	/// connected (the views count it and offer to drop it), a paused cloud
+	/// machine's wake included.
 	fn hold_input(&self) {
 		if let Some(client) = &self.client {
-			client.hold_input(self.state.retryable());
+			client.hold_input(self.state != HostState::Connected);
 		}
 	}
 

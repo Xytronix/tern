@@ -8,6 +8,13 @@ use super::*;
 pub(in crate::daemon) trait Transport: Send + Sync {
 	/// Sends a request; a broken connection shows up as an [`Update`].
 	fn send(&self, request: &Request);
+	/// Sends `request`, whose payload is `_size` bytes, unless the frames that
+	/// wait leave no room for it and `_spare` more bytes: false, and the
+	/// connection goes on.
+	fn try_send(&self, request: &Request, _size: usize, _spare: usize) -> bool {
+		self.send(request);
+		true
+	}
 	/// Sends git `request` ([`Request::Git`]), made while the link was in
 	/// git epoch `_epoch` ([`Shared::git_current`]). A link that queues
 	/// requests across an outage drops the ones it has not written once
@@ -157,6 +164,39 @@ impl BoundedQueue {
 			*bytes = None;
 			PushOutcome::Overflow { waiting }
 		}
+	}
+
+	/// Whether [`Self::try_push`] takes `len` bytes now: into an empty queue
+	/// always, else while `spare` bytes of the budget stay free.
+	pub(in crate::daemon) fn has_room(&self, len: usize, spare: usize) -> bool {
+		self
+			.bytes
+			.lock()
+			.is_some_and(|waiting| self.fits(waiting, len, spare))
+	}
+
+	const fn fits(&self, waiting: usize, len: usize, spare: usize) -> bool {
+		waiting == 0 || waiting.saturating_add(len).saturating_add(spare) <= self.budget
+	}
+
+	/// [`Self::push`] that refuses a frame without room ([`Self::has_room`])
+	/// instead of closing the queue. Whether it was enqueued.
+	pub(in crate::daemon) fn try_push(
+		&self,
+		len: usize,
+		spare: usize,
+		send: impl FnOnce() -> bool,
+	) -> bool {
+		let mut bytes = self.bytes.lock();
+		let Some(waiting) = *bytes else {
+			return false;
+		};
+		if !self.fits(waiting, len, spare) {
+			return false;
+		}
+		let sent = send();
+		*bytes = sent.then(|| waiting.saturating_add(len));
+		sent
 	}
 
 	/// The writer took a frame of `len` bytes from the queue.

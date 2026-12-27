@@ -2946,6 +2946,7 @@ impl Session {
 					Update::LayoutSwapped { .. } => "layout_swapped",
 					Update::Failed { .. } => "failed",
 					Update::Resync { .. } => "resync",
+					Update::InputRefused => "input_refused",
 					Update::Link(_) => "link",
 					Update::Lost => "lost",
 					Update::BrowserCall { .. } => "browser_call",
@@ -3108,6 +3109,16 @@ impl Session {
 						daemon.set_plugin_locale(&self.plugin.locale);
 						self.relist(host);
 					}
+				},
+				Update::InputRefused => {
+					let name = self.host(host).map_or("", |h| h.name.as_str());
+					let text = stencil_i18n::tr!("cli.session_hosts.input_not_kept", name = name);
+					self.out.toast(Toast {
+						level: ToastLevel::Error,
+						text,
+						sub: String::new(),
+						pane: None,
+					});
 				},
 				Update::Lost => {
 					#[cfg(desktop)]
@@ -4450,6 +4461,10 @@ impl stencil_term::Link for Asleep {
 
 	fn holds_input(&self) -> bool {
 		self.client.holds_input()
+	}
+
+	fn epoch(&self) -> u64 {
+		self.client.epoch()
 	}
 
 	fn want_blobs(&mut self, ids: Vec<String>) {

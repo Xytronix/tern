@@ -1,12 +1,12 @@
 use std::sync::{
 	Arc,
-	atomic::{AtomicBool, Ordering},
+	atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use parking_lot::Mutex;
 use stencil_math::Vec2;
 use stencil_ui::{
-	Key, Tag,
+	Key, PointerType, Tag,
 	color::{Rgba, Rgba8},
 };
 
@@ -843,6 +843,164 @@ impl stencil_term::Link for Recorder {
 	fn clear(&mut self) {}
 }
 
+/// A [`Recorder`] whose link is lost while the count of its losses and returns
+/// is odd.
+struct Flaky(Recorder, Arc<AtomicU64>);
+
+impl stencil_term::Link for Flaky {
+	fn write(&mut self, bytes: &[u8]) {
+		self.0.write(bytes);
+	}
+
+	fn holds_input(&self) -> bool {
+		self.1.load(Ordering::Relaxed) % 2 == 1
+	}
+
+	fn epoch(&self) -> u64 {
+		self.1.load(Ordering::Relaxed).div_ceil(2)
+	}
+
+	fn resize(&mut self, _cols: u16, _rows: u16, _width: u16, _height: u16) {}
+
+	fn paste(&mut self, _text: &str, _flavors: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		None
+	}
+
+	fn clear(&mut self) {}
+}
+
+/// A grid on a [`Flaky`] program that said `output`: the document, the grid,
+/// the link's count and what reached the program.
+struct FlakyGrid {
+	doc:    Document,
+	handle: GridHandle,
+	turns:  Arc<AtomicU64>,
+	sent:   Arc<Mutex<Vec<u8>>>,
+}
+
+impl FlakyGrid {
+	fn new(output: &[u8]) -> Self {
+		<stencil_effects::Effects as stencil_ui::Plugin>::register();
+		<stencil_kit::Kit as stencil_ui::Plugin>::register();
+		let mut doc = Document::new();
+		doc.add_compiled(&SHEET);
+		doc.set_viewport(800.0, 600.0, 1.0);
+		let body = doc.body();
+		let (turns, sent) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(Vec::new())));
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen.feed(output);
+		let link = Flaky(Recorder(Arc::clone(&sent)), Arc::clone(&turns));
+		let term = Terminal::remote(screen, link, &stencil_term::Inbox::new());
+		let term = Rc::new(RefCell::new(term));
+		let handle = GridHandle::mount(&mut doc, body, term.clone());
+		doc.set_style(handle.root(), "width:800px;height:600px");
+		handle.with_grid(&mut doc, |grid, doc| {
+			grid.set_options(doc, Options { keyboard: Keyboard::Linux, ..Options::default() });
+			grid.adopt_cell(doc, Cell(Metrics { font: 13, w: 8.0, h: 17.0, advance: 8.0 }));
+			grid.draw(doc, &mut term.borrow_mut());
+		});
+		doc.update(0.0);
+		Self { doc, handle, turns, sent }
+	}
+
+	/// The link is lost, or back.
+	fn turn(&self) {
+		self.turns.fetch_add(1, Ordering::Relaxed);
+	}
+
+	fn point(&mut self, kind: EventKind, pointer: PointerType, at: Vec2, time: f64) {
+		let root = self.handle.root();
+		let mut ev = Event::new(kind, root);
+		ev.button = PointerButton::Primary;
+		ev.pointer.kind = pointer;
+		ev.clicks = 1;
+		(ev.x, ev.y, ev.time) = (at.x, at.y, time);
+		match kind {
+			EventKind::PointerDown => pointerdown(&mut self.doc, root, &mut ev),
+			EventKind::PointerMove => pointermove(&mut self.doc, root, &mut ev),
+			_ => pointerup(&mut self.doc, root, &ev),
+		}
+	}
+
+	fn cell(&mut self, row: u16, col: u16) -> Vec2 {
+		self
+			.handle
+			.with_grid(&mut self.doc, |grid, doc| grid.cell_rect(doc, row, col, 1).unwrap().center())
+			.unwrap()
+	}
+
+	fn said(&self) -> String {
+		String::from_utf8(std::mem::take(&mut *self.sent.lock())).unwrap()
+	}
+}
+
+/// A finger down before or while the link is lost and lifted once it is back
+/// taps nothing: the program may show something else by then.
+#[test]
+fn a_tap_across_the_reconnect_is_dropped() {
+	let mut g = FlakyGrid::new(b"\x1b[?1000;1006h");
+	let at = g.cell(2, 3);
+	let mut tap = |down: usize, during: usize| {
+		(0..down).for_each(|_| g.turn());
+		g.point(EventKind::PointerDown, PointerType::Touch, at, 0.0);
+		(0..during).for_each(|_| g.turn());
+		g.point(EventKind::PointerUp, PointerType::Touch, at, 50.0);
+		g.said()
+	};
+	assert_eq!(tap(0, 0), "\x1b[<0;4;3M\x1b[<0;4;3m");
+	assert_eq!(tap(0, 2), "", "lost and back under the finger");
+	assert_eq!(tap(1, 1), "", "down while lost");
+	assert_eq!(tap(0, 0), "\x1b[<0;4;3M\x1b[<0;4;3m", "the next one taps");
+}
+
+/// A flick begun before the link was lost does not scroll the program once it
+/// is back, neither under the finger nor coasting.
+#[test]
+fn a_flick_across_the_reconnect_does_not_coast() {
+	for (lost, lifted) in [(false, false), (true, false), (true, true)] {
+		let mut g = FlakyGrid::new(b"\x1b[?1049h\x1b[?1000;1006h");
+		let at = g.cell(20, 3);
+		let up = |by: f32| Vec2::new(at.x, at.y - by);
+		g.point(EventKind::PointerDown, PointerType::Touch, at, 0.0);
+		g.point(EventKind::PointerMove, PointerType::Touch, up(60.0), 10.0);
+		assert_ne!(g.said(), "", "it scrolls while the link is up");
+		if lost && !lifted {
+			g.turn();
+			g.turn();
+			g.point(EventKind::PointerMove, PointerType::Touch, up(120.0), 20.0);
+			assert_eq!(g.said(), "", "no longer once it was lost");
+		}
+		g.point(EventKind::PointerUp, PointerType::Touch, up(120.0), 25.0);
+		if lifted {
+			g.turn();
+			g.turn();
+		}
+		for frame in 1..4 {
+			g.doc.set_time(f64::from(frame) * 16.0);
+			g.handle
+				.with(&mut g.doc, |grid, doc, term| grid.tick(doc, term, true));
+		}
+		assert_eq!(g.said().is_empty(), lost, "coasts (lost {lost}, lifted {lifted})");
+	}
+}
+
+/// A click on the shell's command line moves the cursor only when the link
+/// stayed up from press to release.
+#[test]
+fn an_offline_prompt_click_moves_nothing() {
+	for (before, during, moves) in [(0, 0, true), (1, 0, false), (0, 1, false), (0, 2, false)] {
+		let mut g = FlakyGrid::new(b"\x1b]133;A\x07$ \x1b]133;B\x07echo");
+		let at = g.cell(0, 3);
+		(0..before).for_each(|_| g.turn());
+		g.point(EventKind::PointerDown, PointerType::Mouse, at, 0.0);
+		(0..during).for_each(|_| g.turn());
+		g.point(EventKind::PointerUp, PointerType::Mouse, at, 50.0);
+		assert_eq!(!g.said().is_empty(), moves, "before {before}, during {during}");
+	}
+}
+
 /// A [`Recorder`] whose link is lost while the flag is set.
 struct Lossy(Recorder, Arc<AtomicBool>);
 
@@ -1613,7 +1771,7 @@ fn an_inline_transcript_scrolls_even_when_the_console_tracks_the_mouse() {
 				assert!(term.screen().mouse_reporting());
 				grid.options.smooth_scroll = false;
 				let ev = Event::new(EventKind::Wheel, grid.root());
-				wheel::scroll_by(ui, grid, term, &ev, dy, false);
+				wheel::scroll_by(ui, grid, term, &ev, dy, false, true);
 			})
 			.expect("mounted");
 		r.settle();

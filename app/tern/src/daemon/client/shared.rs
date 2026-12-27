@@ -4,6 +4,8 @@
 //! session's queues and settings ([`SessionState`]) and the sessions of
 //! each subsystem ([`Subsystems`]), each domain behind one lock.
 
+use std::collections::VecDeque;
+
 use stencil_hash::HashMap;
 use stencil_thread::PriorityMutex;
 use web_time::Instant;
@@ -582,21 +584,83 @@ impl Shared {
 	/// Forwards the text and all clipboard representations to the daemon, or
 	/// holds them behind what was typed before while the link is lost.
 	pub(super) fn paste(&self, pane: u64, text: &str, flavors: Vec<(String, Vec<u8>)>) {
-		{
-			let mut session = self.session.lock();
-			if session.held.on {
-				session
-					.held
-					.pane(pane, 1)
-					.push(HeldInput::Paste(text.to_owned(), flavors));
-				return;
-			}
-		}
+		let size = flavors
+			.iter()
+			.fold(text.len(), |size, (_, data)| size.saturating_add(data.len()));
 		let flavors = flavors
 			.into_iter()
 			.map(|(mime, data)| (mime, Bytes::from(data)))
 			.collect();
-		self.send(&Request::Paste { pane, text: text.to_owned(), flavors });
+		let paste = Request::Paste { pane, text: text.to_owned(), flavors };
+		let mut session = self.session.lock();
+		if session.held.waits() || !self.send_input(&paste, size, 0) {
+			let kept = session.held.keep(pane, HeldInput::Ready(paste), size, 1);
+			drop(session);
+			self.kept(kept);
+		}
+	}
+
+	/// Writes `bytes` to pane `pane`'s program, or holds them behind what was
+	/// typed before while the link is lost.
+	pub(super) fn input(&self, pane: u64, bytes: &[u8]) {
+		let mut session = self.session.lock();
+		if session.held.waits()
+			|| !self.send_input(
+				&Request::Input { pane, bytes: Bytes::copy_from_slice(bytes) },
+				bytes.len(),
+				0,
+			) {
+			let kept = session.held.keep_bytes(pane, bytes);
+			drop(session);
+			self.kept(kept);
+		}
+	}
+
+	/// Sends input of `size` bytes if the transport has room for it and
+	/// `spare` more. Called with the session locked, so input keeps its order.
+	fn send_input(&self, request: &Request, size: usize, spare: usize) -> bool {
+		let sent = self.transport.try_send(request, size, spare);
+		if sent {
+			crate::record::request(self.recording, request);
+		}
+		sent
+	}
+
+	/// Tells the session of input that was refused, not `kept`.
+	fn kept(&self, kept: bool) {
+		// Keys typed on say it once.
+		if !kept && !self.session.lock().updates.contains(&Update::InputRefused) {
+			self.push(Update::InputRefused);
+			self.wake();
+		}
+	}
+
+	/// Sends what was held while the link was lost, as far as the transport
+	/// has room: the rest follows as it writes what waits.
+	pub(in crate::daemon) fn replay_held(&self) {
+		let mut session = self.session.lock();
+		let held = &mut session.held;
+		if held.on {
+			return;
+		}
+		while let Some((pane, items)) = held.panes.first_mut() {
+			let Some(item) = items.front_mut() else {
+				held.panes.remove(0);
+				continue;
+			};
+			if let HeldInput::Bytes(bytes) = &mut item.input {
+				let bytes = Bytes::from(std::mem::take(bytes));
+				item.input = HeldInput::Ready(Request::Input { pane: *pane, bytes });
+			}
+			let HeldInput::Ready(request) = &item.input else {
+				unreachable!("just made ready");
+			};
+			if !self.send_input(request, item.size, HELD_LIMIT) {
+				return;
+			}
+			held.size -= item.size;
+			items.pop_front();
+		}
 	}
 
 	/// Sends git `request`, made in git epoch `epoch`
@@ -1678,48 +1742,123 @@ impl Shared {
 }
 
 /// Input held while a link is lost ([`Client::hold_input`]).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Held {
 	/// Holding.
 	pub(super) on:    bool,
-	/// Each pane written to meanwhile, in the order it first was: what waits
-	/// for it and how many keys and pastes of its user are among that.
-	pub(super) panes: Vec<(u64, Vec<HeldInput>, u32)>,
+	/// Which stretch between losses of the link this is, of every connection's:
+	/// input made across a loss is not for what the program shows after it.
+	pub(super) epoch: u64,
+	/// The bytes that wait, at most [`HELD_LIMIT`].
+	size:             usize,
+	/// What waits for each pane written to meanwhile, in the order it first
+	/// was.
+	panes:            Vec<(u64, VecDeque<HeldItem>)>,
 }
+
+/// The most bytes a connection holds: more is refused, whole. A replay leaves
+/// as much of the transport's budget free, so that what else is sent meanwhile
+/// cannot overflow it.
+pub(super) const HELD_LIMIT: usize = 32 << 20;
 
 /// Input in the order it was made: a paste stays one, as its daemon brackets
 /// it for the program and keeps its clipboard flavors.
 #[derive(Debug)]
-pub(super) enum HeldInput {
+struct HeldItem {
+	input: HeldInput,
+	size:  usize,
+	/// How many keys and pastes of the user it is.
+	keys:  u32,
+}
+
+#[derive(Debug)]
+enum HeldInput {
+	/// Written bytes, which later ones join.
 	Bytes(Vec<u8>),
-	Paste(String, Vec<(String, Vec<u8>)>),
+	/// A paste, or bytes a replay began to send.
+	Ready(Request),
+}
+
+/// A number no stretch of any connection had yet: a host connected afresh
+/// after its link failed starts another one too.
+fn next_epoch() -> u64 {
+	static NEXT: AtomicU64 = AtomicU64::new(0);
+	NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Default for Held {
+	fn default() -> Self {
+		Self { on: false, epoch: next_epoch(), size: 0, panes: Vec::new() }
+	}
 }
 
 impl Held {
-	/// Keeps `bytes` written to pane `pane`; what its view says on its own (a
-	/// focus report, say) keeps its place but is no key.
-	pub(super) fn keep(&mut self, pane: u64, bytes: &[u8]) {
-		let kept = self.pane(pane, u32::from(wire::typed(bytes)));
-		if let Some(HeldInput::Bytes(last)) = kept.last_mut() {
-			last.extend_from_slice(bytes);
-		} else {
-			kept.push(HeldInput::Bytes(bytes.to_vec()));
-		}
+	/// Whether input made now waits: the link is lost, or what was held is
+	/// still on its way out.
+	fn waits(&self) -> bool {
+		self.on || !self.panes.is_empty()
 	}
 
-	/// What waits for `pane`, `typed` more keys and pastes counted.
-	fn pane(&mut self, pane: u64, typed: u32) -> &mut Vec<HeldInput> {
-		let at = self
+	/// Holds from now on (`on`), or no longer.
+	pub(super) fn hold(&mut self, on: bool) {
+		if on && !self.on {
+			self.epoch = next_epoch();
+		}
+		self.on = on;
+	}
+
+	/// Keeps `bytes` written to pane `pane`, unless they do not fit; what its
+	/// view says on its own (a focus report, say) keeps its place but is no
+	/// key.
+	fn keep_bytes(&mut self, pane: u64, bytes: &[u8]) -> bool {
+		let keys = u32::from(wire::typed(bytes));
+		if self.size.saturating_add(bytes.len()) <= HELD_LIMIT
+			&& let Some(HeldItem { input: HeldInput::Bytes(last), size, keys: typed }) = self
+				.panes
+				.iter_mut()
+				.find(|(p, _)| *p == pane)
+				.and_then(|(_, items)| items.back_mut())
+		{
+			last.extend_from_slice(bytes);
+			*size += bytes.len();
+			*typed += keys;
+			self.size += bytes.len();
+			return true;
+		}
+		self.keep(pane, HeldInput::Bytes(bytes.to_vec()), bytes.len(), keys)
+	}
+
+	/// Keeps `input` of `size` bytes for `pane` behind what waits for it;
+	/// false when it does not fit.
+	fn keep(&mut self, pane: u64, input: HeldInput, size: usize, keys: u32) -> bool {
+		if self.size.saturating_add(size) > HELD_LIMIT {
+			return false;
+		}
+		self.size += size;
+		let item = HeldItem { input, size, keys };
+		if let Some((_, items)) = self.panes.iter_mut().find(|(p, _)| *p == pane) {
+			items.push_back(item);
+		} else {
+			self.panes.push((pane, VecDeque::from([item])));
+		}
+		true
+	}
+
+	/// How many keys and pastes wait for `pane`.
+	pub(super) fn keys(&self, pane: u64) -> u32 {
+		self
 			.panes
 			.iter()
-			.position(|(p, ..)| *p == pane)
-			.unwrap_or_else(|| {
-				self.panes.push((pane, Vec::new(), 0));
-				self.panes.len() - 1
-			});
-		let (_, kept, keys) = &mut self.panes[at];
-		*keys += typed;
-		kept
+			.find(|(p, _)| *p == pane)
+			.map_or(0, |(_, items)| items.iter().map(|item| item.keys).sum())
+	}
+
+	/// Forgets what waits for `pane`.
+	pub(super) fn forget(&mut self, pane: u64) {
+		if let Some(at) = self.panes.iter().position(|(p, _)| *p == pane) {
+			let (_, items) = self.panes.remove(at);
+			self.size -= items.iter().map(|item| item.size).sum::<usize>();
+		}
 	}
 }
 
@@ -1734,20 +1873,15 @@ pub(super) struct PaneLink {
 
 impl Link for PaneLink {
 	fn write(&mut self, bytes: &[u8]) {
-		{
-			let mut session = self.shared.session.lock();
-			if session.held.on {
-				session.held.keep(self.pane, bytes);
-				return;
-			}
-		}
-		self
-			.shared
-			.send(&Request::Input { pane: self.pane, bytes: Bytes::copy_from_slice(bytes) });
+		self.shared.input(self.pane, bytes);
 	}
 
 	fn holds_input(&self) -> bool {
 		self.shared.session.lock().held.on
+	}
+
+	fn epoch(&self) -> u64 {
+		self.shared.session.lock().held.epoch
 	}
 
 	fn refitted(&mut self) {
