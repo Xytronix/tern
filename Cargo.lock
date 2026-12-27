@@ -10101,6 +10101,7 @@ dependencies = [
  "stencil-kit",
  "stencil-markdown-view",
  "stencil-math",
+ "stencil-platform",
  "stencil-term",
  "stencil-termview",
  "stencil-theme-geist",

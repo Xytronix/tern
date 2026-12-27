@@ -355,7 +355,7 @@ fn asleep_with_surface(id: &str) -> Asleep {
 		plugins:  None,
 		window:   Some(String::new()),
 	};
-	let client = Client::replaying(wire::VERSION);
+	let client = Client::replaying(wire::VERSION, None);
 	app.session.attach(client.clone(), welcome);
 	while app.session.tabs.len() < 2 {
 		app.session.new_tab();

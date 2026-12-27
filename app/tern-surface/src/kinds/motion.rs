@@ -131,9 +131,8 @@ fn elapsed(cx: &mut Cx<'_>, node: &Node, el: NodeId) {
 		cx.ui.remove_attr(el, "role");
 		cx.ui.toggle_class(el, "sf-fast", false);
 		cx.ui.set_retention(el, Retention::NONE);
-		let hour12 = cx.env.surfaces.env().hour12;
 		let then = p.num("age").and_then(|_| node.since());
-		cx.st.clocks.agos.show(cx.ui, node.id(), el, then, hour12);
+		cx.st.clocks.agos.show(cx.ui, node.id(), el, then);
 		return;
 	}
 	cx.st.clocks.agos.remove(node.id());

@@ -160,6 +160,13 @@ impl View {
 		self.st.borrow_mut().host.notices_through = (!watched).then(|| doc.epoch());
 	}
 
+	/// Has the view tell its past moments (`elapsed` `format:"ago"`) as of
+	/// `ms` ahead of the wall clock (behind it when negative), for a host that
+	/// shows another time than now, as a recording's.
+	pub fn set_wall_ahead(&mut self, ms: i64) {
+		self.st.borrow_mut().clocks.agos.ahead = ms;
+	}
+
 	/// The pane is switching to this chat. Present its existing messages
 	/// and dock together on the first frame, even on a fresh mount.
 	pub fn switch_chat(&mut self, ui: &mut stencil_ui::Document, surface: &Surface) {
@@ -269,6 +276,7 @@ impl View {
 		st.look.force |= st.host.phone != env.phone;
 		st.host.phone = env.phone;
 		st.host.visible = env.visible;
+		st.clocks.agos.set_hour12(env.surfaces.env().hour12);
 		let returned = returned || st.host.follow(env, surface.doc().epoch());
 		// A hibernated surface's controls stay live: what they send is the
 		// host's to catch, wake the program with and replay.
@@ -1100,11 +1108,12 @@ impl View {
 	}
 
 	/// Remounts without keeping half-written drawing state. Only the host's
-	/// wire id, copy flag and outstanding media releases survive.
+	/// wire id, copy flag, time and outstanding media releases survive.
 	fn remount(&mut self, ui: &mut stencil_ui::Document) -> bool {
-		let (regions, sf, copy, paced) = {
+		let (regions, sf, copy, paced, ahead) = {
 			let st = self.st.borrow();
-			(st.regions, st.sf.clone(), st.host.copy, st.transcript.pacing)
+			let ahead = st.clocks.agos.ahead;
+			(st.regions, st.sf.clone(), st.host.copy, st.transcript.pacing, ahead)
 		};
 		let [Some(main), Some(dock), Some(layer)] = regions.map(|el| ui.parent(el)) else {
 			return false;
@@ -1122,6 +1131,7 @@ impl View {
 		st.sf = sf;
 		st.host.copy = copy;
 		st.transcript.pacing = paced;
+		st.clocks.agos.ahead = ahead;
 		st.out = out;
 		true
 	}

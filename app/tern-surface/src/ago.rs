@@ -81,31 +81,41 @@ struct Drawn {
 #[derive(Default)]
 pub struct Agos {
 	/// Element and moment (Unix ms) by node id.
-	map:    HashMap<String, (NodeId, i64)>,
+	map:              HashMap<String, (NodeId, i64)>,
 	/// The texts as last written.
-	drawn:  Option<Drawn>,
-	hour12: bool,
+	drawn:            Option<Drawn>,
+	/// The viewer reads a 12-hour clock.
+	hour12:           bool,
+	/// How far (ms) the time they are told at is ahead of the wall clock
+	/// ([`crate::View::set_wall_ahead`]).
+	pub(crate) ahead: i64,
 	/// One was shown since the last tick, perhaps before its first layout: that
 	/// tick asks for its wakeup wherever it is.
-	fresh:  bool,
+	fresh:            bool,
 }
 
 impl Agos {
+	/// The time (Unix ms) the moments are told at.
+	pub(crate) fn now(&self) -> i64 {
+		clock::now().as_millisecond().saturating_add(self.ahead)
+	}
+
+	/// Follows the viewer's clock convention: a change has the next tick
+	/// rewrite the texts.
+	pub(crate) fn set_hour12(&mut self, hour12: bool) {
+		if self.hour12 != hour12 {
+			self.hour12 = hour12;
+			self.drawn = None;
+		}
+	}
+
 	/// Shows node `id`'s moment `then` in `el`; `None` (its time is not known)
 	/// shows nothing.
-	pub(crate) fn show(
-		&mut self,
-		ui: &mut Document,
-		id: &str,
-		el: NodeId,
-		then: Option<i64>,
-		hour12: bool,
-	) {
-		self.hour12 = hour12;
+	pub(crate) fn show(&mut self, ui: &mut Document, id: &str, el: NodeId, then: Option<i64>) {
 		self.fresh = true;
 		if let Some(then) = then {
 			self.map.insert(id.to_owned(), (el, then));
-			self.write(ui, el, then, clock::now().as_millisecond(), &clock::zone());
+			self.write(ui, el, then, self.now(), &clock::zone());
 		} else {
 			self.map.remove(id);
 			ui.commit_text(el, "");
@@ -122,13 +132,14 @@ impl Agos {
 		self.map.remove(id);
 	}
 
-	/// Rewrites the texts once the minute, the time zone or the language
-	/// changed; returns the document time (ms) one on screen next changes at.
+	/// Rewrites the texts once the minute, the time zone, the language or the
+	/// clock convention changed; returns the document time (ms) one on screen
+	/// next changes at.
 	pub(crate) fn tick(&mut self, ui: &mut Document, now: f64) -> Option<f64> {
 		if self.map.is_empty() {
 			return None;
 		}
-		self.tick_at(ui, now, clock::now().as_millisecond(), clock::zone())
+		self.tick_at(ui, now, self.now(), clock::zone())
 	}
 
 	fn tick_at(&mut self, ui: &mut Document, now: f64, wall: i64, zone: TimeZone) -> Option<f64> {

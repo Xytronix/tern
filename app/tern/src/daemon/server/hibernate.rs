@@ -2592,6 +2592,9 @@ impl Daemon {
 				.collect();
 			cold.load_hibernated_surface(&archive.header, &decoded);
 		}
+		// Its past moments went on ageing while it slept.
+		let now = stencil_time::clock::now().as_millisecond();
+		cold.thaw_ages(now, now);
 		Ok(cold)
 	}
 

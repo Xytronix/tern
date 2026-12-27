@@ -382,7 +382,7 @@ in `--t3`. It has `role="timer"`, except in the format `ago`.
 
 | Prop | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `age` | number (ms) | `0` | Milliseconds already elapsed when you built the node. A negative age is a countdown that ends that many ms after it arrives |
+| `age` | number (ms) | `0` | Milliseconds already elapsed when you built the node. A negative age is a countdown that ends that many ms after it arrives. The format `ago` has no default: without an `age` it shows nothing |
 | `stopped` | number (ms) | none | Freezes the display at this many ms. The timer no longer ticks |
 | `format` | `"short"` \| `"clock"` \| `"ago"` | `"short"` | How the time reads; `ago` needs the terminal feature `ago` ([Handshake](../protocol/handshake.md)). An unknown value reads as `short` |
 

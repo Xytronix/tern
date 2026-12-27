@@ -1480,10 +1480,12 @@ impl Client {
 
 	/// A client of no daemon, of protocol level `level`, whose replies are
 	/// what [`Client::replay`] gives it: a `tern record` recording played
-	/// back (`session-replay`). What it sends goes nowhere.
-	pub fn replaying(level: u32) -> Self {
+	/// back (`session-replay`). What it sends goes nowhere. `now_ms`: what the
+	/// recorded daemon's clock read (Unix ms) as the recording started, which
+	/// moves its times to the playback's.
+	pub fn replaying(level: u32, now_ms: Option<i64>) -> Self {
 		let shared = Arc::new(Shared::new(Silent));
-		shared.welcomed(1, level, None, None);
+		shared.welcomed(1, level, None, now_ms);
 		Self { shared }
 	}
 

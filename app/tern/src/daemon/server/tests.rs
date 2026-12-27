@@ -8476,6 +8476,38 @@ mod hibernation {
 	}
 
 	#[test]
+	fn a_sleeping_pane_is_saved_with_its_moments_as_old_as_they_are_now() {
+		const HOUR: i64 = 3_600_000;
+		let dir = tempfile::tempdir().unwrap();
+		let (wakeup, mut daemon, window, _) = sleepy_daemon(dir.path(), "exit 0");
+		let now = stencil_time::clock::now().as_millisecond();
+		// New as the pane falls asleep, an hour ago.
+		let moment = serde_json::json!({"sf": "s1", "s": 2, "ops": [["add", "at", "main", null, {
+			"id": "at", "k": "elapsed", "p": {"age": 0, "format": "ago", "since": now - HOUR},
+		}]]});
+		let screen = daemon.panes.get_mut(&7).unwrap().term.screen_mut();
+		screen.feed(format!("\x1b_tsp;f;{moment}\x1b\\").as_bytes());
+		daemon.begin_hibernate(7).unwrap();
+		settle_sleep(&mut daemon, &wakeup);
+		heard(&window);
+		daemon.request(1, Request::PaneSave { id: 5, pane: 7 });
+		let saved = heard(&window)
+			.into_iter()
+			.find_map(|reply| match reply {
+				Reply::PaneSaved { id: 5, screen, .. } => Some(screen),
+				_ => None,
+			})
+			.expect("the saved pane");
+		// Read as of now, as a recording's start is.
+		let mut played = stencil_term::Screen::restore(&saved, surface_config()).unwrap();
+		played.set_surface_wall(now);
+		let surface = played.surfaces().iter().next().expect("its surface");
+		let since = surface.doc().get("at").expect("the moment").since();
+		let age = now - since.expect("a known time");
+		assert!((age - HOUR).abs() < 60_000, "{age} ms");
+	}
+
+	#[test]
 	fn cold_handoff_retains_a_pane_without_a_descriptor_and_its_snapshot_identity() {
 		let dir = tempfile::tempdir().unwrap();
 		let (wakeup, mut daemon, _window, _) = sleepy_daemon(dir.path(), "exit 0");

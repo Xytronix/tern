@@ -21415,20 +21415,45 @@ fn a_past_moment_shows_its_age_with_the_exact_time_on_hover_and_nothing_without_
 #[test]
 fn a_past_moment_is_current_and_wakes_again_in_the_frame_that_shows_its_pane_again() {
 	let mut pane = Pane::new();
-	pane.main(&[json!({"id": "a", "k": "elapsed", "p": {"age": 58_500, "format": "ago"}})]);
+	pane.main(&[json!({"id": "a", "k": "elapsed", "p": {"age": 0, "format": "ago"}})]);
 	let text = |pane: &Pane| pane.app.ui.text_content(pane.el("a").expect("drawn"));
 	assert_eq!(text(&pane), "just now");
 	pane.view.tick(&mut pane.app.ui, pane.now);
 	pane.away(true);
 	assert_eq!(pane.view.tick(&mut pane.app.ui, pane.now), None, "nothing to wake for unseen");
-	std::thread::sleep(std::time::Duration::from_millis(2500));
-	pane.now += 2500.0;
+	pane.view.set_wall_ahead(60_000);
+	pane.now += 60_000.0;
 	pane.away(false);
 	pane.sync();
 	let due = pane.view.tick(&mut pane.app.ui, pane.now);
 	assert_eq!(text(&pane), "1m ago");
 	let wait = due.expect("a wakeup for the next minute") - pane.now;
 	assert!((1.0..=60_000.0).contains(&wait), "{wait}");
+}
+
+#[test]
+fn a_past_moment_follows_a_change_of_the_viewers_clock_convention() {
+	let mut pane = Pane::new();
+	pane.main(&[json!({"id": "a", "k": "elapsed", "p": {"age": 7_200_000, "format": "ago"}})]);
+	let shown = |pane: &Pane| {
+		let el = pane.el("a").expect("drawn");
+		let title = pane.app.ui.attr(el, "title").expect("the exact time");
+		let title = title.text().expect("text").into_owned();
+		[pane.app.ui.text_content(el), title]
+	};
+	let half_day = |text: &String| text.ends_with(" AM") || text.ends_with(" PM");
+	pane.view.tick(&mut pane.app.ui, pane.now);
+	assert!(!shown(&pane).iter().any(half_day), "{:?}", shown(&pane));
+	for hour12 in [true, false] {
+		let env = pane.screen.surfaces().env();
+		pane
+			.screen
+			.set_surface_env(stencil_term::SurfaceEnv { hour12, ..env });
+		pane.sync();
+		pane.view.tick(&mut pane.app.ui, pane.now);
+		let now = shown(&pane);
+		assert!(now.iter().all(|text| half_day(text) == hour12), "{now:?}");
+	}
 }
 
 #[test]
