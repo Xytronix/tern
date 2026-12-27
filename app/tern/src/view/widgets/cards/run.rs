@@ -665,6 +665,11 @@ mod tests {
 			(0..5).for_each(|_| chat.frame());
 			assert!(super::super::open(&mut chat.app, Builtin::Run.id()), "the card opens");
 			(0..5).for_each(|_| chat.frame());
+			if selector.starts_with(".wgc-run-row") {
+				// Its buttons show under the pointer.
+				chat.drag(chat.at(".wgc-run-row"));
+				chat.frame();
+			}
 			chat.said();
 			for (before, during) in STALE {
 				let (keys, _) = chat.click(selector, before, during);

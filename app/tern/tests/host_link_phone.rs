@@ -294,6 +294,29 @@ fn a_tap_on_a_program_that_tracks_the_mouse_never_reaches_it_late() {
 }
 
 #[test]
+fn stop_tapped_while_the_link_is_lost_interrupts_nothing_once_it_is_back() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	run(&mut session, "run \"printf '\\\\033]133;C\\\\007'; cat\"");
+	run(&mut session, "wait 700");
+	assert_eq!(seen(&mut session, ".ta-stop-pill").len(), 1, "a command runs");
+	run(&mut session, LOST);
+	run(&mut session, "wait 400");
+	run(&mut session, "click \".ta-stop-pill\"");
+	run(&mut session, "wait 300");
+	assert_eq!(waiting(&mut session), 0, "the tap does not wait for the link");
+	type_text(&mut session, "typed");
+	assert_eq!(waiting(&mut session), 5, "what is typed does");
+
+	run(&mut session, "remote state devbox connected");
+	run(&mut session, "wait 300");
+	run(&mut session, "expect \"typed\"");
+	run(&mut session, "expect-gone \"^C\"");
+	run(&mut session, "click \".ta-stop-pill\"");
+	run(&mut session, "expect \"^C\"");
+}
+
+#[test]
 fn a_paste_made_while_the_link_is_lost_keeps_its_place_among_the_keys() {
 	let dir = tempfile::tempdir().expect("shots");
 	let mut session = phone(&dir);

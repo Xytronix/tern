@@ -39,7 +39,9 @@ impl Link for Flaky {
 
 	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
 
-	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+	fn paste(&mut self, text: &str, _: Vec<(String, Vec<u8>)>) {
+		self.write(text.as_bytes());
+	}
 
 	fn exit_status(&mut self) -> Option<i32> {
 		None
@@ -113,8 +115,11 @@ impl Chat {
 	}
 
 	/// The middle of the first element `selector` matches.
-	fn at(&self, selector: &str) -> Vec2 {
-		let node = self.app.ui.query_all(selector).expect("a selector")[0];
+	pub fn at(&self, selector: &str) -> Vec2 {
+		let nodes = self.app.ui.query_all(selector).expect("a selector");
+		let &node = nodes
+			.first()
+			.unwrap_or_else(|| panic!("nothing matches {selector}"));
 		self.app.ui.rect_now(node).raw().center()
 	}
 
@@ -140,7 +145,7 @@ impl Chat {
 		});
 	}
 
-	fn drag(&mut self, to: Vec2) {
+	pub fn drag(&mut self, to: Vec2) {
 		self.input(InputEvent::PointerMove {
 			x:       to.x,
 			y:       to.y,
@@ -467,7 +472,8 @@ fn a_control_whose_change_was_dropped_shows_the_programs_value() {
 			"[data-id='it'] [role='button']:not([aria-disabled='true'])",
 		),
 		(
-			json!({"k": "carousel", "p": {"index": 0}, "c": [slide(0), slide(1), slide(2)]}),
+			json!({"k": "carousel", "p": {"index": 0, "variant": "arrows"},
+				"c": [slide(0), slide(1), slide(2)]}),
 			".sf-carousel-arrow.next",
 		),
 		(
@@ -476,8 +482,9 @@ fn a_control_whose_change_was_dropped_shows_the_programs_value() {
 			".sf-msg-react",
 		),
 		(
-			json!({"k": "prefs", "p": {"pages": [{"id": "p", "label": "Page"}], "page": "p",
-			"sections": [{"id": "s", "title": "Section", "rows": [
+			json!({"k": "prefs", "p": {"title": "Settings", "page": "p",
+				"pages": [{"id": "p", "label": "Page"}],
+			"sections": [{"id": "s", "page": "p", "rows": [
 				{"id": "r", "label": "Row", "control": {"k": "switch", "on": false}},
 			]}]}}),
 			".pf-sw",
@@ -485,7 +492,13 @@ fn a_control_whose_change_was_dropped_shows_the_programs_value() {
 	];
 	for (mut node, selector) in controls {
 		node["id"] = json!("it");
-		let mut chat = Chat::new(false, &json!([["add", "it", "main", null, node]]));
+		let ops = if node["k"] == "prefs" {
+			json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+				["add", "it", "layer", null, node]])
+		} else {
+			json!([["add", "it", "main", null, node]])
+		};
+		let mut chat = Chat::new(false, &ops);
 		let look = |chat: &Chat| {
 			let ui = &chat.app.ui;
 			let root = ui.query_all("[data-id='it']").expect("a selector")[0];
