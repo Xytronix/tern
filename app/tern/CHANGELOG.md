@@ -26,7 +26,8 @@ versions (`src/changelog.rs`).
 
 #### iOS & Android
 
-- Checking a new host's key showed the heading and its explanation as one block of plain text
+- Checking a new host's key showed its heading and explanation as one block of plain text, partly in English
+- The warning about a host key that doesn't match could be hidden behind the buttons on small phones
 - The + button was cut off on narrow phones while a host reconnected
 - A failed host's notice you swiped away came back after a look at another host
 

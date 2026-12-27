@@ -171,6 +171,48 @@ fn the_host_key_check_has_a_colored_icon() {
 	assert_eq!(style.color(Property::Color), accent, "the key check stands out");
 }
 
+/// The smallest phone shows the whole warning over the buttons before anyone
+/// scrolls, and none of its explanation in another language.
+#[test]
+fn the_warning_of_a_wrong_host_key_is_in_sight_above_the_buttons() {
+	for (locale, words) in [("en", "refuses a different key"), ("de", "anderen Schlüssel ab")] {
+		let dir = tempfile::tempdir().expect("shots");
+		let mut session = phone(&dir);
+		for line in [
+			&format!("locale {locale}"),
+			"prefs hosts",
+			"wait 500",
+			"click \".tn-hl-bar .ps-primary\"",
+			"wait 600",
+			"remote stage can@forge SHA256:Vn8Rt2Lw5Kq1Xz7Mp3Hs9Bd4Fj6Gc0Ya2Ue8Ti1Ro5",
+			"wait 400",
+		] {
+			run(&mut session, line);
+		}
+		let said = says(&mut session, ".tn-hd-s");
+		assert!(
+			said.contains("tern\u{a0}remote\u{a0}serve") && said.contains(words),
+			"{locale}: {said}"
+		);
+		assert!(locale == "en" || !said.contains("printed"), "{locale}: {said}");
+		let note = seen(&mut session, ".tn-hs-note")[0];
+		let foot = seen(&mut session, ".ps-foot")[0];
+		let ui = &session.app().ui;
+		let (note, foot) = (ui.rect_now(note).raw(), ui.rect_now(foot).raw());
+		// Below its text it has 12px of its own, under the foot's fade.
+		assert!(note.y + note.h <= foot.y + 12.5, "{locale}: {note:?} over {foot:?}");
+
+		run(&mut session, "hover .tn-hs-blk");
+		run(&mut session, "wheel 0 600");
+		run(&mut session, "wait 600");
+		let blocks = seen(&mut session, ".tn-hs-blk");
+		let last = session.app().ui.rect_now(blocks[10]).raw();
+		let note = seen(&mut session, ".tn-hs-note")[0];
+		let note = session.app().ui.rect_now(note).raw();
+		assert!(last.y + last.h <= note.y + 0.5, "{locale}: {last:?} under {note:?}");
+	}
+}
+
 #[test]
 fn a_lost_pane_stays_readable_and_typing_reaches_the_shell_once_the_host_is_back() {
 	let dir = tempfile::tempdir().expect("shots");

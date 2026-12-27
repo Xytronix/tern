@@ -2340,7 +2340,12 @@ fn render_verify(
 	fingerprint: Option<&str>,
 	trusting: bool,
 ) {
+	// Its spaces do not break.
+	const SERVE: &str = "tern\u{a0}remote\u{a0}serve";
 	let phone = foot.is_some();
+	let compare =
+		tr!("stage.hosts.first_connection_compare_it_with_the_one_printed", command = SERVE);
+	let (before, after) = compare.split_once(SERVE).unwrap_or((&compare, ""));
 	let step = ui!(retain ui, card =>
 		<div class="tn-hd-step" hidden={fingerprint.is_none()}>
 			if let Some(print) = fingerprint {
@@ -2349,7 +2354,7 @@ fn render_verify(
 					<div>
 						if phone {
 							<div class="tn-hd-t">{tr!("stage.hosts.check_s_key", name = name)}</div>
-							<div class="tn-hd-s">{tr!("stage.hosts.first_connection_compare_it_with_the_one")} <code>"tern remote serve"</code> " printed there. Tern remembers it and refuses a different key later."</div>
+							<div class="tn-hd-s">{before}<code>{SERVE}</code>{after}</div>
 						} else {
 							<div class="tn-hd-t">{tr!("stage.hosts.verify_s_host_key", name = name)}</div>
 							<div class="tn-hd-s">{tr!("stage.hosts.first_connection_compare_this_fingerprint_with_the")} <code>"tern remote serve"</code> " printed on that machine. Tern remembers it and refuses a different key later."</div>
