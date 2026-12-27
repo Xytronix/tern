@@ -398,8 +398,8 @@ fn paper(
 	status: &str,
 ) -> NodeId {
 	let mark = p.mark();
-	let code = mark.map(|m| m.code);
-	let title = mark.map_or(label, |m| m.title);
+	let code = mark.as_ref().map(|m| m.code.as_ref());
+	let title = mark.as_ref().map_or(label, |m| m.title.as_ref());
 	let icon = deck::Card { mark: None, ..deck::Card::of(s, p) };
 	let tile = deck::Deck { cards: vec![icon], ..deck::Deck::default() };
 	ui!(retain doc, node =>

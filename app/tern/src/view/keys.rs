@@ -330,7 +330,7 @@ fn advance(app: &Tern, press: &KeyPress) -> (Option<Resolved>, Sequence) {
 		&app.ui,
 		&keymap,
 		press,
-		|action| applies_at(app, &here, action),
+		|action| applies_at(app, &here, None, action),
 		|mods| option_types(app, mods),
 		app.session.settings.keyboard(),
 		media,
@@ -547,7 +547,7 @@ const fn is_tern(action: &Action) -> bool {
 /// over the stage, what acts on the stage behind it ([`moves_stage`])
 /// applies nowhere.
 fn applies(app: &Tern, action: &Action) -> bool {
-	applies_at(app, &Here::new(app), action)
+	applies_at(app, &Here::new(app), None, action)
 }
 
 /// The press a binding's keycap denotes. When the binding names a character
@@ -670,7 +670,7 @@ pub(super) fn available_caps(app: &Tern, action: &Action) -> Vec<Cow<'static, st
 	let here = LazyCell::new(|| Here::new(app));
 	map.keys(action)
 		.find(|keys| {
-			wins(&map, keys, action, |other| other == action || applies_at(app, &here, other))
+			wins(&map, keys, action, |other| other == action || applies_at(app, &here, None, other))
 		})
 		.map_or_default(keymap::caps)
 }
@@ -682,7 +682,7 @@ pub(super) fn data_keeps(app: &Tern, mode: Mode, press: &KeyPress) -> bool {
 		Here { embed: app.is_embed(), file: Some(mode), editor: Some(mode), ..Here::default() };
 	is_kept(
 		first(&keymap::current(), press, |action| {
-			editor_claim(mode, action).unwrap_or_else(|| applies_at(app, &here, action))
+			editor_claim(mode, action).unwrap_or_else(|| applies_at(app, &here, None, action))
 		})
 		.0,
 	)
@@ -773,8 +773,14 @@ fn code_applies(
 	}
 }
 
-/// [`applies`] where focus is `here`.
-fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
+/// [`applies`] where focus is `here`, reusing precomputed `composer` keys
+/// when publishing a whole keymap.
+fn applies_at(
+	app: &Tern,
+	here: &Here<'_>,
+	composer: Option<&super::composer::Keys>,
+	action: &Action,
+) -> bool {
 	if here.embed
 		&& !matches!(
 			action,
@@ -840,7 +846,10 @@ fn applies_at(app: &Tern, here: &Here<'_>, action: &Action) -> bool {
 					.ui
 					.focused()
 					.is_some_and(|n| is_field(app, n) || app.ui.edit_context(n).is_some()))
-				|| super::composer::applies(app, *command)
+				|| composer.map_or_else(
+					|| super::composer::applies(app, *command),
+					|keys| keys.applies_command(*command),
+				)
 		},
 		// Only while a closed note's or canvas's Undo toast is up; else ⌘Z
 		// stays the focused view's (the editor's undo).
@@ -1249,6 +1258,7 @@ pub(super) fn refresh(app: &mut Tern) {
 pub(super) fn publish(app: &mut Tern) {
 	let keymap = keymap::current();
 	let here = Here::new(app);
+	let composer = super::composer::Keys::of(app);
 	// Sized as last time: the set grows without rehashing as it fills.
 	let before = KeyContext::current(&app.ui).map_or(0, |ctx| ctx.applies.len());
 	let mut applies = stencil_hash::HashSet::with_capacity_and_hasher(before, Default::default());
@@ -1257,7 +1267,7 @@ pub(super) fn publish(app: &mut Tern) {
 			.binds()
 			.iter()
 			.flat_map(|(_, actions)| actions)
-			.filter(|action| applies_at(app, &here, action))
+			.filter(|action| applies_at(app, &here, Some(&composer), action))
 			.map(address),
 	);
 	let escape = KeyPress::new(Key::Escape, Modifiers::default());
@@ -1292,7 +1302,7 @@ pub(super) fn publish(app: &mut Tern) {
 		option: settings.option_as_alt.alt(),
 		keyboard: settings.keyboard(),
 		media: media_focused(app),
-		composer: super::composer::Keys::of(app),
+		composer,
 		copies: super::transcript::takes(app, &ctrl_c),
 		closes_popover: closes_popover(app, &escape),
 		leaves_agent: super::surface::leaves_agent(app, &escape),
