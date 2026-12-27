@@ -567,7 +567,8 @@
 	}
 }
 /* A 34pt disc inside a 44pt target, clear of the rail and dock. At the
-   newest message it fades out where it stood. */
+   newest message, and while a finger drags along the rail, it fades out where
+   it stood. */
 html.tn-phone .tv .tv-back {
 	right: calc(46px + var(--tv-aside, 0px));
 	box-sizing: border-box;
@@ -587,7 +588,8 @@ html.tn-phone .tv .tv-back {
 	&:active {
 		transition: transform 0.1s var(--out);
 	}
-	&:not(.scrolled) {
+	&:not(.scrolled),
+	&.scrub {
 		opacity: 0;
 		visibility: hidden;
 		pointer-events: none;

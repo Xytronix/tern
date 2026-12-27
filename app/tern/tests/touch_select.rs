@@ -217,6 +217,68 @@ fn a_phone_chats_latest_button_fades_out_above_the_composer() {
 	assert!(ui.closest(hit, ".tv-back").is_none(), "nothing unseen takes the tap");
 }
 
+/// "Latest" on a phone is the arrow alone, named for a screen reader. Beside it
+/// the words of a "Worked for" row and of a step stay in sight, and the row
+/// opens from everywhere outside the button's own target.
+#[test]
+fn a_phone_chats_latest_arrow_leaves_the_rows_beside_it_open() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	run(&mut session, "size 320 568 3");
+	run(&mut session, "surface-play \"goldens/fixtures/omp-scrollback.jsonl\" until s:1#134");
+	let mut beside = 0;
+	for _ in 0..12 {
+		run(&mut session, "scroll 1");
+		run(&mut session, "wait 500");
+		let ui = &session.app().ui;
+		let button = ui.query_all(".tv-back").unwrap()[0];
+		let name = ui.attr(button, "aria-label").and_then(|v| v.text());
+		assert_eq!(name.as_deref(), Some("Latest"));
+		let target = ui.rect_now(button).raw();
+		assert_eq!((target.w, target.h), (44.0, 44.0));
+		let dashes = ui.rect_now(ui.query_all(".tv-bar").unwrap()[0]).raw();
+		let dock = ui.rect_now(ui.query_all(".tv-dock").unwrap()[0]).raw();
+		assert!(target.right() <= dashes.x && target.bottom() <= dock.y);
+		for words in ui.query_all(".sf-work-label, .sf-work-text").unwrap() {
+			let row = ui
+				.closest(words, ".sf-work-head, .sf-work-line")
+				.expect("a row");
+			let at = ui.rect_now(row).raw();
+			let y = at.center().y;
+			if y <= target.y || y >= target.bottom() {
+				continue;
+			}
+			beside += 1;
+			assert!(ui.rect_now(words).raw().right() <= target.x, "its words stay in sight");
+			for x in [at.x + 4.0, target.x - 2.0, target.right() + 2.0] {
+				let hit = ui.hit_test(x, y).expect("a row");
+				assert_eq!(ui.closest(hit, ".sf-work-head, .sf-work-line"), Some(row));
+			}
+		}
+	}
+	assert!(beside > 0, "rows passed beside the button");
+}
+
+#[test]
+fn a_desktop_chat_keeps_its_own_button_back_to_the_live_screen() {
+	let dir = tempfile::tempdir().expect("shots");
+	let args = vec![String::from("--dir"), dir.path().to_string_lossy().into_owned()];
+	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
+	let viewport = Viewport { width: 1100.0, height: 700.0, scale: 2.0 };
+	session
+		.open("desktop-latest", dir.path().to_path_buf(), viewport, false, "")
+		.expect("tern boots");
+	run(&mut session, "ready");
+	run(&mut session, "surface-play \"goldens/fixtures/omp-scrollback.jsonl\" until s:1#134");
+	run(&mut session, "scroll 10");
+	run(&mut session, "wait 500");
+	let ui = &session.app().ui;
+	let button = ui.query_all(".tv-back.scrolled").unwrap()[0];
+	let name = ui.attr(button, "aria-label").and_then(|v| v.text());
+	assert_eq!(name.as_deref(), Some("Back to the live screen"));
+	assert_eq!(ui.rect_now(button).raw().h, 28.0);
+}
+
 fn value(session: &mut Session<Tern>, selector: &str) -> String {
 	let ui = &session.app().ui;
 	ui.input_value(ui.query_all(selector).unwrap()[0])
@@ -2243,10 +2305,10 @@ fn a_phone_chats_latest_button_keeps_its_name_and_describes_new_output() {
 			_ => String::new(),
 		})
 	};
-	assert_eq!(read(&mut session), ["Back to the live screen", ""]);
+	assert_eq!(read(&mut session), ["Latest", ""]);
 	run(&mut session, &format!("{play} from s:1#138 until s:1#141"));
 	run(&mut session, "wait 300");
-	assert_eq!(read(&mut session), ["Back to the live screen", "New output below"]);
+	assert_eq!(read(&mut session), ["Latest", "New output below"]);
 }
 
 #[test]
@@ -2279,6 +2341,39 @@ fn a_drag_along_a_phone_chats_dashes_names_the_prompt_but_a_sideways_one_is_not_
 	assert!(reply_y(&mut session, n).is_some(), "the view is at the prompt the bubble names");
 	run(&mut session, "touch up 2 376 200");
 	assert!(!shown(&mut session, ".tv-bar.scrub"));
+}
+
+/// The way back would lie over the prompts a drag passes.
+#[test]
+fn a_phone_chats_latest_arrow_is_gone_only_while_its_dashes_are_dragged() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	let play = chat(&dir, &asks(40), 6);
+	run(&mut session, &format!("{play} until s:1#579"));
+	run(&mut session, "wait 500");
+	run(&mut session, "scroll 10");
+	run(&mut session, "wait 500");
+	let at = {
+		let ui = &session.app().ui;
+		let button = ui.query_all(".tv-back").unwrap()[0];
+		ui.rect_now(button).raw().center()
+	};
+	let offered = |s: &mut Session<Tern>| {
+		let ui = &s.app().ui;
+		let hit = ui.hit_test(at.x, at.y).expect("the chat");
+		ui.closest(hit, ".tv-back").is_some()
+	};
+	assert!(offered(&mut session));
+	for end in ["touch up 1 376 300", "touch cancel 1"] {
+		run(&mut session, "touch down 1 376 500");
+		run(&mut session, "touch move 1 376 300 steps 6");
+		run(&mut session, "wait 300");
+		assert!(shown(&mut session, ".tv-bar.scrub"));
+		assert!(!offered(&mut session), "hidden while dragging");
+		run(&mut session, end);
+		run(&mut session, "wait 300");
+		assert!(offered(&mut session), "back after `{end}`");
+	}
 }
 
 #[test]

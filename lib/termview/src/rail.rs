@@ -71,9 +71,8 @@ pub fn down(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 	grid.scrolling.glide = None;
 	grid.scrolling.motion.clear();
 	let caught = grid.fingers.coast.take().is_some() && grid.fingers.inline.is_some();
-	if let Some(timer) = grid.track.finger.and_then(|f| f.timer) {
-		doc.cancel_timer_for(root, timer);
-	}
+	// A second finger takes over from the first.
+	cancel(doc, grid);
 	// On a phone ([`Grid::set_touch`]) a finger that lands on a coasting
 	// transcript only stops it: neither its rest nor its lift asks for more,
 	// though a drag still takes the dashes.
@@ -101,7 +100,7 @@ fn hold(doc: &mut Document, root: NodeId) {
 		}
 		finger.held = true;
 		let y = finger.touch.y;
-		doc.add_class(grid.track.bar, "scrub");
+		scrub(doc, grid, true);
 		grid.show_bar(doc);
 		seek(doc, grid, term, y);
 		grabbed = true;
@@ -138,7 +137,7 @@ pub fn moved(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 				let along = (ev.y - start.y).abs() > (ev.x - start.x).abs();
 				if grid.track.phone && along {
 					finger.held = true;
-					doc.add_class(grid.track.bar, "scrub");
+					scrub(doc, grid, true);
 					turned = seek(doc, grid, term, ev.y);
 					grid.show_bar(doc);
 					return;
@@ -170,7 +169,7 @@ pub fn up(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 			doc.cancel_timer_for(root, timer);
 		}
 		if finger.held {
-			doc.remove_class(grid.track.bar, "scrub");
+			scrub(doc, grid, false);
 		} else if finger.touch.panned {
 			// It scrolled the transcript, so on a phone its flick coasts on as
 			// one there does.
@@ -199,7 +198,14 @@ pub fn cancel(ui: &mut Document, grid: &mut Grid) {
 	if let Some(timer) = finger.timer {
 		ui.cancel_timer_for(grid.root, timer);
 	}
-	ui.remove_class(grid.track.bar, "scrub");
+	scrub(ui, grid, false);
+}
+
+/// Opens the rail under a dragging finger or lets it narrow. The back
+/// button is out of the way meanwhile.
+fn scrub(ui: &mut Document, grid: &Grid, on: bool) {
+	ui.toggle_class(grid.track.bar, "scrub", on);
+	ui.toggle_class(grid.pill.el, "scrub", on);
 }
 
 /// Puts the knob at viewport y `y` on the track and, when the tick nearest
