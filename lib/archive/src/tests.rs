@@ -646,6 +646,47 @@ fn write_rar5_vint(mut val: u64, out: &mut Vec<u8>) {
 	}
 }
 
+/// Frames a RAR5 header body with its CRC-32 and size.
+fn frame_rar5_header(body: &[u8]) -> Vec<u8> {
+	let mut sized = Vec::new();
+	write_rar5_vint(body.len() as u64, &mut sized);
+	sized.extend_from_slice(body);
+	let mut out = Vec::with_capacity(4 + sized.len());
+	out.extend_from_slice(&crc32(&sized).to_le_bytes());
+	out.extend_from_slice(&sized);
+	out
+}
+
+/// Builds a RAR5 archive holding one symlink, `link` → `target`, whose header
+/// declares `name_size` and `target_size` whatever the real lengths are.
+fn pack_rar5_symlink(name_size: u64, target_size: u64) -> Vec<u8> {
+	let mut rec = Vec::new();
+	write_rar5_vint(5, &mut rec); // extra record type 5 = redirection
+	write_rar5_vint(1, &mut rec); // Unix symlink
+	write_rar5_vint(0, &mut rec); // flags
+	write_rar5_vint(target_size, &mut rec);
+	rec.extend_from_slice(b"target");
+	let mut extra = Vec::new();
+	write_rar5_vint(rec.len() as u64, &mut extra);
+	extra.extend_from_slice(&rec);
+
+	let mut file_hdr = Vec::new();
+	write_rar5_vint(2, &mut file_hdr); // header type 2 = file
+	write_rar5_vint(1, &mut file_hdr); // flags: extra area
+	write_rar5_vint(extra.len() as u64, &mut file_hdr);
+	for _ in 0..5 {
+		write_rar5_vint(0, &mut file_hdr); // file flags, size, attributes, compression, host OS
+	}
+	write_rar5_vint(name_size, &mut file_hdr);
+	file_hdr.extend_from_slice(b"link");
+	file_hdr.extend_from_slice(&extra);
+
+	let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+	out.extend_from_slice(&frame_rar5_header(&[1, 0, 0])); // main header
+	out.extend_from_slice(&frame_rar5_header(&file_hdr));
+	out
+}
+
 /// Builds a RAR4 stored archive.
 fn pack_rar4_stored(files: &[(&str, &[u8])]) -> Vec<u8> {
 	let mut out = vec![0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00];
@@ -703,15 +744,6 @@ fn pack_rar5(name: &str, data: &[u8], password: Option<&str>, encrypt_headers: b
 		}
 		padded
 	};
-	let frame_plain_hdr = |body: &[u8]| -> Vec<u8> {
-		let mut sized = Vec::new();
-		write_rar5_vint(body.len() as u64, &mut sized);
-		sized.extend_from_slice(body);
-		let mut out = Vec::with_capacity(4 + sized.len());
-		out.extend_from_slice(&crc32(&sized).to_le_bytes());
-		out.extend_from_slice(&sized);
-		out
-	};
 	let derive =
 		|pw: &str, salt: &[u8; 16], kdf_count: u8| -> ([u8; 32], [u8; 32], [u8; 8], [u8; 4]) {
 			type HmacSha256 = Hmac<Sha256>;
@@ -767,11 +799,11 @@ fn pack_rar5(name: &str, data: &[u8], password: Option<&str>, encrypt_headers: b
 		enc_hdr.extend_from_slice(&hdr_salt);
 		enc_hdr.extend_from_slice(&check);
 		enc_hdr.extend_from_slice(&csum);
-		out.extend_from_slice(&frame_plain_hdr(&enc_hdr));
+		out.extend_from_slice(&frame_rar5_header(&enc_hdr));
 	}
 
 	let push_block = |out: &mut Vec<u8>, body: &[u8], iv_seed: u8| {
-		let framed = frame_plain_hdr(body);
+		let framed = frame_rar5_header(body);
 		if let Some(key) = &hdr_key {
 			let iv = [iv_seed; 16];
 			out.extend_from_slice(&iv);
@@ -1450,6 +1482,30 @@ fn archive_rar4_and_rar5_plain_and_encrypted() {
 
 	// Truncated RAR.
 	assert!(Archive::open(&rar5[..12], Format::Rar, Limits::DEFAULT).is_err());
+}
+
+#[test]
+fn rar5_lengths_past_their_area_are_rejected() {
+	let valid = pack_rar5_symlink(4, 6);
+	let ar = Archive::open(&valid, Format::Rar, Limits::DEFAULT).unwrap();
+	assert_eq!(ar.entries()[0].path, "link");
+	assert_eq!(ar.entries()[0].link_target.as_deref(), Some("target"));
+
+	// Sizes just past the area, and every size that would wrap an unchecked
+	// `cursor + size` back into the archive.
+	let wrapping = (0..=valid.len() as u64).map(|back| u64::MAX - back);
+	for size in [64, i64::MAX as u64].into_iter().chain(wrapping) {
+		let name = pack_rar5_symlink(size, 6);
+		assert!(
+			matches!(Archive::open(&name, Format::Rar, Limits::DEFAULT), Err(Error::Malformed(_))),
+			"name size {size:#x}"
+		);
+
+		// A redirection record that does not fit is ignored, like an unknown one.
+		let target = pack_rar5_symlink(4, size);
+		let ar = Archive::open(&target, Format::Rar, Limits::DEFAULT).unwrap();
+		assert_eq!(ar.entries()[0].link_target, None, "target size {size:#x}");
+	}
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

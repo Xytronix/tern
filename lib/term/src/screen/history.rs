@@ -268,8 +268,10 @@ impl Screen {
 
 	/// Keeps at most `lines` lines of scrollback from now on (at least the
 	/// screen's height): a lower cap drops the oldest lines at once,
-	/// with the surfaces they anchored, and gives back their storage.
+	/// with the surfaces they anchored, and gives back their storage. An
+	/// outline ([`Screen::outline`]) keeps none past that height.
 	pub fn set_scrollback_lines(&mut self, lines: usize) {
+		let lines = if self.outlined { 0 } else { lines };
 		self.config.scrollback_lines = lines;
 		self.scroll.history_cap = lines.max(self.rows);
 		if self.history_len() + self.shell.elided.folded() <= self.scroll.history_cap {

@@ -1091,6 +1091,13 @@ pub enum Output {
 	},
 }
 
+impl Output {
+	/// Whether it is the user's input for the program, lost if it is dropped.
+	pub const fn is_input(&self) -> bool {
+		matches!(self, Self::Event(_) | Self::Typed(_) | Self::Escape | Self::Press(_))
+	}
+}
+
 /// What a commit chip's hover card shows of its commit, as the host found
 /// it ([`Output::ReadCommit`], [`View::commit_read`]).
 #[derive(Clone, Debug, PartialEq, Eq)]

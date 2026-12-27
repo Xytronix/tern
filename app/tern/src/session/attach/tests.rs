@@ -814,6 +814,47 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	assert!(!saved(&s).1.window_zoomed);
 }
 
+/// Other windows' choices reach the settings, never a window that kept its
+/// own; one an older build saved has none and starts as the settings say.
+#[cfg(desktop)]
+#[test]
+fn a_window_reopens_with_its_own_files_pane() {
+	use crate::daemon::{
+		client::{self, Welcome},
+		identity::Identity,
+		wire::VERSION,
+	};
+
+	let window = |setting: bool| {
+		let mut settings = crate::settings::Settings::default();
+		settings.file_tree.open = setting;
+		Session::new(settings, PathBuf::from("/tmp"), true)
+	};
+	let relaunched = |saved: &Structure, setting: bool| {
+		let mut s = window(setting);
+		s.attach(client::recording(VERSION, None).0, Welcome {
+			ids:      1 << 20,
+			layout:   Some(serde_json::to_string(saved).expect("structure serializes")),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		(s.files_open(), s.take_files_landing())
+	};
+	for open in [true, false] {
+		let mut s = window(!open);
+		s.set_files_open(open);
+		let mut saved = s.structure(LOCAL);
+		assert_eq!(relaunched(&saved, !open), (open, true), "without a slide");
+		assert_eq!(relaunched(&saved, open), (open, false), "nothing to change");
+		saved.files_open = None;
+		assert_eq!(relaunched(&saved, !open), (!open, false), "an older build's");
+	}
+}
+
 #[test]
 fn session_and_block_notes_round_trip_and_are_named() {
 	let new = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
@@ -932,6 +973,32 @@ fn session_locks_round_trip_and_older_sessions_read_unlocked() {
 	let old: SavedSpace =
 		serde_json::from_str(r#"{"id":1,"name":"work"}"#).expect("an older session parses");
 	assert!(!old.locked);
+}
+
+#[test]
+fn project_name_remains_shared_after_reopen_but_legacy_names_stay_independent() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	let tab = s.tab().expect("initial tab").id;
+	s.name_tab(tab, Some("Lobster"));
+	let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
+	let saved: Structure = serde_json::from_str(&json).expect("structure parses");
+	s.rename_space(s.space, "Temporary".into());
+	s.adopt(LOCAL, saved, Adopt::Update);
+	assert_eq!(s.current_space().name, "Lobster");
+	s.name_tab(tab, Some("Expenses"));
+	assert_eq!(s.current_space().name, "Expenses");
+	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Expenses");
+
+	let mut legacy = s.structure(LOCAL);
+	legacy.spaces[0] = serde_json::from_value(serde_json::json!({
+		"id": native(s.space), "name": "Old projects",
+	}))
+	.expect("an older session parses");
+	s.adopt(LOCAL, legacy, Adopt::Update);
+	s.name_tab(tab, Some("Books"));
+	assert_eq!(s.current_space().name, "Old projects");
+	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Books");
 }
 
 #[test]
@@ -1781,14 +1848,15 @@ fn a_window_that_showed_a_remote_session_gets_one_here_only_if_that_host_fails()
 	// stays here.
 	let remote = tagged(host, 1);
 	s.spaces.push(Space {
-		id:        remote,
-		name:      String::from("work"),
-		key:       String::new(),
-		locked:    false,
-		folded:    false,
-		note:      None,
-		park:      Park::default(),
-		protected: Vec::new(),
+		id:         remote,
+		name:       String::from("work"),
+		shared_tab: None,
+		key:        String::new(),
+		locked:     false,
+		folded:     false,
+		note:       None,
+		park:       Park::default(),
+		protected:  Vec::new(),
 	});
 	s.switch_space(remote);
 	s.set_host_state(host, HostState::Connected);

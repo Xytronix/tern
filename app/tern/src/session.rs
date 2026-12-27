@@ -159,6 +159,11 @@ pub struct Session {
 	/// Last measured tab area in logical pixels, for automatic placement;
 	/// square until the view first lays out.
 	pub(crate) stage_size: stencil_math::Size,
+	/// Whether the window shows the Files pane ([`Self::files_open`]).
+	files_open:            bool,
+	/// That came with the window's opening, for the view to show at once
+	/// ([`Self::take_files_landing`]).
+	files_landing:         bool,
 	/// Preferences.
 	pub settings:          Settings,
 	/// omp's themes and its choice among them ([`Self::theme`]).
@@ -678,14 +683,15 @@ impl Session {
 		};
 		let mut session = Self {
 			spaces: vec![Space {
-				id:        1,
-				name:      String::from(DEFAULT_SPACE),
-				key:       webdata::space_key(),
-				locked:    false,
-				protected: Vec::new(),
-				folded:    false,
-				note:      None,
-				park:      Park::default(),
+				id:         1,
+				name:       String::from(DEFAULT_SPACE),
+				shared_tab: None,
+				key:        webdata::space_key(),
+				locked:     false,
+				protected:  Vec::new(),
+				folded:     false,
+				note:       None,
+				park:       Park::default(),
 			}],
 			space: 1,
 			tabs: Vec::new(),
@@ -706,6 +712,8 @@ impl Session {
 			},
 			panes: Vec::new(),
 			stage_size: stencil_math::Size::new(1.0, 1.0),
+			files_open: settings.file_tree.open,
+			files_landing: false,
 			settings,
 			themes,
 			out: Outbox {
@@ -849,6 +857,7 @@ impl Session {
 			user_home: home_dir(),
 		};
 		session.new_tab();
+		session.share_first_tab_name(session.space);
 		session.fresh = session.focus_id();
 		session
 	}
@@ -864,6 +873,7 @@ impl Session {
 		settings.native_surfaces = true;
 		settings.new_blocks = Default::default();
 		let mut session = Self::new(settings, home_dir(), true);
+		session.rename_tab(None);
 		session.fresh = None;
 		session.replace_embedded_screen(screen, link, inbox);
 		session
@@ -1429,16 +1439,24 @@ impl Session {
 		}
 	}
 
+	/// The session name the tab shares, else its own, before pane titles.
+	pub(crate) fn tab_name<'a>(&'a self, tab: &'a Tab) -> Option<&'a str> {
+		self
+			.space_of(tab.space)
+			.filter(|space| space.shared_tab == Some(tab.id))
+			.map(|space| space.name.as_str())
+			.or(tab.name.as_deref())
+	}
+
 	/// What to call tab `tab`: its name, else its [focused
 	/// leaf](Tab::focused_leaf)'s label (a focused `PiP` never names it). An
 	/// unnamed tab whose focused pane's checkout the window shows carries its
 	/// branch's pull request (`name · #123`), since its program no longer
 	/// names it ([`Self::shows_checkout`]).
 	pub fn tab_title(&self, tab: &Tab) -> String {
-		match &tab.name {
-			Some(name) => name.clone(),
-			None => self.auto_title(tab),
-		}
+		self
+			.tab_name(tab)
+			.map_or_else(|| self.auto_title(tab), str::to_owned)
 	}
 
 	/// What `tab` is called without a name: its focused leaf's
@@ -1458,8 +1476,9 @@ impl Session {
 	/// [`Self::tab_title`] as a window title puts it: its name, else its
 	/// focused leaf's [`Pane::caption`] (the studio layout).
 	pub fn tab_caption(&self, tab: &Tab) -> String {
-		tab.name
-			.clone()
+		self
+			.tab_name(tab)
+			.map(str::to_owned)
 			.or_else(|| {
 				self
 					.pane(tab.focused_leaf())
@@ -2745,6 +2764,7 @@ impl Session {
 	/// the next tab of its space (else the previous) takes its place.
 	fn remove_tab(&mut self, index: usize) -> Tab {
 		let tab = self.tabs.remove(index);
+		self.unlink_tab_name(tab.space, tab.id);
 		tracing::debug!(id = tab.id, "tab closed");
 		self
 			.plugin
@@ -3338,6 +3358,7 @@ impl Session {
 				.or_else(|| (space == self.space).then_some(id))
 		};
 		let mut tab = self.tabs.remove(at);
+		self.unlink_tab_name(from, id);
 		tab.space = space;
 		self.tabs.push(tab);
 		self.nav.active = active.and_then(|id| self.tab_index(id)).unwrap_or(0);
@@ -3434,6 +3455,7 @@ impl Session {
 		self.spaces.push(Space {
 			id,
 			name,
+			shared_tab: None,
 			key: webdata::space_key(),
 			locked: false,
 			protected: Vec::new(),
@@ -3444,17 +3466,56 @@ impl Session {
 		self.switch_space(id);
 		let cwd = cwd.unwrap_or_else(|| self.tab_dir());
 		self.new_tab_in(cwd);
+		self.share_first_tab_name(id);
 		id
 	}
 
-	/// Renames space `id` (blank names are ignored).
+	/// Links a just-created session's first tab unless it came with its own
+	/// name.
+	fn share_first_tab_name(&mut self, id: u64) {
+		let first = self.tabs.iter().find(|t| t.space == id);
+		if let Some(tab) = first.filter(|tab| tab.name.is_none())
+			&& let Some(space) = self.spaces.iter_mut().find(|s| s.id == id)
+		{
+			space.shared_tab = Some(tab.id);
+			self.touch();
+		}
+	}
+
+	/// The tab that can rename its session: it still shares the name and has
+	/// no sibling tabs with their own titles.
+	pub(crate) fn shared_name_tab(&self, id: u64) -> Option<u64> {
+		let linked = self.space_of(id)?.shared_tab?;
+		let mut tabs = self.tabs.iter().filter(|t| t.space == id);
+		let first = tabs.next()?;
+		(first.id == linked && tabs.next().is_none()).then_some(linked)
+	}
+
+	fn unlink_tab_name(&mut self, space: u64, tab: u64) {
+		if let Some(space) = self
+			.spaces
+			.iter_mut()
+			.find(|s| s.id == space && s.shared_tab == Some(tab))
+		{
+			space.shared_tab = None;
+		}
+	}
+
+	/// Gives space `id` an independent name, preserving its tab's previous
+	/// title. Blank names are ignored.
 	pub fn rename_space(&mut self, id: u64, name: String) {
 		let name = name.trim();
 		if name.is_empty() {
 			return;
 		}
 		if let Some(space) = self.spaces.iter_mut().find(|s| s.id == id) {
-			name.clone_into(&mut space.name);
+			tab::override_space_name(&mut space.name, &mut space.shared_tab, name, |linked| {
+				self
+					.tabs
+					.iter_mut()
+					.find(|tab| tab.space == id && tab.id == linked)
+					.map(|tab| &mut tab.name)
+			});
 			self.touch();
 		}
 	}
@@ -3623,16 +3684,18 @@ impl Session {
 		}
 	}
 
-	/// Names tab `id`, active or not (`None` or blank: back to its pane's
-	/// label).
+	/// Names tab `id`, and its session too if this is its only tab and still
+	/// shares the name. A blank name goes back to the pane's label.
 	pub fn name_tab(&mut self, id: u64, name: Option<&str>) {
-		let name = name
-			.map(str::trim)
-			.filter(|n| !n.is_empty())
-			.map(str::to_owned);
-		if let Some(tab) = self.tab_by_id_mut(id) {
-			tab.name = name;
+		let Some(at) = self.tab_index(id) else { return };
+		let tab = &self.tabs[at];
+		let name = name.map(str::trim).filter(|n| !n.is_empty());
+		if let Some(space) = self.spaces.iter_mut().find(|s| s.id == tab.space) {
+			tab::rename_shared_tab(&mut space.name, &mut space.shared_tab, id, name, || {
+				!self.tabs.iter().any(|t| t.space == tab.space && t.id != id)
+			});
 		}
+		self.tabs[at].name = name.map(str::to_owned);
 		self.touch();
 	}
 
@@ -4338,6 +4401,40 @@ impl Session {
 		self.save_settings();
 	}
 
+	/// Whether the window shows the Files pane: its own choice, which its
+	/// saved structure keeps. A window without one starts as
+	/// [`FileTreeSettings::open`](crate::settings::FileTreeSettings::open)
+	/// says.
+	pub const fn files_open(&self) -> bool {
+		self.files_open
+	}
+
+	/// Shows or hides this window's Files pane, leaving the other windows'
+	/// alone.
+	pub fn set_files_open(&mut self, open: bool) {
+		if self.files_open != open {
+			self.files_open = open;
+			self.files_landing = false;
+			self.touch();
+		}
+	}
+
+	/// [`Self::set_files_open`] as part of the window's opening (its saved
+	/// structure came, maybe after the first frame): nobody toggled the pane,
+	/// so it doesn't slide.
+	pub fn land_files_open(&mut self, open: bool) {
+		if self.files_open != open {
+			self.set_files_open(open);
+			self.files_landing = true;
+		}
+	}
+
+	/// Whether [`Self::land_files_open`] changed the pane since the view last
+	/// asked.
+	pub const fn take_files_landing(&mut self) -> bool {
+		std::mem::replace(&mut self.files_landing, false)
+	}
+
 	/// Puts the widget bar away, or shows it again, and saves it.
 	pub fn set_widgets_hidden(&mut self, hidden: bool) {
 		self.settings.widgets_hidden = hidden;
@@ -4602,7 +4699,7 @@ mod looks;
 mod outbox;
 mod pane;
 mod poll;
-mod tab;
+pub(crate) mod tab;
 #[cfg(native)]
 pub use arrangement::Shown;
 pub use arrangement::{

@@ -5937,6 +5937,23 @@ fn a_long_press_opens_the_context_menu_instead_of_clicking() {
 	assert_eq!(app.log, ["down", "move", "up"]);
 }
 
+#[test]
+fn a_lift_past_the_slop_without_a_move_is_no_tap() {
+	let mut app = app();
+	let body = app.ui.body();
+	let button = el(&mut app, body, Tag::Button);
+	log_presses(&mut app, button);
+	let slop = tuning().touch_slop;
+	send(&mut app, touch_down(1, 5.0, 5.0), Some(button));
+	send(&mut app, touch_up(1, 5.0, 6.0 + slop), Some(button));
+	assert_eq!(app.log, ["down", "up"]);
+
+	app.log.clear();
+	send(&mut app, touch_down(1, 5.0, 5.0), Some(button));
+	send(&mut app, touch_up(1, 5.0, 4.0 + slop), Some(button));
+	assert_eq!(app.log, ["down", "up", "click"]);
+}
+
 /// The scale `node`'s animations give it now (1 without one).
 fn animated_scale(app: &App, node: NodeId) -> f32 {
 	let overlay = app.ui.node(node).anim.overlay();

@@ -492,6 +492,8 @@ pub enum TermAction {
 	Typed,
 	/// A selection gesture finished with text selected.
 	Selected,
+	/// The current Native prompt's directory button was activated.
+	CopyPromptDirectory,
 	/// A detected or surface link was clicked.
 	OpenUrl {
 		/// Target URL or path.
@@ -1797,7 +1799,7 @@ impl Grid {
 			<div class="tv">
 				<div ref={&mut body} class="tv-grid">
 					<div ref={&mut rows} class="tv-rows" aria-label={stencil_i18n::tr!("grid.label")}/>
-					<div ref={&mut pbars} class="tv-pbars" aria-hidden="true"/>
+					<div ref={&mut pbars} class="tv-pbars"/>
 					<div ref={&mut blocks} class="tv-blocks"/>
 					<div ref={&mut flashes} class="tv-flashes" aria-hidden="true"/>
 					<span ref={&mut chip} class="tv-copied" aria-hidden="true"/>
@@ -1839,6 +1841,7 @@ impl Grid {
 		}
 		doc.on_capture_event(root, EventKind::Wheel, move |doc, ev| wheel::began(doc, root, ev));
 		doc.on_capture_event(root, EventKind::Swipe, move |doc, ev| wheel::swiped(doc, root, ev));
+		prompt::wire_directory_copy(doc, pbars, root);
 		doc.on_event(root, EventKind::PointerDown, move |doc, ev| pointerdown(doc, root, ev));
 		doc.on_event(root, EventKind::PointerMove, move |doc, ev| pointermove(doc, root, ev));
 		doc.on_event(root, EventKind::PointerUp, move |doc, ev| pointerup(doc, root, ev));
@@ -1916,7 +1919,11 @@ impl Grid {
 			editor: Editor { fx_top, ..Editor::default() },
 			typing: Typing { input, ..Typing::default() },
 			sizing: Sizing { font: 12, ..Sizing::default() },
-			drawn: Drawn { rows_el: rows, bars: prompt::Bars::new(pbars, glyphs), ..Drawn::default() },
+			drawn: Drawn {
+				rows_el: rows,
+				bars: prompt::Bars::new(pbars, glyphs).with_directory_buttons(),
+				..Drawn::default()
+			},
 			view: Viewport::default(),
 			scrolling: Scrolling::default(),
 			surfaces: Surfaces { blocks_el: blocks, layer, cover, ..Surfaces::default() },

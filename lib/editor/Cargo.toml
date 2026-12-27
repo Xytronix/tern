@@ -78,6 +78,7 @@ stencil-cfg.workspace = true
 
 [dev-dependencies]
 gif.workspace = true
+stencil-checkout.workspace = true
 stencil-theme-geist.workspace = true
 
 [lints]

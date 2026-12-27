@@ -1300,6 +1300,7 @@ impl Session {
 		self.spaces.push(Space {
 			id,
 			name,
+			shared_tab: None,
 			key: super::webdata::space_key(),
 			locked: false,
 			protected: Vec::new(),
@@ -1314,6 +1315,7 @@ impl Session {
 			remote_home()
 		};
 		self.open_tab(id, cwd);
+		self.share_first_tab_name(id);
 		id
 	}
 
@@ -1345,17 +1347,19 @@ impl Session {
 		if self.spaces.is_empty() {
 			let space = self.id_on(LOCAL);
 			self.spaces.push(Space {
-				id:        space,
-				name:      String::from(DEFAULT_SPACE),
-				key:       super::webdata::space_key(),
-				locked:    false,
-				protected: Vec::new(),
-				folded:    false,
-				note:      None,
-				park:      Park::default(),
+				id:         space,
+				name:       String::from(DEFAULT_SPACE),
+				shared_tab: None,
+				key:        super::webdata::space_key(),
+				locked:     false,
+				protected:  Vec::new(),
+				folded:     false,
+				note:       None,
+				park:       Park::default(),
 			});
 			self.space = space;
 			self.open_tab(space, self.local_home());
+			self.share_first_tab_name(space);
 		}
 		if current {
 			let local = self

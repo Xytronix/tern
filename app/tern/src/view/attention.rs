@@ -988,6 +988,8 @@ fn entry_page(app: &mut Tern, page: NodeId, row: &Row) {
 	let output = pane
 		.and_then(|p| p.term.as_ref())
 		.filter(|_| command.is_some() || matches!(row.alert, Alert::Exited(_)))
+		// An outline keeps no scrollback: it would copy only the output's end.
+		.filter(|t| !t.with_screen_summary(|s| s.outline))
 		.and_then(|t| t.screen().last_command_output())
 		.filter(|o| !o.trim().is_empty());
 	let busy = pane.is_some_and(crate::session::Pane::busy);
@@ -1162,6 +1164,8 @@ fn more_menu(app: &mut Tern, more: NodeId) {
 		.session
 		.pane(row.pane)
 		.and_then(|p| p.term.as_ref())
+		// As in the entry's own preview ([`detail`]): never only its end.
+		.filter(|t| !t.with_screen_summary(|s| s.outline))
 		.and_then(|t| t.screen().last_command_output());
 	let tab = app
 		.session
