@@ -1408,6 +1408,46 @@ fn a_window_that_closes_ends_its_recording() {
 	}
 }
 
+/// What ends a recording is not what ends a `/live` call: one the window
+/// hosts still answers its program.
+#[cfg(desktop)]
+#[test]
+fn ending_dictation_leaves_a_live_call_alone() {
+	use crate::{
+		daemon::wire::{LiveAsk, LiveOp, Request},
+		live_audio::Media,
+		view::Tern,
+	};
+
+	type End = fn(&mut Session, hosts::HostId);
+	let ends: [(&str, End); 6] = [
+		("setting", |s, _| {
+			s.settings.remote_dictation = false;
+			s.save_settings();
+		}),
+		("disconnected", |s, host| s.disconnect_host(host)),
+		("detached", |s, host| s.detach_host(host)),
+		("shown as another window", |s, host| s.show_host_window(host, String::from("3"))),
+		("closed for good", |s, _| s.close_window()),
+		("quit", |s, _| s.leave_daemon()),
+	];
+	for (why, end) in ends {
+		let mut app = Tern::new(session());
+		let RemotePane { host, client, sent, .. } = remote_pane(&mut app);
+		let media = Media::of(&app.session.settings);
+		app.session.live.host_idle(host, &client, 7, "call");
+		end(&mut app.session, host);
+		let ids = (7, String::from("call"), client.conn_id());
+		app.session
+			.live
+			.call(host, &client, ids, LiveAsk::Mute { muted: true }, &media);
+		assert!(
+			sends(&sent, &|r| matches!(r, Request::LiveReply { op: LiveOp::Mute, error: None, .. })),
+			"{why}: the call goes on"
+		);
+	}
+}
+
 /// A recording does not outlive the window's audio, however that goes: the
 /// worker that captures keeps nothing of it alive.
 #[cfg(desktop)]

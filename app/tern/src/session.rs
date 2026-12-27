@@ -2404,19 +2404,16 @@ impl Session {
 		}
 	}
 
-	/// Ends the dictation and live calls this window hosts, as it closes or
-	/// quits: a client detached here reports no
+	/// Ends the recording this window makes, as it closes or quits: a client
+	/// detached here reports no
 	/// [`Update::Lost`](crate::daemon::client::Update::Lost), and a remote
 	/// host's may stay linked until the process exits.
 	#[cfg(desktop)]
-	fn end_audio(&self) {
+	fn end_dictation(&self) {
 		for client in self.clients() {
 			client.drop_mic_gesture();
 		}
 		self.live.revoke_mic();
-		for host in &self.hosts {
-			self.live.reconnected(host.id, None);
-		}
 	}
 
 	/// The user typed or pressed in this window: the programs it shows

@@ -1994,7 +1994,7 @@ impl Session {
 	/// ([`Redial::closed`]). The window publishes nothing more.
 	pub fn close_window(&mut self) {
 		#[cfg(desktop)]
-		self.end_audio();
+		self.end_dictation();
 		#[cfg(native)]
 		{
 			self.attached.connecting = None;
@@ -2055,7 +2055,7 @@ impl Session {
 	#[cfg(native)]
 	pub fn leave_daemon(&mut self) {
 		#[cfg(desktop)]
-		self.end_audio();
+		self.end_dictation();
 		self.publish();
 		self.attached.connecting = None;
 		self.attached.restart = None;

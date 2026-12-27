@@ -103,6 +103,11 @@ impl LiveAudio {
 		self.mics.0.lock().take();
 	}
 
+	/// Host `host` left the window: its recording ends.
+	pub(crate) fn end_mic(&self, host: HostId) {
+		self.mics.reconnected(host, None);
+	}
+
 	/// Apply a microphone request using the viewer's settings, not the host's.
 	pub(crate) fn mic(
 		&self,

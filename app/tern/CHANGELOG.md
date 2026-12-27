@@ -19,12 +19,6 @@ versions (`src/changelog.rs`).
 
 - **Remote dictation**: turn it on in Settings › Agents › Chat to use this computer's microphone for push-to-talk in omp on another machine
 
-### Fixed
-
-#### omp & agent chats
-
-- Disconnecting a remote host during omp's `/live` could leave this computer's microphone and speaker in use
-
 ## 1.0.5
 
 ### Changed

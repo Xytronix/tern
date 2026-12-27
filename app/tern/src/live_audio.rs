@@ -244,6 +244,21 @@ impl LiveAudio {
 		});
 	}
 
+	/// Hosts call `call` of pane `pane` with a peer that opened no device.
+	#[cfg(test)]
+	pub(crate) fn host_idle(&self, host: HostId, client: &Client, pane: u64, call: &str) {
+		let key = (host, client.conn_id(), pane, call.to_owned());
+		let levels = Arc::new(Levels::default());
+		let peer = Arc::new(LivePeerCore::new(
+			callbacks(Arc::downgrade(&self.calls), key.clone(), client, &levels),
+			LiveOptions::default(),
+		));
+		self
+			.calls
+			.lock()
+			.insert(key, Arc::new(Hosted { peer, levels }));
+	}
+
 	/// Host `host`'s connection is now `conn` (`None`: it is gone): the
 	/// calls of any other end with it, as its daemon ended them.
 	pub fn reconnected(&self, host: HostId, conn: Option<u64>) {
