@@ -29,7 +29,7 @@ use super::{ClientKind, Daemon, Note, Notes, Pane, Reply};
 #[cfg(doc)]
 use super::{Request, attention::Attention};
 use crate::{
-	activity,
+	activity::{self, Phase},
 	attention::{Answer, AttentionState},
 	daemon::{
 		identity::{self, Actor},
@@ -70,10 +70,12 @@ struct Owed {
 	/// The number of the first state posted with it, and when the
 	/// notification goes instead; `None` before one was.
 	posted: Option<(u64, Instant)>,
-	/// The look that found it posted no state to carry it, and none does
-	/// later: its notification goes once its pane's calls before it are told
-	/// ([`Live::due`]).
-	held:   bool,
+	/// No state from this number on carries it: the look that found it posted
+	/// none, or one that says a turn finished, which must not alert for a turn
+	/// that failed. Its notification goes once its pane's calls before it are
+	/// told, and only when the gateway took none of the states already
+	/// `posted` with it ([`Live::due`]).
+	held:   Option<u64>,
 }
 
 impl Live {
@@ -83,27 +85,35 @@ impl Live {
 		Self { surface: Surface::new(runs), owed: Vec::new(), asked: Vec::new(), conn, front: false }
 	}
 
-	/// Takes the held calls with no call of their pane left before them: their
-	/// notifications are due.
+	/// Takes the held calls that no unanswered state carries, with no call of
+	/// their pane left before them: their notifications are due.
 	fn due(&mut self) -> Vec<Owed> {
 		let mut before = Vec::new();
 		self
 			.owed
 			.extract_if(.., |owed| {
-				if !owed.held {
+				let untold = owed.held.is_none() || owed.posted.is_some();
+				if untold {
 					before.push(owed.push.pane);
 				}
-				owed.held && !before.contains(&owed.push.pane)
+				!untold && !before.contains(&owed.push.pane)
 			})
 			.collect()
 	}
 }
 
-/// What `owed` has a surface's next state carry, `panes` standing as they do.
-fn call(owed: &[Owed], panes: &BTreeMap<u64, Pane>) -> Call {
+/// Whether a state in `phase` tells of `push`: not of a turn that failed when
+/// it says that one finished.
+fn tells(phase: Phase, push: &Push) -> bool {
+	phase != Phase::Finished || push.kind != Kind::Failed
+}
+
+/// What `owed` has a surface's next state, in `phase`, carry, `panes` standing
+/// as they do.
+fn call(owed: &[Owed], phase: Phase, panes: &BTreeMap<u64, Pane>) -> Call {
 	owed
 		.iter()
-		.filter(|owed| !owed.held)
+		.filter(|owed| owed.held.is_none() && tells(phase, &owed.push))
 		.map(|Owed { push, posted, .. }| {
 			let state = panes
 				.get(&push.pane)
@@ -128,12 +138,12 @@ fn calls(call: &Push, panes: &BTreeMap<u64, Pane>) -> bool {
 }
 
 /// The calls `owed` to `grant` that a state posted to its live surface
-/// carries: what its sender needs to end it in time for the notifications
-/// that tell them otherwise.
+/// carries, or that wait for its answer: what its sender needs to end it in
+/// time for the notifications that tell them otherwise.
 fn carried(owed: &[Owed], grant: &Grant, panes: &BTreeMap<u64, Pane>) -> Vec<Carried> {
 	owed
 		.iter()
-		.filter(|owed| !owed.held && calls(&owed.push, panes))
+		.filter(|owed| calls(&owed.push, panes))
 		.filter_map(|Owed { push, posted, .. }| {
 			posted.map(|(first, by)| Carried {
 				first,
@@ -332,7 +342,11 @@ impl Daemon {
 			}
 		} else if !replaced && let Some(live) = earlier {
 			// No answer is heard any more that its held calls could go after.
-			let held = live.owed.into_iter().filter(|owed| owed.held).collect();
+			let held = live
+				.owed
+				.into_iter()
+				.filter(|owed| owed.held.is_some() && owed.posted.is_none())
+				.collect();
 			self.fall_back(grant, held, unix_now(), Instant::now());
 		}
 		self.asks_kept();
@@ -561,7 +575,7 @@ impl Daemon {
 				});
 				live
 					.owed
-					.push(Owed { push: call, posted: None, held: false });
+					.push(Owed { push: call, posted: None, held: None });
 			}
 		}
 		self.surfaces_due(&announced, matches!(watch, Watch::Here { .. }), at, now);
@@ -700,15 +714,17 @@ impl Daemon {
 				attached,
 				here,
 				announced: announced.contains(&grant),
-				call: call(&live.owed, &self.panes),
+				call: shown
+					.as_ref()
+					.map_or(Call::None, |shown| call(&live.owed, shown.phase, &self.panes)),
 				now,
 			};
 			let post = live.surface.look(&seen);
 			// The calls left to it at this look go with the state it posts, and
 			// an end carries none.
 			if post.as_ref().is_none_or(|post| post.event == Event::End) {
-				for owed in &mut live.owed {
-					owed.held |= owed.posted.is_none();
+				for owed in live.owed.iter_mut().filter(|owed| owed.posted.is_none()) {
+					owed.held.get_or_insert(0);
 				}
 			}
 			if let Some(post) = post {
@@ -730,8 +746,12 @@ impl Daemon {
 		let seq = given.next_shown(unix_ms());
 		let calls = match self.push.surfaces.get_mut(grant) {
 			Some(live) if post.event != Event::End => {
-				for owed in live.owed.iter_mut().filter(|owed| !owed.held) {
-					owed.posted.get_or_insert((seq, now + ALERT_LIFE));
+				for owed in live.owed.iter_mut().filter(|owed| owed.held.is_none()) {
+					if tells(post.shown.phase, &owed.push) {
+						owed.posted.get_or_insert((seq, now + ALERT_LIFE));
+					} else {
+						owed.held = Some(seq);
+					}
 				}
 				carried(&live.owed, given, &self.panes)
 			},
@@ -893,9 +913,17 @@ impl Daemon {
 			return;
 		};
 		if end == End::Sent && event != Event::End {
-			live
-				.owed
-				.retain(|owed| owed.posted.is_none_or(|(first, _)| first > seq));
+			live.owed.retain(|owed| {
+				owed.posted.is_none_or(|(first, _)| first > seq)
+					|| owed.held.is_some_and(|from| from <= seq)
+			});
+		}
+		// Every state before this one was answered or is posted no more: none
+		// told what is left of the calls this one does not carry.
+		for owed in &mut live.owed {
+			if owed.held.is_some_and(|from| from <= seq) {
+				owed.posted = None;
+			}
 		}
 		match live.surface.answered(event, end, latest, attached, now) {
 			Step::Nothing | Step::Told => {},

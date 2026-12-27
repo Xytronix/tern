@@ -149,7 +149,7 @@ pub(in crate::daemon) struct Post {
 
 impl Post {
 	/// The post starting a surface that shows `shown`.
-	pub(in crate::daemon) fn start(shown: Shown) -> Self {
+	pub(in crate::daemon) const fn start(shown: Shown) -> Self {
 		let call = Call::Alert;
 		Self { event: Event::Start, shown, call, dismiss_s: 0 }
 	}
@@ -460,6 +460,11 @@ impl Surface {
 					&& !seen.attached
 					&& !self.started
 					&& !self.unstartable;
+				if anew && shown.phase == Phase::Finished {
+					// A start always alerts, and nobody is alerted of a turn that
+					// finished.
+					return None;
+				}
 				if anew && seen.here {
 					self.withheld = true;
 					return None;
@@ -556,8 +561,16 @@ impl Surface {
 				}
 				Step::FallBack
 			},
-			Event::Update if missing && !self.unstartable && self.posted.is_some() => {
-				if self.here {
+			Event::Update
+				if missing
+					&& !self.unstartable
+					&& let Some(posted) = &self.posted =>
+			{
+				if posted.phase == Phase::Finished {
+					// A start would alert for it.
+					self.stand = Stand::Off;
+					Step::FallBack
+				} else if self.here {
 					// The host tells its user itself: once they are gone.
 					self.withheld = true;
 					self.stand = Stand::Off;

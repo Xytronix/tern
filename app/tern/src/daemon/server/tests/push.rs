@@ -861,7 +861,7 @@ fn a_finished_turn_waiting_for_a_failure_gives_way_to_its_panes_next_finished_tu
 	let mut wrong = Vec::new();
 	for (next, status, expected) in [
 		(&[WORKING, DONE][..], 202, &[][..]),
-		(&[WORKING, DONE], 413, &["alert"]),
+		(&[WORKING, DONE], 413, &["failed"]),
 		(&[WORKING, DONE, CLEAR], 202, &["finished"]),
 		(&[WORKING, DONE, CLEAR], 413, &["failed", "finished"]),
 	] {
@@ -1099,4 +1099,75 @@ fn a_gateway_goes_with_a_test_that_panics_though_a_connection_is_open() {
 	}));
 	assert!(test.is_err());
 	assert!(thread.is_disconnected(), "its thread is over");
+}
+
+#[test]
+fn a_turn_that_finished_alerts_no_phone_that_asks_for_none() {
+	let mut wrong = Vec::new();
+	for turns in [TurnAlerts::Off, TurnAlerts::Failures] {
+		let (url, posts, go) = held_gateway(vec![409; 2]);
+		let given = PushGrant { turns, activity: true, ..grant(&url) };
+		let (wakeup, mut daemon, _given, _phone) = asking(given);
+		daemon.note(Note::Gone(2));
+		let now = Instant::now();
+		written(&mut daemon, 7, WORKING);
+		daemon.push_due(now);
+		assert_eq!(heard_as(&next_post(&posts)), "silent");
+		// It finishes before the gateway says that the phone runs no surface.
+		written(&mut daemon, 7, DONE);
+		daemon.push_due(now);
+		drop(go);
+		for _ in 0..2 {
+			outcome(&mut daemon, &wakeup);
+		}
+		assert_eq!(heard_as(&next_post(&posts)), "silent");
+		if let Ok(post) = posts.recv_timeout(Duration::from_millis(200)) {
+			wrong.push((turns, heard_as(&post).to_owned(), post.1["state"]["state"].clone()));
+		}
+	}
+	assert_eq!(wrong, []);
+}
+
+#[test]
+fn a_failure_before_a_finished_turn_is_told_by_no_state_that_says_finished() {
+	let mut wrong = Vec::new();
+	// What the gateway answers a state posted with the failure alone, if one
+	// was, and what the phone hears.
+	for (first, expected) in [
+		(None, &["failed"][..]),
+		(Some(202), &["alert"]),
+		(Some(413), &["alert", "failed"]),
+		(Some(500), &["alert", "failed"]),
+	] {
+		let (url, posts, go) = held_gateway(first.into_iter().collect());
+		let given = PushGrant { turns: TurnAlerts::Failures, activity: true, ..grant(&url) };
+		let (wakeup, mut daemon, _given, _phone) = asking(given);
+		let now = Instant::now();
+		written(&mut daemon, 7, FAILED);
+		if first.is_some() {
+			daemon.push_due(now);
+		}
+		written(&mut daemon, 7, WORKING);
+		written(&mut daemon, 7, DONE);
+		daemon.push_due(now);
+		drop(go);
+		let mut told = Vec::new();
+		let until = Instant::now() + Duration::from_secs(3);
+		while Instant::now() < until {
+			if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
+				daemon.note(note);
+			}
+			for post in posts.try_iter().filter(|post| heard_as(post) != "silent") {
+				if post.1["state"]["state"] == "finished" {
+					told.push(String::from("a finished turn"));
+				} else {
+					told.push(heard_as(&post).to_owned());
+				}
+			}
+		}
+		if told != expected {
+			wrong.push((first, told));
+		}
+	}
+	assert_eq!(wrong, []);
 }
