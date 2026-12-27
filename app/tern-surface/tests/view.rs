@@ -20,7 +20,7 @@ use stencil_ui::{
 use tern_surface::{
 	Attachment, AttachmentKind, Chat, ChatWidth, Checkout, CommitCard, EditOp, EditSent, Edited,
 	Env, Intro, OMP_RICHTEXT_FLAVOR, Output, Place, Ran, RunId, Shell, Tags,
-	kinds::editing::EXPECT_MS,
+	kinds::editing::{EXPECT_MS, HOLD_MS},
 	view::{DESIGN_FONT, TAB_WIDTH, View},
 };
 
@@ -7012,9 +7012,9 @@ fn native_edits_fit_the_text_the_program_will_hold() {
 			json!({"ev": "edit", "sf": "s1", "id": "ed", "from": 5, "to": 5, "text": "", "cursor": 5, "len": 11})
 		)
 	);
-	// A key whose effect is unknown: the program's own text stands.
+	// Return sends the text: the program's own stands.
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("!"));
-	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.view.sent(&mut pane.app.ui, EditSent::Submit);
 	let host = pane.view.host_text(&mut pane.app.ui, false);
 	assert_eq!(host, None, "not shown to the host");
 	let host = pane
@@ -7049,8 +7049,9 @@ fn typing_drawn(pane: &Pane) -> String {
 /// stays however long the program draws nothing (still starting, or busy),
 /// with the program's ghost going on after it while the ghost leads with
 /// it, and goes when a frame shows it, or once the program drew on without
-/// showing it for the wait. A key of unknown effect (Return) leaves the
-/// program's own text.
+/// showing it for the wait. A key of unknown effect (an arrow, a paste)
+/// leaves it drawn until the program answers, for a shorter wait; Return
+/// leaves the program's own text.
 #[test]
 fn typing_draws_at_the_caret_until_the_program_shows_it() {
 	let mut pane = Pane::new();
@@ -7088,10 +7089,34 @@ fn typing_draws_at_the_caret_until_the_program_shows_it() {
 	assert_eq!(typing_drawn(&pane), "hey{!}|");
 	wait(&mut pane, 2.0);
 	assert_eq!(typing_drawn(&pane), "hey|");
+	// An arrow after typing: the typing stays until the program answers, and
+	// what is typed after it waits for the program to place it.
+	pane.view.sent(&mut pane.app.ui, EditSent::Text("?"));
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.view.sent(&mut pane.app.ui, EditSent::Text("x"));
+	assert_eq!(typing_drawn(&pane), "hey{?}|");
+	pane.frame(json!([["set", "ed", {"text": "hey?", "cursor": 4}]]));
+	pane.sync();
+	assert_eq!(typing_drawn(&pane), "hey?|");
+	pane.frame(json!([["set", "ed", {"text": "heyx?", "cursor": 4}]]));
+	pane.sync();
+	assert_eq!(typing_drawn(&pane), "heyx|?");
+	// Read in one go, a word typed and deleted leaves the text as it was:
+	// the program draws on without a new one, and the short wait ends it.
+	pane.frame(json!([["set", "ed", {"text": "hey", "cursor": 3}]]));
+	pane.sync();
+	pane.view.sent(&mut pane.app.ui, EditSent::Text(" you"));
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.frame(json!([["set", "ed", {"placeholder": "Ask anything"}]]));
+	pane.sync();
+	wait(&mut pane, HOLD_MS);
+	assert_eq!(typing_drawn(&pane), "hey{ you}|");
+	wait(&mut pane, 2.0);
+	assert_eq!(typing_drawn(&pane), "hey|");
 	// Return after typing: the program's own text until it shows what
 	// those did.
 	pane.view.sent(&mut pane.app.ui, EditSent::Text("?"));
-	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	pane.view.sent(&mut pane.app.ui, EditSent::Submit);
 	assert_eq!(typing_drawn(&pane), "hey|");
 	pane.frame(json!([["set", "ed", {"text": "", "cursor": 0}]]));
 	pane.sync();
