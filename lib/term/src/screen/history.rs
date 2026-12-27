@@ -297,7 +297,8 @@ impl Screen {
 	/// dropping the anchor would end the surface. Folded output goes only
 	/// whole, and nothing goes while a fold or an overflow marker would stay:
 	/// mirrors follow a trim from a snapshot, which leaves out what markers
-	/// hold ([`Screen::click_marker`] on theirs would do nothing).
+	/// hold ([`Screen::click_marker`] on theirs would do nothing). Images
+	/// placed wholly on lines that went go with them.
 	/// Returns how many lines went.
 	pub fn trim_scrollback(&mut self, lines: usize) -> usize {
 		let oldest = self.scroll.pushed - self.history_len() as u64;
@@ -324,6 +325,7 @@ impl Screen {
 		}
 		self.scroll.history.shrink_to_fit();
 		self.bar_index_trim();
+		self.graphics_trim();
 		self.history_dropped();
 		dropped
 	}
