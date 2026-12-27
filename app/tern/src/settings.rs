@@ -147,6 +147,9 @@ pub const PARK_PILE_SIZE_RANGE: (f32, f32) = (0.5, 2.0);
 /// Most frames [`Settings::frames_queued`] lets the GPU queue.
 pub const MAX_FRAMES_QUEUED: u8 = 3;
 
+/// Largest [`Settings::relayout_on_close`] threshold (panes).
+pub const MAX_RELAYOUT_ON_CLOSE: u8 = 12;
+
 /// Longest [`CursorSettings::glide`] (ms).
 pub const MAX_CURSOR_GLIDE: u16 = 240;
 
@@ -631,6 +634,21 @@ pub struct Settings {
 	/// [`Settings::font_family_italic`] are; empty draws the Font
 	/// families' bold italic (not the bold or italic font's).
 	pub font_family_bold_italic: String,
+	/// Whether bold text draws bold (Settings › Appearance › Bold font's
+	/// switch); off, it draws as regular text, in its own color still. Each
+	/// style is on its own: bold italic text has
+	/// [`Settings::font_style_bold_italic`].
+	pub font_style_bold:         bool = true,
+	/// Whether italic text draws italic (Settings › Appearance › Italic
+	/// font's switch); off, it draws as regular text.
+	pub font_style_italic:       bool = true,
+	/// Whether bold italic text draws bold italic (Settings › Appearance ›
+	/// Bold italic font's switch); off, it draws as regular text.
+	pub font_style_bold_italic:  bool = true,
+	/// Whether the grid slants italic text whose font has no italic
+	/// (Settings › Appearance › Synthetic italics); off, it stays upright.
+	/// Bold is never synthesized.
+	pub font_synthetic_style:    bool = true,
 	/// The grid's text weight (within [`WEIGHT_RANGE`]); bold draws
 	/// heavier ([`stencil_termview`] derives it).
 	pub font_weight:             u16 = DEFAULT_WEIGHT,
@@ -975,6 +993,10 @@ pub struct Settings {
 	/// Place new blocks): where the tab has room, or always right of or
 	/// below it (`Session::placement`).
 	pub new_splits:              SplitDir,
+	/// Re-arranges a tab's remaining blocks into an even layout
+	/// ([`crate::layout::Node::relayout`]) when closing a block leaves fewer
+	/// than this many (0: never; Settings › General › Relayout on close).
+	pub relayout_on_close:       u8,
 	/// Where New agent block opens the agent.
 	pub agent_placement:         AgentPlacement,
 	/// What a press on another session's tab does.
@@ -1810,6 +1832,7 @@ impl Settings {
 			.tabs_width
 			.map(|px| px.clamp(MIN_TABS_WIDTH, MAX_TABS_WIDTH));
 		settings.frames_queued = settings.frames_queued.clamp(1, MAX_FRAMES_QUEUED);
+		settings.relayout_on_close = settings.relayout_on_close.min(MAX_RELAYOUT_ON_CLOSE);
 		settings.scroll_speed = settings
 			.scroll_speed
 			.clamp(SCROLL_SPEED_RANGE.0, SCROLL_SPEED_RANGE.1);
@@ -2129,10 +2152,10 @@ pub const MAX_HIBERNATE_RSS_MB: u32 = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HibernateSettings {
-	/// Experimental opt-in: off, no pane goes to sleep, by idling, on a
-	/// daemon restart or when asked; sleeping panes still wake.
+	/// Off, no pane goes to sleep, by idling, on a daemon restart or when
+	/// asked; sleeping panes still wake.
 	#[side(host)]
-	pub enabled:              bool = false,
+	pub enabled:              bool = true,
 	/// Minutes a hidden pane idles before it hibernates (0: never).
 	#[side(host)]
 	pub idle_minutes:         u32 = 15,

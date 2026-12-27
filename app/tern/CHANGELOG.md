@@ -13,15 +13,76 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
-### Fixed
+### Added
 
-- Text still being composed (Japanese, Chinese, Korean) moved into a question an agent opened, a composer opened over the terminal, the main chat when a subagent's closed, or a restarted pane
-- Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
+- Relayout on close setting (Settings › General › Tabs and splits): re-arrange remaining blocks into an even layout when closing one leaves fewer than the set count (off by default)
+- **Markdown Contents**: jump between nested headings in Rendered or Source view and see which section you're editing
+- **Find uses from a definition**: ⌘/Ctrl-click or F12 on a symbol's definition lists its uses without the declaration
+- **Turn off bold and italics**: switches beside the Bold, Italic and Bold italic fonts draw that terminal text in the regular font (Settings › Appearance › Text)
+- Settings › Appearance › Text › Synthetic italics: turn off to keep italic terminal text upright when its font has no italic
+
+#### iOS & Android
+
+- Pull a hidden picture-in-picture block inward from either screen edge and release to bring it back, or tap its edge tab as before
+
+#### Plugins
+
+- Columns can sit side by side on a computer and stack on a phone showing the same block, with a `basis` such as `"60ch"` in a wrapping row
+
+### Changed
+
+- **Hibernation on by default**: idle omp and ACP chats sleep to free memory and wake when you return (macOS and Linux; Settings › Agents › Hibernate idle panes)
+- **One project name**: rename a new window's first tab once to update the tab, session and window together
+- Close block shortcuts close the focused pane, then its tab if empty, and the window if it was the last tab
+- Browser automation allowlists now restrict navigation to HTTP and HTTPS and enforce host restrictions on network loads more strictly.
+- A third block in a tab now stacks below the right one and leaves the left one at full height, instead of taking a row across the bottom
+
+#### iOS & Android
+
+- On Android, scrolling and dragging follow your finger more closely
 
 #### omp & agent chats
 
+- Code blocks in the Reader and Spine chat styles show their language as an icon in its GitHub color, and Copy and Run as icons that slide out on hover in Spine
+
+### Fixed
+
+- Deleting or discarding files in a git block could remove files outside the repository through a folder that had become a symlink
+- Git branch names and revisions that start with a dash could be read as command options, and Git Undo accepted malformed branch records
+- Encrypted PDFs that declare a longer key than their encryption uses failed to open
+- Opening a malformed PDF whose bookmarks or links point back at themselves crashed Tern
+- Edit Cell crashed Tern on deeply nested XML instead of reporting an error
+- In SQLite, declining a commit could mark a comment instead of the SQL keyword or crash on non-ASCII text
+- Some damaged RAR files could not be listed, or failed to open without saying what was wrong
+- Hovering over a file path followed by a long run of punctuation in the terminal could make Tern pause
+- Task boards could slow down when card text contained many unmatched brackets or backticks
+- Pasting a long query into Manual search could freeze Tern; searches over 16 distinct words or 4096 bytes now return no results
+- Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
+- A malformed TIFF image could crash Tern by running it out of memory
+- Text still being composed (Japanese, Chinese, Korean) moved into a question an agent opened, a composer opened over the terminal, the main chat when a subagent's closed, or a restarted pane
+
+#### Browser blocks
+
+- Video and animations could trigger accessibility updates on every frame even when only the pixels changed
+
+#### macOS
+
+- After an update, Tern could hold on to a second copy of terminal history until the programs it started ended
+
+#### Windows
+
+- omp chats in WSL panes came back empty or as a bare shell after an update or restart
+
+#### omp & agent chats
+
+- Antigravity's model picker offered thinking levels the highlighted model doesn't have, and picking it could warn about a missing effort level
 - Long agent chats could freeze or drop frames while receiving large updates or running with Clawdi open
 - Text just typed in omp's composer disappeared for a moment after an arrow key, a paste or a word delete while omp was busy
+- Code blocks in your own messages showed dark or light squares behind their top corners in the Reader chat style
+
+#### Plugins
+
+- Overlapping `tern.secrets.set` calls for one name could fail or store a mix of both values when the system keychain was unavailable
 
 #### iOS & Android
 

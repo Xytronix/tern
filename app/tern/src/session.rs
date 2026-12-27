@@ -678,14 +678,15 @@ impl Session {
 		};
 		let mut session = Self {
 			spaces: vec![Space {
-				id:        1,
-				name:      String::from(DEFAULT_SPACE),
-				key:       webdata::space_key(),
-				locked:    false,
-				protected: Vec::new(),
-				folded:    false,
-				note:      None,
-				park:      Park::default(),
+				id:         1,
+				name:       String::from(DEFAULT_SPACE),
+				shared_tab: None,
+				key:        webdata::space_key(),
+				locked:     false,
+				protected:  Vec::new(),
+				folded:     false,
+				note:       None,
+				park:       Park::default(),
 			}],
 			space: 1,
 			tabs: Vec::new(),
@@ -849,6 +850,7 @@ impl Session {
 			user_home: home_dir(),
 		};
 		session.new_tab();
+		session.share_first_tab_name(session.space);
 		session.fresh = session.focus_id();
 		session
 	}
@@ -864,6 +866,7 @@ impl Session {
 		settings.native_surfaces = true;
 		settings.new_blocks = Default::default();
 		let mut session = Self::new(settings, home_dir(), true);
+		session.rename_tab(None);
 		session.fresh = None;
 		session.replace_embedded_screen(screen, link, inbox);
 		session
@@ -1429,16 +1432,24 @@ impl Session {
 		}
 	}
 
+	/// The session name the tab shares, else its own, before pane titles.
+	pub(crate) fn tab_name<'a>(&'a self, tab: &'a Tab) -> Option<&'a str> {
+		self
+			.space_of(tab.space)
+			.filter(|space| space.shared_tab == Some(tab.id))
+			.map(|space| space.name.as_str())
+			.or(tab.name.as_deref())
+	}
+
 	/// What to call tab `tab`: its name, else its [focused
 	/// leaf](Tab::focused_leaf)'s label (a focused `PiP` never names it). An
 	/// unnamed tab whose focused pane's checkout the window shows carries its
 	/// branch's pull request (`name · #123`), since its program no longer
 	/// names it ([`Self::shows_checkout`]).
 	pub fn tab_title(&self, tab: &Tab) -> String {
-		match &tab.name {
-			Some(name) => name.clone(),
-			None => self.auto_title(tab),
-		}
+		self
+			.tab_name(tab)
+			.map_or_else(|| self.auto_title(tab), str::to_owned)
 	}
 
 	/// What `tab` is called without a name: its focused leaf's
@@ -1458,8 +1469,9 @@ impl Session {
 	/// [`Self::tab_title`] as a window title puts it: its name, else its
 	/// focused leaf's [`Pane::caption`] (the studio layout).
 	pub fn tab_caption(&self, tab: &Tab) -> String {
-		tab.name
-			.clone()
+		self
+			.tab_name(tab)
+			.map(str::to_owned)
 			.or_else(|| {
 				self
 					.pane(tab.focused_leaf())
@@ -2319,9 +2331,18 @@ impl Session {
 			return;
 		}
 		self.hand_over_pips(at, id, pip::OVER_CLOSED);
+		let limit = usize::from(self.settings.relayout_on_close);
+		let stage = self.stage_size;
+		let min = self.room();
 		let tab = &mut self.tabs[at];
 		let previous = tab.root.cycle(id, -1);
 		tab.root.remove(id);
+		if limit > 0 && stage.w > 1.0 {
+			let left = tab.root.count();
+			if left > 1 && left < limit {
+				tab.root.relayout(stage, min);
+			}
+		}
 		if tab.focus == id {
 			tab.focus = previous.unwrap_or(id);
 			tab.zoomed = false;
@@ -2540,6 +2561,13 @@ impl Session {
 		self.open_split(focus, pane, None);
 	}
 
+	/// Least room automatic placement and close-relayout leave a pane, scaled
+	/// with the interface font size.
+	fn room(&self) -> stencil_math::Size {
+		let zoom = f32::from(self.settings.ui_size()) / f32::from(DEFAULT_FONT);
+		ROOM * zoom
+	}
+
 	/// Where automatic placement puts a new pane in leaf `focus`'s tab,
 	/// focused on `focus`: joining `focus`'s row or column when
 	/// [`Settings::new_splits`] picks a side, else [`Node::placement`] with
@@ -2551,8 +2579,7 @@ impl Session {
 			(SplitDir::Right, _) => Placement::Join(focus, Axis::Row),
 			(SplitDir::Below, _) => Placement::Join(focus, Axis::Column),
 			(SplitDir::Auto, Some(tab)) if self.stage_size.w > 1.0 => {
-				let zoom = f32::from(self.settings.ui_size()) / f32::from(DEFAULT_FONT);
-				tab.root.placement(self.stage_size, ROOM * zoom, focus)
+				tab.root.placement(self.stage_size, self.room(), focus)
 			},
 			(SplitDir::Auto, _) => Placement::Split(focus, Axis::Row),
 		}
@@ -2734,6 +2761,7 @@ impl Session {
 	/// the next tab of its space (else the previous) takes its place.
 	fn remove_tab(&mut self, index: usize) -> Tab {
 		let tab = self.tabs.remove(index);
+		self.unlink_tab_name(tab.space, tab.id);
 		tracing::debug!(id = tab.id, "tab closed");
 		self
 			.plugin
@@ -3327,6 +3355,7 @@ impl Session {
 				.or_else(|| (space == self.space).then_some(id))
 		};
 		let mut tab = self.tabs.remove(at);
+		self.unlink_tab_name(from, id);
 		tab.space = space;
 		self.tabs.push(tab);
 		self.nav.active = active.and_then(|id| self.tab_index(id)).unwrap_or(0);
@@ -3423,6 +3452,7 @@ impl Session {
 		self.spaces.push(Space {
 			id,
 			name,
+			shared_tab: None,
 			key: webdata::space_key(),
 			locked: false,
 			protected: Vec::new(),
@@ -3433,17 +3463,56 @@ impl Session {
 		self.switch_space(id);
 		let cwd = cwd.unwrap_or_else(|| self.tab_dir());
 		self.new_tab_in(cwd);
+		self.share_first_tab_name(id);
 		id
 	}
 
-	/// Renames space `id` (blank names are ignored).
+	/// Links a just-created session's first tab unless it came with its own
+	/// name.
+	fn share_first_tab_name(&mut self, id: u64) {
+		let first = self.tabs.iter().find(|t| t.space == id);
+		if let Some(tab) = first.filter(|tab| tab.name.is_none())
+			&& let Some(space) = self.spaces.iter_mut().find(|s| s.id == id)
+		{
+			space.shared_tab = Some(tab.id);
+			self.touch();
+		}
+	}
+
+	/// The tab that can rename its session: it still shares the name and has
+	/// no sibling tabs with their own titles.
+	pub(crate) fn shared_name_tab(&self, id: u64) -> Option<u64> {
+		let linked = self.space_of(id)?.shared_tab?;
+		let mut tabs = self.tabs.iter().filter(|t| t.space == id);
+		let first = tabs.next()?;
+		(first.id == linked && tabs.next().is_none()).then_some(linked)
+	}
+
+	fn unlink_tab_name(&mut self, space: u64, tab: u64) {
+		if let Some(space) = self
+			.spaces
+			.iter_mut()
+			.find(|s| s.id == space && s.shared_tab == Some(tab))
+		{
+			space.shared_tab = None;
+		}
+	}
+
+	/// Gives space `id` an independent name, preserving its tab's previous
+	/// title. Blank names are ignored.
 	pub fn rename_space(&mut self, id: u64, name: String) {
 		let name = name.trim();
 		if name.is_empty() {
 			return;
 		}
 		if let Some(space) = self.spaces.iter_mut().find(|s| s.id == id) {
-			name.clone_into(&mut space.name);
+			tab::override_space_name(&mut space.name, &mut space.shared_tab, name, |linked| {
+				self
+					.tabs
+					.iter_mut()
+					.find(|tab| tab.space == id && tab.id == linked)
+					.map(|tab| &mut tab.name)
+			});
 			self.touch();
 		}
 	}
@@ -3612,16 +3681,18 @@ impl Session {
 		}
 	}
 
-	/// Names tab `id`, active or not (`None` or blank: back to its pane's
-	/// label).
+	/// Names tab `id`, and its session too if this is its only tab and still
+	/// shares the name. A blank name goes back to the pane's label.
 	pub fn name_tab(&mut self, id: u64, name: Option<&str>) {
-		let name = name
-			.map(str::trim)
-			.filter(|n| !n.is_empty())
-			.map(str::to_owned);
-		if let Some(tab) = self.tab_by_id_mut(id) {
-			tab.name = name;
+		let Some(at) = self.tab_index(id) else { return };
+		let tab = &self.tabs[at];
+		let name = name.map(str::trim).filter(|n| !n.is_empty());
+		if let Some(space) = self.spaces.iter_mut().find(|s| s.id == tab.space) {
+			tab::rename_shared_tab(&mut space.name, &mut space.shared_tab, id, name, || {
+				!self.tabs.iter().any(|t| t.space == tab.space && t.id != id)
+			});
 		}
+		self.tabs[at].name = name.map(str::to_owned);
 		self.touch();
 	}
 
@@ -4591,7 +4662,7 @@ mod looks;
 mod outbox;
 mod pane;
 mod poll;
-mod tab;
+pub(crate) mod tab;
 #[cfg(native)]
 pub use arrangement::Shown;
 pub use arrangement::{
