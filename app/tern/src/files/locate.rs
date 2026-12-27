@@ -49,7 +49,7 @@ pub fn find(
 	roots.sort_by_key(|root| !matches!(stencil_vcs::detect(root), Ok(Some(_))));
 	let (near, capped) = locate::by_name(&roots, &name, stop, Instant::now() + SEARCH_FOR);
 	#[cfg(desktop)]
-	let (near, deleted) = history::apply(fate, near, stop);
+	let (near, deleted) = history::apply(fate, near, &roots, stop);
 	#[cfg(not(desktop))]
 	let deleted = None;
 	let mut near: Vec<wire::Near> = near
@@ -57,15 +57,7 @@ pub fn find(
 		.map(|n| wire::Near { path: path_string(&n.path), root: path_string(&n.root) })
 		.collect();
 	if let Some(to) = &renamed {
-		// Spelled as what was found in the same checkout is.
-		let (path, root) = roots
-			.iter()
-			.filter_map(|root| Some((to.strip_prefix(real(root)).ok()?, root)))
-			.min_by_key(|(rel, _)| rel.components().count())
-			.map_or_else(
-				|| (to.clone(), project_root(to)),
-				|(rel, root)| (root.join(rel), root.clone()),
-			);
+		let (path, root) = spelled(&roots, to).unwrap_or_else(|| (to.clone(), project_root(to)));
 		near.retain(|n| !same(Path::new(&n.path), to));
 		near.insert(0, wire::Near { path: path_string(&path), root: path_string(&root) });
 	}
@@ -77,6 +69,16 @@ pub fn find(
 		deleted: deleted.filter(|_| renamed.is_none()),
 		capped,
 	}
+}
+
+/// The file `to`, its folders' symlinks resolved, spelled below the checkout
+/// of `roots` that holds it, as what is found there is, and that checkout.
+fn spelled(roots: &[PathBuf], to: &Path) -> Option<(PathBuf, PathBuf)> {
+	roots
+		.iter()
+		.filter_map(|root| Some((to.strip_prefix(real(root)).ok()?, root)))
+		.min_by_key(|(rel, _)| rel.components().count())
+		.map(|(rel, root)| (root.join(rel), root.clone()))
 }
 
 /// Where `renames`, their folders' symlinks resolved, put the file at `path`,
@@ -139,7 +141,7 @@ mod history {
 		read,
 	};
 
-	use super::{super::wire::LastVersion, real, same};
+	use super::{super::wire::LastVersion, real, same, spelled};
 
 	/// How long git is asked what became of the file.
 	const GIT_FOR: Duration = Duration::from_secs(3);
@@ -186,12 +188,15 @@ mod history {
 	pub(super) fn apply(
 		told: Option<(Repo, Fate)>,
 		mut near: Vec<Near>,
+		roots: &[PathBuf],
 		stop: &AtomicBool,
 	) -> (Vec<Near>, Option<LastVersion>) {
 		match told {
 			None => (near, None),
 			Some((repo, Fate::Moved(to))) => {
-				let moved = Near { path: repo.root.join(to), root: repo.root };
+				let to = repo.root.join(to);
+				let (path, root) = spelled(roots, &to).unwrap_or((to, repo.root));
+				let moved = Near { path, root };
 				near.retain(|n| !same(&n.path, &moved.path));
 				near.insert(0, moved);
 				(near, None)
@@ -363,6 +368,20 @@ mod tests {
 			}
 			git(&root, &["reset", "-q", "--hard"]);
 		}
+	}
+
+	/// Git names files from its root with the symlinks resolved.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_moved_in_git_is_in_the_checkout_of_a_chat_that_works_through_a_symlink() {
+		let (_dir, root) = shop(&["src/old.rs"]);
+		let link = root.with_file_name("link");
+		std::os::unix::fs::symlink(&root, &link).expect("a symlink");
+		git(&root, &["mv", "src/old.rs", "src/new.rs"]);
+		git(&root, &["commit", "-qm", "two"]);
+		let found = look(&link, "src/old.rs");
+		assert_eq!(paths(&found), [link.join("src/new.rs")]);
+		assert_eq!(found.near[0].root, found.root);
 	}
 
 	#[test]

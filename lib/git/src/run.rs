@@ -5,16 +5,16 @@
 
 #[cfg(hosts)]
 use std::io::Write as _;
-use std::{
-	path::{Path, PathBuf},
-	process::{Command, Stdio},
-	time::Instant,
-};
 #[cfg(desktop)]
 use std::{
 	io::Read as _,
 	sync::atomic::{AtomicBool, Ordering},
 	time::Duration,
+};
+use std::{
+	path::{Path, PathBuf},
+	process::{Command, Stdio},
+	time::Instant,
 };
 
 use stencil_i18n::tr;

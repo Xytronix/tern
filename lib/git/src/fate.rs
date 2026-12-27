@@ -29,16 +29,55 @@ pub enum Fate {
 /// A file `HEAD` still holds was deleted (or moved, once staged) without a
 /// commit. A delete a merge commit alone made is not seen. Where a moved file
 /// cannot be followed further, its version before that move is the last known.
+/// Another file that took its new path since is not taken for it.
 pub fn of(repo: &Repo, path: &str, cancel: &AtomicBool, until: Instant) -> Option<Fate> {
 	let git = |args: &[&str]| repo.git_until(args, cancel, until);
-	// Whether `held` (`<rev>:<path>`) is a file; `None` when nothing is there.
-	let is_file = |held: &str| Some(line(&git(&["cat-file", "-t", held])?)? == "blob");
-	// The last commit that holds the file at `path`, the renames that took it
-	// from there, and whether those are only staged.
-	let left = |path: &str| {
-		if let Some(file) = is_file(&format!("HEAD:{path}")) {
-			if !file {
-				return None;
+	// Whether `<rev>:<path>` is a file.
+	let is_file = |rev: &str, path: &str| {
+		git(&["cat-file", "-t", &format!("{rev}:{path}")])
+			.is_some_and(|kind| line(&kind) == Some("blob"))
+	};
+	// The first commit after `since` that added (`A`) or deleted (`D`) `path`,
+	// and its parent; the last of all without `since`.
+	let change = |filter: &str, since: Option<&str>, path: &str| {
+		let filter = format!("--diff-filter={filter}");
+		let range = since.map_or_else(|| String::from("HEAD"), |since| format!("{since}..HEAD"));
+		let mut args = vec![
+			"--literal-pathspecs",
+			"log",
+			"--no-show-signature",
+			// Else a merge hides a branch that both added and deleted it.
+			"--full-history",
+			"--no-renames",
+			&filter,
+			"--format=%H %P",
+		];
+		args.extend(match since {
+			Some(_) => &["--ancestry-path", "--topo-order"][..],
+			None => &["-1"],
+		});
+		args.extend([&range, "--", path]);
+		let log = String::from_utf8(git(&args)?).ok()?;
+		Some(log.lines().next_back().and_then(|ids| {
+			let mut ids = ids.split(' ').map(str::to_owned);
+			Some((ids.next()?, ids.next()?))
+		}))
+	};
+	let mut path = path.to_owned();
+	// The commit that put the file at `path`, once it was followed there.
+	let mut since: Option<String> = None;
+	let mut last = None;
+	for _ in 0..HOPS {
+		let held = is_file("HEAD", &path);
+		// Added after the file came to `path`: maybe another one of that name.
+		let again = if held && since.is_some() {
+			change("A", since.as_deref(), &path)?
+		} else {
+			None
+		};
+		if held && again.is_none() {
+			if since.is_some() && repo.root.join(&path).is_file() {
+				return Some(Fate::Moved(path));
 			}
 			let head = git(&["rev-parse", "HEAD"])?;
 			let staged = git(&[
@@ -50,60 +89,45 @@ pub fn of(repo: &Repo, path: &str, cancel: &AtomicBool, until: Instant) -> Optio
 				"-z",
 				"HEAD",
 			]);
-			Some((line(&head)?.to_owned(), staged, true))
-		} else {
-			let log = git(&[
-				"--literal-pathspecs",
-				"log",
-				"-1",
-				"--no-show-signature",
-				// Else a merge hides a branch that both added and deleted it.
-				"--full-history",
-				"--no-renames",
-				"--diff-filter=D",
-				"--format=%H %P",
-				"HEAD",
-				"--",
-				path,
-			])?;
-			let mut ids = line(&log)?.split(' ');
-			let (commit, parent) = (ids.next()?, ids.next()?);
-			// The log of a folder is that of the files below it.
-			if !is_file(&format!("{parent}:{path}"))? {
-				return None;
+			let to = staged
+				.and_then(|moves| moved_to(&moves, &path))
+				.filter(|to| repo.root.join(to).is_file());
+			let rev = line(&head)?.to_owned();
+			return Some(to.map_or(Fate::Deleted { path, rev }, Fate::Moved));
+		}
+		let Some((commit, rev)) = change("D", since.as_deref(), &path)? else {
+			return last;
+		};
+		// The log of a folder is that of the files below it.
+		if !is_file(&rev, &path) {
+			return last;
+		}
+		if let Some((back, _)) = again {
+			let texts = git(&["rev-parse", &format!("{rev}:{path}"), &format!("{back}:{path}")])?;
+			let mut texts = texts.split(|&b| b == b'\n');
+			if texts.next() == texts.next() {
+				// The delete was undone.
+				since = Some(back);
+				continue;
 			}
-			let moves = git(&[
-				"diff-tree",
-				"-r",
-				"-M",
-				"--diff-filter=R",
-				"--name-status",
-				"--no-commit-id",
-				"-z",
-				commit,
-			]);
-			Some((parent.to_owned(), moves, false))
 		}
-	};
-	let mut path = path.to_owned();
-	let mut last = None;
-	for _ in 0..HOPS {
-		let Some((rev, moves, staged)) = left(&path) else {
-			return last;
-		};
-		let Some(to) = moves.and_then(|moves| moved_to(&moves, &path)) else {
-			return Some(Fate::Deleted { path, rev });
-		};
-		if repo.root.join(&to).is_file() {
-			return Some(Fate::Moved(to));
-		}
+		let moves = git(&[
+			"diff-tree",
+			"-r",
+			"-M",
+			"--diff-filter=R",
+			"--name-status",
+			"--no-commit-id",
+			"-z",
+			&commit,
+		]);
+		let to = moves.and_then(|moves| moved_to(&moves, &path));
 		last = Some(Fate::Deleted { path, rev });
-		if staged {
-			// No commit holds it as `to`: a file of that name in the history is
-			// another one.
+		let Some(to) = to else {
 			return last;
-		}
+		};
 		path = to;
+		since = Some(commit);
 	}
 	last
 }
@@ -297,6 +321,54 @@ mod tests {
 			fate(&repo, "a/old.rs"),
 			Some(Fate::Deleted { path: String::from("a/old.rs"), rev: held })
 		);
+	}
+
+	#[test]
+	fn another_file_at_the_new_path_is_not_the_moved_one() {
+		let (dir, repo) = repo("another");
+		let commit = |what: &str| {
+			git(dir.path(), &["add", "-A"]);
+			git(dir.path(), &["commit", "-qm", what]);
+		};
+		let new = dir.path().join("new.rs");
+		git(dir.path(), &["mv", "a/old.rs", "new.rs"]);
+		commit("moved");
+		let held = head(&repo);
+		fs::remove_file(&new).expect("the file");
+		commit("deleted");
+		git(dir.path(), &["revert", "--no-edit", "HEAD"]);
+		fs::write(&new, "edited\n").expect("the file");
+		commit("edited");
+		assert_eq!(
+			fate(&repo, "a/old.rs"),
+			Some(Fate::Moved(String::from("new.rs"))),
+			"its delete was undone"
+		);
+
+		git(dir.path(), &["reset", "-q", "--hard", &held]);
+		fs::remove_file(&new).expect("the file");
+		commit("deleted");
+		fs::write(&new, "another\n").expect("a file");
+		let deleted = Some(Fate::Deleted { path: String::from("new.rs"), rev: held });
+		assert_eq!(fate(&repo, "a/old.rs"), deleted, "not in git yet");
+		commit("another");
+		assert_eq!(fate(&repo, "a/old.rs"), deleted);
+	}
+
+	#[test]
+	fn a_moved_file_a_merge_kept_is_where_it_moved() {
+		let (dir, repo) = repo("kept");
+		git(dir.path(), &["branch", "-m", "main"]);
+		git(dir.path(), &["mv", "a/old.rs", "new.rs"]);
+		git(dir.path(), &["commit", "-qm", "moved"]);
+		git(dir.path(), &["checkout", "-qb", "side"]);
+		git(dir.path(), &["rm", "-q", "new.rs"]);
+		git(dir.path(), &["commit", "-qm", "deleted"]);
+		git(dir.path(), &["checkout", "-q", "main"]);
+		git(dir.path(), &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+		git(dir.path(), &["checkout", "-q", "main", "--", "new.rs"]);
+		git(dir.path(), &["commit", "-qm", "merge"]);
+		assert_eq!(fate(&repo, "a/old.rs"), Some(Fate::Moved(String::from("new.rs"))));
 	}
 
 	#[test]
