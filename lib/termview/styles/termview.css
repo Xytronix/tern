@@ -1508,6 +1508,16 @@ html.tn-phone {
 .tv-pb-chip.k-dir {
 	flex-shrink: 0;
 }
+.tv-pb:not(.past) button.tv-pb-chip.k-dir {
+	pointer-events: auto;
+	cursor: pointer;
+	&:hover {
+		background: var(--fill-3);
+	}
+	&:active {
+		background: var(--fill-4);
+	}
+}
 .tv-pb-t .sp {
 	margin-left: 0.6em;
 }

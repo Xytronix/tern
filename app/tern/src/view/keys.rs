@@ -891,6 +891,7 @@ fn applies_at(
 		Action::Run(command @ (Command::Save | Command::SaveAs | Command::Revert)) => {
 			command.available(app)
 		},
+		Action::Run(Command::CopyWorkingDirectory) => Command::CopyWorkingDirectory.available(app),
 		Action::Run(Command::LspGoToDefinition)
 			if draft.is_none()
 				&& !super::files::has_focus(app)

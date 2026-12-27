@@ -2812,6 +2812,131 @@ fn desktop_termlinks_sync_does_not_touch_dom_without_phone_marks() {
 }
 
 #[test]
+fn copy_working_directory_uses_the_pane_not_the_prompt_label() {
+	use crate::{layout::Axis, settings::Binding};
+
+	let temp = tempfile::tempdir().unwrap();
+	let left_dir = temp.path().join("first worktree");
+	let right_dir = temp.path().join("second worktree");
+	let mut app = Tern::new(Session::new(Settings::default(), left_dir.clone(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let left = app.session.focus_id().unwrap();
+	app.session.split_in(Axis::Row, right_dir.clone());
+	let right = app.session.focus_id().unwrap();
+
+	let prompt = |abbreviated| {
+		let bar = serde_json::json!({"v": 1, "left": [
+			{"k": "dir", "t": [{"t": abbreviated, "s": "anchor"}]}
+		]});
+		format!("\x1b_npp;p;{bar}\x1b\\\x1b]133;A\x07$ \x1b]133;B\x07")
+	};
+	let mut screen = stencil_term::Screen::new(80, 24);
+	screen.feed(prompt("~/old").as_bytes());
+	screen.feed(b"cd ~/short\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+	screen.feed(prompt("~/short").as_bytes());
+	let pane = app.session.pane_mut(left).unwrap();
+	pane.dir.host = Some(String::from("remote.example"));
+	pane.term = Some(stencil_term::Terminal::remote(screen, Played, &stencil_term::Inbox::new()));
+	app.session.pane_mut(right).unwrap().term = Some(stencil_term::Terminal::remote(
+		stencil_term::Screen::new(80, 24),
+		Played,
+		&stencil_term::Inbox::new(),
+	));
+
+	app.render();
+	frame_at(&mut app, 0.0);
+	frame_at(&mut app, 1000.0);
+	deliver(&mut app);
+	let click = |app: &mut Tern, node| {
+		let c = app.ui.rect(node).raw().center();
+		let (button, pointer, mods) = (PointerButton::Primary, Pointer::MOUSE, Modifiers::default());
+		app.ui.handle_input(InputEvent::PointerDown {
+			x: c.x,
+			y: c.y,
+			button,
+			clicks: 1,
+			pointer,
+			mods,
+		});
+		deliver(app);
+		app.ui
+			.handle_input(InputEvent::PointerUp { x: c.x, y: c.y, button, pointer, mods });
+		deliver(app);
+	};
+	let press = |app: &mut Tern, key| {
+		app.ui.handle_input(InputEvent::KeyDown {
+			key,
+			mods: Modifiers::default(),
+			repeat: false,
+			physical: Default::default(),
+		});
+		deliver(app);
+	};
+
+	let left_root = app.stage.pane_root(left).unwrap();
+	let past = app
+		.ui
+		.query_all_in(left_root, ".tv-pb.past:not(.gone) .k-dir")
+		.unwrap()[0];
+	click(&mut app, past);
+	assert_eq!(app.ui.copied(), None, "a historical directory must not copy today's path");
+
+	app.session.focus(right);
+	app.render();
+	deliver(&mut app);
+	let live = app
+		.ui
+		.query_all_in(left_root, ".tv-pb:not(.past):not(.gone) .k-dir")
+		.unwrap()[0];
+	click(&mut app, live);
+	assert_eq!(app.ui.copied(), left_dir.to_str(), "the live prompt copies the clicked pane");
+
+	app.session.focus(right);
+	app.render();
+	deliver(&mut app);
+	super::super::palette::open_commands(&mut app);
+	super::super::palette::set_query(&mut app, "Copy working directory");
+	press(&mut app, Key::Enter);
+	assert_eq!(app.ui.copied(), right_dir.to_str(), "the palette follows focus");
+
+	frame_at(&mut app, 1250.0);
+	super::super::menus::pane_menu(&mut app, left, stencil_termview::GridMenu {
+		x: 100.0,
+		y: 200.0,
+		..Default::default()
+	});
+	frame_at(&mut app, 1500.0);
+	let menu = app.menus.root().expect("the terminal pane menu");
+	let row = app
+		.ui
+		.query_all_in(menu, ".mi")
+		.unwrap()
+		.into_iter()
+		.find(|&row| app.ui.text_content(row).contains("Copy working directory"))
+		.expect("the pane menu's copy directory item");
+	app.ui.click(row);
+	deliver(&mut app);
+	assert_eq!(app.ui.copied(), left_dir.to_str(), "the menu follows the clicked pane");
+
+	let updated_dir = left_dir.join("nested");
+	app.session
+		.pane_mut(left)
+		.unwrap()
+		.dir
+		.path
+		.clone_from(&updated_dir);
+	app.session
+		.settings
+		.keybinds
+		.insert("f6".into(), Binding::One("copy_working_directory".into()));
+	super::super::keys::apply(&mut app);
+	app.render();
+	frame_at(&mut app, 1750.0);
+	press(&mut app, Key::F(6));
+	assert_eq!(app.ui.copied(), updated_dir.to_str(), "the shortcut uses the current directory");
+}
+
+#[test]
 fn grid_style_wires_windows_right_click_setting() {
 	let paste = Settings::default();
 	assert_eq!(
