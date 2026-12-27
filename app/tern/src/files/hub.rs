@@ -2514,10 +2514,15 @@ impl State {
 					before.store(true, Ordering::Relaxed);
 				}
 				let to = sink.clone();
+				let renames: Vec<(PathBuf, PathBuf)> = self
+					.renamed
+					.iter()
+					.map(|(from, to, _)| (from.clone(), to.clone()))
+					.collect();
 				let worker = stencil_thread::Builder::new("files-locate", stencil_thread::Qos::User)
 					.spawn(move || {
 						let (dir, path) = (expand_home(&dir), expand_home(&path));
-						let found = super::locate::find(&dir, &path, &written, &stop);
+						let found = super::locate::find(&dir, &path, &written, &renames, &stop);
 						if !stop.load(Ordering::Relaxed) {
 							to.send(Reply::Located { id, found });
 						}
@@ -4292,7 +4297,7 @@ fn placed(path: &Path) -> PathBuf {
 }
 
 /// Where `path` is once `from`, itself or a folder holding it, is `to`.
-fn below(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+pub(super) fn below(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 	let rest = path.strip_prefix(from).ok()?;
 	Some(if rest.as_os_str().is_empty() {
 		to.to_path_buf()

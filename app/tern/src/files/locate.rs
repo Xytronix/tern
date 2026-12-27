@@ -6,14 +6,17 @@
 //! [`Request::Locate`]: super::wire::Request::Locate
 
 use std::{
-	path::Path,
+	path::{Path, PathBuf},
 	sync::atomic::AtomicBool,
 	time::{Duration, Instant},
 };
 
 use stencil_files::{locate, proto::path_string, search::project_root};
 
-use super::wire::{self, Located};
+use super::{
+	hub::below,
+	wire::{self, Located},
+};
 
 /// How long the checkouts are searched.
 const SEARCH_FOR: Duration = Duration::from_secs(5);
@@ -24,9 +27,17 @@ const SEARCH_FOR: Duration = Duration::from_secs(5);
 /// Looks in the project holding `dir`, its other worktrees, then the
 /// repository `path` itself is in, if another (a folder outside any is not
 /// walked: it may be the whole disk). A file git saw move leads, whatever its
-/// name is now.
-pub fn find(dir: &Path, path: &Path, written: &str, stop: &AtomicBool) -> Located {
+/// name is now; before it one that `renames`, made in Tern (from, to; oldest
+/// first), moved.
+pub fn find(
+	dir: &Path,
+	path: &Path,
+	written: &str,
+	renames: &[(PathBuf, PathBuf)],
+	stop: &AtomicBool,
+) -> Located {
 	let mut roots = vec![project_root(existing(dir))];
+	let renamed = renamed(&roots[0], path, written, renames);
 	#[cfg(desktop)]
 	let fate = history::ask(&mut roots, path, written, stop);
 	let name = if written.is_empty() {
@@ -41,17 +52,42 @@ pub fn find(dir: &Path, path: &Path, written: &str, stop: &AtomicBool) -> Locate
 	let (near, deleted) = history::apply(fate, near, stop);
 	#[cfg(not(desktop))]
 	let deleted = None;
+	let mut near: Vec<wire::Near> = near
+		.into_iter()
+		.map(|n| wire::Near { path: path_string(&n.path), root: path_string(&n.root) })
+		.collect();
+	if let Some(to) = &renamed {
+		let first = wire::Near { path: path_string(to), root: path_string(&project_root(to)) };
+		near.retain(|n| n.path != first.path);
+		near.insert(0, first);
+	}
 	Located {
 		root: roots
 			.first()
 			.map_or_else(String::new, |root| path_string(root)),
-		near: near
-			.into_iter()
-			.map(|n| wire::Near { path: path_string(&n.path), root: path_string(&n.root) })
-			.collect(),
-		deleted,
+		near,
+		deleted: deleted.filter(|_| renamed.is_none()),
 		capped,
 	}
+}
+
+/// Where `renames` put the file at `path`, or at `written` below `root`, if
+/// it is still there.
+fn renamed(
+	root: &Path,
+	path: &Path,
+	written: &str,
+	renames: &[(PathBuf, PathBuf)],
+) -> Option<PathBuf> {
+	// An absolute `written` replaces `root`.
+	[path.to_owned(), root.join(written)]
+		.into_iter()
+		.find_map(|was| {
+			let now = renames
+				.iter()
+				.fold(was.clone(), |at, (from, to)| below(&at, from, to).unwrap_or(at));
+			(now != was && now.is_file()).then_some(now)
+		})
 }
 
 /// `dir`, or the nearest folder above it that is still there.
@@ -234,7 +270,7 @@ mod tests {
 	}
 
 	fn look(dir: &Path, written: &str) -> Located {
-		find(dir, &dir.join(written), written, &AtomicBool::new(false))
+		find(dir, &dir.join(written), written, &[], &AtomicBool::new(false))
 	}
 
 	fn paths(found: &Located) -> Vec<PathBuf> {
@@ -312,7 +348,7 @@ mod tests {
 		let (_a, root) = shop(&["new/b.rs"]);
 		let plain = tempfile::tempdir().expect("a folder");
 		put(plain.path(), "b.rs");
-		let found = find(plain.path(), &root.join("b.rs"), "b.rs", &AtomicBool::new(false));
+		let found = find(plain.path(), &root.join("b.rs"), "b.rs", &[], &AtomicBool::new(false));
 		assert_eq!(paths(&found).first(), Some(&root.join("new/b.rs")));
 		assert_eq!(found.root, path_string(&root));
 	}
@@ -323,7 +359,7 @@ mod tests {
 		let (_b, there) = shop(&["src/b.rs"]);
 		let path = there.join("lib/b.rs");
 		let text = path.to_str().expect("UTF-8");
-		let found = find(&here, &path, text, &AtomicBool::new(false));
+		let found = find(&here, &path, text, &[], &AtomicBool::new(false));
 		assert_eq!(paths(&found), [there.join("src/b.rs")]);
 	}
 }

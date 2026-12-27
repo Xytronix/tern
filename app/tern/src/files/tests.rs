@@ -1987,3 +1987,48 @@ fn project_replace_updates_open_buffer_via_ot_and_writes_unopened_atomically() {
 	// Unopened file was updated atomically on disk.
 	assert_eq!(std::fs::read_to_string(&closed_path).unwrap(), "fn fetch_gamma() {}\n");
 }
+
+/// A link to a file renamed in Tern since finds it by its new name, also
+/// after a second rename of its folder; once that is gone too, it does not.
+#[test]
+fn a_missing_file_is_found_where_tern_renamed_it() {
+	let (_dir, old) = fixture("old.txt", "text\n");
+	let root = old.parent().unwrap();
+	let (sub, moved) = (root.join("sub"), root.join("moved"));
+	std::fs::create_dir(&sub).unwrap();
+	let hub = hub();
+	let (tx, rx) = flume::unbounded();
+	let sink = Sink::Values(Arc::new(move |reply| {
+		let _ = tx.send(reply);
+	}));
+	let conn = hub.attach(Access::Edit, sink);
+	let steps = [(old.clone(), sub.join("new.txt")), (sub.clone(), moved.clone())];
+	for (id, (from, to)) in (1..).zip(steps) {
+		std::fs::rename(&from, &to).unwrap();
+		hub.request(conn, Request::Moved {
+			id,
+			key: id,
+			fresh: true,
+			from: from.to_string_lossy().into_owned(),
+			to: to.to_string_lossy().into_owned(),
+		});
+		assert_eq!(rx.recv_timeout(PATIENCE), Ok(Reply::Moved { id }));
+	}
+	let look = |id| {
+		hub.request(conn, Request::Locate {
+			id,
+			dir: root.to_string_lossy().into_owned(),
+			path: old.to_string_lossy().into_owned(),
+			written: "old.txt".into(),
+		});
+		match rx.recv_timeout(PATIENCE) {
+			Ok(Reply::Located { found, .. }) => found.near.into_iter().map(|n| n.path).collect(),
+			other => panic!("{other:?}"),
+		}
+	};
+	let now = moved.join("new.txt");
+	let found: Vec<String> = look(3);
+	assert_eq!(found, [now.to_string_lossy()]);
+	std::fs::remove_file(&now).unwrap();
+	assert!(look(4).is_empty());
+}
