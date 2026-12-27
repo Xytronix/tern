@@ -34,8 +34,9 @@ use crate::{
 	daemon::{
 		identity::{self, Actor},
 		push::{
-			self, ALERT_LIFE, Asks, Call, Desk, End, Event, Fact, Heard, Kind, Looker, Outcome,
-			Polled, Poller, Post, Push, Seen, Sender, Step, Store, Surface, Told, Watch, Watched,
+			self, ALERT_LIFE, Asks, Call, Carried, Desk, End, Event, Fact, Grant, Heard, Kind, Looker,
+			Outcome, Polled, Poller, Post, Push, Seen, Sender, Step, Store, Surface, Told, Watch,
+			Watched,
 		},
 		wire::PushGrant,
 	},
@@ -98,9 +99,8 @@ impl Live {
 	}
 }
 
-/// What `owed` has a surface's next state carry at `now`, `panes` standing as
-/// they do.
-fn call(owed: &[Owed], panes: &BTreeMap<u64, Pane>, now: Instant) -> Call {
+/// What `owed` has a surface's next state carry, `panes` standing as they do.
+fn call(owed: &[Owed], panes: &BTreeMap<u64, Pane>) -> Call {
 	owed
 		.iter()
 		.filter(|owed| !owed.held)
@@ -108,15 +108,39 @@ fn call(owed: &[Owed], panes: &BTreeMap<u64, Pane>, now: Instant) -> Call {
 			let state = panes
 				.get(&push.pane)
 				.map_or(AttentionState::Idle, |p| p.attention.calling());
-			let by = posted.map_or(now + ALERT_LIFE, |(_, by)| by);
 			match *posted {
-				_ if !push.kind.alerts(state) => Call::Silent { by },
-				Some((seq, _)) => Call::Pending { seq, by },
-				None => Call::Alert { by },
+				_ if !push.kind.alerts(state) => Call::Silent,
+				Some((seq, _)) => Call::Pending { seq },
+				None => Call::Alert,
 			}
 		})
 		.reduce(Call::and)
 		.unwrap_or(Call::None)
+}
+
+/// Whether `call` still calls for the user, `panes` standing as they do: a
+/// wait only while its pane waits unanswered.
+fn calls(call: &Push, panes: &BTreeMap<u64, Pane>) -> bool {
+	call.kind != Kind::NeedsYou
+		|| panes
+			.get(&call.pane)
+			.is_some_and(|p| p.attention.calling() == AttentionState::Waiting)
+}
+
+/// The calls `owed` to `grant` that a state posted to its live surface
+/// carries: what its sender needs to end it in time for the notifications
+/// that tell them otherwise.
+fn carried(owed: &[Owed], grant: &Grant, panes: &BTreeMap<u64, Pane>) -> Vec<Carried> {
+	owed
+		.iter()
+		.filter(|owed| !owed.held && calls(&owed.push, panes))
+		.filter_map(|Owed { push, posted, .. }| {
+			posted.map(|(first, by)| Carried {
+				first,
+				by: push::falls_back(grant, push.kind).then_some(by),
+			})
+		})
+		.collect()
 }
 
 /// The daemon's pushes.
@@ -676,7 +700,7 @@ impl Daemon {
 				attached,
 				here,
 				announced: announced.contains(&grant),
-				call: call(&live.owed, &self.panes, now),
+				call: call(&live.owed, &self.panes),
 				now,
 			};
 			let post = live.surface.look(&seen);
@@ -696,23 +720,30 @@ impl Daemon {
 	}
 
 	/// Hands `post` for grant `grant`'s live surface to the sender at `now`
-	/// (`at` in Unix seconds). When it cannot be sealed, the calls left to
-	/// the surface go as notifications.
+	/// (`at` in Unix seconds), for no longer than the calls it carries may
+	/// wait ([`carried`]). When it cannot be sealed, the calls left to the
+	/// surface go as notifications.
 	fn post_surface(&mut self, grant: &str, post: &Post, at: u64, now: Instant) {
 		let Some(given) = self.push.store.get(grant) else {
 			return;
 		};
 		let seq = given.next_shown(unix_ms());
-		match push::surface_message(given, post, seq, &self.push.host, at, now) {
+		let calls = match self.push.surfaces.get_mut(grant) {
+			Some(live) if post.event != Event::End => {
+				for owed in live.owed.iter_mut().filter(|owed| !owed.held) {
+					owed.posted.get_or_insert((seq, now + ALERT_LIFE));
+				}
+				carried(&live.owed, given, &self.panes)
+			},
+			_ => Vec::new(),
+		};
+		match push::surface_message(given, post, calls, seq, &self.push.host, at, now) {
 			Ok(message) => {
 				let (event, call) = (post.event.as_str(), post.call);
 				tracing::debug!(event, seq, ?call, device = %given.device, "posting a live surface");
 				self.push.sender.post(message);
 				self.push.store.posted(grant, seq, at);
 				if let Some(live) = self.push.surfaces.get_mut(grant) {
-					for owed in live.owed.iter_mut().filter(|owed| !owed.held) {
-						owed.posted.get_or_insert((seq, now + ALERT_LIFE));
-					}
 					// What its phone may answer: the questions still open
 					// among those it was shown, and this one.
 					let asks = &self.push.asks;
@@ -765,11 +796,7 @@ impl Daemon {
 			let Some(given) = self.push.store.get(grant) else {
 				return;
 			};
-			let waits = self
-				.panes
-				.get(&call.pane)
-				.is_some_and(|p| p.attention.calling() == AttentionState::Waiting);
-			if !push::falls_back(given, call.kind) || (call.kind == Kind::NeedsYou && !waits) {
+			if !push::falls_back(given, call.kind) || !calls(&call, &self.panes) {
 				continue;
 			}
 			call.seq = given.seq + 1;
@@ -878,7 +905,7 @@ impl Daemon {
 			},
 			Step::Start => {
 				if let Some(shown) = live.surface.posted().cloned() {
-					self.post_surface(grant, &Post::start(shown, now), at, now);
+					self.post_surface(grant, &Post::start(shown), at, now);
 				}
 			},
 		}
@@ -984,8 +1011,8 @@ mod tests {
 			tests::{
 				fed_pane, heard,
 				push::{
-					BLOCKED, DONE, WAIT, WORKING, daemon, grant, heard_as, live, live_gateway,
-					next_post, outcome, phone, request_of, respond, surface_post,
+					BLOCKED, DONE, WAIT, WORKING, ago, daemon, grant, heard_as, live, live_gateway,
+					next_post, notified, outcome, phone, request_of, respond, surface_post,
 				},
 				welcomed, written,
 			},
@@ -1019,7 +1046,7 @@ mod tests {
 					};
 					let mut reader = BufReader::new(stream);
 					let request = request_of(&mut reader);
-					respond(&mut reader, status, "{}");
+					respond(&mut reader, status, 60, "{}");
 					let _ = tx.send(request);
 				}
 			})
@@ -1438,6 +1465,158 @@ mod tests {
 		assert_eq!(text["seq"].as_u64(), Some(1), "the grant's first notification");
 		assert_eq!(text["body"].as_str(), Some("Waiting for you: Allow edit?"));
 		outcome(&mut daemon, &wakeup);
+	}
+
+	/// The gateway answers state number `seq` of the live surface of
+	/// `given`, an `event`, with `end`. What the sender's own thread makes
+	/// of the state is a note the test need not apply.
+	fn answer(daemon: &mut Daemon, given: &PushGrant, event: Event, seq: u64, end: End) {
+		let told = Told::Surface { event, seq };
+		daemon.push_outcome(&Outcome { grant: given.grant.clone(), told, end });
+	}
+
+	/// The numbers of the last state posted to the live surface of `given`
+	/// and of its last notification (0: none yet).
+	fn numbers(daemon: &Daemon, given: &PushGrant) -> (u64, u64) {
+		let grant = daemon.push.store.get(&given.grant).expect("the grant");
+		(grant.shown_seq, grant.seq)
+	}
+
+	/// When a state posted now to the live surface of `given` ends for the
+	/// calls it carries; `None` when it keeps its whole time.
+	fn ends_by(daemon: &Daemon, given: &PushGrant) -> Option<Instant> {
+		let grant = daemon.push.store.get(&given.grant).expect("the grant");
+		Carried::end(&carried(&daemon.push.surfaces[&given.grant].owed, grant, &daemon.panes), 0)
+	}
+
+	/// The id of the next notification `posts` brings, whatever states come
+	/// before it.
+	fn next_notified(posts: &Receiver<(String, serde_json::Value)>) -> String {
+		loop {
+			let (path, body) = next_post(posts);
+			if path == "notify" {
+				return body["id"].as_str().expect("an id").to_owned();
+			}
+		}
+	}
+
+	#[test]
+	fn a_call_left_to_a_surface_keeps_its_time_when_another_comes_after() {
+		let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+		let (_wakeup, mut daemon, given, _phone) = live(&url);
+		fed_pane(&mut daemon, 8, "");
+		daemon.note(Note::Gone(2));
+		let began = Instant::now();
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(began);
+		let (update, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		assert_eq!(ends_by(&daemon, &given), Some(began + ALERT_LIFE), "the start's time");
+		// The start is on its way when the second pane waits too.
+		written(&mut daemon, 8, BLOCKED);
+		daemon.push_due(began + Duration::from_secs(10));
+		assert_eq!(ends_by(&daemon, &given), Some(began + ALERT_LIFE), "the first wait's time");
+
+		let (both, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, both, End::Expired);
+		let told = [next_notified(&posts), next_notified(&posts)];
+		assert_eq!(told, [7, 8].map(|pane| format!("{}.pane-{pane}", given.grant)));
+		assert!(daemon.push.surfaces[&given.grant].owed.is_empty(), "each is told once");
+	}
+
+	#[test]
+	fn a_start_asked_for_after_the_waits_time_is_one_notification_at_once() {
+		let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+		let (wakeup, mut daemon, given, _phone) = live(&url);
+		daemon.note(Note::Gone(2));
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(ago(Duration::from_secs(31)));
+		// The loop hears of the refusal once the time is over.
+		let (update, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		assert!(numbers(&daemon, &given).0 > update, "a start is asked for");
+		let (id, before) = notified(&mut daemon, &wakeup, &posts);
+		assert_eq!(id, format!("{}.pane-7", given.grant));
+		assert!(before.is_empty(), "no start is posted: {before:?}");
+		assert_eq!(numbers(&daemon, &given).1, 1, "one notification");
+		assert!(daemon.push.surfaces[&given.grant].owed.is_empty(), "and none after it");
+	}
+
+	#[test]
+	fn a_wait_its_start_told_is_not_notified_with_a_later_one() {
+		let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+		let (_wakeup, mut daemon, given, _phone) = live(&url);
+		fed_pane(&mut daemon, 8, "");
+		daemon.note(Note::Gone(2));
+		let now = Instant::now();
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(now);
+		let (update, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		let (start, _) = numbers(&daemon, &given);
+		// The second pane waits before the loop hears that the start went.
+		written(&mut daemon, 8, BLOCKED);
+		daemon.push_due(now);
+		answer(&mut daemon, &given, Event::Start, start, End::Sent);
+		let (later, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, later, End::Expired);
+
+		let id = next_notified(&posts);
+		assert_eq!(id, format!("{}.pane-8", given.grant), "the start told the first wait");
+		assert_eq!(numbers(&daemon, &given).1, 1, "one notification");
+	}
+
+	#[test]
+	fn a_wait_answered_before_its_start_neither_shortens_it_nor_is_notified() {
+		let (url, _posts) = live_gateway(Vec::new(), &Arc::default());
+		let (_wakeup, mut daemon, given, _phone) = live(&url);
+		daemon.note(Note::Gone(2));
+		let began = Instant::now();
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(began);
+		assert_eq!(ends_by(&daemon, &given), Some(began + ALERT_LIFE));
+		written(&mut daemon, 7, WORKING);
+		assert_eq!(ends_by(&daemon, &given), None);
+
+		let (update, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		let (start, _) = numbers(&daemon, &given);
+		assert!(start > update, "a start is asked for");
+		answer(&mut daemon, &given, Event::Start, start, End::Expired);
+		assert_eq!(numbers(&daemon, &given).1, 0, "no notification");
+		assert!(daemon.push.surfaces[&given.grant].owed.is_empty());
+	}
+
+	#[test]
+	fn a_wait_no_notification_would_tell_keeps_its_starts_whole_time() {
+		let (url, _posts) = live_gateway(Vec::new(), &Arc::default());
+		let (_wakeup, mut daemon, given, phone) = live(&url);
+		let only = PushGrant { needs: false, ..given.clone() };
+		daemon.note(Note::Request(2, Request::PushGrant { id: 2, grant: only }));
+		assert_eq!(heard(&phone), [Reply::PushGrant { id: 2, error: None }]);
+		daemon.note(Note::Gone(2));
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(Instant::now());
+		let (update, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		assert!(numbers(&daemon, &given).0 > update, "a start is asked for");
+		assert_eq!(daemon.push.surfaces[&given.grant].owed.len(), 1, "which carries the wait");
+		assert_eq!(ends_by(&daemon, &given), None);
+	}
+
+	#[test]
+	fn a_wait_its_start_told_in_time_is_no_notification() {
+		let (url, _posts) = live_gateway(Vec::new(), &Arc::default());
+		let (_wakeup, mut daemon, given, _phone) = live(&url);
+		daemon.note(Note::Gone(2));
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(Instant::now());
+		let (update, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		let (start, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Start, start, End::Sent);
+		assert_eq!(numbers(&daemon, &given).1, 0, "no notification");
+		assert!(daemon.push.surfaces[&given.grant].owed.is_empty());
 	}
 
 	#[test]

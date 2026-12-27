@@ -35,9 +35,9 @@ use std::{
 
 use stencil_encoding::base64::{Engine as _, URL_SAFE_NO_PAD};
 
-#[cfg(doc)]
-use super::Kind;
 use super::send::End;
+#[cfg(doc)]
+use super::{Carried, Kind};
 use crate::{
 	activity::{Ask, Phase, Shown},
 	attention::Prompt,
@@ -107,52 +107,28 @@ pub(in crate::daemon) enum Call {
 	/// None.
 	None,
 	/// Some, none of which alerts ([`Kind::alerts`]).
-	Silent {
-		/// When notifications tell them instead.
-		by: Instant,
-	},
+	Silent,
 	/// One that alerts, which earlier states carried: it alerts only when the
 	/// gateway took none of them, so the phone is alerted once.
 	Pending {
 		/// The number of the first of them.
 		seq: u64,
-		/// When notifications tell the calls instead.
-		by:  Instant,
 	},
 	/// One that alerts, which no state carried yet, or the start of a
 	/// surface, which always alerts.
-	Alert {
-		/// When notifications tell the calls instead.
-		by: Instant,
-	},
+	Alert,
 }
 
 impl Call {
-	/// When notifications tell the calls instead; `None` without any.
-	const fn by(self) -> Option<Instant> {
-		match self {
-			Self::None => None,
-			Self::Silent { by } | Self::Pending { by, .. } | Self::Alert { by } => Some(by),
-		}
-	}
-
-	/// What a state carries that carries this and `other`, by the earlier of
-	/// their times. The newer of two that alert decides whether it does: every
-	/// state since then carried both.
+	/// What a state carries that carries this and `other`. The newer of two
+	/// that alert decides whether it does: every state since then carried both.
 	pub(in crate::daemon) fn and(self, other: Self) -> Self {
-		let (Some(a), Some(b)) = (self.by(), other.by()) else {
-			return if self == Self::None { other } else { self };
-		};
-		let by = a.min(b);
 		match (self, other) {
-			(Self::Alert { .. }, _) | (_, Self::Alert { .. }) => Self::Alert { by },
-			(Self::Pending { seq: a, .. }, Self::Pending { seq: b, .. }) => {
-				Self::Pending { seq: a.max(b), by }
-			},
-			(Self::Pending { seq, .. }, _) | (_, Self::Pending { seq, .. }) => {
-				Self::Pending { seq, by }
-			},
-			_ => Self::Silent { by },
+			(Self::Alert, _) | (_, Self::Alert) => Self::Alert,
+			(Self::Pending { seq: a }, Self::Pending { seq: b }) => Self::Pending { seq: a.max(b) },
+			(Self::Pending { seq }, _) | (_, Self::Pending { seq }) => Self::Pending { seq },
+			(Self::Silent, _) | (_, Self::Silent) => Self::Silent,
+			(Self::None, Self::None) => Self::None,
 		}
 	}
 }
@@ -172,9 +148,9 @@ pub(in crate::daemon) struct Post {
 }
 
 impl Post {
-	/// The post starting at `now` a surface that shows `shown`.
-	pub(in crate::daemon) fn start(shown: Shown, now: Instant) -> Self {
-		let call = Call::Alert { by: now + ALERT_LIFE };
+	/// The post starting a surface that shows `shown`.
+	pub(in crate::daemon) fn start(shown: Shown) -> Self {
+		let call = Call::Alert;
 		Self { event: Event::Start, shown, call, dismiss_s: 0 }
 	}
 
@@ -182,21 +158,20 @@ impl Post {
 	/// that waits on them, and an end.
 	pub(in crate::daemon) const fn urgent(&self) -> bool {
 		matches!(self.event, Event::End)
-			|| (matches!(self.call, Call::Pending { .. } | Call::Alert { .. })
+			|| (matches!(self.call, Call::Pending { .. } | Call::Alert)
 				&& matches!(self.shown.phase, Phase::Waiting))
 	}
 
 	/// Until when, posted at `now`, the gateway may take it: as long as it
 	/// lets the push services keep it (a state ten minutes old must raise
-	/// nothing, a late end still has to clean up), a call left to the surface
-	/// only while a notification would not have told it sooner.
+	/// nothing, a late end still has to clean up), one that tells a call for
+	/// half a minute, which the sender cuts to what is left of the time of
+	/// the calls the gateway took none with ([`Carried::end`]).
 	pub(in crate::daemon) fn expires(&self, now: Instant) -> Instant {
-		match self.event {
-			Event::End => now + Duration::from_hours(1),
-			Event::Start | Event::Update => self
-				.call
-				.by()
-				.unwrap_or_else(|| now + Duration::from_mins(10)),
+		match (self.event, self.call) {
+			(Event::End, _) => now + Duration::from_hours(1),
+			(_, Call::None) => now + Duration::from_mins(10),
+			_ => now + ALERT_LIFE,
 		}
 	}
 }
@@ -436,7 +411,7 @@ impl Surface {
 		self.posted = Some(shown.clone());
 		self.posted_at = Some(now);
 		self.telemetry_due = None;
-		Post::start(shown.clone(), now)
+		Post::start(shown.clone())
 	}
 
 	/// The post ending it with `shown`, which stays `dismiss_s` seconds.
@@ -770,7 +745,7 @@ mod tests {
 
 	/// The event of `post`, and whether it alerts.
 	fn told(post: Post) -> (Event, bool) {
-		(post.event, matches!(post.call, Call::Alert { .. }))
+		(post.event, matches!(post.call, Call::Alert))
 	}
 
 	#[test]
@@ -813,17 +788,16 @@ mod tests {
 		let mut surface = running(&waits, now);
 		assert_eq!(surface.look(&seen(Some(&waits), now)), None);
 		// The wait held back while somebody looked is told now.
-		let by = now + Duration::from_secs(9);
-		let alert = Call::Alert { by };
+		let alert = Call::Alert;
 		let announced = Seen { announced: true, call: alert, ..seen(Some(&waits), now) };
 		let post = surface.look(&announced).expect("a post");
 		assert!(post.call == alert && post.urgent(), "a wait wakes the phone");
 		// One the gateway is not known to have taken rides on the next state.
 		let more = shown(1, 1, 5);
-		let call = Call::Pending { seq: 4, by };
+		let call = Call::Pending { seq: 4 };
 		let owed = Seen { call, ..seen(Some(&more), now) };
 		let post = surface.look(&owed).expect("a post");
-		assert_eq!((post.call, post.expires(now)), (call, by), "its first deadline stands");
+		assert_eq!((post.call, post.expires(now)), (call, now + ALERT_LIFE));
 		assert_eq!(surface.look(&owed), None, "but posts nothing by itself");
 		// A failure alerts without hurry.
 		let failed = Shown { phase: Phase::Failed, ..shown(0, 0, 9) };
@@ -832,9 +806,9 @@ mod tests {
 		assert!(post.call == alert && !post.urgent());
 		// A finished turn is shown and nothing more.
 		let done = shown(0, 0, 12);
-		let turn = Seen { announced: true, call: Call::Silent { by }, ..seen(Some(&done), now) };
+		let turn = Seen { announced: true, call: Call::Silent, ..seen(Some(&done), now) };
 		let post = surface.look(&turn).expect("a post");
-		assert_eq!((post.call, post.expires(now)), (Call::Silent { by }, by));
+		assert_eq!((post.call, post.expires(now)), (Call::Silent, now + ALERT_LIFE));
 	}
 
 	#[test]
@@ -938,7 +912,7 @@ mod tests {
 		// An ended surface takes no more states: a push starts the next.
 		let mut surface = ended();
 		let post = surface.look(&seen(Some(&works), now)).expect("a post");
-		let call = Call::Alert { by: now + ALERT_LIFE };
+		let call = Call::Alert;
 		assert_eq!((post.event, post.call, post.urgent()), (Event::Start, call, false));
 		assert_eq!(surface.answered(Event::Start, End::Sent, true, false, now), Step::Told);
 		let more = shown(2, 0, 20);
