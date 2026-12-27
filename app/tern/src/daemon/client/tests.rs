@@ -2738,7 +2738,7 @@ fn composed_text_names_its_program_across_a_lost_link() {
 		let showing = Showing { run: Some(9), program };
 		let mut link = PaneLink { pane: 7, shared: Arc::clone(&client.shared), showing };
 		link.write_composed("かな".as_bytes());
-		assert_eq!(drain(&sent), [second.clone()]);
+		assert_eq!(drain(&sent), std::slice::from_ref(&second));
 		client.hold_input(true);
 		link.write(b"a");
 		link.write_composed("かな".as_bytes());
