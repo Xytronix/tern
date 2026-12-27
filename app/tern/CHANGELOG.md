@@ -16,6 +16,12 @@ versions (`src/changelog.rs`).
 ### Fixed
 
 - Text still being composed (Japanese, Chinese, Korean) moved into a question an agent opened, a composer opened over the terminal, the main chat when a subagent's closed, or a restarted pane
+- Scrolling a long pane off and back to the bottom, or loading a surface stylesheet, could stutter for a frame
+
+#### omp & agent chats
+
+- Long agent chats could freeze or drop frames while receiving large updates or running with Clawdi open
+- Text just typed in omp's composer disappeared for a moment after an arrow key, a paste or a word delete while omp was busy
 
 #### iOS & Android
 

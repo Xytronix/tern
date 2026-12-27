@@ -151,9 +151,8 @@
 	}
 	/* A page covers the inline dock; a stand-in keeps the previous dock mounted but hidden. */
 	.tn-pane:has(
-		:is(.tv:not(.covered) > .tv-dock, .tv.covered > .tv-cover)
-			> .sf-dock:not(.sf-folded, .sf-hidden)
-			.sf-place:not(.sf-cut)
+		.tv:not(.covered) > .tv-dock > .sf-dock:not(.sf-folded, .sf-hidden) .sf-place:not(.sf-cut),
+		.tv.covered > .tv-cover > .sf-dock:not(.sf-folded, .sf-hidden) .sf-place:not(.sf-cut)
 	) {
 		> .tn-head .tn-cwd {
 			display: none;

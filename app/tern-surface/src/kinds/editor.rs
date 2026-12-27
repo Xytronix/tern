@@ -1895,8 +1895,9 @@ pub fn resend(m: &mut Mounted, id: &str, program: &str, now: f64) -> Option<Valu
 ///
 /// Typing and ⌫ leave what the text and caret will become
 /// ([`editing::Predict`]), and the typing expected draws at the caret at
-/// once ([`Ed::expected_typing`]); anything else drops what was expected
-/// (its effect is unknown).
+/// once ([`Ed::expected_typing`]). A key of unknown effect leaves it drawn
+/// until the program answers ([`editing::Predict::hold`]); one that sends
+/// the text drops it.
 pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 	if m.get::<Ed>().is_none() {
 		return false;
@@ -1918,16 +1919,18 @@ pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 				ed.expect_edit(next, from, at.cursor, 0);
 			}
 		},
-		Sent::Text(_) | Sent::Other => ed.clear_prediction(),
+		Sent::Other => ed.predict.hold(),
+		Sent::Text(_) | Sent::Submit => ed.clear_prediction(),
 	}
 	redraw_ahead(ui, m)
 }
 
 /// Editor `m`'s program drew at `now`: the wait of what the editor expects
-/// starts ([`editing::Predict::heard`]). Whether it started: the host then
-/// runs [`lapse`] once it may be over, as no frame may follow.
-pub fn heard(m: &mut Mounted, now: f64) -> bool {
-	m.get::<Ed>().is_some() && m.state::<Ed>().predict.heard(now)
+/// starts ([`editing::Predict::heard`]). Its length (ms) if it started: the
+/// host then runs [`lapse`] once it may be over, as no frame may follow.
+pub fn heard(m: &mut Mounted, now: f64) -> Option<f64> {
+	m.get::<Ed>()?;
+	m.state::<Ed>().predict.heard(now)
 }
 
 /// Drops what editor `m` expects once its wait is over without a match
