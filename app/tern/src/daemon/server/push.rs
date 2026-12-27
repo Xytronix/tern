@@ -1161,9 +1161,9 @@ mod tests {
 			tests::{
 				fed_pane, heard,
 				push::{
-					ASKS, BLOCKED, DONE, IDLE, WAIT, WORKING, ago, daemon, grant, heard_as, idle, live,
-					live_gateway, next_post, nothing_more, notified, outcome, phone, request_of,
-					respond, said, surface_post, surfaced,
+					ASKS, BLOCKED, CLEAR, DONE, IDLE, WAIT, WORKING, ago, asking, daemon, grant,
+					heard_as, held_gateway, idle, live, live_gateway, next_post, nothing_more, notified,
+					outcome, phone, request_of, respond, said, surface_post, surfaced, told_as,
 				},
 				welcomed, written,
 			},
@@ -1724,6 +1724,402 @@ mod tests {
 		answer(&mut daemon, &given, Event::Start, start, End::Sent);
 		assert_eq!(numbers(&daemon, &given).1, 0, "no notification");
 		assert!(daemon.push.surfaces[&given.grant].owed.is_empty());
+	}
+
+	/// Takes the posts `daemon` made for `given` since it stood at the numbers
+	/// `heard` and has it hear of their answers, and so on for those it makes
+	/// then: how the phone hears of them.
+	fn told_since(
+		heard: &mut (u64, u64),
+		daemon: &mut Daemon,
+		given: &PushGrant,
+		wakeup: &Wakeup,
+		posts: &Receiver<(String, serde_json::Value)>,
+	) -> Vec<String> {
+		let mut told = Vec::new();
+		loop {
+			let made = numbers(daemon, given);
+			let posted = u64::from(made.0 != heard.0) + (made.1 - heard.1);
+			if posted == 0 {
+				return told;
+			}
+			*heard = made;
+			for _ in 0..posted {
+				told.push(told_as(&next_post(posts)));
+				outcome(daemon, wakeup);
+			}
+		}
+	}
+
+	/// When the loop of `daemon` looks after `now` though nothing changes.
+	fn next_look(daemon: &Daemon, now: Instant) -> Option<Instant> {
+		let left = u64::try_from(daemon.push_wait(now)?).expect("a time ahead");
+		// It is cut to whole milliseconds.
+		Some(now + Duration::from_millis(left + 1))
+	}
+
+	#[test]
+	fn a_wait_whose_host_user_comes_back_before_the_gateway_answers_is_told_once_they_are_gone() {
+		let mut wrong = Vec::new();
+		for (needs, status, looks, expected) in [
+			// It has no surface: one is started once they are gone.
+			(true, 409, false, &["alert", "start"][..]),
+			(true, 409, true, &["alert", "start"]),
+			(false, 409, false, &["alert", "start"]),
+			// It refuses the state: the next one tells the wait.
+			(true, 413, false, &["alert"]),
+			(false, 413, true, &["alert"]),
+		] {
+			let again = if status == 409 {
+				vec![409; 3]
+			} else {
+				vec![status]
+			};
+			let (url, posts, go) = held_gateway(again);
+			let given = PushGrant { needs, activity: true, ..grant(&url) };
+			let (wakeup, mut daemon, given, _phone) = asking(given);
+			daemon.push.idle_from(idle);
+			daemon.note(Note::Gone(2));
+			let _window = welcomed(&mut daemon, 3);
+			IDLE.set(Some(Duration::from_mins(1)));
+			let now = Instant::now();
+			written(&mut daemon, 7, BLOCKED);
+			daemon.push_due(now);
+			assert_eq!(heard_as(&next_post(&posts)), "alert");
+			let mut heard = numbers(&daemon, &given);
+			IDLE.set(Some(Duration::ZERO));
+			if looks {
+				daemon.push_due(now + Duration::from_secs(2));
+			}
+			drop(go);
+			outcome(&mut daemon, &wakeup);
+			// While they are there only a state without the wait goes.
+			let mut there = told_since(&mut heard, &mut daemon, &given, &wakeup, &posts);
+			let later = next_look(&daemon, now).expect("a time to look again");
+			daemon.push_due(later);
+			there.extend(told_since(&mut heard, &mut daemon, &given, &wakeup, &posts));
+			there.retain(|told| told != "silent");
+			IDLE.set(Some(Duration::from_mins(1)));
+			let mut gone = Vec::new();
+			for after in [60, 70, 80] {
+				daemon.push_due(later + Duration::from_secs(after));
+				gone.extend(told_since(&mut heard, &mut daemon, &given, &wakeup, &posts));
+			}
+			gone.retain(|told| told != "silent");
+			if !there.is_empty() || gone != expected {
+				wrong.push((needs, status, looks, there, gone));
+			}
+		}
+		assert_eq!(wrong, []);
+	}
+
+	#[test]
+	fn a_wait_answered_at_the_host_before_the_gateway_answers_is_told_no_more() {
+		let (url, posts, go) = held_gateway(vec![409; 3]);
+		let (wakeup, mut daemon, given, _phone) = live(&url);
+		daemon.push.idle_from(idle);
+		daemon.note(Note::Gone(2));
+		let _window = welcomed(&mut daemon, 3);
+		IDLE.set(Some(Duration::from_mins(1)));
+		let now = Instant::now();
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(now);
+		assert_eq!(heard_as(&next_post(&posts)), "alert");
+		let mut heard = numbers(&daemon, &given);
+		IDLE.set(Some(Duration::ZERO));
+		drop(go);
+		outcome(&mut daemon, &wakeup);
+		written(&mut daemon, 7, WORKING);
+		daemon.push_due(now + Duration::from_secs(2));
+		let mut told = told_since(&mut heard, &mut daemon, &given, &wakeup, &posts);
+		IDLE.set(Some(Duration::from_mins(1)));
+		daemon.push_due(now + Duration::from_mins(2));
+		told.extend(told_since(&mut heard, &mut daemon, &given, &wakeup, &posts));
+		told.retain(|told| told != "silent");
+		assert_eq!(told, Vec::<String>::new());
+	}
+
+	#[test]
+	fn a_held_back_wait_a_start_tells_is_told_by_no_later_look() {
+		let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+		let (_wakeup, mut daemon, given, _phone) = live(&url);
+		daemon.push.idle_from(idle);
+		daemon.note(Note::Gone(2));
+		let _window = welcomed(&mut daemon, 3);
+		IDLE.set(Some(Duration::from_mins(1)));
+		let now = Instant::now();
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(now);
+		assert_eq!(told_as(&next_post(&posts)), "alert");
+		IDLE.set(Some(Duration::ZERO));
+		let (update, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		// The next state goes without the wait.
+		fed_pane(&mut daemon, 8, "");
+		written(&mut daemon, 8, WORKING);
+		daemon.push_due(Instant::now());
+		assert_eq!(told_as(&next_post(&posts)), "silent");
+		// Their minute is over when the gateway answers it, which the loop
+		// hears before it looks.
+		IDLE.set(Some(Duration::from_mins(1)));
+		daemon.push.desk = None;
+		let (update, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		assert_eq!(told_as(&next_post(&posts)), "start");
+		// Before the loop hears of the start, and after.
+		let (start, _) = numbers(&daemon, &given);
+		daemon.push_due(now + Duration::from_secs(70));
+		assert_eq!(numbers(&daemon, &given), (start, 0));
+		answer(&mut daemon, &given, Event::Start, start, End::Sent);
+		daemon.push_due(now + Duration::from_secs(80));
+		assert_eq!(numbers(&daemon, &given), (start, 0));
+	}
+
+	#[test]
+	fn a_held_wait_released_after_its_first_time_is_over_has_its_whole_time_again() {
+		let (url, _posts) = live_gateway(Vec::new(), &Arc::default());
+		let (_wakeup, mut daemon, given, _phone) = live(&url);
+		daemon.push.idle_from(idle);
+		daemon.note(Note::Gone(2));
+		let _window = welcomed(&mut daemon, 3);
+		IDLE.set(Some(Duration::from_mins(1)));
+		let began = ago(Duration::from_secs(27));
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(began);
+		assert_eq!(ends_by(&daemon, &given), Some(began + ALERT_LIFE));
+		// The host's user is back before the gateway answers.
+		IDLE.set(Some(Duration::ZERO));
+		let (first, _) = numbers(&daemon, &given);
+		answer(&mut daemon, &given, Event::Update, first, End::Missing);
+		assert_eq!(numbers(&daemon, &given), (first, 0), "held back while they are there");
+		assert_eq!(ends_by(&daemon, &given), None);
+
+		IDLE.set(Some(Duration::from_mins(1)));
+		let gone = Instant::now() + Duration::from_mins(1);
+		daemon.push_due(gone);
+		let (update, _) = numbers(&daemon, &given);
+		assert!(update > first, "it is told once they are gone");
+		assert_eq!(ends_by(&daemon, &given), Some(gone + ALERT_LIFE));
+		answer(&mut daemon, &given, Event::Update, update, End::Missing);
+		let (start, notified) = numbers(&daemon, &given);
+		assert!(start > update && notified == 0, "a start is asked for");
+		assert_eq!(ends_by(&daemon, &given), Some(gone + ALERT_LIFE), "in the same time");
+	}
+
+	#[test]
+	fn a_wait_no_notification_tells_starts_a_surface_once_its_phone_is_gone() {
+		/// When the phone goes.
+		#[derive(Clone, Copy, Debug, PartialEq)]
+		enum Goes {
+			/// Before the gateway answers the wait's state.
+			First,
+			/// Before the state is posted again.
+			Answered,
+			/// Once the state was posted again as often as it is.
+			Tried,
+		}
+		let mut wrong = Vec::new();
+		for (needs, goes, statuses, expected) in [
+			(false, Goes::First, vec![409], &["start"][..]),
+			(false, Goes::Answered, vec![409; 2], &["alert", "start"]),
+			(false, Goes::Tried, vec![409; 6], &["alert", "start"]),
+			// One the gateway took meanwhile, or a notification told, is told.
+			(false, Goes::Tried, vec![409, 202], &[]),
+			(true, Goes::Answered, vec![409, 202, 409], &[]),
+		] {
+			let case = format!("{needs}, {goes:?}, {statuses:?}");
+			let (url, posts, go) = held_gateway(statuses);
+			let given = PushGrant { needs, activity: true, ..grant(&url) };
+			let (wakeup, mut daemon, given, _phone) = asking(given);
+			let mut now = Instant::now();
+			written(&mut daemon, 7, BLOCKED);
+			daemon.push_due(now);
+			assert_eq!(heard_as(&next_post(&posts)), "alert");
+			let mut heard = numbers(&daemon, &given);
+			if goes == Goes::First {
+				daemon.note(Note::Gone(2));
+			}
+			drop(go);
+			outcome(&mut daemon, &wakeup);
+			let mut there = Vec::new();
+			if goes != Goes::First {
+				there.extend(told_since(&mut heard, &mut daemon, &given, &wakeup, &posts));
+			}
+			if goes == Goes::Tried {
+				for _ in 0..4 {
+					let Some(next) = next_look(&daemon, now) else {
+						break;
+					};
+					now = next;
+					daemon.push_due(now);
+					there.extend(told_since(&mut heard, &mut daemon, &given, &wakeup, &posts));
+				}
+			}
+			daemon.note(Note::Gone(2));
+			let mut gone = Vec::new();
+			for _ in 0..3 {
+				daemon.push_due(now);
+				gone.extend(told_since(&mut heard, &mut daemon, &given, &wakeup, &posts));
+				let Some(next) = next_look(&daemon, now) else {
+					break;
+				};
+				now = next;
+			}
+			gone.retain(|told| told != "silent");
+			if gone != expected || there.contains(&String::from("start")) {
+				wrong.push((case, there, gone));
+			}
+		}
+		assert_eq!(wrong, []);
+	}
+
+	#[test]
+	fn a_wait_no_notification_tells_is_told_though_its_surface_took_no_state_before() {
+		let (url, posts) = live_gateway(vec![409; 7], &Arc::default());
+		let given = PushGrant { needs: false, activity: true, ..grant(&url) };
+		let (wakeup, mut daemon, given, _phone) = asking(given);
+		let mut heard = numbers(&daemon, &given);
+		let mut now = Instant::now();
+		written(&mut daemon, 7, WORKING);
+		daemon.push_due(now);
+		let mut told = told_since(&mut heard, &mut daemon, &given, &wakeup, &posts);
+		while let Some(next) = next_look(&daemon, now) {
+			now = next;
+			daemon.push_due(now);
+			told.extend(told_since(&mut heard, &mut daemon, &given, &wakeup, &posts));
+		}
+		assert_eq!(told, ["silent"; 5]);
+		// The host gave up on its token, and an agent waits.
+		written(&mut daemon, 7, BLOCKED);
+		daemon.push_due(now);
+		let mut told = told_since(&mut heard, &mut daemon, &given, &wakeup, &posts);
+		daemon.note(Note::Gone(2));
+		daemon.push_due(now);
+		told.extend(told_since(&mut heard, &mut daemon, &given, &wakeup, &posts));
+		assert_eq!(told, ["alert", "alert", "start"]);
+	}
+
+	/// The host ends the surface of `given`, whose phone is gone, and the
+	/// gateway takes that: the phone is known to run none.
+	fn surface_over(
+		daemon: &mut Daemon,
+		given: &PushGrant,
+		posts: &Receiver<(String, serde_json::Value)>,
+	) {
+		daemon.note(Note::Gone(2));
+		for (says, event) in [(WORKING, Event::Update), (CLEAR, Event::End)] {
+			written(daemon, 7, says);
+			daemon.push_due(Instant::now());
+			assert_eq!(next_post(posts).1["event"].as_str(), Some(event.as_str()));
+			let (state, _) = numbers(daemon, given);
+			answer(daemon, given, event, state, End::Sent);
+		}
+	}
+
+	#[test]
+	fn a_wait_no_notification_tells_is_tried_again_until_the_gateway_takes_it() {
+		/// What came before the wait.
+		#[derive(Clone, Copy, Debug)]
+		enum Before {
+			/// Nothing: the phone may run a surface.
+			Nothing,
+			/// The host ended the phone's surface.
+			Ended,
+			/// A push started one for another wait.
+			Started,
+		}
+		let missing = End::Missing;
+		let late = End::Expired;
+		for (before, ends, expected) in [
+			// The gateway is out of reach for each start.
+			(Before::Ended, vec![late, late, End::Sent], vec!["start"; 3]),
+			// And for all the tries of the state, and one after them. Back, it
+			// has no surface.
+			(
+				Before::Nothing,
+				[vec![late; 6], vec![missing, End::Sent]].concat(),
+				[vec!["alert"; 7], vec!["start"]].concat(),
+			),
+			// The token of the surface a push started comes after them.
+			(Before::Started, [vec![missing; 6], vec![End::Sent]].concat(), vec!["alert"; 7]),
+		] {
+			let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+			let given = PushGrant { needs: false, activity: true, ..grant(&url) };
+			let (_wakeup, mut daemon, given, _phone) = asking(given);
+			daemon.note(Note::Gone(2));
+			fed_pane(&mut daemon, 8, "");
+			if !matches!(before, Before::Nothing) {
+				surface_over(&mut daemon, &given, &posts);
+			}
+			let mut now = Instant::now();
+			if matches!(before, Before::Started) {
+				written(&mut daemon, 8, BLOCKED);
+				daemon.push_due(now);
+				assert_eq!(told_as(&next_post(&posts)), "start");
+				let (start, _) = numbers(&daemon, &given);
+				answer(&mut daemon, &given, Event::Start, start, End::Sent);
+			}
+			let (mut state, _) = numbers(&daemon, &given);
+			written(&mut daemon, 7, BLOCKED);
+			daemon.push_due(now);
+			let mut told = Vec::new();
+			for end in ends {
+				if numbers(&daemon, &given).0 == state {
+					now = next_look(&daemon, now)
+						.unwrap_or_else(|| panic!("{before:?}: given up after {told:?}"));
+					daemon.push_due(now);
+				}
+				let (made, _) = numbers(&daemon, &given);
+				assert!(made > state, "{before:?}: nothing posted after {told:?}");
+				state = made;
+				let post = next_post(&posts);
+				told.push(told_as(&post));
+				let event = if post.1["event"] == "start" {
+					Event::Start
+				} else {
+					Event::Update
+				};
+				answer(&mut daemon, &given, event, state, end);
+			}
+			assert_eq!(told, expected, "{before:?}");
+			// The gateway took it: that is all.
+			assert_eq!(daemon.push_wait(now), None, "{before:?}");
+			assert_eq!(numbers(&daemon, &given), (state, 0), "{before:?}");
+		}
+	}
+
+	#[test]
+	fn a_wait_to_try_again_goes_neither_while_the_hosts_user_is_there_nor_once_it_is_over() {
+		for over in [false, true] {
+			let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+			let given = PushGrant { needs: false, activity: true, ..grant(&url) };
+			let (_wakeup, mut daemon, given, _phone) = asking(given);
+			daemon.push.idle_from(idle);
+			let _window = welcomed(&mut daemon, 3);
+			IDLE.set(Some(Duration::from_mins(1)));
+			surface_over(&mut daemon, &given, &posts);
+			let now = Instant::now();
+			written(&mut daemon, 7, BLOCKED);
+			daemon.push_due(now);
+			assert_eq!(told_as(&next_post(&posts)), "start");
+			let (start, _) = numbers(&daemon, &given);
+			answer(&mut daemon, &given, Event::Start, start, End::Expired);
+
+			// They are back when its time to be tried again comes.
+			IDLE.set(Some(Duration::ZERO));
+			let again = next_look(&daemon, now).expect("a time to try again");
+			daemon.push_due(again);
+			assert_eq!(numbers(&daemon, &given), (start, 0), "held back");
+			if over {
+				written(&mut daemon, 7, WORKING);
+			}
+			IDLE.set(Some(Duration::from_mins(1)));
+			let gone = next_look(&daemon, again).expect("a time to look for them");
+			daemon.push_due(gone);
+			let expected = if over { "silent" } else { "start" };
+			assert_eq!(told_as(&next_post(&posts)), expected);
+			assert_eq!((numbers(&daemon, &given).1, next_look(&daemon, gone)), (0, None));
+		}
 	}
 
 	#[test]

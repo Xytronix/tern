@@ -551,7 +551,10 @@
 //!   held back anew, by a surface or a notification.
 //! - A wait the gateway did not take and that the grant asks no notification
 //!   for stays the surface's to tell: the state posted again carries it, and
-//!   with the phone gone a push starts one for it.
+//!   with the phone gone a push starts one for it. Once those tries are over,
+//!   or when the gateway did not take the start in time, it is tried again a
+//!   minute after each time that fails, while the pane waits. A state or a
+//!   start that the gateway refuses for good waits for the next change.
 //! - `410`: that surface is gone for good. Nothing more is posted for the grant
 //!   until the client that gave it hands it over again, which a phone does when
 //!   it has a new surface; the grant itself stays, and notifications go on.

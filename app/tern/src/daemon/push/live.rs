@@ -19,6 +19,10 @@
 //!   may see it on the host. Until one does, a phone known to run none is
 //!   posted nothing: the host ended its surface, which takes no more states, or
 //!   the token never came.
+//! - The gateway stayed out of reach, or the token did not come in those tries,
+//!   while an agent waits that no notification tells of: the wait is posted
+//!   again, or a surface started for it, [`RETRY`] after each time that fails
+//!   while it lasts.
 //! - The surface is gone (`410`): nothing more is posted until the phone hands
 //!   its grant over again.
 //! - Nothing has been under way for [`IDLE_END`]: the surface ends, its last
@@ -64,6 +68,11 @@ pub(in crate::daemon) const SOON: Duration = Duration::from_secs(1);
 /// How many times in a row a state is posted again for a token on its way
 /// before the host stops expecting it.
 const TRIES: u8 = 4;
+
+/// How long after those tries, or a start the gateway did not take in time, a
+/// wait still left to the surface is posted once more: half of what the
+/// gateway's budget for a grant's states has room for.
+const RETRY: Duration = Duration::from_mins(1);
 
 /// How long the gateway may take to accept a post that starts a surface or
 /// carries a call: past it a notification tells what it would have.
@@ -193,7 +202,11 @@ enum Stand {
 	},
 	/// None can be posted to: notifications tell what the panes ask, and
 	/// the next change tries again.
-	Off,
+	Off {
+		/// When a wait still left to the surface tries again by itself; `None`
+		/// when the gateway would not take it later either.
+		at: Option<Instant>,
+	},
 	/// It is gone for good: nothing is posted until the phone hands its
 	/// grant over again.
 	Stopped,
@@ -326,8 +339,8 @@ impl Surface {
 		!attached && !self.started && !self.unstartable
 	}
 
-	/// When to look again though nothing changed: a state to post again,
-	/// the end of a surface with nothing under way.
+	/// When to look again though nothing changed: a state or a wait to post
+	/// again, the end of a surface with nothing under way.
 	pub(in crate::daemon) fn next(&self) -> Option<Instant> {
 		match self.stand {
 			Stand::Awaiting { at, .. } => Some(at),
@@ -337,7 +350,8 @@ impl Surface {
 				(None, Some(b)) => Some(b),
 				(None, None) => None,
 			},
-			Stand::Idle | Stand::Off | Stand::Stopped => None,
+			Stand::Off { at } => at,
+			Stand::Idle | Stand::Stopped => None,
 		}
 	}
 
@@ -432,13 +446,19 @@ impl Surface {
 		let call = seen.call;
 		match (self.stand, seen.shown) {
 			(Stand::Stopped, _) => None,
-			(Stand::Idle | Stand::Off, shown) => {
+			(Stand::Idle | Stand::Off { .. }, shown) => {
 				// A turn that ended long ago begins no surface.
 				let Some(shown) = shown.filter(|_| under_way || seen.announced) else {
 					self.rest();
 					return None;
 				};
-				if self.stand == Stand::Idle && self.none {
+				let due = match &mut self.stand {
+					Stand::Off { at } => at.take_if(|at| *at <= seen.now).is_some(),
+					_ => false,
+				};
+				let again = due && seen.waits;
+				let tell = changed || seen.announced || again;
+				if self.none && (self.stand == Stand::Idle || (tell && seen.waits)) {
 					// None takes a state, and nobody is there to begin one: a
 					// push does, for a wait alone.
 					if self.startable(seen.attached) {
@@ -447,7 +467,11 @@ impl Surface {
 					// The phone there may begin its own.
 					self.none &= !seen.attached;
 				}
-				(changed || seen.announced).then(|| self.update(shown, call, seen.now))
+				if again {
+					// Once, not as often as for a token on its way.
+					self.tries = TRIES;
+				}
+				tell.then(|| self.update(shown, call, seen.now))
 			},
 			(Stand::Awaiting { at, .. }, Some(shown)) => (changed || seen.announced || at <= seen.now)
 				.then(|| self.update(shown, call, seen.now)),
@@ -528,20 +552,22 @@ impl Surface {
 		let missing = end == End::Missing || (end == End::Gone && self.ended);
 		let startable = missing && self.startable(attached);
 		// Its token may be on the way, or the gateway was out of reach.
-		let again = (missing && (attached || self.started || startable)) || end == End::Expired;
+		let later = (missing && (attached || self.started)) || end == End::Expired;
+		let off = Stand::Off { at: (later && waits).then(|| now + RETRY) };
 		match event {
 			Event::Update if startable && waits => {
 				self.stand = Stand::Idle;
 				self.none = true;
+				self.tries = 0;
 				Step::Start
 			},
-			Event::Update if again => {
+			Event::Update if later || startable => {
 				if self.tries < TRIES {
 					self.tries += 1;
 					self.stand = Stand::Awaiting { at: now + AGAIN, soon: now + SOON };
 				} else {
 					self.tries = 0;
-					self.stand = if startable { Stand::Idle } else { Stand::Off };
+					self.stand = if startable { Stand::Idle } else { off };
 					self.ended |= startable;
 					self.none |= startable;
 				}
@@ -552,7 +578,8 @@ impl Surface {
 				Step::FallBack
 			},
 			Event::Start | Event::Update | Event::End => {
-				self.stand = Stand::Off;
+				self.tries = 0;
+				self.stand = off;
 				Step::FallBack
 			},
 		}
