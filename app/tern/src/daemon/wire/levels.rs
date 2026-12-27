@@ -217,7 +217,10 @@ use super::*;
 /// ([`super::super::omp::OmpFailure`], [`OMP_FAILURE_LEVEL`]).
 /// 99: the web server's scripts say whom they act for
 /// ([`Request::ActFor`]).
-/// 100: the file hub looks for a file a link names that is not there
+/// 100: direct native local clients mark their hello (`Hello.native`) and on
+/// Linux report their allowlisted graphical-session environment for panes they
+/// start ([`Request::SessionEnv`], [`SESSION_ENV_LEVEL`]).
+/// 101: the file hub looks for a file a link names that is not there
 /// (`crate::files::wire::Request::Locate`, [`LOCATE_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
@@ -225,14 +228,19 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 100;
+pub const VERSION: u32 = 101;
+
+/// The first level whose daemons take a local Linux client's allowlisted
+/// graphical-session environment for panes it starts
+/// ([`Request::SessionEnv`]).
+pub const SESSION_ENV_LEVEL: u32 = 100;
 
 /// The first level whose daemons look for a file a link names that is not
 /// there (`crate::files::wire::Request::Locate`).
 ///
 /// An older one ignores the request, so a window asks only daemons from here
 /// on, and says the file is not there without looking further.
-pub const LOCATE_LEVEL: u32 = 100;
+pub const LOCATE_LEVEL: u32 = 101;
 
 /// The first level whose windows read
 /// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and

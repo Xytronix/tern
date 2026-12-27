@@ -13,43 +13,139 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
-### Fixed
+### Changed
 
-- Cutting the last two lines with multiple cursors could crash the code editor when the file had no trailing newline
-- The editor could crash when toggling an empty block comment or toggling comments with multiple cursors on the same line in files such as CSS and HTML
-- Searching a font picker could crash Tern when a listed font's name starts with `İ`
-- Opening NumPy archives or PyTorch checkpoints could crash when archive entries had non-ASCII names
-- Org files with accented or non-Latin letters in a `#+` line could not be shown formatted
-- Listing files with `eza -l` could crash Tern when one row had a much longer size or user name
-- Spreadsheets with certain custom number formats (for example a CJK date format) could fail to open
-- Notebook HTML outputs with some non-English text or emoji could crash the notebook
-- A MediaWiki page with a stray slash inside a tag never finished rendering and kept a CPU core busy
-- A program that asked to move by a huge number of tab stops could freeze its pane
-- Resizing a terminal pane while in a full-screen program could push shell output into scrollback and leave a blank screen on exit
-- Scrolling back down in a terminal app could replace its fixed header with a line from scrollback
-- Panes could be missing after a session daemon restart when an earlier update had failed to switch the daemon to the new build
-- An update could end your programs when the session daemon was slow to save its sessions
-- Password and secret fields could leak their text into surrounding accessibility labels and descriptions
-- Compare with disk: Take disk could join two lines, or do nothing, at the end of a file without a final newline
-- Damaged session snapshots that report impossible text lengths are refused instead of being restored as wrong text
-- Exporting a notebook as Markdown could save images and attachments outside the chosen folder, or overwrite one image with another
-- Pages opened through a remote host could receive a malformed request that the website read differently than Tern did
-- Using Replace in the code editor could skip the next match
-- Making a terminal pane shorter or narrower could move the cursor or shell prompt to the wrong line
-- Mermaid diagrams could become unreadable in floating panels
-- Pressing Escape while a statusbar widget card was open sent Escape to the focused terminal instead of closing the card
-- Panes a Tailscale user started through the `tern web serve` scripting API named you instead of them in `tern whoami`
+- Downloading a remote folder with many subfolders starts copying files sooner, especially on fast connections
 
 #### omp & agent chats
 
-- Prompts queued by plugins could be sent to a different chat, or run at the shell, after the intended chat closed
-- An approval's Needs you card could offer a text reply instead of Allow and Deny until you switched panes
-- Links to missing files could open an empty new file, most often on remote hosts. They are now dimmed, and clicking one lists files with the same name or a deleted file's last version
-- Folder links on remote hosts showed an error instead of opening the folder
+- Scrolling through a chat uses less GPU time, especially in large windows on high-resolution displays
+
+#### Tabs
+
+- Moving over tabs and typing in the command palette use less CPU, and three-finger tab swipes work right after closing the overview
 
 #### Linux
 
-- Pages that animate with view transitions could close Tern when browser blocks used WebKitGTK (2.52.6 and other versions that can turn them off)
+- Pasting text or pictures from another app can finish sooner, especially when that app is slow to supply the clipboard contents
+
+### Fixed
+
+- Opening some BSON, CSV, TSV, XYZ point cloud, NumPy or PyTorch files, or incomplete macOS sample reports, could crash Tern or show wrong data
+- Opening code, TOML or Cargo.toml files with very deep nesting or very long chains of calls or strings could crash Tern
+- Previewing some FBX models or compressed Photoshop files could use excessive memory and make Tern quit
+- Font names starting with `İ`, invalid font variations, oversized SVG glyphs or extremely small color emoji could crash Tern
+- Cutting lines or toggling comments with multiple cursors, regular expression searches and Vim block surrounds could crash the code editor or change the wrong text
+- Replace in the code editor could skip the next match, and Take disk in Compare with disk could join lines or do nothing at the end of a file
+- Some custom CSS themes could crash or freeze Tern, or use up its memory, while loading or when deleting text in a multiline field
+- Custom CSS themes could lose styles, style the wrong element, or ignore fallback colors and spacing
+- Spreadsheets with certain custom number formats could fail to open, and Org files with accented or non-Latin letters in a `#+` line could not be shown formatted
+- MediaWiki pages with a stray slash inside a tag never finished rendering, and ASAR archives with many non-ASCII file names could be slow to open
+- Notebook HTML outputs could crash, turn static or go missing, and Markdown export could save images outside the chosen folder or overwrite one with another
+- Copying could include hidden text from a collapsed section, and copied Markdown or exported notebooks could keep links to blocked destinations
+- `ls` listings could link to the wrong file or, on macOS, split names with spaces, and `eza -l` could crash Tern when one row had a much longer size or user name
+- Git and jj views could omit parts of a commit, garble names or crash on non-ASCII file names, and native views in Nushell could turn back into plain text
+- Clearing the terminal while an image was arriving or showing an extremely large image could crash Tern or a pane, and cropping could move the cursor backward
+- Resizing a terminal pane could move the cursor or prompt to the wrong line, leave stale text on screen or cut off the bottom lines
+- Full-screen terminal programs could go blank when panes or the Files sidebar changed, or push shell output into scrollback and leave a blank screen on exit
+- A program moving by a huge number of tab stops could freeze its pane, and scrolling back down could replace an app's fixed header with a line from scrollback
+- Text sized by terminal programs could appear at normal size with wide gaps, and an emoji at the right edge could be overwritten by the next character
+- Updates could end your programs when the session daemon was slow to save, or leave panes missing after it later restarted
+- Damaged saved sessions could be restored as wrong text, or use up all memory and make Tern quit before your panes reopened
+- On macOS and Linux, stopping or restarting the session daemon could fill its log with messages about windows that never opened
+- Stopped sessions could start again when a device reconnected, and opening a new window or the Quick Terminal could reconnect to every saved remote host
+- Windows mirrored on another device could be missing when Tern reopened, sometimes leaving an empty window in their place
+- Switching to an empty session could jump back to the previous session or send your typing to a hidden file there
+- Password and secret fields could leak text into accessibility labels, and screen readers could misstate a host's sharing or notice status in Settings › Hosts
+- Remote browser blocks could send Tern's private access cookie to a localhost site, or send malformed requests that websites misread
+- Remote sessions could take several extra seconds to recover from a stall, and logs did not show why a connection dropped or when the host's relay came back
+- Text typed in a remote chat while offline could disappear if the connection dropped again just after reconnecting
+- A damaged file signature received while syncing with another computer could make Tern send an invalid range of changes or stop unexpectedly
+- Mermaid diagrams could be unreadable in floating panels, and a rebuilt PDF could jump back to the first page or keep old Find matches
+- Pressing Escape with a status bar widget card open went to the terminal instead of closing the card, and long explanations ran past the card's edge
+- Settings choices, buttons and titles could be cut off or overlap in tight layouts, and the widget editor's bar preview could keep the previous style
+- Panes a Tailscale user started through the `tern web serve` scripting API named you instead of them in `tern whoami`
+- Idle, minimized or hidden windows could hold on to video memory, and changing MSAA could freeze the window for several seconds
+- Persian, Arabic and Hebrew text in chats and Markdown could start on the wrong side, with punctuation and inline commands out of order
+- Files could jump to a subfolder, ignore the folder you picked with no tabs open, or show the name field over the wrong row
+- Repeated close or quit requests could stack confirmation dialogs, and on Linux the question could appear behind Tern's window
+- Clicking a file path in terminal output did nothing without ⌘ or Ctrl, even when Open links with was set to Click
+- Simplified Chinese text was misleading about project replacement errors, disassembler history, omp keyboard shortcuts and running commands
+- A failed program could be announced again after reconnecting or reopening Tern on a phone, and a restarted program could still appear to have exited
+- Long runs of plus or minus signs in the disassembly calculator or Jump Anywhere could crash Tern, as could a failed Ghidra setup
+- DevTools could crash when replaying or editing a recording or reading an unfinished CSS comment, and huge automation screenshots could exhaust memory
+
+#### omp & agent chats
+
+- Prompts queued by plugins could reach a different chat or the shell after a chat closed, and Needs you cards could offer a text reply instead of Allow and Deny
+- Codex could treat commands such as `/status` as messages while working, and Enter on a blank ACP draft could erase it or stop the reply with a follow-up queued
+- Clicking a file path on a folded tool call could do nothing or open the output, and files in grouped reads could open without jumping to the lines shown
+- Subagent cards could cover a Workplane's main sheet, and one mouse wheel notch could jump to the first or last agent above the composer
+- Very long chats could scroll past the last message into a blank gap, and dragging a selection in an omp chat did not scroll at the pane's edge
+- Numbers in long Markdown lists could run past a message's edge, and code in the latest omp reply could flicker while older messages loaded
+- The composer's folder button for moving a chat could disappear, and closing Context Window in an empty omp chat could flash a second glow in Reader
+- Claude chats could hide Stop while still working, and with a compatible omp, agents that can't stop without ending now offer Kill with confirmation
+- Antigravity subagent transcripts skipped the main agent's follow-ups, and chats could show more lines of a file than the agent received
+- Antigravity agents could miss your new question after you edited an earlier prompt, and subagent transcripts with many oversized images could freeze the chat
+- Idle chats could stay awake and keep using memory past the hibernation timeout when they refreshed in the background
+- Images in messages from an agent on a remote host could stay stuck on their placeholder text until you opened a file
+- `tern agents wait` could miss a reply that was ready just before the timeout, and installed agents could stay missing after refreshing the agent list
+- Links to missing files could open an empty new file, most often on remote hosts. They are now dimmed, and clicking one lists files with the same name or a deleted file's last version
+- Folder links on remote hosts showed an error instead of opening the folder
+
+#### Tabs
+
+- Side tabs and Rail could omit omp's current step, and suggested tab names could be just the first two words of a chat's title or starting command
+
+#### Carly
+
+- Carly could show stray dots and blank lines above her answer after several tool calls, or pause before listing running processes
+
+#### Plugins & SDK
+
+- Plugins and SDK apps could type 1 instead of ! with Shift held, + instead of = on the numeric keypad, or lose accented and composed text
+- SDK apps could print stray characters outside Tern, and TypeScript apps could get Alt shortcuts as plain letters or terminal replies as typed text
+- Go SDK apps could pause for a second on some terminals, or on Unix hang and use a full CPU core if their input closed while waiting for a key
+- Python plugins could keep ignoring typing after an incomplete oversized clipboard reply, and invalid image or file types could break Go, Python and TypeScript uploads
+- Luau editors could flag correct plugin code that used a file block's host ID or handled events such as window start and focus
+- Plugin annotation badges could be cut off, misplaced or lose focus after resizing, and plugin tab labels could appear twice
+- Plugins could miss or get late notice of finished agents, focus changes, pane closures and budget pauses, or see the wrong working directory for a command
+
+#### macOS
+
+- Browser blocks could stay frozen after a display woke up, the Mac unlocked or a monitor reconnected, even while the rest of Tern responded
+- Accessibility tools could mistake the contents of a Tern window for a second window when locating the window under the pointer
+- After an update, older remote services could keep running, and opening Tern from the Dock during a restart could open two copies of every window
+- On some older Intel Macs running OpenCore Legacy Patcher, Tern could open without a window, or icons could disappear after a redraw
+
+#### Windows
+
+- Connecting to a remote host or pasting a few kilobytes could freeze every pane in the session when AdGuard filtered Tern's traffic
+- Browser blocks could keep dragging after a context menu opened or you switched windows, and some variable-refresh displays could flicker after moving a Tern window
+- Moving a chat to an existing folder on a Linux or macOS host could fail, and setting up a Windows host over SSH could stop at login, hang or show XML
+- After resizing a pane and quitting omp, typing at the PowerShell prompt could overwrite the resume command on the line above it
+- The tray icon could disappear until the next launch after Restart Session Daemon or an update in a window opened from the tray
+- Screen blocks could fail to start sharing with HDR or automatic color management on, and one very large scroll could break scrolling for the session
+- Settings › Hosts › Share sessions incorrectly said phones and other computers couldn't connect to a Windows PC running Tern
+
+#### Linux
+
+- Pages with animated view transitions could close Tern on some WebKitGTK versions, and a page's Copy button could leave the previous text on the clipboard
+- Programs in new local panes could not connect to Wayland, X11 or D-Bus when Tern's session daemon started before the desktop at login
+- On some systems using OpenGL, transparent windows such as the desktop pet appeared inside an opaque white rectangle
+- `tern sandbox` could abort or exit without showing an error when given an invalid `--joined` value
+
+#### iOS & Android
+
+- Samsung phones could stay at 60 Hz on 120 Hz displays, and Android phones with PowerVR graphics could flash blank areas as the keyboard opened or closed
+- On phones, file controls, the text selection menu, the message bar and long menus could be cut off or have items out of reach
+- Closing a tab with a running program from the phone sidebar could leave the confirmation off screen, with its buttons out of reach
+- Touching a scrollbar could bring up the keyboard, tapping near a rename field could close it, and Add host could erase text still being composed
+- Tern could use extra memory while idle by loading pictures from unopened tabs, and take several seconds to resume a remote session when you returned
+- Android silently dropped multiline pastes that needed confirmation, and warning buttons on phones were hard to read in light mode
+- Swiping after selecting terminal text cleared the selection instead of scrolling, and tapping a picker row twice quickly could apply the choice three times
+- Restart shell could end a program without asking or warn wrongly about scrollback, and Run again or Carly's Run in could type into a running program
+- Agent notifications could arrive nearly a minute late or linger after the agent moved on, and iPhone and iPad could repeat alerts already shown in the app
 
 ## 1.0.4
 
