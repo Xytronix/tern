@@ -4,14 +4,17 @@
 use std::{
 	cell::Cell,
 	io::{BufRead as _, BufReader, Read as _, Write as _},
-	net::{TcpListener, TcpStream},
+	net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+	ops::Deref,
+	panic::AssertUnwindSafe,
 	path::Path,
 	sync::Arc,
+	thread::JoinHandle,
 	time::{Duration, Instant},
 };
 
 use flume::Receiver;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use stencil_encoding::base64::{Engine as _, URL_SAFE_NO_PAD};
 
 use super::{
@@ -77,6 +80,7 @@ pub(in crate::daemon::server) fn phone(daemon: &mut Daemon, conn: u64, who: &str
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
+		native:   false,
 	}));
 	heard(&rx);
 	rx
@@ -175,16 +179,17 @@ pub(in crate::daemon::server) fn request_of(
 }
 
 /// Answers `reader`'s client `status` with `body` and closes; a `429` has
-/// room again in a minute.
+/// room again in `retry_s` seconds.
 pub(in crate::daemon::server) fn respond(
 	reader: &mut BufReader<TcpStream>,
 	status: u16,
+	retry_s: u32,
 	body: &str,
 ) {
 	let retry = if status == 429 {
-		"Retry-After: 60\r\n"
+		format!("Retry-After: {retry_s}\r\n")
 	} else {
-		""
+		String::new()
 	};
 	let answer = format!(
 		"HTTP/1.1 {status} Answer\r\n{retry}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -193,25 +198,101 @@ pub(in crate::daemon::server) fn respond(
 	let _ = reader.get_mut().write_all(answer.as_bytes());
 }
 
-/// A gateway on this machine that also hands out answers: each post is
-/// answered with the next of `statuses` (`202` once they ran out) and
-/// arrives on the receiver as its path's last part (`activity`,
-/// `notify`) and its body; each poll takes what `answers` holds.
+/// What a [`live_gateway`] was posted. Its thread and its port go with it.
+pub(in crate::daemon::server) struct Posts {
+	/// Brings them as they arrive.
+	rx:     Receiver<(String, serde_json::Value)>,
+	/// Where it listens.
+	at:     SocketAddr,
+	/// Taken for each answer to a post.
+	turn:   Arc<Mutex<()>>,
+	/// The connection it serves.
+	line:   Arc<Mutex<Line>>,
+	/// Its thread, until it is joined.
+	thread: Option<JoinHandle<()>>,
+}
+
+/// The connection a [`live_gateway`] serves.
+#[derive(Default)]
+struct Line {
+	/// The connection, while there is one.
+	open: Option<TcpStream>,
+	/// No other is served.
+	over: bool,
+}
+
+impl Posts {
+	/// Keeps the gateway from answering posts, which still arrive, until
+	/// the guard goes.
+	fn hold(&self) -> MutexGuard<'_, ()> {
+		self.turn.lock()
+	}
+}
+
+impl Deref for Posts {
+	type Target = Receiver<(String, serde_json::Value)>;
+
+	fn deref(&self) -> &Self::Target {
+		&self.rx
+	}
+}
+
+impl Drop for Posts {
+	fn drop(&mut self) {
+		let open = {
+			let mut line = self.line.lock();
+			line.over = true;
+			line.open.take()
+		};
+		// It may wait for the rest of a request, or for a connection.
+		if let Some(open) = open {
+			let _ = open.shutdown(Shutdown::Both);
+		}
+		let _ = TcpStream::connect(self.at);
+		if let Some(thread) = self.thread.take() {
+			let _ = thread.join();
+		}
+	}
+}
+
+/// A gateway on this machine that also hands out answers: each post
+/// arrives on the receiver as its path's last part (`activity`, `notify`)
+/// and its body, and is answered with the next of `statuses` (`202` once
+/// they ran out), a `429` having room again in a minute; each poll takes what
+/// `answers` holds.
 pub(in crate::daemon::server) fn live_gateway(
 	statuses: Vec<u16>,
 	answers: &Arc<Mutex<Vec<String>>>,
-) -> (String, Receiver<(String, serde_json::Value)>) {
+) -> (String, Posts) {
+	retrying_gateway(statuses, 60, answers)
+}
+
+/// A [`live_gateway`] whose `429` has room again in `retry_s` seconds.
+fn retrying_gateway(
+	statuses: Vec<u16>,
+	retry_s: u32,
+	answers: &Arc<Mutex<Vec<String>>>,
+) -> (String, Posts) {
 	let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-	let url = format!("http://{}", listener.local_addr().expect("its address"));
+	let at = listener.local_addr().expect("its address");
 	let (tx, rx) = flume::unbounded();
 	let answers = Arc::clone(answers);
-	stencil_thread::Builder::new("test-push-gateway", stencil_thread::Qos::User)
+	let (turn, line) = (Arc::<Mutex<()>>::default(), Arc::<Mutex<Line>>::default());
+	let (turns, serving) = (Arc::clone(&turn), Arc::clone(&line));
+	let thread = stencil_thread::Builder::new("test-push-gateway", stencil_thread::Qos::User)
 		.spawn(move || {
 			let mut statuses = statuses.into_iter();
 			loop {
 				let Ok((stream, _)) = listener.accept() else {
 					return;
 				};
+				{
+					let mut line = serving.lock();
+					if line.over {
+						return;
+					}
+					line.open = Some(stream.try_clone().expect("the connection"));
+				}
 				let mut reader = BufReader::new(stream);
 				let (request, _, body) = request_of(&mut reader);
 				let path = request.split(' ').nth(1).unwrap_or_default();
@@ -226,19 +307,19 @@ pub(in crate::daemon::server) fn live_gateway(
 						.map(|sealed| serde_json::json!({ "sealed": sealed }))
 						.collect();
 					let body = serde_json::json!({ "answers": queued }).to_string();
-					respond(&mut reader, 200, &body);
-					continue;
+					respond(&mut reader, 200, 0, &body);
+				} else {
+					let last = path.rsplit('/').next().unwrap_or_default().to_owned();
+					let body = serde_json::from_str(&body).unwrap_or_default();
+					let _ = tx.send((last, body));
+					drop(turns.lock());
+					respond(&mut reader, statuses.next().unwrap_or(202), retry_s, "{}");
 				}
-				respond(&mut reader, statuses.next().unwrap_or(202), "{}");
-				let last = path.rsplit('/').next().unwrap_or_default().to_owned();
-				let body = serde_json::from_str(&body).unwrap_or_default();
-				if tx.send((last, body)).is_err() {
-					return;
-				}
+				serving.lock().open = None;
 			}
 		})
 		.expect("the gateway's thread");
-	(url, rx)
+	(format!("http://{at}"), Posts { rx, at, turn, line, thread: Some(thread) })
 }
 
 /// A gateway like [`live_gateway`] without answers to hand out, whose posts
@@ -266,7 +347,7 @@ fn held_gateway(
 					return;
 				}
 				let _ = gone.recv();
-				respond(&mut reader, status, "{}");
+				respond(&mut reader, status, 60, "{}");
 			}
 		})
 		.expect("the gateway's thread");
@@ -846,7 +927,7 @@ fn a_finished_turn_waiting_for_a_failure_gives_way_to_its_panes_next_finished_tu
 	let mut wrong = Vec::new();
 	for (next, status, expected) in [
 		(&[WORKING, DONE][..], 202, &[][..]),
-		(&[WORKING, DONE], 413, &["alert"]),
+		(&[WORKING, DONE], 413, &["failed"]),
 		(&[WORKING, DONE, CLEAR], 202, &["finished"]),
 		(&[WORKING, DONE, CLEAR], 413, &["failed", "finished"]),
 	] {
@@ -1014,7 +1095,8 @@ fn a_push_starts_a_surface_for_a_wait_alone_and_a_turn_that_ended_is_pushed_once
 		(DONE.to_vec(), &[409], &["silent", "finished"]),
 		(FAILED.to_vec(), &[409], &["alert", "failed"]),
 		([FAILED, WORKING].concat(), &[409], &["alert", "failed"]),
-		([FAILED, DONE].concat(), &[409], &["alert", "failed", "finished"]),
+		// A state that says a turn finished alerts for no failure before it.
+		([FAILED, DONE].concat(), &[409], &["silent", "failed", "finished"]),
 		// The start tells of the wait, not of the failure before it.
 		([FAILED, BLOCKED].concat(), &[409, 202, 202], &["alert", "failed", "start"]),
 		// A start that does not go leaves the wait to its notification.
@@ -1328,4 +1410,292 @@ fn a_wait_no_notification_tells_is_told_though_its_surface_took_no_state_before(
 	daemon.push_due(now);
 	told.extend(told_until_quiet(&mut daemon, &wakeup, &posts));
 	assert_eq!(told, ["alert", "alert", "start"]);
+}
+
+/// The time `before` now.
+pub(in crate::daemon::server) fn ago(before: Duration) -> Instant {
+	Instant::now()
+		.checked_sub(before)
+		.expect("a time before now")
+}
+
+/// Applies the notes other threads send `daemon` until `posts` brings a
+/// notification: its id, and what was posted before it.
+pub(in crate::daemon::server) fn notified(
+	daemon: &mut Daemon,
+	wakeup: &Wakeup,
+	posts: &Receiver<(String, serde_json::Value)>,
+) -> (String, Vec<serde_json::Value>) {
+	let until = Instant::now() + 4 * WAIT;
+	let mut before = Vec::new();
+	while Instant::now() < until {
+		if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
+			daemon.note(note);
+		}
+		for (path, body) in posts.try_iter() {
+			if path == "notify" {
+				return (body["id"].as_str().expect("an id").to_owned(), before);
+			}
+			before.push(body);
+		}
+	}
+	panic!("no notification after {before:?}");
+}
+
+#[test]
+fn a_wait_whose_start_fails_too_is_notified_thirty_seconds_after_it_began() {
+	// The update finds no surface, and the gateway fails from then on.
+	let statuses = std::iter::once(409).chain([503; 20]).collect();
+	let (url, posts) = live_gateway(statuses, &Arc::default());
+	let (wakeup, mut daemon, given, _phone) = live(&url);
+	daemon.note(Note::Gone(2));
+	// Four of the thirty seconds are left.
+	let began = ago(Duration::from_secs(26));
+	written(&mut daemon, 7, BLOCKED);
+	daemon.push_due(began);
+
+	let (id, before) = notified(&mut daemon, &wakeup, &posts);
+	let took = began.elapsed();
+	assert_eq!(id, format!("{}.pane-7", given.grant));
+	assert_eq!(surface_post(&before[0]), ("update", true, "high"));
+	assert_eq!(surface_post(&before[1]), ("start", true, "high"));
+	assert!(took < Duration::from_secs(32), "{took:?} after the wait began");
+}
+
+#[test]
+fn a_start_the_gateway_puts_off_past_the_waits_time_is_a_notification() {
+	// It asks for a longer wait than the three seconds left.
+	let (url, posts) = retrying_gateway(vec![409, 429], 4, &Arc::default());
+	let (wakeup, mut daemon, _, _phone) = live(&url);
+	daemon.note(Note::Gone(2));
+	let began = ago(Duration::from_secs(27));
+	written(&mut daemon, 7, BLOCKED);
+	daemon.push_due(began);
+	let (_, before) = notified(&mut daemon, &wakeup, &posts);
+	let took = began.elapsed();
+	assert_eq!(before.len(), 2, "the update and one try of the start: {before:?}");
+	assert!(took < Duration::from_secs(32), "{took:?} after the wait began");
+}
+
+#[test]
+fn a_wait_the_spent_budget_holds_back_is_a_notification_when_its_time_is_over() {
+	let (url, posts) = live_gateway(Vec::new(), &Arc::default());
+	let (wakeup, mut daemon, _, _phone) = live(&url);
+	daemon.note(Note::Gone(2));
+	for turn in 0..20 {
+		written(&mut daemon, 7, if turn % 2 == 0 { BLOCKED } else { WORKING });
+		daemon.push_due(Instant::now());
+		outcome(&mut daemon, &wakeup);
+	}
+	// The budget has room again in half a minute, the wait less than a
+	// second left.
+	let began = ago(Duration::from_millis(29_700));
+	written(&mut daemon, 7, BLOCKED);
+	daemon.push_due(began);
+	let (_, before) = notified(&mut daemon, &wakeup, &posts);
+	let took = began.elapsed();
+	assert_eq!(before.len(), 20, "its state never had its turn");
+	assert!(took < Duration::from_secs(32), "{took:?} after the wait began");
+}
+
+#[test]
+fn a_start_goes_to_the_gateway_in_the_last_second_of_the_waits_time() {
+	let (url, posts) = live_gateway(vec![409, 202], &Arc::default());
+	let (wakeup, mut daemon, _, _phone) = live(&url);
+	daemon.note(Note::Gone(2));
+	let began = ago(Duration::from_secs(28));
+	written(&mut daemon, 7, BLOCKED);
+	daemon.push_due(began);
+	assert_eq!(surface_post(&next_post(&posts).1), ("update", true, "high"));
+	// The loop hears of the refusal with less than a second left.
+	std::thread::sleep(Duration::from_millis(29_050).saturating_sub(began.elapsed()));
+	outcome(&mut daemon, &wakeup);
+	outcome(&mut daemon, &wakeup);
+	let (path, body) = next_post(&posts);
+	assert_eq!(path, "activity", "the start never reached the gateway: {body}");
+	assert_eq!(surface_post(&body), ("start", true, "high"));
+	// A notification would have been on its way before the next state.
+	written(&mut daemon, 7, WORKING);
+	daemon.push_due(Instant::now());
+	let (path, body) = next_post(&posts);
+	assert_eq!(path, "activity", "a notification came: {body}");
+}
+
+/// Pane 7 of a daemon waits, with three of its thirty seconds left, and pane
+/// 8 too while the gateway has yet to answer the first wait's post: it
+/// answers that one `first` and the one with both waits `429`. The gateway's
+/// posts, the first taken, and when the first wait began.
+fn second_wait(first: u16) -> (Posts, Wakeup, Daemon, PushGrant, Instant) {
+	let (url, posts) = retrying_gateway(vec![first, 429], 4, &Arc::default());
+	let (wakeup, mut daemon, given, _phone) = live(&url);
+	fed_pane(&mut daemon, 8, "");
+	daemon.note(Note::Gone(2));
+	let held = posts.hold();
+	let began = ago(Duration::from_secs(27));
+	written(&mut daemon, 7, BLOCKED);
+	daemon.push_due(began);
+	assert_eq!(surface_post(&next_post(&posts).1), ("update", true, "high"));
+	written(&mut daemon, 8, BLOCKED);
+	daemon.push_due(Instant::now());
+	drop(held);
+	(posts, wakeup, daemon, given, began)
+}
+
+#[test]
+fn a_wait_keeps_its_own_time_once_the_gateway_took_the_one_before() {
+	let (posts, wakeup, mut daemon, given, began) = second_wait(202);
+	outcome(&mut daemon, &wakeup);
+	assert_eq!(surface_post(&next_post(&posts).1), ("update", true, "high"));
+	// Put off for four seconds, it goes again after the first wait's time.
+	while posts.is_empty() && began.elapsed() < Duration::from_secs(40) {
+		if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
+			daemon.note(note);
+		}
+	}
+	let (path, body) = next_post(&posts);
+	assert_eq!(path, "activity", "the second wait was not tried again: {body}");
+	let took = began.elapsed();
+	assert!(took > Duration::from_secs(30), "{took:?} after the first wait began");
+	// The spent budget leaves a third wait to a notification: one for the
+	// others would have come before it.
+	fed_pane(&mut daemon, 9, "");
+	written(&mut daemon, 9, BLOCKED);
+	daemon.push_due(ago(Duration::from_millis(29_700)));
+	let (id, _) = notified(&mut daemon, &wakeup, &posts);
+	assert_eq!(id, format!("{}.pane-9", given.grant));
+}
+
+#[test]
+fn a_wait_ends_with_the_one_before_that_the_gateway_refused() {
+	let (posts, wakeup, mut daemon, given, began) = second_wait(400);
+	let (first, before) = notified(&mut daemon, &wakeup, &posts);
+	let took = began.elapsed();
+	assert_eq!(before.len(), 1, "one try of the state with both: {before:?}");
+	let (second, _) = notified(&mut daemon, &wakeup, &posts);
+	assert_eq!([first, second], [7, 8].map(|pane| format!("{}.pane-{pane}", given.grant)));
+	assert!(took < Duration::from_secs(32), "{took:?} after the first wait began");
+}
+
+#[test]
+fn a_gateway_goes_with_a_test_that_panics_though_a_connection_is_open() {
+	let (_, posts) = live_gateway(Vec::new(), &Arc::default());
+	let mut open = TcpStream::connect(posts.at).expect("a connection");
+	open.write_all(b"POST ").expect("half a request");
+	while posts.line.lock().open.is_none() {
+		std::thread::yield_now();
+	}
+	let thread = posts.rx.clone();
+	let test = std::panic::catch_unwind(AssertUnwindSafe(move || {
+		let _posts = posts;
+		std::panic::resume_unwind(Box::new(()));
+	}));
+	assert!(test.is_err());
+	assert!(thread.is_disconnected(), "its thread is over");
+}
+
+#[test]
+fn a_turn_that_finished_alerts_no_phone_that_asks_for_none() {
+	let mut wrong = Vec::new();
+	for turns in [TurnAlerts::Off, TurnAlerts::Failures] {
+		let (url, posts, go) = held_gateway(vec![409; 2]);
+		let given = PushGrant { turns, activity: true, ..grant(&url) };
+		let (wakeup, mut daemon, _given, _phone) = asking(given);
+		daemon.note(Note::Gone(2));
+		let now = Instant::now();
+		written(&mut daemon, 7, WORKING);
+		daemon.push_due(now);
+		assert_eq!(heard_as(&next_post(&posts)), "silent");
+		// It finishes before the gateway says that the phone runs no surface.
+		written(&mut daemon, 7, DONE);
+		daemon.push_due(now);
+		drop(go);
+		for _ in 0..2 {
+			outcome(&mut daemon, &wakeup);
+		}
+		assert_eq!(heard_as(&next_post(&posts)), "silent");
+		if let Ok(post) = posts.recv_timeout(Duration::from_millis(200)) {
+			wrong.push((turns, heard_as(&post).to_owned(), post.1["state"]["state"].clone()));
+		}
+	}
+	assert_eq!(wrong, []);
+}
+
+#[test]
+fn a_failure_before_a_finished_turn_is_told_by_no_state_that_says_finished() {
+	let mut wrong = Vec::new();
+	// What the gateway answers a state posted with the failure alone, if one
+	// was, and what the phone hears.
+	for (first, expected) in [
+		(None, &["failed"][..]),
+		(Some(202), &["alert"]),
+		(Some(413), &["alert", "failed"]),
+		(Some(500), &["alert", "failed"]),
+	] {
+		let (url, posts, go) = held_gateway(first.into_iter().collect());
+		let given = PushGrant { turns: TurnAlerts::Failures, activity: true, ..grant(&url) };
+		let (wakeup, mut daemon, _given, _phone) = asking(given);
+		let now = Instant::now();
+		written(&mut daemon, 7, FAILED);
+		let mut told = Vec::new();
+		if first.is_some() {
+			daemon.push_due(now);
+			// On its way, or the next state would take its place.
+			told.push(heard_as(&next_post(&posts)).to_owned());
+		}
+		written(&mut daemon, 7, WORKING);
+		written(&mut daemon, 7, DONE);
+		daemon.push_due(now);
+		drop(go);
+		let until = Instant::now() + Duration::from_secs(3);
+		while Instant::now() < until {
+			if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
+				daemon.note(note);
+			}
+			for post in posts.try_iter().filter(|post| heard_as(post) != "silent") {
+				if post.1["state"]["state"] == "finished" {
+					told.push(String::from("a finished turn"));
+				} else {
+					told.push(heard_as(&post).to_owned());
+				}
+			}
+		}
+		if told != expected {
+			wrong.push((first, told));
+		}
+	}
+	assert_eq!(wrong, []);
+}
+
+#[test]
+fn a_held_wait_released_after_its_first_time_is_over_has_its_whole_time_again() {
+	// The start for it is put off for four seconds, then goes.
+	let (url, posts) = retrying_gateway(vec![409, 409, 429, 202], 4, &Arc::default());
+	let (wakeup, mut daemon, _given, _phone) = live(&url);
+	daemon.push.idle_from(idle);
+	daemon.note(Note::Gone(2));
+	let _window = welcomed(&mut daemon, 3);
+	IDLE.set(Some(Duration::from_mins(1)));
+	let held = posts.hold();
+	let began = ago(Duration::from_secs(27));
+	written(&mut daemon, 7, BLOCKED);
+	daemon.push_due(began);
+	assert_eq!(told_as(&next_post(&posts)), "alert");
+	// The host's user is back for a second before the gateway answers.
+	IDLE.set(Some(Duration::from_secs(59)));
+	drop(held);
+	outcome(&mut daemon, &wakeup);
+	std::thread::sleep(Duration::from_secs(31).saturating_sub(began.elapsed()));
+	assert!(posts.is_empty(), "held back while they were there");
+	IDLE.set(Some(Duration::from_mins(1)));
+	daemon.push_due(Instant::now());
+	let mut told = Vec::new();
+	let until = Instant::now() + Duration::from_secs(8);
+	while Instant::now() < until {
+		if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
+			daemon.note(note);
+			daemon.push_due(Instant::now());
+		}
+		told.extend(posts.try_iter().map(|post| told_as(&post)));
+	}
+	assert_eq!(told, ["alert", "start", "start"], "the start and its second try, no notification");
 }

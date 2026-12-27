@@ -217,7 +217,10 @@ use super::*;
 /// ([`super::super::omp::OmpFailure`], [`OMP_FAILURE_LEVEL`]).
 /// 99: the web server's scripts say whom they act for
 /// ([`Request::ActFor`]).
-/// 100: a phone asks for failed turns alone ([`PushGrant::turns`],
+/// 100: direct native local clients mark their hello (`Hello.native`) and on
+/// Linux report their allowlisted graphical-session environment for panes they
+/// start ([`Request::SessionEnv`], [`SESSION_ENV_LEVEL`]).
+/// 101: a phone asks for failed turns alone ([`PushGrant::turns`],
 /// [`TURN_ALERTS_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
@@ -225,11 +228,16 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 100;
+pub const VERSION: u32 = 101;
 
 /// The first level whose daemons push failed turns without the finished ones
 /// ([`PushGrant::turns`]); an older one pushes both or neither.
-pub const TURN_ALERTS_LEVEL: u32 = 100;
+pub const TURN_ALERTS_LEVEL: u32 = 101;
+
+/// The first level whose daemons take a local Linux client's allowlisted
+/// graphical-session environment for panes it starts
+/// ([`Request::SessionEnv`]).
+pub const SESSION_ENV_LEVEL: u32 = 100;
 
 /// The first level whose windows read
 /// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and
