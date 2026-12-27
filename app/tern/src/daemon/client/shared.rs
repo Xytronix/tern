@@ -1795,7 +1795,7 @@ impl Default for Held {
 impl Held {
 	/// Whether input made now waits: the link is lost, or what was held is
 	/// still on its way out.
-	fn waits(&self) -> bool {
+	const fn waits(&self) -> bool {
 		self.on || !self.panes.is_empty()
 	}
 
