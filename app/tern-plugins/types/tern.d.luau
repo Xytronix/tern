@@ -645,8 +645,8 @@ export type MdOpts = {
 	cwd: string?,
 	--- `false`: shell code blocks offer no Run (for text the plugin does not trust).
 	run: boolean?,
-	--- Code block heads are icons (Run a play, Copy a copy turning into a check), their words in the tooltip
-	--- and accessible name.
+	--- Code block heads are icons (the language's own, Run a play, Copy a copy turning into a check), their
+	--- words in the tooltip and accessible name.
 	icons: boolean?,
 	--- `always`: code block heads always show, above the code; `hover` (default) shows them on hover or
 	--- focus, and always on a phone.

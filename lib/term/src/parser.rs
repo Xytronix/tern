@@ -109,6 +109,11 @@ pub(crate) trait Handler {
 	fn pm(&mut self, data: &[u8]);
 	/// A SOS string (`ESC X`).
 	fn sos(&mut self, data: &[u8]);
+	/// Whether [`Parser::advance_yielding`] should stop immediately after the
+	/// last step and return the consumed byte count.
+	fn should_yield(&self) -> bool {
+		false
+	}
 }
 
 /// A parsed CSI sequence (for example `CSI ? 1049 h`), borrowed from the
@@ -1187,6 +1192,30 @@ impl Parser {
 		self.base += bytes.len() as u64;
 		self.finish(handler);
 		self.flush_print(handler);
+	}
+
+	/// Like [`Self::advance`], stopping right after any step where
+	/// `handler.should_yield()` becomes true and returning the bytes consumed.
+	pub(crate) fn advance_yielding<H: Handler>(&mut self, handler: &mut H, bytes: &[u8]) -> usize {
+		self.apc_ends.clear();
+		let mut at = 0;
+		while at < bytes.len() {
+			at = match self.state {
+				State::Normal => self.consume_normal(handler, bytes, at),
+				State::Esc => self.consume_esc(handler, bytes, at),
+				State::Csi => self.consume_csi(handler, bytes, at),
+				State::Str(kind) => self.consume_string(handler, kind, bytes, at),
+			};
+			if handler.should_yield() {
+				break;
+			}
+		}
+		self.base += at as u64;
+		if at == bytes.len() {
+			self.finish(handler);
+		}
+		self.flush_print(handler);
+		at
 	}
 
 	/// [`Parser::advance`], also appending the output parsed so far to the
