@@ -735,6 +735,15 @@ pub enum Request {
 		/// The grant.
 		grant: PushGrant,
 	},
+	/// Whom this script acts for, as the web server authenticated them: the
+	/// panes it starts from here on are theirs.
+	///
+	/// Heard only from a [`ClientKind::Cli`] client, which is always a local
+	/// connection: whom the network service named stays who they are.
+	ActFor {
+		/// The person.
+		identity: Identity,
+	},
 	/// The daemon forgets grant `grant` and pushes with it no more
 	/// ([`PUSH_LEVEL`]); only a [`ClientKind::Remote`] client may say it.
 	PushRevoke {

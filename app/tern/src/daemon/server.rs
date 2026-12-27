@@ -2839,6 +2839,13 @@ impl Daemon {
 				self.tell_checkout(pane);
 			},
 			Request::Attention { on } => self.follow_attention(from, on, Instant::now()),
+			Request::ActFor { identity } => {
+				if let Some(client) = self.clients.get_mut(&from)
+					&& client.conn.kind == ClientKind::Cli
+				{
+					client.conn.identity = identity;
+				}
+			},
 			#[cfg(hosts)]
 			Request::PushGrant { id, grant } => self.push_grant(from, id, grant),
 			#[cfg(hosts)]
@@ -4428,6 +4435,7 @@ const fn request_kind(request: &Request) -> &'static str {
 		Request::Show { .. } => "show",
 		Request::PushGrant { .. } => "push_grant",
 		Request::PushRevoke { .. } => "push_revoke",
+		Request::ActFor { .. } => "act_for",
 		Request::Presence { .. } => "presence",
 		Request::TmuxWindow { .. } => "tmux_window",
 		Request::TmuxPane { .. } => "tmux_pane",
