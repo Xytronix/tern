@@ -21,7 +21,8 @@ use stencil_term::Config;
 use tern::daemon::{
 	client::{Client, Update, Welcome},
 	identity::{Hop, Identity, Method},
-	wire::{self, ClientKind, Reply, Request, Spawn},
+	script::{Launch, Script},
+	wire::{self, ClientKind, Reply, Request, Spawn, Until},
 };
 
 use crate::{
@@ -486,6 +487,48 @@ fn the_api_scripts_what_windows_show_and_pushes_events() {
 			.is_some_and(|t| t.contains("web-42")),
 		"{captured}"
 	);
+}
+
+#[test]
+fn panes_a_script_starts_for_a_tailnet_peer_name_the_peer() {
+	let d = daemon("peer-script");
+	let _window = connect(&d.socket);
+	let peer = Identity {
+		hops: vec![Hop::new("mallory@github", Method::Tailscale, "100.64.0.9", "box", "me")],
+	};
+	let mut script = Script::connect_to(&d.socket).expect("the script connects");
+	script.act_for(peer.clone());
+	let launch = Launch {
+		command: Some(String::from("echo \"$TERN_IDENTITY\"")),
+		keep_open: true,
+		..Launch::default()
+	};
+	let block = script
+		.new_session("peer", &launch)
+		.expect("a session")
+		.block;
+	script
+		.wait(block, Until::Exit, Some(Duration::from_secs(20)))
+		.expect("its program ends");
+	let what = stencil_term::Capture { scrollback: false, surfaces: false };
+	let text = script
+		.capture(block, stencil_term::CaptureFormat::Text, what)
+		.expect("its screen");
+	assert!(text.contains("mallory@github"), "{text}");
+
+	let elsewhere = script.in_window("other").expect("another window's script");
+	assert!(
+		Script::connect_to(&d.socket)
+			.expect("a second script")
+			.inspect()
+			.clients
+			.iter()
+			.any(|c| c.kind == ClientKind::Cli
+				&& c.window.as_deref() == Some("other")
+				&& c.identity == peer),
+		"a script it opens for another window acts for the peer too"
+	);
+	drop(elsewhere);
 }
 
 #[test]

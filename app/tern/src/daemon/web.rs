@@ -1107,12 +1107,18 @@ async fn upgrade(
 	);
 	let socket = server.socket.clone();
 	let is_wire = head.path == "/wire";
+	let acting = identity.clone().filter(|_| !is_wire);
 	// The daemon is there before the browser hears the upgrade succeed.
 	let upstream = stencil_os::unblock(stencil_thread::Qos::User, move || {
 		if is_wire {
 			daemon_stream(&socket).map(Upstream::Wire)
 		} else {
-			Script::connect_to(&socket).map(|script| Upstream::Api(Box::new(script)))
+			Script::connect_to(&socket).map(|mut script| {
+				if let Some(identity) = acting {
+					script.act_for(identity);
+				}
+				Upstream::Api(Box::new(script))
+			})
 		}
 	})
 	.await?;
