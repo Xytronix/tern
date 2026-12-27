@@ -634,6 +634,21 @@ pub struct Settings {
 	/// [`Settings::font_family_italic`] are; empty draws the Font
 	/// families' bold italic (not the bold or italic font's).
 	pub font_family_bold_italic: String,
+	/// Whether bold text draws bold (Settings › Appearance › Bold font's
+	/// switch); off, it draws as regular text, in its own color still. Each
+	/// style is on its own: bold italic text has
+	/// [`Settings::font_style_bold_italic`].
+	pub font_style_bold:         bool = true,
+	/// Whether italic text draws italic (Settings › Appearance › Italic
+	/// font's switch); off, it draws as regular text.
+	pub font_style_italic:       bool = true,
+	/// Whether bold italic text draws bold italic (Settings › Appearance ›
+	/// Bold italic font's switch); off, it draws as regular text.
+	pub font_style_bold_italic:  bool = true,
+	/// Whether the grid slants italic text whose font has no italic
+	/// (Settings › Appearance › Synthetic italics); off, it stays upright.
+	/// Bold is never synthesized.
+	pub font_synthetic_style:    bool = true,
 	/// The grid's text weight (within [`WEIGHT_RANGE`]); bold draws
 	/// heavier ([`stencil_termview`] derives it).
 	pub font_weight:             u16 = DEFAULT_WEIGHT,
@@ -719,12 +734,12 @@ pub struct Settings {
 	/// across sessions). Tabs along the top keep the current session's
 	/// numbers: [`Session::numbered_tabs`](crate::session::Session).
 	pub global_tab_numbers:      bool,
-	/// A tab says, under its name, what its agent is doing: the focused
-	/// pane's program status message (OSC 7501 `msg`) while it works or
-	/// waits on you, or the step over its chat's composer while it works
-	/// without one (Settings › Appearance › Show agent activity in tabs).
-	/// Side tabs and the Rail layout's tabs show it: `view::vtabs`,
-	/// `view::tabbar`.
+	/// A tab says, under its name, what its agent does: the program status
+	/// message (OSC 7501 `msg`) of its most pressing pane, the step over its
+	/// chat's composer while it works without one, else that state in words,
+	/// while it works, waits on you, failed or finished unseen (Settings ›
+	/// Appearance › Show agent activity in tabs). Side tabs and the Rail
+	/// layout's tabs show it: `view::tabrow::Line`.
 	pub tab_activity:            bool,
 	/// What moving focus further towards the tab's edge does (Settings ›
 	/// General › At the edge of a tab): stay, go on to the previous or next
@@ -2137,10 +2152,10 @@ pub const MAX_HIBERNATE_RSS_MB: u32 = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HibernateSettings {
-	/// Experimental opt-in: off, no pane goes to sleep, by idling, on a
-	/// daemon restart or when asked; sleeping panes still wake.
+	/// Off, no pane goes to sleep, by idling, on a daemon restart or when
+	/// asked; sleeping panes still wake.
 	#[side(host)]
-	pub enabled:              bool = false,
+	pub enabled:              bool = true,
 	/// Minutes a hidden pane idles before it hibernates (0: never).
 	#[side(host)]
 	pub idle_minutes:         u32 = 15,

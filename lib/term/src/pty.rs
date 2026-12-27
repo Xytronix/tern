@@ -1759,6 +1759,14 @@ impl Terminal {
 		self.state.screen_mut()
 	}
 
+	/// Frees the screen and its history, leaving an empty one, and keeps the
+	/// program running: for a process that handed the terminal on and only
+	/// waits for the program to end.
+	#[cfg(target_os = "macos")]
+	pub fn discard_screen(&mut self) {
+		self.state = parse::Lease::new(Screen::new(1, 1));
+	}
+
 	/// Sets the host's surface clock, as [`Screen::set_surface_clock`].
 	/// Background parsing advances [`SurfaceClock::Realtime`] while the
 	/// owner is idle, so newly received timers do not inherit that idle

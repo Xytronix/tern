@@ -1287,6 +1287,103 @@ mod tests {
 		assert!(derive(&mut doc).0[0].escapes);
 	}
 
+	fn show_frame(doc: &mut Document, page: NodeId, red: u8) {
+		use stencil_platform::{WebPixels, WebViewSnapshot};
+
+		let still = WebViewSnapshot { width: 1, height: 1, rgba: vec![red, 0, 0, 255] };
+		crate::screen::show(doc, page, WebPixels::Still(still));
+	}
+
+	#[test]
+	fn web_frames_leave_accessibility_idle_but_page_changes_reach_the_tree() {
+		use stencil_ui::a11y::{Pending, accesskit, node_id};
+
+		fn exposed(tree: &accesskit::TreeUpdate, id: NodeId) -> Option<&accesskit::Node> {
+			tree
+				.nodes
+				.iter()
+				.find(|(key, _)| *key == node_id(id))
+				.map(|(_, node)| node)
+		}
+
+		let (mut doc, _, page) = scene("position:relative;width:100px;height:100px");
+		doc.set_attr(page, "role", "group");
+		doc.set_attr(page, "aria-label", "Browser");
+		doc.set_web_in_scene(page, true);
+		show_frame(&mut doc, page, 0);
+		let (screen, _) = doc.web_slot(page).unwrap().screen.unwrap();
+		// Give the screen a name so its absence really tests pruning.
+		doc.set_attr(screen, "role", "img");
+		doc.set_attr(screen, "aria-label", "Preview");
+		doc.update(0.0);
+		let tree = doc.accessibility_update(None, true).unwrap();
+		assert_eq!(exposed(&tree, page).unwrap().label(), Some("Browser"));
+		assert!(exposed(&tree, screen).is_none());
+
+		let generation = doc.generation();
+		for red in [16, 32, 48] {
+			show_frame(&mut doc, page, red);
+			doc.update(f64::from(red));
+			assert_eq!(doc.accessibility_pending(None), Pending::None);
+			assert!(!doc.accessibility_dirty(None));
+		}
+		assert_eq!(doc.generation(), generation);
+
+		doc.set_style(page, "position:relative;width:160px;height:100px");
+		show_frame(&mut doc, page, 64);
+		doc.update(64.0);
+		let moved = doc.accessibility_update(None, false).unwrap();
+		let bounds = exposed(&moved, page).unwrap().bounds().unwrap();
+		assert_eq!(bounds.x1 - bounds.x0, 160.0);
+
+		doc.set_attr(page, "aria-label", "Documentation");
+		show_frame(&mut doc, page, 80);
+		doc.update(80.0);
+		let named = doc.accessibility_update(None, false).unwrap();
+		assert_eq!(exposed(&named, page).unwrap().label(), Some("Documentation"));
+		assert!(exposed(&named, screen).is_none());
+
+		doc.remove_attr(screen, "aria-hidden");
+		doc.update(96.0);
+		let shown = doc.accessibility_update(None, false).unwrap();
+		assert_eq!(exposed(&shown, screen).unwrap().label(), Some("Preview"));
+		assert!(!doc.accessibility_dirty(None));
+		show_frame(&mut doc, page, 112);
+		assert!(doc.accessibility_dirty(None), "an exposed screen keeps normal invalidation");
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn replacing_a_web_frame_repaints_the_screen_without_layout() {
+		use stencil_ui::{
+			Dirty,
+			color::{Rgba, Rgba8},
+			gfx,
+		};
+
+		let Ok(gpu) = gfx::Gpu::new() else {
+			tracing::warn!("no GPU for web frame readback");
+			return;
+		};
+		let mut renderer = gfx::Renderer::new(&gpu);
+		let (mut doc, _, page) = scene("position:relative;width:100px;height:100px");
+		doc.set_web_in_scene(page, true);
+		for red in [0, 255] {
+			show_frame(&mut doc, page, red);
+			let (screen, _) = doc.web_slot(page).unwrap().screen.unwrap();
+			assert!(doc.node(screen).dirty().contains(Dirty::CONTENT));
+			if red != 0 {
+				assert!(!doc.needs_flush());
+			}
+			doc.update(f64::from(red));
+			let scene = doc.scene(&gpu, &mut renderer).clone();
+			let image =
+				renderer.render_to_image(&gpu, &scene, &mut doc.fonts, 400, 300, 1.0, Rgba::WHITE);
+			assert_eq!(image.pixel(50, 50), Rgba8([red, 0, 0, 255]));
+			assert!(!doc.node(screen).dirty().contains(Dirty::CONTENT));
+		}
+	}
+
 	#[test]
 	fn a_still_handed_over_outlives_its_web_view() {
 		let (mut doc, _, page) = scene("width:100px;height:100px");
