@@ -170,6 +170,7 @@ impl Pane {
 	}
 
 	/// Follows the viewer's clock convention; the next [`Self::sync`] shows it.
+	#[cfg(any(wasm, test))]
 	pub fn set_hour12(&mut self, hour12: bool) {
 		self.hour12 = hour12;
 		set_hour12(self.term.borrow_mut().screen_mut(), hour12);
