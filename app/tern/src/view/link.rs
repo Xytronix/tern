@@ -460,7 +460,7 @@ fn menu(app: &mut Tern, anchor: NodeId) {
 struct BarPress(f32);
 
 /// A press on a failed host's bar may become a swipe up that hides it.
-fn bar_down(doc: &mut Document, ev: &mut Event) {
+fn bar_down(doc: &mut Document, ev: &Event) {
 	if ev.button != PointerButton::Primary || !doc.has_class(ev.current, "bad") {
 		return;
 	}
@@ -468,7 +468,7 @@ fn bar_down(doc: &mut Document, ev: &mut Event) {
 }
 
 /// The bar follows a finger going up, resisting a little going down.
-fn bar_move(doc: &mut Document, ev: &mut Event) {
+fn bar_move(doc: &mut Document, ev: &Event) {
 	let Some(BarPress(y0)) = doc.state::<BarPress>(ev.current).copied() else {
 		return;
 	};
@@ -499,7 +499,7 @@ fn bar_up(doc: &mut Document, ev: &mut Event) {
 }
 
 /// The press went away: the bar springs back.
-fn bar_cancel(doc: &mut Document, ev: &mut Event) {
+fn bar_cancel(doc: &mut Document, ev: &Event) {
 	doc.take_state::<BarPress>(ev.current);
 	let bar = ev.current;
 	doc.remove_class(bar, "held");

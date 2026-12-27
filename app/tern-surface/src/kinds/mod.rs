@@ -94,8 +94,10 @@ pub mod web;
 pub mod work;
 
 /// Takes back what `event`, which the program never heard, changed in the
-/// control `node` on this side; true when it draws again. An open selection (a
-/// table's picks, a calendar's range, a form's answers) stays the user's.
+/// control `node` on this side; true when it draws again.
+///
+/// An open selection (a table's picks, a calendar's range, a form's answers)
+/// stays the user's.
 pub fn undo(st: &mut State, doc: &stencil_term::Document, node: &Node, event: &Value) -> bool {
 	if event.get("ev").and_then(Value::as_str) != Some("change") {
 		return false;
