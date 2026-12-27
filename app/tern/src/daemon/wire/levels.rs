@@ -215,7 +215,17 @@ use super::*;
 /// ([`Request::HistoryPage`]'s and [`Reply::History`]'s `request`).
 /// 98: why omp gave no usage report comes typed, for the window to word
 /// ([`super::super::omp::OmpFailure`], [`OMP_FAILURE_LEVEL`]).
-/// 99: windows mark a chat's topics on its scrollbar (the surface feature
+/// 99: the web server's scripts say whom they act for
+/// ([`Request::ActFor`]).
+/// 100: direct native local clients mark their hello (`Hello.native`) and on
+/// Linux report their allowlisted graphical-session environment for panes they
+/// start ([`Request::SessionEnv`], [`SESSION_ENV_LEVEL`]).
+/// 101: the file hub takes back a note's text a window still held when the
+/// hub before went away without writing it
+/// (`crate::files::wire::Request::Recover`, [`RECOVER_LEVEL`]).
+/// 102: windows tell the file hub what they renamed, and its buffers follow
+/// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
+/// 103: windows mark a chat's topics on its scrollbar (the surface feature
 /// `topics`), which daemons leave out while a window below
 /// [`TOPICS_LEVEL`] is attached.
 ///
@@ -224,14 +234,27 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 99;
+pub const VERSION: u32 = 103;
 
 /// The first level whose windows mark a chat's topics on its scrollbar (the
 /// surface feature `topics`).
 ///
 /// An older one marks every prompt, so while one is attached daemons leave
 /// `topics` out of what they tell programs, which then group none.
-pub const TOPICS_LEVEL: u32 = 99;
+pub const TOPICS_LEVEL: u32 = 103;
+
+/// The first level whose daemons have open files follow a rename
+/// (`crate::files::wire::Request::Moved`). An older one is told nothing.
+pub const MOVED_LEVEL: u32 = 102;
+
+/// The first level whose daemons weigh a note's text a window gives back
+/// against the note's file (`crate::files::wire::Request::Recover`).
+pub const RECOVER_LEVEL: u32 = 101;
+
+/// The first level whose daemons take a local Linux client's allowlisted
+/// graphical-session environment for panes it starts
+/// ([`Request::SessionEnv`]).
+pub const SESSION_ENV_LEVEL: u32 = 100;
 
 /// The first level whose windows read
 /// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and
