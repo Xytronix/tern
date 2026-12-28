@@ -24,7 +24,10 @@ use super::{
 	phone_swipe::{self, Act},
 	touch::{self, Haptic},
 };
-use crate::session::hosts::{HostId, HostKind, HostState};
+use crate::{
+	daemon::identity::one_line,
+	session::hosts::{HostId, HostKind, HostState},
+};
 
 /// The Hosts page (a field of the phone shell).
 #[derive(Default)]
@@ -389,11 +392,14 @@ fn offers(app: &Tern) -> (Vec<OfferRow>, Vec<OfferRow>) {
 		.shared_hosts()
 		.into_iter()
 		.map(|o| {
-			let from = app.session.host(o.from).map_or_default(|h| h.name.clone());
+			let from = app
+				.session
+				.host(o.from)
+				.map_or_default(|h| one_line(&h.name));
 			OfferRow {
 				address: o.address.clone(),
 				name:    o.name.clone(),
-				status:  tr!("phone.hosts.saved_on_host", host = &from),
+				status:  tr!("phone.hosts.saved_on_host", host = &*from),
 				offer:   Offer::Shared(o),
 			}
 		})
@@ -418,9 +424,10 @@ fn offer_button(doc: &mut Document, button: NodeId, row: &OfferRow) {
 		Offer::Shared(_) => None,
 	};
 	let offer = row.offer.clone();
+	let name = one_line(&row.name);
 	let label = tr!(
 		"phone.hosts.saved_host_description",
-		name = &row.name,
+		name = &*name,
 		status = &row.status,
 		address = &row.address,
 	);
@@ -462,7 +469,7 @@ fn offer_button(doc: &mut Document, button: NodeId, row: &OfferRow) {
 			}}>
 			<span ref={&mut av} class="hp-av" aria-hidden="true">{hosts::initial(&row.name)}</span>
 			<span class="hp-tx">
-				<span class="hp-nm"><span class="hp-name">{&row.name}</span></span>
+				<span class="hp-nm"><span class="hp-name">{&*name}</span></span>
 				<span class="hp-line">{&row.address}</span>
 				<span class="hp-st">{&row.status}</span>
 			</span>
@@ -504,7 +511,7 @@ fn saved_menu(app: &mut Tern, anchor: NodeId, spec: crate::daemon::remote::HostS
 	let Some(title) = saved_name(app, &spec) else {
 		return;
 	};
-	let sheet = Spec::new(title)
+	let sheet = Spec::new(one_line(&title))
 		.at(phone_sheet::Detent::Medium)
 		.class("hp-menu");
 	phone_sheet::open(app, sheet, move |app, parts| {
@@ -572,13 +579,14 @@ fn host_row(doc: &mut Document, wrap: NodeId, item: &Item) {
 	line.push(tr!("phone.hosts.session_count", count = sessions));
 	line.push(tr!("phone.hosts.tab_count", count = tabs));
 	let line = line.join(" · ");
+	let name = one_line(&item.name);
 	let mut av = NodeId::default();
 	let button = ui!(retain doc, wrap =>
 		<button class="hp-host tp-press" role="listitem" class:on={item.current}
 			aria-current={if item.current { "true" } else { "false" }}
 			aria-label={tr!(
 				"phone.hosts.host_status",
-				host = &item.name,
+				host = &*name,
 				status = &item.status.0,
 				line = &line,
 			)}
@@ -599,7 +607,7 @@ fn host_row(doc: &mut Document, wrap: NodeId, item: &Item) {
 			}}>
 			<span ref={&mut av} class="hp-av" aria-hidden="true">{hosts::initial(&item.name)}</span>
 			<span class="hp-tx">
-				<span class="hp-nm"><span class="hp-name">{&item.name}</span><span class="hp-cur" hidden={!item.current}>{tr!("phone.hosts.current")}</span></span>
+				<span class="hp-nm"><span class="hp-name">{&*name}</span><span class="hp-cur" hidden={!item.current}>{tr!("phone.hosts.current")}</span></span>
 				<span class="hp-line">{line}</span>
 				<span class="hp-st" data-tone={item.status.1}>{&item.status.0}</span>
 			</span>
@@ -700,7 +708,7 @@ fn menu(app: &mut Tern, anchor: NodeId, id: HostId) {
 	let Some(host) = app.session.host(id) else {
 		return;
 	};
-	let (name, remote) = (host.name.clone(), !host.is_local());
+	let (name, remote) = (one_line(&host.name).into_owned(), !host.is_local());
 	let changed = host.changed_key.is_some();
 	// A host showing every window here has no other one to switch to.
 	#[cfg(native)]

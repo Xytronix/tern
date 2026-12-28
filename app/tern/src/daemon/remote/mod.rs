@@ -335,8 +335,8 @@ const HOST_KEYS: stencil_net::KeyFiles = stencil_net::KeyFiles {
 
 pub use service::{Service, Upgrade};
 pub use spec::{
-	DEFAULT_PORT, EndpointId, HostSpec, ParseError, SavedHost, add_host, escape_user, forget_host,
-	hosts, last_shown, move_host, picked_window, remove_host, rename_host, saved_name,
+	DEFAULT_PORT, EndpointId, HostSpec, ParseError, SavedHost, add_host, clean_name, escape_user,
+	forget_host, hosts, last_shown, move_host, picked_window, remove_host, rename_host, saved_name,
 	set_last_shown, set_picked_window,
 };
 

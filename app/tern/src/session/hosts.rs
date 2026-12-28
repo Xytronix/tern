@@ -54,6 +54,7 @@ use crate::daemon::client::Update;
 #[cfg(native)]
 use crate::daemon::{
 	client::Welcome,
+	identity::marked_name,
 	remote::{self, ConnectError, HostSpec},
 };
 use crate::daemon::{
@@ -1663,10 +1664,7 @@ impl Session {
 		self.switch_host(id);
 		self.out.toasts.push(Toast {
 			level: stencil_kit::ToastLevel::Success,
-			text:  stencil_i18n::tr!(
-				"cli.session_hosts.paired_with",
-				name = stencil_i18n::Arg::display(&name),
-			),
+			text:  stencil_i18n::tr!("cli.session_hosts.paired_with", name = &*marked_name(name)),
 			sub:   String::new(),
 			pane:  None,
 		});
@@ -1751,9 +1749,9 @@ impl Session {
 		self.touch();
 	}
 
-	/// Gives remote host `id` the display name `name` (blank: back to its
-	/// host name) and remembers it in the hosts file. Cosmetic: the
-	/// connection and the pinned key stay as they are.
+	/// Gives remote host `id` the display name `name` as the hosts file keeps
+	/// it ([`remote::clean_name`]; blank: back to its host name) and remembers
+	/// it there. Cosmetic: the connection and the pinned key stay as they are.
 	pub fn rename_host(&mut self, id: HostId, name: &str) {
 		let ephemeral = self.ephemeral;
 		let Some(host) = self.host_mut(id) else {
@@ -1762,13 +1760,9 @@ impl Session {
 		let Some(spec) = host.spec.clone() else {
 			return;
 		};
-		let name = name.trim();
-		host.named = !name.is_empty();
-		host.name = if host.named {
-			name.to_owned()
-		} else {
-			spec.name()
-		};
+		let cleaned = remote::clean_name(name);
+		host.named = cleaned.is_some();
+		host.name = cleaned.unwrap_or_else(|| spec.name());
 		if !host.named {
 			self.name_by_identity(id);
 		}

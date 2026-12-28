@@ -33,7 +33,7 @@ use web_time::Instant;
 
 use super::{HostSnapshot, TernPrefsModel, kit};
 use crate::{
-	daemon::identity::marked_name,
+	daemon::identity::{marked_name, one_line},
 	session::hosts::{HostId, HostState},
 	view::{
 		Tern,
@@ -220,7 +220,8 @@ fn host_row(doc: &mut Document, prefs: kit::Prefs, rows: NodeId, item: &Item) {
 	let id = item.id;
 	let line = item.line();
 	let verify = matches!(item.state, HostState::Verify(_));
-	let label = format!("{}, {}", item.name, item.state.describe());
+	let name = one_line(&item.name);
+	let label = format!("{name}, {}", item.state.describe());
 	let mut dot = NodeId::default();
 	let mut head = NodeId::default();
 	let hr = doc.create(Tag::Div);
@@ -231,7 +232,7 @@ fn host_row(doc: &mut Document, prefs: kit::Prefs, rows: NodeId, item: &Item) {
 			<span ref={&mut dot} aria-hidden="true"/>
 			<div class="tn-hr-who">
 				<div ref={&mut head} class="tn-hr-t">
-					<span class="tn-hr-nm">{item.name.clone()}</span>
+					<span class="tn-hr-nm">{&*name}</span>
 				</div>
 				<div class="tn-hr-s">{line}</div>
 			</div>
@@ -382,8 +383,8 @@ fn saved(doc: &mut Document, _prefs: kit::Prefs, model: &TernPrefsModel, rows: N
 		}
 		any = true;
 		let name = name.unwrap_or_else(|| spec.name());
-		let rename_label =
-			stencil_i18n::tr!("prefs.hosts.rename_name", name = stencil_i18n::Arg::display(&name));
+		let shown = one_line(&name).into_owned();
+		let rename_label = tr!("prefs.hosts.rename_name", name = shown.as_str());
 		let hr = doc.create(Tag::Div);
 		doc.append(rows, hr);
 		// Settings rebuilds the row after a successful rename. Both entry
@@ -400,7 +401,7 @@ fn saved(doc: &mut Document, _prefs: kit::Prefs, model: &TernPrefsModel, rows: N
 			<div class="pf-row tn-hr off">
 				<span class="tn-hdot" aria-hidden="true"/>
 				<div class="tn-hr-who">
-					<div class="tn-hr-t"><span class="tn-hr-nm">{&name}</span></div>
+					<div class="tn-hr-t"><span class="tn-hr-nm">{&shown}</span></div>
 					<div class="tn-hr-s">{address.clone()}</div>
 				</div>
 				<div class="tn-hr-acts">
@@ -465,10 +466,10 @@ fn shared(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel) {
 			.hosts
 			.iter()
 			.find(|h| h.id == offer.from)
-			.map_or_default(|h| h.name.as_str());
+			.map_or_default(|h| one_line(&h.name));
 		let (name, line) = (
-			offer.name.clone(),
-			tr!("prefs.host.saved_on_address", from = from, address = offer.address.as_str()),
+			one_line(&offer.name).into_owned(),
+			tr!("prefs.host.saved_on_address", from = &*from, address = offer.address.as_str()),
 		);
 		let offer = offer.clone();
 		let hr = doc.create(Tag::Div);
@@ -566,23 +567,21 @@ fn page(doc: &mut Document, prefs: kit::Prefs, _model: &TernPrefsModel, snap: &H
 			);
 		}
 	}
-	let rows = section(doc, prefs, &item.name);
+	let name = one_line(&item.name);
+	let rows = section(doc, prefs, &name);
 	let connected = item.state == HostState::Connected;
-	Row::new(stencil_i18n::tr!(
-		"prefs.host.new_session_on_name",
-		name = stencil_i18n::Arg::display(&(item.name))
-	))
-	.icon(Icon::Plus)
-	.tall()
-	.disabled(!connected)
-	.on_click(move |doc| {
-		crate::view::defer(doc, move |app| {
-			app.session.new_space_on(id, None);
-			super::close(app);
-			app.render();
-		});
-	})
-	.mount(doc, rows);
+	Row::new(tr!("prefs.host.new_session_on_name", name = &*name))
+		.icon(Icon::Plus)
+		.tall()
+		.disabled(!connected)
+		.on_click(move |doc| {
+			crate::view::defer(doc, move |app| {
+				app.session.new_space_on(id, None);
+				super::close(app);
+				app.render();
+			});
+		})
+		.mount(doc, rows);
 	Row::new(stencil_i18n::tr!("prefs.host.switch_host"))
 		.icon(Icon::Swap)
 		.tall()
@@ -641,7 +640,7 @@ fn page(doc: &mut Document, prefs: kit::Prefs, _model: &TernPrefsModel, snap: &H
 		let address = item.address.clone();
 		Row::new(stencil_i18n::tr!("prefs.host.notices"))
 			.icon(Icon::Bell)
-			.title(tr!("prefs.host.notify_when_unreachable", name = item.name.as_str()))
+			.title(tr!("prefs.host.notify_when_unreachable", name = &*name))
 			.key("notices")
 			.switch(!snap.quiet, move |doc, on| {
 				let addr = address.clone();
@@ -669,16 +668,13 @@ fn page(doc: &mut Document, prefs: kit::Prefs, _model: &TernPrefsModel, snap: &H
 			.key("disconnect")
 			.on_click(move |doc| crate::view::defer(doc, move |app| confirm_disconnect(app, id)))
 			.mount(doc, rows);
-		Row::new(stencil_i18n::tr!(
-			"prefs.host.forget_name",
-			name = stencil_i18n::Arg::display(&(item.name))
-		))
-		.icon(Icon::Trash)
-		.tall()
-		.destructive()
-		.key("forget")
-		.on_click(move |doc| crate::view::defer(doc, move |app| confirm_forget(app, id)))
-		.mount(doc, rows);
+		Row::new(tr!("prefs.host.forget_name", name = &*name))
+			.icon(Icon::Trash)
+			.tall()
+			.destructive()
+			.key("forget")
+			.on_click(move |doc| crate::view::defer(doc, move |app| confirm_forget(app, id)))
+			.mount(doc, rows);
 	}
 	if item.state.retryable() {
 		let Some(page) = doc.parent(card).and_then(|sec| doc.parent(sec)) else {
@@ -939,7 +935,11 @@ fn tabs_of(app: &Tern, id: HostId) -> usize {
 /// Disconnect…: confirms, then detaches host `id` (it stays saved, with
 /// Connect) and goes back to the list.
 fn confirm_disconnect(app: &mut Tern, id: HostId) {
-	let Some(name) = app.session.host(id).map(|h| h.name.clone()) else {
+	let Some(name) = app
+		.session
+		.host(id)
+		.map(|h| marked_name(&h.name).into_owned())
+	else {
 		return;
 	};
 	let tabs = tabs_of(app, id);
@@ -1007,17 +1007,12 @@ pub fn confirm_retrust(app: &mut Tern, id: HostId) {
 /// confirms, then removes it and its pinned keys, offering Undo.
 #[cfg(native)]
 pub fn confirm_forget_saved(app: &mut Tern, spec: crate::daemon::remote::HostSpec, name: String) {
+	let shown = marked_name(&name).into_owned();
 	confirm(
 		app,
-		&tr!("prefs.host.forget_name_question", name = name.as_str()),
-		&stencil_i18n::tr!(
-			"prefs.host.removes_name_and_its_pinned_host_key",
-			name = stencil_i18n::Arg::display(&name)
-		),
-		stencil_i18n::tr!(
-			"prefs.host.forget_name_action",
-			name = stencil_i18n::Arg::display(&(name))
-		),
+		&tr!("prefs.host.forget_name_question", name = shown.as_str()),
+		&tr!("prefs.host.removes_name_and_its_pinned_host_key", name = shown.as_str()),
+		tr!("prefs.host.forget_name_action", name = shown.as_str()),
 		move |app| hostview::forget_now(app, &spec, &name),
 	);
 }
@@ -1025,7 +1020,11 @@ pub fn confirm_forget_saved(app: &mut Tern, spec: crate::daemon::remote::HostSpe
 /// Forget…: confirms its exact scope, then removes host `id` and its
 /// pinned key, goes back to the list and offers Undo.
 pub fn confirm_forget(app: &mut Tern, id: HostId) {
-	let Some(name) = app.session.host(id).map(|h| h.name.clone()) else {
+	let Some(name) = app
+		.session
+		.host(id)
+		.map(|h| marked_name(&h.name).into_owned())
+	else {
 		return;
 	};
 	let sessions = app.session.host_spaces(id).len();
@@ -1141,6 +1140,79 @@ mod tests {
 
 	use super::*;
 	use crate::{session::Session, settings::Settings, view::prefs};
+
+	/// Forget, on a computer in the window or only saved, marks what its name
+	/// hides, white space that is no plain space included; so does Disconnect.
+	#[test]
+	fn forgetting_a_host_marks_what_its_name_hides() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.ui.set_viewport(390.0, 844.0, 3.0);
+		crate::view::phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		let id = app.session.stage_host("me@studio").expect("host");
+		let name = "\u{2028}stu\u{a0}dio";
+		app.session.rename_host(id, name);
+		let spec: crate::daemon::remote::HostSpec = "me@studio".parse().expect("a spec");
+		let mut asks = |ask: &dyn Fn(&mut Tern), parts: &[&str]| {
+			ask(&mut app);
+			for part in parts {
+				let el = app.ui.query_all(part).expect("selector")[0];
+				let text = app.ui.text_content(el);
+				assert!(text.contains("<U+2028>stu<U+00A0>dio"), "{part}: {text:?}");
+			}
+			phone_sheet::close(&mut app);
+			for _ in 0..3 {
+				let now = app.ui.now + 1000.0;
+				stencil_window::Doc::tick(&mut app, now);
+				stencil_window::update(&mut app, now);
+			}
+			assert!(app.ui.query_all(".tn-hc").expect("selector").is_empty(), "it left");
+		};
+		let forget = [".tn-hc .ps-title", ".tn-hc-say", ".tn-hc .ps-lbl"];
+		asks(&|app| confirm_forget(app, id), &forget);
+		asks(&|app| confirm_forget_saved(app, spec.clone(), name.to_owned()), &forget);
+		asks(&|app| confirm_disconnect(app, id), &forget[..2]);
+		// The system's alert off the phone shell.
+		hostview::forget_saved(&mut app, &spec, name);
+		let asked = app.system.json().to_string();
+		assert_eq!(asked.matches("<U+2028>stu<U+00A0>dio").count(), 3, "{asked}");
+	}
+
+	/// A line separator in a computer's name is a marker in the lists of
+	/// computers too, whose rows stay one line tall.
+	#[test]
+	fn a_line_separator_in_a_name_keeps_its_row_one_line() {
+		let rows = |name: &str| {
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			app.ui.set_viewport(390.0, 844.0, 3.0);
+			crate::view::phone::Script::Phone(None)
+				.run(&mut app)
+				.expect("the phone shell");
+			let id = app.session.stage_host("me@studio").expect("host");
+			app.session.rename_host(id, name);
+			let row = |app: &mut Tern, selector: &str| {
+				app.render();
+				app.ui.update(app.ui.now + 1000.0);
+				let names = app.ui.query_all(selector).expect("selector");
+				let last = *names.last().expect("the host's name");
+				(app.ui.text_content(last), app.ui.rect(last).raw().h)
+			};
+			prefs::open(&mut app, Some(prefs::Page::Hosts));
+			let settings = row(&mut app, ".tn-hr-nm");
+			crate::view::phone_hosts::open(&mut app);
+			[settings, row(&mut app, ".hp-name")]
+		};
+		// Emoji and scripts spelled with joiners read as ever.
+		let joined = "👩\u{200d}💻 می\u{200c}خواهم";
+		for ((shown, plain), (broken, tall)) in
+			rows(joined).into_iter().zip(rows("\u{2028}stu\u{2029}dio"))
+		{
+			assert_eq!(shown, joined);
+			assert_eq!(broken, "<U+2028>stu<U+2029>dio");
+			assert_eq!(plain, tall, "one line tall");
+		}
+	}
 
 	/// A host's page with a name and address that have no place to break
 	/// stays inside a phone's width, its actions stacked full-width rows. No

@@ -61,7 +61,7 @@ use super::{
 	sessions, tabbar,
 };
 use crate::{
-	daemon::identity::marked_name,
+	daemon::identity::{marked_name, one_line},
 	session::hosts::{self, Host, HostId, HostState},
 };
 
@@ -318,7 +318,7 @@ fn dot_class(state: &HostState) -> &'static str {
 
 /// The title of a host control: name, state, then the action.
 fn host_title(host: &Host, action: &str) -> String {
-	format!("{} · {} · {action}", host.name, host.link.state.describe())
+	format!("{} · {} · {action}", one_line(&host.name), host.link.state.describe())
 }
 
 impl Reaction for Hosts {
@@ -331,12 +331,13 @@ impl Reaction for Hosts {
 		let s = &app.session;
 		let current = s.host(s.current_host()).filter(|h| !h.is_local());
 		let title = current.map_or_default(|h| host_title(h, &tr!("stage.hosts.host_details")));
-		let label = current.map_or_default(|h| tr!("stage.hosts.host_named", name = h.name.as_str()));
+		let label =
+			current.map_or_default(|h| tr!("stage.hosts.host_named", name = &*one_line(&h.name)));
 		ui!(patch &mut app.ui, bar =>
 			<button hidden={current.is_none()} title={title} aria-label={label}>
 				if let Some(host) = current {
 					<span class={format!("tn-hdot {}", dot_class(&host.link.state))} aria-hidden="true"/>
-					<span class="nm">{&host.name}</span>
+					<span class="nm">{&*one_line(&host.name)}</span>
 				}
 			</button>
 		);
@@ -769,7 +770,7 @@ fn render_popover(app: &mut Tern) {
 	let Some(host) = app.session.host(id) else {
 		return;
 	};
-	let name = host.name.as_str();
+	let name = &*one_line(&host.name);
 	let state = &host.link.state;
 	let named = app.session.named(host);
 	let current = app.session.current_host() == id;
@@ -1111,18 +1112,19 @@ fn unconnected(app: &Tern) -> Vec<crate::daemon::remote::SavedHost> {
 pub(crate) fn forget_saved(app: &mut Tern, spec: &crate::daemon::remote::HostSpec, name: &str) {
 	use stencil_window::system::{DialogResult, MessageBox, MessageKind};
 	let address = spec.to_string();
+	let shown = marked_name(name);
 	let who = if name == address {
 		address
 	} else {
-		format!("{name} ({address})")
+		format!("{shown} ({address})")
 	};
 	let question = MessageBox {
 		kind:     MessageKind::Warning,
 		title:    Some(tr!("stage.hosts.forget_host").into_owned()),
-		message:  tr!("stage.hosts.forget", name = AsRef::<str>::as_ref(&name)),
+		message:  tr!("stage.hosts.forget", name = &*shown),
 		detail:   Some(format!(
-			"Removes {who} from your saved hosts and un-pins its host key. What runs on {name} keeps \
-			 running; add the host again to see it."
+			"Removes {who} from your saved hosts and un-pins its host key. What runs on {shown} \
+			 keeps running; add the host again to see it."
 		)),
 		buttons:  vec![
 			tr!("stage.hosts.forget_2").into_owned(),

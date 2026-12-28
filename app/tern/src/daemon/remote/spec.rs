@@ -585,10 +585,13 @@ fn write_picked(path: &Path, all: &[PickedWindow]) -> io::Result<()> {
 	std::fs::rename(&tmp, path)
 }
 
-/// A display name as stored: one line, trimmed, `None` when blank.
-fn clean_name(name: &str) -> Option<String> {
-	let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-	(!name.is_empty()).then_some(name)
+/// A display name as stored: on one line, without plain spaces around it,
+/// `None` when nothing is left. Whatever else hides in it stays, for a
+/// question about the host to mark (`marked_name`).
+pub fn clean_name(name: &str) -> Option<String> {
+	let breaks = |c: char| c.is_control() && c.is_whitespace();
+	let name = name.trim_matches(|c| c == ' ' || breaks(c));
+	(!name.is_empty()).then(|| name.replace(breaks, " "))
 }
 
 /// The hosts in the hosts file at `path`: a spec per line, optionally
@@ -606,7 +609,7 @@ fn read_hosts(path: &Path) -> Vec<SavedHost> {
 	let mut hosts: Vec<SavedHost> = Vec::new();
 	for line in text
 		.lines()
-		.map(str::trim)
+		.map(str::trim_start)
 		.filter(|line| !line.is_empty() && !line.starts_with('#'))
 	{
 		let (spec, name) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -888,12 +891,27 @@ mod tests {
 		let saved = |spec, name: Option<&str>| SavedHost { spec, name: name.map(str::to_owned) };
 		assert_eq!(read_hosts(&path), vec![
 			saved(spec(None, "b", DEFAULT_PORT), None),
-			saved(spec(Some("a"), "c", 9), Some("Work box")),
+			saved(spec(Some("a"), "c", 9), Some("Work  box")),
 		]);
 		let mut hosts = read_hosts(&path);
 		hosts.push(saved(spec(None, "d", DEFAULT_PORT), Some("Dee")));
+		hosts.push(saved(spec(None, "e", DEFAULT_PORT), Some("\u{2028}Eve\u{a0}")));
 		write_hosts(&path, &hosts).expect("write");
 		assert_eq!(read_hosts(&path), hosts);
+	}
+
+	#[test]
+	fn a_name_is_stored_on_one_line_and_blank_is_none() {
+		for (name, stored) in [
+			("  Work \n", Some("Work")),
+			("Work\tbox\nb", Some("Work box b")),
+			("Work\r", Some("Work")),
+			("\u{2028}Work\u{3000}", Some("\u{2028}Work\u{3000}")),
+			(" \t\n", None),
+			("", None),
+		] {
+			assert_eq!(clean_name(name).as_deref(), stored, "{name:?}");
+		}
 	}
 
 	/// The saved hosts' names, in the file's order.

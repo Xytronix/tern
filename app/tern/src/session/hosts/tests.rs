@@ -483,6 +483,62 @@ fn a_pairing_failure_blames_the_code_only_when_the_host_took_no_key() {
 	}
 }
 
+/// A computer paired with goes by the exact name its code gave, which the
+/// question showed with markers: in the window, and in the hosts file for
+/// the next launch.
+#[test]
+#[cfg(native)]
+fn a_paired_computer_keeps_the_exact_name_that_was_approved() {
+	use remote::pair::{Link, SECRET_LEN, sample_host};
+	use stencil_encoding::base64::{Engine as _, URL_SAFE_NO_PAD};
+
+	use crate::daemon::wire::EVERY_LEVEL;
+
+	let dir = tempfile::tempdir().expect("a config directory");
+	// SAFETY: nextest runs each test in a process of its own; nothing
+	// else reads the environment here.
+	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, dir.path()) };
+	let (id, fingerprint) = sample_host();
+	for name in ["\u{2028}studio", "studio\u{a0}", "stu\u{2028}dio", "\u{3000}", "Build  Team"] {
+		let code = Link {
+			id,
+			fingerprint: fingerprint.clone(),
+			name: name.to_owned(),
+			user: String::from("can"),
+			secret: URL_SAFE_NO_PAD.encode([9; SECRET_LEN]),
+			expires: None,
+			addrs: Vec::new(),
+		};
+		let link = Link::parse(&code.to_url()).expect("a code");
+		let mut s =
+			Session::new(crate::settings::Settings::default(), std::path::PathBuf::from("/tmp"), true);
+		// Headless, it only adds the host: the test is its network.
+		let host = s.pair_host(&link).expect("a host");
+		s.ephemeral = false;
+		let version = EVERY_LEVEL - 1;
+		let welcome = Welcome {
+			ids: 1 << 20,
+			layout: None,
+			identity: Identity::local(),
+			conn: 1,
+			build: None,
+			version,
+			plugins: None,
+			window: None,
+		};
+		let result = Ok((Client::replaying(version), welcome));
+		s.daemon
+			.attempts
+			.tx
+			.send(Attempt::Paired { host, result, name: link.name })
+			.expect("sent");
+		assert!(s.poll_attempts(), "the pairing landed");
+		assert_eq!(s.host(host).expect("the host").name, name);
+		let saved: Vec<_> = remote::hosts().into_iter().map(|h| h.name).collect();
+		assert_eq!(saved, [Some(name.to_owned())], "read back");
+	}
+}
+
 #[test]
 fn tagged_ids_round_trip_and_name_their_host() {
 	let id = tagged(3, 1 << 32 | 7);

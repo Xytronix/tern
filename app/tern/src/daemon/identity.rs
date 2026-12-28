@@ -283,6 +283,22 @@ pub fn marked_name(name: &str) -> Cow<'_, str> {
 	Cow::Owned(out)
 }
 
+/// `name`, a computer's, for a list: a line or paragraph separator is a marker
+/// (`<U+2028>`), so its row stays one line tall.
+///
+/// Everything else is as it is: a question about trusting the computer shows
+/// [`marked_name`].
+pub fn one_line(name: &str) -> Cow<'_, str> {
+	if !name.contains(['\u{2028}', '\u{2029}']) {
+		return Cow::Borrowed(name);
+	}
+	Cow::Owned(
+		name
+			.replace('\u{2028}', "<U+2028>")
+			.replace('\u{2029}', "<U+2029>"),
+	)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

@@ -96,6 +96,7 @@ use super::{
 	services::Capability,
 };
 use crate::{
+	daemon::identity::one_line,
 	session::display_path,
 	settings::{LinkTarget, ThemePref},
 };
@@ -1579,7 +1580,7 @@ fn host_items(app: &Tern) -> Vec<Item> {
 			} else {
 				Icon::Server.any()
 			},
-			label:  h.name.clone(),
+			label:  one_line(&h.name).into_owned(),
 			sub:    match (pick, h.service()) {
 				(super::hosts::Pick::Update, Some(service)) => {
 					stencil_i18n::tr!(
@@ -1603,21 +1604,26 @@ fn host_items(app: &Tern) -> Vec<Item> {
 		} else {
 			"Saved, not connected"
 		};
-		out.extend(app.hosts.saved.iter().enumerate().map(|(n, h)| Item {
-			action: Action::SavedHost(n),
-			group:  group.into(),
-			icon:   Icon::Server.any(),
-			label:  h.name.clone().unwrap_or_else(|| h.spec.name()),
-			sub:    if forget {
-				stencil_i18n::tr!(
-					"core.palette.value1_saved_not_connected",
-					value1 = stencil_i18n::Arg::display(&h.spec)
-				)
-			} else {
-				h.spec.to_string()
-			},
-			keys:   Vec::new(),
-			danger: forget,
+		out.extend(app.hosts.saved.iter().enumerate().map(|(n, h)| {
+			Item {
+				action: Action::SavedHost(n),
+				group:  group.into(),
+				icon:   Icon::Server.any(),
+				label:  h
+					.name
+					.as_deref()
+					.map_or_else(|| h.spec.name(), |name| one_line(name).into_owned()),
+				sub:    if forget {
+					stencil_i18n::tr!(
+						"core.palette.value1_saved_not_connected",
+						value1 = stencil_i18n::Arg::display(&h.spec)
+					)
+				} else {
+					h.spec.to_string()
+				},
+				keys:   Vec::new(),
+				danger: forget,
+			}
 		}));
 	}
 	if pick == super::hosts::Pick::Switch {

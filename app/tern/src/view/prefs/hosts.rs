@@ -31,12 +31,13 @@ use super::{HostSnapshot, TernPrefsModel};
 use crate::settings::cloud::{CloudSettings, SelfHosted};
 #[cfg(desktop)]
 use crate::view::Tern;
-#[cfg(native)]
-use crate::{session::hosts::HostId, settings::RemoteLocalhost};
 use crate::{
+	daemon::identity::one_line,
 	session::hosts::HostState,
 	view::{commands::Command, hosts::set_dot},
 };
+#[cfg(native)]
+use crate::{session::hosts::HostId, settings::RemoteLocalhost};
 
 /// Send to cloud's settings without what changes as its fields are typed
 /// (the URLs, template and globs), keeping what restructures the page:
@@ -183,7 +184,7 @@ fn host(
 		<div class="tn-ph">
 			<span ref={&mut dot}/>
 			<div ref={&mut who} class="tn-ph-who">
-				<div class="t"><span class="nm">{name.clone()}</span><span class="dim">{where_}</span></div>
+				<div class="t"><span class="nm">{&*one_line(name)}</span><span class="dim">{where_}</span></div>
 				<div ref={&mut sub} class="s"/>
 			</div>
 			<div ref={&mut acts} class="tn-ph-acts acts"/>
@@ -357,7 +358,7 @@ fn shared(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel) {
 			.hosts
 			.iter()
 			.find(|h| h.id == offer.from)
-			.map_or_default(|h| h.name.as_str());
+			.map_or_default(|h| one_line(&h.name));
 		let mut acts = NodeId::default();
 		let ph = doc.create(Tag::Div);
 		doc.append(list, ph);
@@ -365,7 +366,7 @@ fn shared(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel) {
 			<div class="tn-ph off labeled">
 				<span class="tn-hdot" aria-hidden="true"/>
 				<div class="tn-ph-who">
-					<div class="t"><span class="nm">{offer.name.clone()}</span><span class="dim">{offer.address.clone()}</span></div>
+					<div class="t"><span class="nm">{&*one_line(&offer.name)}</span><span class="dim">{offer.address.clone()}</span></div>
 					<div class="s">{stencil_i18n::tr!("prefs.hosts.saved_on_from", from = stencil_i18n::Arg::display(&(from)))}</div>
 				</div>
 				<div ref={&mut acts} class="tn-ph-acts acts"/>
@@ -481,7 +482,7 @@ fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: No
 			<div class="tn-ph off labeled">
 				<span class="tn-hdot" aria-hidden="true"/>
 				<div ref={&mut who} class="tn-ph-who">
-					<div class="t"><span class="nm">{name.clone()}</span><span class="dim">{address.clone()}</span></div>
+					<div class="t"><span class="nm">{&*one_line(&name)}</span><span class="dim">{address.clone()}</span></div>
 					<div class="s">{stencil_i18n::tr!("prefs.hosts.saved_not_connected")}</div>
 				</div>
 				<div ref={&mut acts} class="tn-ph-acts acts"/>

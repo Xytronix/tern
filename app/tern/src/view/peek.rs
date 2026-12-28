@@ -67,6 +67,7 @@ use super::{
 	stage, thumbs,
 };
 use crate::{
+	daemon::identity::one_line,
 	layout::Rect,
 	session::{Session, Tab, hosts::host_of},
 };
@@ -1387,7 +1388,7 @@ fn heading(
 			}
 			if let Some(host) = host {
 				<span class="tp-gm">
-					<span ref={&mut dot} aria-hidden="true"/><span class="nm">{&host.name}</span>
+					<span ref={&mut dot} aria-hidden="true"/><span class="nm">{&*one_line(&host.name)}</span>
 				</span>
 			}
 			<span class="tp-gk">{counts}</span>

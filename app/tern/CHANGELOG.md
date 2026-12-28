@@ -70,7 +70,7 @@ versions (`src/changelog.rs`).
 - A malformed TIFF image could crash Tern by running it out of memory
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
-- Pairing with a computer or trusting its key could hide invisible characters or line breaks in its name or user; they now show as markers such as `<U+200B>`
+- A computer's name or account could hide or reorder characters when you pair it, trust its key or forget it; they now show as markers
 
 #### Browser blocks
 
