@@ -13,10 +13,20 @@ use stencil_term::{Inbox, Link, Terminal};
 use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton, PointerType, ScrollPhase};
 
 use crate::{
-	session::Session,
+	daemon::{
+		client::{self, Welcome},
+		identity::Identity,
+		wire::{self, Request},
+	},
+	session::{
+		Session,
+		hosts::{HostId, HostState},
+	},
 	settings::Settings,
 	view::{
-		Tern, phone,
+		Tern,
+		commands::Command,
+		phone,
 		stage::tests::{captured_events, chat_screen, deliver, frame_at},
 	},
 };
@@ -47,20 +57,28 @@ impl Link for Flaky {
 		None
 	}
 
-	fn clear(&mut self) {}
+	fn clear(&mut self) {
+		self.write(b"\x0c");
+	}
 }
 
-/// A window showing a chat, or a plain shell, on a [`Flaky`] link.
+/// A window showing a chat, or a plain shell, on a [`Flaky`] link, or a shell
+/// of a host whose link is the client's own ([`Chat::on_host`]).
 pub(in crate::view) struct Chat {
 	pub app: Tern,
 	turns:   Arc<AtomicU64>,
+	link:    flume::Sender<Vec<u8>>,
 	sent:    flume::Receiver<Vec<u8>>,
 	now:     f64,
+	host:    Option<HostId>,
 }
+
+/// What a host's daemon was sent.
+pub(in crate::view) type Sent = Arc<parking_lot::Mutex<Vec<Request>>>;
 
 impl Chat {
 	/// `ops` drawn over a short chat, on a phone or a desktop window.
-	fn new(on_phone: bool, ops: &Value) -> Self {
+	pub fn new(on_phone: bool, ops: &Value) -> Self {
 		let mut screen = chat_screen(1);
 		let frame = json!({"sf": "s1", "s": 2, "ops": ops});
 		screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
@@ -74,6 +92,44 @@ impl Chat {
 	/// A shell pane, plain.
 	pub fn shell(settings: Settings, on_phone: bool) -> Self {
 		Self::set_up(settings, on_phone, stencil_term::Screen::new(80, 24))
+	}
+
+	/// A window on host `box`'s shell, with what its daemon is sent.
+	pub fn on_host() -> (Self, HostId, Sent) {
+		Self::with_daemon(false)
+	}
+
+	pub fn with_daemon(local: bool) -> (Self, HostId, Sent) {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let (client, asked) = client::recording(wire::VERSION, None);
+		let welcome = Welcome {
+			ids:      1 << 20,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  wire::VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		};
+		let host = if local {
+			app.session.attach(client, welcome);
+			crate::session::hosts::LOCAL
+		} else {
+			let host = app
+				.session
+				.attach_client("can@box", client, welcome)
+				.expect("the host attaches");
+			app.session.set_host_state(host, HostState::Connected);
+			app.session.switch_host(host);
+			host
+		};
+		let (link, sent) = flume::unbounded();
+		let mut chat = Self { app, turns: Arc::default(), link, sent, now: 0.0, host: Some(host) };
+		(0..5).for_each(|_| chat.frame());
+		(chat, host, asked)
 	}
 
 	fn set_up(settings: Settings, on_phone: bool, screen: stencil_term::Screen) -> Self {
@@ -91,8 +147,8 @@ impl Chat {
 		let (tx, sent) = flume::unbounded();
 		let turns = Arc::new(AtomicU64::new(0));
 		app.session.pane_mut(pane).expect("the pane").term =
-			Some(Terminal::remote(screen, Flaky(tx, Arc::clone(&turns)), &Inbox::new()));
-		let mut chat = Self { app, turns, sent, now: 0.0 };
+			Some(Terminal::remote(screen, Flaky(tx.clone(), Arc::clone(&turns)), &Inbox::new()));
+		let mut chat = Self { app, turns, link: tx, sent, now: 0.0, host: None };
 		// Its arrival, and what it says of itself as it does.
 		for _ in 0..10 {
 			chat.frame();
@@ -108,9 +164,24 @@ impl Chat {
 		deliver(&mut self.app);
 	}
 
+	/// The shell of `pane` came up at its prompt; [`Self::said`] tells what is
+	/// typed there.
+	pub fn prompt(&mut self, pane: u64) {
+		let mut screen = stencil_term::Screen::new(80, 24);
+		screen.feed(b"$ ");
+		let link = Flaky(self.link.clone(), Arc::default());
+		self.app.session.pane_mut(pane).expect("the pane").term =
+			Some(Terminal::remote(screen, link, &Inbox::new()));
+	}
+
 	/// The link is lost, or back.
 	pub fn turn(&mut self) {
-		self.turns.fetch_add(1, Ordering::Relaxed);
+		let back = self.turns.fetch_add(1, Ordering::Relaxed) % 2 == 1;
+		if let Some(host) = self.host {
+			let lost = HostState::Reconnecting { attempt: 1, error: String::from("gone") };
+			let state = if back { HostState::Connected } else { lost };
+			self.app.session.set_host_state(host, state);
+		}
 		self.frame();
 	}
 
@@ -285,6 +356,125 @@ fn a_tap_that_presses_keys_is_dropped_with_the_link() {
 		let (keys, _) = chat.click(selector, 0, 0);
 		assert!(keys.starts_with(want), "{selector}: {keys:?}");
 	}
+}
+
+/// The phone's agent pill, in the top bar, opens no hub of what the program
+/// shows after a loss.
+#[test]
+fn the_agent_pill_is_dropped_with_the_link() {
+	let recording = include_str!("../../../goldens/fixtures/phone-agents-inside.jsonl");
+	let mut screen = crate::view::stage::tests::surface_screen();
+	screen.feed(&super::recorded(recording));
+	let mut chat = Chat::showing(true, screen);
+	for (before, during) in STALE {
+		let got = chat.click(".ph-agent", before, during);
+		assert_eq!(got, (Vec::new(), Vec::new()), "{before}, {during}");
+	}
+	assert_eq!(chat.click(".ph-agent", 0, 0).1, ["action"], "the link is up");
+}
+
+/// A subagent's Kill runs in the hub it asked for, not in one opened for
+/// something else after a loss, also one that came and went between two frames.
+#[test]
+fn a_kill_does_not_wait_for_a_hub_opened_after_a_loss() {
+	let feed = |chat: &mut Chat, ops: &Value, s: u32| {
+		let pane = chat.app.session.focus_id().expect("a pane");
+		let p = chat.app.session.pane_mut(pane).expect("the pane");
+		let frame = json!({"sf": "s1", "s": s, "ops": ops});
+		let term = p.term.as_mut().expect("its terminal");
+		term
+			.screen_mut()
+			.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		(0..3).for_each(|_| chat.frame());
+	};
+	let tray = json!([["add", "tray", "dock", null, {"id": "tray", "k": "col",
+	"p": {"role": "omp.tray", "hub": true}, "c": [
+		{"id": "a", "k": "col", "p": {"role": "omp.tray.card", "item": "agent", "ref": "a",
+			"status": "running"}},
+	]}]]);
+	let hub = json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+	["add", "hub", "layer", null, {"id": "hub", "k": "picker", "p": {
+		"title": "Agents", "noun": "agents", "layout": "rows", "state": "ready", "tab": "agents",
+		"tabs": [{"id": "agents", "label": "Agents"}, {"id": "activity", "label": "Activity"}],
+		"items": [{"id": "a", "label": "a"}], "order": ["a"], "selected": "a",
+	}}]]);
+	for (lost, seen) in [(false, false), (true, true), (true, false)] {
+		let mut chat = Chat::new(true, &tray);
+		let pane = chat.app.session.focus_id().expect("a pane");
+		let Tern { session, stage, .. } = &mut chat.app;
+		let term = session.pane(pane).and_then(|p| p.term.as_ref());
+		let view = stage
+			.surfaces_only_mut(pane)
+			.and_then(|views| views.live_mut(term.expect("its terminal")))
+			.expect("its view");
+		assert!(view.kill("a"));
+		chat.frame();
+		if seen {
+			chat.turn();
+			chat.turn();
+		} else if lost {
+			chat.turns.fetch_add(2, Ordering::Relaxed);
+		}
+		chat.said();
+		feed(&mut chat, &hub, 3);
+		let (_, events) = chat.said();
+		assert_eq!(events.iter().any(|ev| ev == "select"), !lost, "{lost}, {seen}: {events:?}");
+	}
+}
+
+/// Clear, confirmed on the phone, erases nothing once the link was lost since
+/// the press; the shortcut, with no press, not while it is.
+#[test]
+fn clear_is_dropped_with_the_link() {
+	let mut chat = Chat::shell(Settings::default(), true);
+	for (before, during) in STALE.into_iter().chain([(0, 0)]) {
+		Command::Clear.run(&mut chat.app);
+		(0..5).for_each(|_| chat.frame());
+		let (keys, _) = chat.click(".ta-cf-act", before, during);
+		let want: &[u8] = if before + during == 0 { b"\x0c" } else { b"" };
+		assert_eq!(keys, want, "{before}, {during}");
+		(0..5).for_each(|_| chat.frame());
+	}
+
+	let mut chat = Chat::shell(Settings::default(), false);
+	chat.turn();
+	Command::Clear.run(&mut chat.app);
+	chat.turn();
+	assert_eq!(chat.said().0, b"", "pressed while it is lost");
+	Command::Clear.run(&mut chat.app);
+	assert_eq!(chat.said().0, b"\x0c", "the link is up");
+}
+
+#[test]
+fn a_local_shell_can_still_clear_and_restart() {
+	let (mut chat, _, asked) = Chat::with_daemon(true);
+	let pane = chat.app.session.focus_id().expect("a local shell");
+	Command::Clear.run(&mut chat.app);
+	Command::Restart.run(&mut chat.app);
+	let sent = asked.lock();
+	assert!(sent.contains(&Request::Clear { pane }));
+	assert!(
+		sent
+			.iter()
+			.any(|r| matches!(r, Request::RestartPane { .. }))
+	);
+}
+
+/// Restart ends no program that runs there only after a loss.
+#[test]
+fn restart_is_dropped_with_the_link() {
+	let (mut chat, _, asked) = Chat::on_host();
+	let restarts = || {
+		let asked = std::mem::take(&mut *asked.lock());
+		let restart = |r: &&Request| matches!(r, Request::RestartPane { .. });
+		asked.iter().filter(restart).count()
+	};
+	chat.turn();
+	Command::Restart.run(&mut chat.app);
+	chat.turn();
+	assert_eq!(restarts(), 0, "while it is lost");
+	Command::Restart.run(&mut chat.app);
+	assert_eq!(restarts(), 1, "the link is up");
 }
 
 /// A drag of a slider that asks for each step stops telling its program once

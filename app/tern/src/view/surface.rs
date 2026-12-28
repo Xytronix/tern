@@ -204,6 +204,9 @@ pub struct Views {
 	/// and has not left since ([`Views::leave`]): a surface not mounted yet
 	/// came as the user watched.
 	in_sight:      bool,
+	/// The stretch the program's link was in at the last sync
+	/// ([`Terminal::link_epoch`]).
+	link:          Option<u64>,
 }
 
 /// Whether a pane has the keys ([`PaneCx::focused`]).
@@ -1127,6 +1130,8 @@ impl Views {
 		// The link to a remote program is lost: its fields keep what is typed
 		// as drafts until it is back ([`View::set_offline`]).
 		let offline = term.input_held();
+		let link = term.link_epoch();
+		let relinked = std::mem::replace(&mut self.link, link) != link;
 		let screen = term.screen();
 		let surfaces = screen.surfaces();
 		let stand_in = surfaces.stand_in();
@@ -1247,6 +1252,9 @@ impl Views {
 				m.view.pace_hidden(why == Hidden::Warm);
 			}
 			m.view.set_offline(offline, ui.now);
+			if relinked {
+				m.view.link_lost();
+			}
 			if switching && Some(key) == tail && surface.chat() {
 				m.view.switch_chat(ui, surface);
 			}

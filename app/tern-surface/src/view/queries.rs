@@ -228,6 +228,13 @@ impl View {
 		}
 	}
 
+	/// The link to the program was lost since the last sync, whether it is back
+	/// or not: a [`Self::kill`] whose hub did not open before runs in no later
+	/// one.
+	pub fn link_lost(&mut self) {
+		self.st.borrow_mut().chrome.agents.discard();
+	}
+
 	/// The host kept `event` from the program, whose document is `doc` (its
 	/// link was lost since the gesture began): the control that sent it shows
 	/// again what the program last heard of it ([`kinds::undo`]).

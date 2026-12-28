@@ -366,9 +366,10 @@ fn drop_sheet(app: &mut Tern) {
 
 // ------------------------------------------------------------------ clear
 
-/// Asks before clearing pane `id`'s screen and scrollback (Clear on the
-/// phone): how many lines and command blocks go, from which shell, in which
-/// directory. Nothing for a pane whose program ended.
+/// Asks before clearing pane `id`'s screen and scrollback on the phone.
+///
+/// The answer does nothing if the program ended or its link was lost since
+/// the press ([`presses::reach`]).
 pub fn confirm_clear(app: &mut Tern, id: u64) {
 	let Some(pane) = app.session.pane(id) else {
 		return;
@@ -391,7 +392,9 @@ pub fn confirm_clear(app: &mut Tern, id: u64) {
 		tr!("stage.term_run.clear_question"),
 		tr!("stage.term_run.clear_line_count", count = lines, lines = grouped(lines)),
 		move |app: &mut Tern| {
-			app.session.clear(id);
+			if presses::reach(app, id).is_some() {
+				app.session.clear(id);
+			}
 		},
 	)
 	.prose(tr!("stage.term_run.removes"))

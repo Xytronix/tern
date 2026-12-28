@@ -21,7 +21,7 @@ use tern_surface::Chat;
 use super::{Tern, find, hosts, keymap, menus, palette, picker, prefs, theme_picker, vtabs};
 use crate::{
 	layout::{Axis, Corner, Dir, Share},
-	session::{Pane, Scroll},
+	session::{Pane, Scroll, hosts::host_of},
 	settings::{
 		self, BlockKind, FocusEdge, Headings, Layout, MarkdownColors, PaneHeaders, TabOrientation,
 		ThemePref, prompt::Part as PromptPart,
@@ -2451,12 +2451,18 @@ impl Command {
 						super::term_run::confirm_clear(app, id);
 						return;
 					}
-					app.session.clear(id);
+					if super::presses::reach(app, id).is_some() {
+						app.session.clear(id);
+					}
 				}
 			},
 			Self::Restart => {
-				if let Some(id) = s.focus_id() {
-					s.restart(id);
+				// It ends what runs there, which may be something else once a
+				// lost link is back.
+				if let Some(id) = s.focus_id()
+					&& super::presses::reach_host(app, host_of(id))
+				{
+					app.session.restart(id);
 				}
 			},
 			Self::FontUp => super::zoom::step_font(app, Some(1)),

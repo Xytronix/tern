@@ -105,6 +105,12 @@ impl Agents {
 	pub(crate) fn composer(&self) -> Option<String> {
 		self.composer.clone()
 	}
+
+	/// The link was lost before the hub opened: a later one, opened for
+	/// something else, runs nothing.
+	pub(crate) fn discard(&mut self) {
+		self.pending = None;
+	}
 }
 
 /// An agent a Task card names.

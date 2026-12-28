@@ -6,7 +6,11 @@ use stencil_data::{Format, NodeId, Seg, Tree, Value};
 use stencil_editor::data::{Net, ScriptState};
 
 use super::*;
-use crate::{layout::Dir, session::Launch};
+use crate::{
+	layout::Dir,
+	session::{Launch, hosts::host_of},
+	view::presses,
+};
 
 /// A package script or command a file block runs in a terminal pane.
 pub(super) struct Run {
@@ -18,6 +22,9 @@ pub(super) struct Run {
 	pane:       u64,
 	/// The command line still to type at the pane's prompt.
 	pending:    Option<String>,
+	/// The stretch the host's link was in when the line was asked for
+	/// ([`presses::host_epoch`]): it is not typed in another.
+	link:       Option<u64>,
 	/// The pane's command generation when the line was typed: a command
 	/// finished after it is this run's.
 	generation: u64,
@@ -36,6 +43,7 @@ pub(super) struct Reveal {
 /// Runs package script `script` (`command`) of block `block` in folder
 /// `cwd`: in the pane its last run used while that still shows a shell
 /// (shown only while the run goes on), else in a new pane beside the block.
+/// Not across a lost link ([`presses::reach`]).
 pub(super) fn run_script(app: &mut Tern, block: u64, script: &str, command: &str, cwd: &Path) {
 	let earlier = app
 		.files
@@ -51,8 +59,11 @@ pub(super) fn run_script(app: &mut Tern, block: u64, script: &str, command: &str
 		{
 			let busy = p.commands.running.is_some() || app.files.runs[i].pending.is_some();
 			let moved = p.dir.path != cwd;
-			if !busy && crate::view::presses::reach(app, pane).is_some() {
-				app.files.runs[i].pending = Some(line(command, moved.then_some(cwd)));
+			if !busy && presses::reach(app, pane).is_some() {
+				let link = presses::host_epoch(&app.session, host_of(pane));
+				let run = &mut app.files.runs[i];
+				run.pending = Some(line(command, moved.then_some(cwd)));
+				run.link = link;
 			}
 			app.session.focus(pane);
 			app.render();
@@ -63,11 +74,13 @@ pub(super) fn run_script(app: &mut Tern, block: u64, script: &str, command: &str
 	let Some(pane) = split(app, block, cwd) else {
 		return;
 	};
+	let link = presses::host_epoch(&app.session, host_of(pane));
 	app.files.runs.push(Run {
 		block,
 		script: Some(script.to_owned()),
 		pane,
 		pending: Some(line(command, None)),
+		link,
 		generation: 0,
 		state: ScriptState::Idle,
 	});
@@ -80,19 +93,26 @@ pub(super) fn run_command(app: &mut Tern, block: u64, command: &str, cwd: &Path)
 	let Some(pane) = split(app, block, cwd) else {
 		return;
 	};
+	let link = presses::host_epoch(&app.session, host_of(pane));
 	app.files.runs.push(Run {
 		block,
 		script: None,
 		pane,
 		pending: Some(line(command, None)),
+		link,
 		generation: 0,
 		state: ScriptState::Idle,
 	});
 	app.render();
 }
 
-/// A shell in folder `cwd` in a new pane right of block `block`.
+/// A shell in folder `cwd` in a new pane right of block `block`; none while
+/// their host's link is lost, or when it was since the press
+/// ([`presses::reach_host`]).
 fn split(app: &mut Tern, block: u64, cwd: &Path) -> Option<u64> {
+	if !presses::reach_host(app, host_of(block)) {
+		return None;
+	}
 	let launch = Launch { cwd: Some(cwd.to_path_buf()), ..Launch::default() };
 	let pane = app.session.split_at(block, Dir::Right, launch);
 	if pane.is_none() {
@@ -185,9 +205,9 @@ pub(super) fn sync(app: &mut Tern) {
 	sync_reveals(app);
 }
 
-/// Types pending command lines once their pane's shell shows its prompt,
-/// and tells the blocks how their scripts' runs went (from the commands
-/// the pane's shell reported).
+/// Types pending command lines once their pane's shell shows its prompt
+/// (none across a lost link), and tells the blocks how their scripts' runs
+/// went (from the commands the pane's shell reported).
 fn sync_runs(app: &mut Tern) {
 	if app.files.runs.is_empty() {
 		return;
@@ -195,6 +215,8 @@ fn sync_runs(app: &mut Tern) {
 	let now = app.ui.now;
 	let Tern { ui, stage, files, session, .. } = app;
 	files.runs.retain_mut(|run| {
+		let stale = run.pending.is_some()
+			&& (run.link.is_none() || presses::host_epoch(session, host_of(run.pane)) != run.link);
 		let Some(pane) = session.pane_mut(run.pane).filter(|p| p.alive()) else {
 			// Its pane closed (or its shell ended): a run under way is no
 			// longer followed; a finished one keeps its result.
@@ -210,11 +232,16 @@ fn sync_runs(app: &mut Tern) {
 			return false;
 		};
 		if let Some(line) = &run.pending {
+			// Something else may run there once a lost link is back. The pane
+			// an earlier run ended in stays this script's.
+			if stale || pane.term.as_ref().is_some_and(|term| term.input_held()) {
+				run.pending = None;
+				return run.state != ScriptState::Idle;
+			}
 			if !pane.at_prompt() {
 				return true;
 			}
-			// Typed once the shell is there to take it, not into a lost link.
-			let Some(term) = pane.term.as_mut().filter(|term| !term.input_held()) else {
+			let Some(term) = pane.term.as_mut() else {
 				return true;
 			};
 			term.write(format!("{line}\r").as_bytes());
@@ -339,4 +366,67 @@ fn find(tree: &Tree, key: &[String]) -> Option<(Vec<Seg>, NodeId)> {
 		at = next;
 	}
 	Some((path, at))
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+	use super::*;
+	use crate::view::surface::lost_link::Chat;
+
+	#[test]
+	fn a_local_script_runs_without_a_remote_link() {
+		let (mut chat, ..) = Chat::on_host();
+		chat.turn();
+		chat.app.session.switch_host(crate::session::hosts::LOCAL);
+		let block = chat.app.session.focus_id().expect("a local pane");
+		let cwd = std::env::temp_dir();
+		run_script(&mut chat.app, block, "build", "make", &cwd);
+		let pane = chat.app.files.runs[0].pane;
+		chat.prompt(pane);
+		sync(&mut chat.app);
+		assert_eq!(chat.said().0, b"make\r");
+	}
+
+	/// A command started on a host runs there now or not at all: none starts
+	/// while the link is lost, and one whose shell came up only after a loss is
+	/// not typed.
+	#[test]
+	fn a_command_is_not_run_across_a_lost_link() {
+		let (mut chat, ..) = Chat::on_host();
+		let block = chat.app.session.focus_id().expect("the host's pane");
+		let start = |chat: &mut Chat, script: Option<&str>| {
+			let cwd = Path::new("/srv/app");
+			let app = &mut chat.app;
+			match script {
+				Some(name) => run_script(app, block, name, "make", cwd),
+				None => run_command(app, block, "make", cwd),
+			}
+			let last = app.files.runs.last().map(|run| run.pane);
+			app.session.focus(block);
+			last
+		};
+		// The shell in `pane` shows its prompt: what is typed there.
+		let prompt = |chat: &mut Chat, pane: u64| {
+			chat.prompt(pane);
+			sync(&mut chat.app);
+			chat.said().0
+		};
+		for script in [Some("build"), None] {
+			let panes = chat.app.session.panes.len();
+			chat.turn();
+			assert_eq!(start(&mut chat, script), None, "{script:?}: while it is lost");
+			assert_eq!(chat.app.session.panes.len(), panes);
+			chat.turn();
+
+			let pane = start(&mut chat, script).expect("a run");
+			chat.turn();
+			chat.turn();
+			assert_eq!(prompt(&mut chat, pane), b"", "{script:?}: lost before the prompt");
+			assert!(chat.app.files.runs.is_empty(), "{script:?}: and forgotten");
+
+			let pane = start(&mut chat, script).expect("a run");
+			assert_eq!(prompt(&mut chat, pane), b"make\r", "{script:?}: the link is up");
+			chat.app.files.runs.clear();
+		}
+	}
 }

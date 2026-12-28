@@ -107,7 +107,7 @@ use crate::{
 	view::{
 		Tern,
 		file::send::{self, shown},
-		git, guard, stage,
+		git, guard, presses, stage,
 	},
 };
 
@@ -890,15 +890,26 @@ fn agent_for(app: &Tern, root: &Place) -> Option<u64> {
 /// there ([`agent_for`]) as its next message, else a new one (Settings'
 /// agent command) started in the repository's root with it as its first.
 /// A review over the tab stays, as a block beside it; the agent takes
-/// focus. Why it could not, a toast says.
+/// focus. Returns whether the agent was asked; a toast explains a refusal.
 pub(in crate::view::git) fn ask_agent(
 	app: &mut Tern,
 	id: u64,
 	prompt: impl FnOnce(&Path) -> String,
-) {
+) -> bool {
 	let Some(root) = git::root(app, id) else {
-		return;
+		return false;
 	};
+	if !presses::reach_host(app, root.host) {
+		let why = presses::out_of_reach(app, root.host);
+		stencil_kit::toast_level(
+			&mut app.ui,
+			ToastLevel::Error,
+			&tr!("git.review.couldn_t_ask_the_agent"),
+			&why,
+		);
+		app.render();
+		return false;
+	}
 	let agent = agent_for(app, &root);
 	let cwd = agent
 		.and_then(|pane| app.session.pane(pane))
@@ -917,6 +928,7 @@ pub(in crate::view::git) fn ask_agent(
 			app.session.focus(pane);
 			app.render();
 			stage::focus_grid(app);
+			true
 		},
 		Err(error) => {
 			tracing::warn!(id, error = %error, "review could not ask an agent");
@@ -927,6 +939,7 @@ pub(in crate::view::git) fn ask_agent(
 				&error,
 			);
 			app.render();
+			false
 		},
 	}
 }

@@ -22,6 +22,9 @@
 //! and its windows, the current one lit, tmux's zoom, bell and activity
 //! flags marked; a click shows that window ([`Session::tmux_window`]).
 //!
+//! Neither moves tmux across a lost link ([`presses::reach`]): the keys held
+//! for the host pane would go to another program.
+//!
 //! [`Mirror`]: crate::session::tmux::Mirror
 //! [`Session::tmux_select`]: crate::session::Session::tmux_select
 //! [`Session::tmux_window`]: crate::session::Session::tmux_window
@@ -39,7 +42,7 @@ use stencil_ui::{
 use tern_icons::Icon;
 
 use super::{
-	Tern,
+	Tern, presses,
 	surface::{self, Ask, Cx, PaneCx, Views},
 };
 use crate::{daemon::wire::TmuxView, session::Pane};
@@ -180,7 +183,7 @@ fn mount_overlay(ui: &mut Document, body: NodeId, host: u64, id: u64) -> Overlay
 
 /// A press into overlay `id` of host pane `host`: the keyboard goes to the
 /// host's grid (its tmux client), and the overlay's tmux pane becomes its
-/// window's active pane unless it is already.
+/// window's active pane unless it is already, or the link is lost.
 fn press(app: &mut Tern, host: u64, id: u64) {
 	let Tern { ui, session, stage, .. } = app;
 	if session.focus_id() == Some(host)
@@ -192,8 +195,15 @@ fn press(app: &mut Tern, host: u64, id: u64) {
 		.pane(host)
 		.and_then(|p| p.tmux.as_ref()?.overlay(id))
 		.is_some_and(|o| o.active);
-	if !active {
-		session.tmux_select(id);
+	if !active && presses::reach(app, host).is_some() {
+		app.session.tmux_select(id);
+	}
+}
+
+/// A click on window `window` in host pane `host`'s status line.
+fn show_window(app: &mut Tern, host: u64, window: u32) {
+	if presses::reach(app, host).is_some() {
+		app.session.tmux_window(host, window);
 	}
 }
 
@@ -222,7 +232,7 @@ fn status_line(ui: &mut Document, body: NodeId, host: u64, view: &TmuxView) -> N
 					<button class="tn-tmux-win" class:on={w.active} class:bell={w.flags.contains('!')}
 						class:act={w.flags.contains(['#', '~'])} class:zoom={w.flags.contains('Z')}
 						title={AsRef::<str>::as_ref(&title)} aria-label={AsRef::<str>::as_ref(&title)}
-						on:click={move |doc, _| super::defer(doc, move |app| app.session.tmux_window(host, window))}>
+						on:click={move |doc, _| super::defer(doc, move |app| show_window(app, host, window))}>
 						<span class="tn-tmux-lbl">{format!("{}:{}", w.index, w.name)}</span>
 						<span class="tn-tmux-fl" class:none={marks.is_empty()}>{marks}</span>
 					</button>
@@ -510,5 +520,84 @@ pub(super) fn hide(layer: &mut Layer, pane: &mut Pane, now: f64) {
 		{
 			surface::hide(&mut overlay.surfaces, term, now);
 		}
+	}
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+	use super::*;
+	use crate::{
+		daemon::wire::{Request, TmuxOverlay, TmuxWindow},
+		session::{
+			hosts::{native, tagged},
+			tmux::{Mirror, Tmux},
+		},
+		view::surface::lost_link::{Chat, STALE},
+	};
+
+	/// The keys held for the window tmux shows reach that one: a click on
+	/// another window, or into another tmux pane, moves nothing across a loss.
+	#[test]
+	fn tmux_stays_where_it_was_across_a_lost_link() {
+		check_tmux(false);
+		check_tmux(true);
+	}
+
+	fn check_tmux(local: bool) {
+		let (mut chat, host, sent) = Chat::with_daemon(local);
+		let pane = chat.app.session.focus_id().expect("the host's pane");
+		let mirror = tagged(host, 900);
+		let window = |id: u32, active| TmuxWindow {
+			id,
+			index: id,
+			name: format!("w{id}"),
+			active,
+			flags: String::new(),
+		};
+		let p = chat.app.session.pane_mut(pane).expect("the pane");
+		let screen = p.term.as_ref().expect("its terminal").screen();
+		let (cols, rows) = (screen.cols(), screen.rows());
+		p.tmux = Some(Tmux {
+			view:    TmuxView {
+				session: String::from("main"),
+				windows: vec![window(1, true), window(2, false)],
+				cols,
+				rows,
+				status_rows: 1,
+				overlays: vec![TmuxOverlay {
+					pane:   mirror,
+					col:    0,
+					row:    0,
+					cols:   10,
+					rows:   5,
+					active: false,
+				}],
+				mirrors: vec![mirror],
+				..TmuxView::default()
+			},
+			mirrors: vec![Mirror { id: mirror, term: None }],
+		});
+		(0..5).for_each(|_| chat.frame());
+		let moved = || -> Vec<Request> {
+			let sent = std::mem::take(&mut *sent.lock());
+			let mut moved = sent;
+			moved.retain(|r| matches!(r, Request::TmuxWindow { .. } | Request::TmuxPane { .. }));
+			moved
+		};
+		let other = ".tn-tmux-win:not(.on)";
+		if !local {
+			for (before, during) in STALE {
+				chat.click(other, before, during);
+				assert_eq!(moved(), [], "{before}, {during}");
+			}
+			chat.turn();
+			press(&mut chat.app, pane, mirror);
+			chat.turn();
+			assert_eq!(moved(), []);
+		}
+		chat.click(other, 0, 0);
+		assert_eq!(moved(), [Request::TmuxWindow { pane: native(pane), window: 2 }]);
+		press(&mut chat.app, pane, mirror);
+		assert_eq!(moved(), [Request::TmuxPane { pane: native(mirror) }]);
 	}
 }

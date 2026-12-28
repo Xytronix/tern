@@ -109,7 +109,8 @@ use stencil_ui::{
 };
 use tern_icons::Icon;
 
-use super::Tern;
+use super::{Tern, presses};
+use crate::session::hosts::host_of;
 
 /// The key the annotator's canvas is hosted under
 /// ([`stencil_canvas::view::CanvasHost`]); no canvas block has it.
@@ -1482,8 +1483,9 @@ pub fn canvas_event(app: &mut Tern, event: &CanvasEvent) -> bool {
 }
 
 /// Done: draws the result ([`picture`]), then sends it to the program and
-/// closes ([`deliver`]). A program that went in the meantime, or a result
-/// that does not draw, says so and keeps the annotator open.
+/// closes ([`deliver`]). A program that went in the meantime or whose link was
+/// lost since the press ([`presses::reach`]), or a result that does not draw,
+/// says so and keeps the annotator open.
 fn done(app: &mut Tern) {
 	let Some(root) = app.annotator.open.as_ref().map(|s| s.root) else {
 		return;
@@ -1507,25 +1509,15 @@ fn done(app: &mut Tern) {
 		}
 		e.end_crop();
 	});
-	let listening = app
-		.session
-		.pane(target.pane)
-		.and_then(|p| p.term.as_ref())
-		.is_some_and(|t| {
-			t.screen()
-				.surfaces()
-				.iter()
-				.any(|s| s.id() == target.sf && s.is_open() && s.listens())
-		});
-	if !listening {
-		stencil_kit::toast_level(
-			&mut app.ui,
-			ToastLevel::Error,
-			&tr!("stage.annotate.can_t_attach_the_annotated_image"),
-			&tr!("stage.annotate.the_program_that_showed_it_is_gone"),
-		);
+	if !listening(app, &target) {
+		attach_failed(app, &tr!("stage.annotate.the_program_that_showed_it_is_gone"));
 		return;
 	}
+	let Some(link) = presses::reach(app, target.pane).and_then(|term| term.link_epoch()) else {
+		let why = presses::out_of_reach(app, host_of(target.pane));
+		attach_failed(app, &why);
+		return;
+	};
 	let picture = match picture(app) {
 		Ok(picture) => picture,
 		Err(error) => {
@@ -1538,17 +1530,52 @@ fn done(app: &mut Tern) {
 	app.ui.picture_for(root, picture, move |doc, pixels| {
 		crate::view::defer(doc, move |app| {
 			if app.annotator.open.as_ref().is_some_and(|s| s.root == root) {
-				deliver(app, &target, size, pixels);
+				deliver(app, &target, link, size, pixels);
 			}
 		});
 	});
 }
 
+fn listening(app: &Tern, target: &Target) -> bool {
+	app.session
+		.pane(target.pane)
+		.and_then(|p| p.term.as_ref())
+		.is_some_and(|t| {
+			t.screen()
+				.surfaces()
+				.iter()
+				.any(|s| s.id() == target.sf && s.is_open() && s.listens())
+		})
+}
+
 /// Sends the program at `target` the drawn result, `pixels` of a `size`
 /// picture, and closes; nothing when the annotator closed meanwhile (or
-/// went to another picture). A result that does not encode says so and
-/// keeps the annotator open.
-fn deliver(app: &mut Tern, target: &Target, size: [u32; 2], pixels: Option<PremulBitmap>) {
+/// went to another picture). A result that does not encode, or whose link is no
+/// longer in the stretch `link` it was asked for in, says so and keeps the
+/// annotator open.
+fn deliver(
+	app: &mut Tern,
+	target: &Target,
+	link: u64,
+	size: [u32; 2],
+	pixels: Option<PremulBitmap>,
+) {
+	if !listening(app, target) {
+		attach_failed(app, &tr!("stage.annotate.the_program_that_showed_it_is_gone"));
+		return;
+	}
+	let Some(term) = app
+		.session
+		.pane_mut(target.pane)
+		.and_then(|p| p.term.as_mut())
+	else {
+		return;
+	};
+	if term.link_epoch() != Some(link) {
+		let why = presses::out_of_reach(app, host_of(target.pane));
+		attach_failed(app, &why);
+		return;
+	}
 	let event = match change(size, pixels) {
 		Ok(value) => json!({"ev": "change", "sf": target.sf, "id": target.node, "value": value}),
 		Err(error) => {
@@ -1556,13 +1583,7 @@ fn deliver(app: &mut Tern, target: &Target, size: [u32; 2], pixels: Option<Premu
 			return;
 		},
 	};
-	if let Some(term) = app
-		.session
-		.pane_mut(target.pane)
-		.and_then(|p| p.term.as_mut())
-	{
-		term.respond(|s| s.surface_event(&event));
-	}
+	term.respond(|s| s.surface_event(&event));
 	close(app);
 }
 
@@ -1744,6 +1765,58 @@ mod tests {
 			e.batch(m).add(make, &[fill]).expect("drawn")
 		})
 		.expect("the canvas shows")
+	}
+
+	/// Done attaches nothing across a lost link, neither from its press nor
+	/// from a drawing under way: the drawing stays, for another try.
+	#[test]
+	#[cfg(desktop)]
+	fn a_result_the_link_was_lost_under_is_kept() {
+		use crate::view::surface::lost_link::{Chat, STALE};
+
+		let mut chat = Chat::new(false, &json!([]));
+		let pane = chat.app.session.focus_id().expect("a pane");
+		let target = Target { pane, sf: String::from("s1"), node: String::from("img") };
+		open(&mut chat.app, target.clone(), &png(32, 16), "Image #1");
+		(0..5).for_each(|_| chat.frame());
+		let saving = |app: &Tern| {
+			let root = app.annotator.open.as_ref().expect("it stays open").root;
+			app.ui.context::<Toolbar>(root).expect("a toolbar").saving
+		};
+		for (before, during) in STALE {
+			let (_, events) = chat.click(".tn-an-end .btn.accent", before, during);
+			assert_eq!(events, [""; 0], "{before}, {during}");
+			assert!(!saving(&chat.app), "{before}, {during}");
+		}
+
+		let link = |app: &Tern| {
+			let term = app.session.pane(pane).and_then(|p| p.term.as_ref());
+			term.expect("a terminal").link_epoch().expect("connected")
+		};
+		let drawn = || {
+			let bitmap = Bitmap { width: 1, height: 1, pixels: vec![BLUE] };
+			Some(bitmap.premultiply())
+		};
+		let asked = link(&chat.app);
+		chat.turn();
+		chat.turn();
+		deliver(&mut chat.app, &target, asked, [1, 1], drawn());
+		assert!(is_open(&chat.app));
+		assert_eq!(chat.said().1, [""; 0]);
+		let asked = link(&chat.app);
+		let term = chat
+			.app
+			.session
+			.pane_mut(pane)
+			.expect("the pane")
+			.term
+			.take();
+		deliver(&mut chat.app, &target, asked, [1, 1], drawn());
+		assert!(is_open(&chat.app), "the program went away while drawing");
+		chat.app.session.pane_mut(pane).expect("the pane").term = term;
+		deliver(&mut chat.app, &target, asked, [1, 1], drawn());
+		assert!(!is_open(&chat.app));
+		assert_eq!(chat.said().1, ["change"]);
 	}
 
 	/// The result, drawn on the GPU and decoded.

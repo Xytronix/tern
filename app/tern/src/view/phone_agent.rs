@@ -145,7 +145,7 @@ fn with_view(app: &mut Tern, f: impl FnOnce(&mut View, &mut Document) -> bool) -
 
 /// The pill's tap: omp's agent hub rises.
 fn open_hub(app: &mut Tern) {
-	if with_view(app, View::open_hub) {
+	if reached(app) && with_view(app, View::open_hub) {
 		touch::haptic(app, Haptic::Medium);
 	}
 }

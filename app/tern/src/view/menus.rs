@@ -1159,8 +1159,12 @@ fn spelling_items(app: &Tern, id: u64, x: f32, y: f32, field: bool) -> Vec<MenuI
 }
 
 /// Replaces `typo` in pane `id`'s composer with `guess`: the program gets
-/// the `edit` event at once, in order with keys typed around it.
+/// the `edit` event at once, in order with keys typed around it. Not across a
+/// lost link ([`super::presses::reach`]).
 fn correct(app: &mut Tern, id: u64, typo: &Misspelling, guess: &str) {
+	if super::presses::reach(app, id).is_none() {
+		return;
+	}
 	let Tern { session, stage, .. } = app;
 	let Some(term) = session.pane_mut(id).and_then(|p| p.term.as_mut()) else {
 		return;
@@ -2175,6 +2179,30 @@ mod tests {
 
 	use super::super::{Paste, Tern, phone, softkeys};
 	use crate::{session::Session, settings::Settings};
+
+	/// A spelling guess picked across a loss replaces nothing in what the
+	/// program shows after it.
+	#[test]
+	#[cfg(desktop)]
+	fn a_guess_is_not_sent_into_a_lost_link() {
+		use crate::view::surface::lost_link::Chat;
+
+		let ops = serde_json::json!([["set", "ed", {"text": "teh end"}]]);
+		let mut chat = Chat::new(false, &ops);
+		let pane = chat.app.session.focus_id().expect("a pane");
+		let typo = super::Misspelling {
+			node:    "ed".into(),
+			range:   0..3,
+			word:    "teh".into(),
+			guesses: vec!["the".into()],
+		};
+		chat.turn();
+		super::correct(&mut chat.app, pane, &typo, "the");
+		chat.turn();
+		assert_eq!(chat.said().1, [""; 0], "while it is lost");
+		super::correct(&mut chat.app, pane, &typo, "the");
+		assert_eq!(chat.said().1, ["edit"], "the link is up");
+	}
 
 	#[test]
 	fn markdown_menu_previews_only_whole_block_copy() {

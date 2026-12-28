@@ -76,7 +76,7 @@ versions (`src/changelog.rs`).
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
 - In the web client, screen readers could still find a sheet page's buttons after you went back from it
 - While a host reconnected, pasted text could arrive before what was typed ahead of it, and large pastes could be lost
-- Taps, clicks and scrolls in a terminal or chat, and buttons such as Stop and Run again, could reach a program after its host reconnected
+- Taps, clicks and scrolls in a terminal or chat, and buttons such as Stop, Clear and Ask agent, could reach a program after its host reconnected
 
 #### Browser blocks
 

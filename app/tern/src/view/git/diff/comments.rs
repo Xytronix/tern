@@ -289,21 +289,20 @@ fn submit(app: &mut Tern, id: u64) {
 
 /// Ask agent, in review `id`'s composer: sends what it says (nothing
 /// without text) as a question about its lines ([`ask_about`]) instead of
-/// saving it.
+/// saving it. It stays open while the agent's host is out of reach.
 fn ask(app: &mut Tern, id: u64) {
 	let Some(d) = surface(app, id).and_then(|d| d.draft.as_ref()) else {
 		return;
 	};
 	let question = d.area.value(&app.ui);
-	if question.trim().is_empty() {
+	let (target, picked) = (d.target.clone(), d.editing.is_none() && d.target.is_some());
+	if question.trim().is_empty() || !ask_about(app, id, target, &question) {
 		return;
 	}
-	let (target, picked) = (d.target.clone(), d.editing.is_none() && d.target.is_some());
 	close(app, id);
 	if picked {
 		git::with_repo(app, id, |repo, _| repo.clear_rows());
 	}
-	ask_about(app, id, target, &question);
 }
 
 /// Ask agent, on comment `comment`'s header in review `id`: what it says,
@@ -317,9 +316,9 @@ pub(super) fn ask_comment(app: &mut Tern, id: u64, comment: u64) {
 /// Sends `question` about `target`'s lines of review `id`'s open file to
 /// an agent in its repository (`git::review::ask_agent`), with the hunks
 /// holding the lines ([`super::hunk_snippet`]).
-fn ask_about(app: &mut Tern, id: u64, target: Option<Lines>, question: &str) {
+fn ask_about(app: &mut Tern, id: u64, target: Option<Lines>, question: &str) -> bool {
 	let (Some(open), Some(root)) = (super::open(app, id), git::root(app, id)) else {
-		return;
+		return false;
 	};
 	let file = stencil_files::proto::join(&root.root, open.request.path.as_bytes());
 	let snippet = target
@@ -328,7 +327,7 @@ fn ask_about(app: &mut Tern, id: u64, target: Option<Lines>, question: &str) {
 	let (question, host) = (question.trim().to_owned(), root.host);
 	git::review::ask_agent(app, id, move |cwd| {
 		question_prompt(&question, target.as_ref(), &file, snippet.as_ref(), host, cwd)
-	});
+	})
 }
 
 /// The prompt asking an agent working in `cwd` on `host` (the repository's)
