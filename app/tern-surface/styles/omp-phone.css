@@ -13,8 +13,10 @@
 		/* the sheet's corner, spring and grabber are the phone shell's one
 		   sheet primitive (Tern phone.css: --ph-sheet-*, --ph-spring, --ph-grab-*) */
 
-		/* how much of what scrolls fades at its lower edge while more follows (ph-ask-more) */
+		/* how much of what scrolls fades at its lower edge while more follows (ph-ask-more), and how
+		   much out of sight counts as more: less than the room under a last line is no text */
 		--ph-fade: 32px;
+		--ph-more: 4px;
 
 		.sf-overlay.ph {
 			flex-direction: column;
@@ -406,8 +408,9 @@
 			}
 			/* the question takes taps (its links, code): at least a finger's 32px, one line or more */
 			> .sf-md[data-role='omp.ask.question'] {
-				/* it shows whole: the preview and the answers scroll first, and only one past this height
-				   scrolls too */
+				/* it shows whole: the preview and the answers scroll, and only one past this height
+				   does too */
+				flex-shrink: 0;
 				max-height: 25vh;
 				padding: 0 8px;
 				> .md {
@@ -432,15 +435,6 @@
 			   the rest of the sheet (264px); a single one may be shorter than that */
 			> .sf-list[data-role='omp.ask.options'].ph-several {
 				min-height: clamp(3em, 70vh - 264px, 104px);
-			}
-			> .sf-md:is([data-role='omp.ask.question'], [data-role='omp.ask.preview']),
-			> .sf-kv[data-role='omp.ask.answers'],
-			> .sf-list[data-role='omp.ask.options'],
-			> .sf-list[data-role='omp.ask.options'] > .sf-list-scroll {
-				/* an answer brought into view stays clear of the fade */
-				scroll-padding-bottom: var(--ph-fade);
-				animation: ph-ask-more linear both;
-				animation-timeline: scroll(self block);
 			}
 			/* several questions' step chips: finger-sized */
 			> .sf-row[data-role='omp.ask.head'] > .sf-tabs {
@@ -638,7 +632,6 @@
 				flex-wrap: wrap;
 				max-height: 36vh;
 				overflow-y: auto;
-				scrollbar-width: none;
 				overscroll-behavior-y: contain;
 				> [data-role='omp.btn'] {
 					height: auto;
@@ -660,25 +653,6 @@
 				max-height: none;
 				> .sf-spacer {
 					display: none;
-				}
-			}
-			/* the bar that says a sheet goes on starts clear of the card's round corners */
-			> .sf-col:is(
-					[data-role='omp.overlay.permission'],
-					[data-role='omp.overlay.ask'],
-					[data-role='omp.overlay.login']
-				) {
-				--ph-bar-top: 22px;
-				--ph-bar-foot: 22px;
-				> :first-child {
-					--ph-bar-foot: 0px;
-				}
-				> :not(:first-child) {
-					--ph-bar-top: 0px;
-				}
-				> * > * {
-					--ph-bar-top: 0px;
-					--ph-bar-foot: 0px;
 				}
 			}
 			/* a sign-in's code and the buttons for its page wrap in the sheet */
@@ -706,43 +680,8 @@
 				> .sf-text:is([data-role='omp.sheet.head'], [data-role='omp.ask.from']) {
 				max-height: 24vh;
 				overflow: hidden auto;
-				scrollbar-width: none;
 				overscroll-behavior-y: contain;
 				overflow-wrap: anywhere;
-			}
-			/* what goes on under its box fades there, so a cut between two lines does not read as the end */
-			.sf-col:is(
-					[data-role='omp.overlay.permission'],
-					[data-role='omp.overlay.ask'],
-					[data-role='omp.overlay.login']
-				)
-				> :is(
-					.sf-col,
-					.sf-text[data-role='omp.sheet.head'],
-					.sf-text[data-role='omp.ask.from'],
-					.sf-row[data-role='omp.actions']
-				),
-			.sf-col[data-role='omp.overlay.permission'] :is(.sf-code-body, .sf-diff),
-			.sf-list:is([data-role='omp.approval.code'], [data-role='omp.hook-select.options'])
-				> .sf-list-scroll,
-			> .sf-col:is(
-					[data-role='omp.overlay.permission'],
-					[data-role='omp.overlay.ask'],
-					[data-role='omp.overlay.login'],
-					[data-role='omp.approval'],
-					[data-role='omp.overlay.hook-select'],
-					[data-role='omp.overlay.hook-confirm']
-				),
-			> .sf-col:is(
-					[data-role='omp.approval'],
-					[data-role='omp.overlay.hook-select'],
-					[data-role='omp.overlay.hook-confirm']
-				)
-				> * {
-				/* an answer brought into view stays clear of the fade (kinds/list.rs) */
-				scroll-padding-bottom: var(--ph-fade);
-				animation: ph-ask-more linear both;
-				animation-timeline: scroll(self block);
 			}
 			/* the sheet stays on the pane: what it asks and the scopes scroll, each on its own, over the
 			   answers; where not even a few lines of each fit, the sheet scrolls as a whole */
@@ -754,7 +693,6 @@
 				min-height: 0;
 				max-height: 80vh;
 				overflow: hidden auto;
-				scrollbar-width: none;
 				overscroll-behavior-y: contain;
 				> .sf-col {
 					min-height: 44px;
@@ -769,19 +707,21 @@
 				min-height: 0;
 				max-height: 80vh;
 				overflow: hidden auto;
-				scrollbar-width: none;
 				overscroll-behavior-y: contain;
 				> * {
 					flex: 0 1 auto;
 					min-height: 0;
 					overflow-y: auto;
-					scrollbar-width: none;
 					overscroll-behavior-y: contain;
 				}
 				> .sf-list {
 					min-height: 64px;
 				}
-				/* as in omp's own ask: of several answers one stays whole over the fade */
+				/* as in omp's own ask: the answers scroll before the question does, and of several one stays
+				   whole over the fade */
+				> .sf-list[data-role='omp.hook-select.options'] {
+					flex-shrink: 1000;
+				}
 				> .sf-list[data-role='omp.hook-select.options'].ph-several {
 					min-height: clamp(64px, 70vh - 264px, 96px);
 				}
@@ -804,13 +744,6 @@
 					flex: none;
 					max-height: 24vh;
 				}
-			}
-			/* its terminal is opaque up to the edge: scrolling as a whole, the sheet keeps the thumb clear */
-			> .sf-col[data-role='omp.approval'] {
-				animation:
-					ph-ask-more linear both,
-					ph-ask-room linear both;
-				animation-timeline: scroll(self block), scroll(self block);
 			}
 			> .sf-col[data-role='omp.overlay.hook-confirm'] {
 				flex-direction: column;
@@ -1103,9 +1036,8 @@
 			white-space: pre-wrap;
 			overflow-wrap: anywhere;
 		}
-		/* the answers of a card in the chat and of a wizard wrap, as in the sheets above */
-		.sf-list:is([data-role='omp.ask.options'], [data-role='omp.mcpAdd.choices']) .sf-item,
-		:is([data-role='omp.dialog.move'], [data-role='omp.overlay.linkBrowser']) .sf-item {
+		/* the answers of a card in the chat and of a sheet that asks wrap, as in the sheets above */
+		:is(.sf-list[data-role='omp.ask.options'], .sf-overlay.ph-asks) .sf-item {
 			flex-wrap: wrap;
 			height: auto;
 			min-height: var(--tp-row, 44px);
@@ -1128,6 +1060,46 @@
 				flex: 1 1 100%;
 			}
 		}
+		/* What a question, its answers and a sheet that asks scroll, wherever it is: each says while more
+		   follows, by the fade, which a cut between two lines needs, and by the scrollbar, which blank
+		   lines need. What is brought into view stays clear of the fade (kinds/list.rs, picker/fit.rs) */
+		:is(
+				/* omp's own question */
+				.sf-region.sf-dock
+					.sf-col[data-role='omp.editor.ask']
+					> :is(
+						[data-role='omp.ask.question'],
+						[data-role='omp.ask.preview'],
+						[data-role='omp.ask.answers'],
+						[data-role='omp.ask.options']
+					),
+				.sf-list:is(
+						[data-role='omp.ask.options'],
+						[data-role='omp.approval.code'],
+						[data-role='omp.hook-select.options']
+					)
+					> .sf-list-scroll,
+				/* a sheet over the composer, its parts and the code in them */
+				[data-role='omp.dock.dialog'] > .sf-col[data-asks],
+				[data-role='omp.dock.dialog'] > .sf-col[data-asks] > *,
+				[data-role='omp.overlay.permission'] :is(.sf-code-body, .sf-diff),
+				[data-role='omp.hook-input.head'] > *,
+				[data-role='omp.hook-editor.head'],
+				/* a sheet of its own */
+				.sf-overlay.ph-asks :is(.sf-ov-title, .sf-ov-body),
+				.sf-overlay.ph .pp-ht,
+				/* a picker that asks, and one that asks before it deletes */
+				.sf-picker.ph.pk-ask :is(.pk-title, .pk-scroll),
+				.sf-picker.ph .pk-ct
+			) {
+			scroll-padding-bottom: calc(var(--ph-foot, 0px) + var(--ph-fade));
+			scrollbar-width: thin;
+			scrollbar-color: var(--t3) transparent;
+			-stencil-scrollbar-show: var(--ph-more);
+			animation: ph-ask-more linear both;
+			animation-timeline: scroll(self block);
+			animation-range: 0px calc(100% - var(--ph-more));
+		}
 		/* a sheet that asks (overlay.rs `.ph-asks`) wraps its title and says when its body goes on; a panel
 		   to browse keeps its head and controls */
 		.sf-overlay.ph-asks {
@@ -1145,19 +1117,13 @@
 				align-content: safe center;
 				max-height: 24vh;
 				overflow: hidden auto;
-				scrollbar-width: none;
 				overscroll-behavior-y: contain;
 				white-space: normal;
 				overflow-wrap: anywhere;
-				animation: ph-ask-more linear both;
-				animation-timeline: scroll(self block);
 			}
 			/* its action row sticks to the body's lower edge (omp-panels.css): what goes on fades over the
-			   row, `--ph-foot` tall (overlay.rs), and what is brought into view stays clear of both */
+			   row, `--ph-foot` tall (overlay.rs) */
 			.sf-ov-body {
-				scroll-padding-bottom: calc(var(--ph-foot, 0px) + var(--ph-fade));
-				animation: ph-ask-more linear both;
-				animation-timeline: scroll(self block);
 				/* the row is the body's alone, not of what scrolls inside it */
 				> * {
 					--ph-foot: 0px;
@@ -1264,35 +1230,14 @@
 	}
 }
 
-/* what scrolls fades where it goes on, over a row stuck to its lower edge (`--ph-foot`), and a thumb says
-   so also where blank lines leave nothing to fade */
+/* what scrolls fades where it goes on, over a row stuck to its lower edge (`--ph-foot`) */
 @keyframes ph-ask-more {
 	from,
-	96% {
+	99.9% {
 		mask-image: linear-gradient(
 			#000 calc(100% - var(--ph-foot, 0px) - var(--ph-fade)),
 			transparent calc(100% - var(--ph-foot, 0px)),
 			#000 calc(100% - var(--ph-foot, 0px))
 		);
-	}
-	from,
-	to {
-		background-image: linear-gradient(var(--t3), var(--t3));
-		background-repeat: no-repeat;
-		background-size: 3px 25%;
-	}
-	from {
-		background-position: 100% var(--ph-bar-top, 0px);
-	}
-	to {
-		background-position: 100% calc(100% - var(--ph-bar-foot, 0px));
-	}
-}
-
-/* room at the edge for that thumb, while there is something to scroll */
-@keyframes ph-ask-room {
-	from,
-	to {
-		padding-right: 3px;
 	}
 }

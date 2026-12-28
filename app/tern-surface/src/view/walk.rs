@@ -599,12 +599,20 @@ pub(super) fn set_attr_opt(
 	}
 }
 
+/// Sets `el`'s `data-role`, and `data-asks` on what asks for an answer
+/// ([`phone_sheet::asks`](kinds::phone_sheet::asks)).
+pub(super) fn set_role(ui: &mut stencil_ui::Document, el: NodeId, role: Option<&str>) {
+	set_attr_opt(ui, el, "data-role", role);
+	let asks = role.is_some_and(kinds::phone_sheet::asks);
+	set_attr_opt(ui, el, "data-asks", asks.then_some("true"));
+}
+
 /// Applies the common props to `m.el`.
 fn common(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	let p = Props(node.props());
 	let el = m.el;
 	let ui = &mut *cx.ui;
-	set_attr_opt(ui, el, "data-role", p.str("role"));
+	set_role(ui, el, p.str("role"));
 	// A fleet part's state, for sheets (`omp-fleet.css`): a receipt's or
 	// addressee's `status`, a thread step's `state`.
 	// Other kinds keep these attributes their own.

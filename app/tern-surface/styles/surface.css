@@ -1710,30 +1710,12 @@
 }
 
 /* what a person says yes to: a character that hides or reorders text shows as a marker. The joiners
-   and variation selectors that emoji and some scripts need stay, but for commands. Of omp's overlays
-   those that ask: a console or a panel to read shows its text as it is. `:where`, so that the rule for
+   and variation selectors that emoji and some scripts need stay, but for commands. `data-asks` is on
+   whatever of omp's asks (kinds/phone_sheet.rs `asks`), which is also what wraps on a phone: a console
+   or a panel to read shows its text as it is. `:where`, so that the rule for
    commands under it wins, also on their parts with a role of their own */
 @scope (.sf-region, .sf-picker, .sf-questions, .sf-overlay, .sf-tool) {
-	:where(
-		.sf-picker,
-		.sf-questions,
-		.sf-tool.st-ask,
-		[data-role^='omp.approval'],
-		[data-role^='omp.ask'],
-		[data-role='omp.dialog.move'],
-		[data-role^='omp.editor.ask'],
-		[data-role^='omp.hook'],
-		[data-role^='omp.overlay.ask'],
-		[data-role^='omp.overlay.hook-'],
-		[data-role^='omp.overlay.permission'],
-		[data-role='omp.overlay.alert'],
-		[data-role='omp.overlay.form'],
-		[data-role='omp.overlay.login'],
-		[data-role='omp.overlay.mcpAdd'],
-		[data-role='omp.overlay.planReview'],
-		[data-role='omp.overlay.planSave'],
-		[data-role^='omp.swipe']
-	) {
+	:where(.sf-picker, .sf-questions, .sf-tool.st-ask, [data-asks]) {
 		-stencil-hidden-text: mark;
 	}
 	.sf-tool.st-ask .sf-tool-target.command,

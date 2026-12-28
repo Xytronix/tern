@@ -522,10 +522,7 @@
 			min-height: 0;
 			max-height: 80vh;
 			overflow: hidden auto;
-			scrollbar-width: none;
 			overscroll-behavior-y: contain;
-			animation: ph-ask-more linear both;
-			animation-timeline: scroll(self block);
 			margin: 0;
 			padding: 0 0 calc(var(--tn-home) * 0.4);
 			border-radius: var(--ph-sheet-top-r);
@@ -548,11 +545,8 @@
 				   passes under Cancel */
 				> :is(.sf-row, .sf-text) {
 					overflow-y: auto;
-					scrollbar-width: none;
 					overflow-wrap: anywhere;
 					overscroll-behavior-y: contain;
-					animation: ph-ask-more linear both;
-					animation-timeline: scroll(self block);
 				}
 				> .sf-row {
 					flex: 0 1 auto;
@@ -725,10 +719,7 @@
 				padding: 4px 20px 10px;
 				box-shadow: none;
 				overflow-y: auto;
-				scrollbar-width: none;
 				overscroll-behavior-y: contain;
-				animation: ph-ask-more linear both;
-				animation-timeline: scroll(self block);
 				> * {
 					flex: none;
 				}

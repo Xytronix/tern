@@ -37,15 +37,16 @@ pub(super) fn place_selbar(ui: &mut Document, dom: Dom, ps: &mut PickerState, zo
 
 /// Puts the confirm strip over the selected row, whose top follows the rows
 /// above it: a phone's change their height, so the fit after layout places it
-/// again, as the selection bar.
+/// again, as the selection bar. A phone's strip is as tall as its text.
 pub(super) fn place_confirm(ui: &mut Document, dom: Dom, ps: &PickerState, zoom: f32) {
 	if ps.confirm
 		&& let Some(i) = ps.selected_index()
 	{
 		let top = ui.item_top(dom.rows, i) / ps.kz(zoom);
-		ui.style(dom.confirm)
-			.set(P::Top, top)
-			.set(P::Height, ps.entry_h(i));
+		ui.style(dom.confirm).set(P::Top, top);
+		if ps.phone.is_none() {
+			ui.style(dom.confirm).set(P::Height, ps.entry_h(i));
+		}
 	}
 }
 
@@ -499,6 +500,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 	let asks = size == "md"
 		&& (query.is_none() || p.str("icon").is_none() && !text::plain(&p.text("title")).is_empty());
 	ui.toggle_class(root, "pk-ask", asks);
+	ps.wraps = asks && ps.phone.is_some();
 	if changed(
 		&mut ps.drawn,
 		"search",

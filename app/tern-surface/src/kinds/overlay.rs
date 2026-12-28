@@ -312,11 +312,15 @@ fn draw(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	}
 	// A sheet with an action bar asks; omp shows some questions as a view
 	// inside a plain sheet.
-	let asks = parts(node).1.is_some()
-		|| std::iter::once(node)
+	let bar = parts(node).1.is_some();
+	let any = |of: fn(&str) -> bool| {
+		std::iter::once(node)
 			.chain(cx.doc().children(node))
 			.filter_map(|n| Props(n.props()).str("role"))
-			.any(|role| phone_sheet::ASKS.contains(&role));
+			.any(of)
+	};
+	let asks = bar || any(phone_sheet::asks);
+	let own = !bar && any(|role| phone_sheet::OWN_LAYOUT.contains(&role));
 	let ui = &mut *cx.ui;
 	if pass.first || m.get::<Ov>().is_none_or(|o| o.card.is_none()) {
 		let dim = ui.create(Tag::Div);
@@ -418,7 +422,10 @@ fn draw(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	// A read-only panel's phone sheet closes with Done at its head's end.
 	let done = sheet && LIGHT_DISMISS.contains(&role);
 	ui.toggle_class(el, "ph", sheet);
-	ui.toggle_class(el, "ph-asks", sheet && asks);
+	ui.toggle_class(el, "ph-asks", sheet && asks && !own);
+	if asks {
+		ui.set_attr(el, "data-asks", "true");
+	}
 	let strip = cx.env.phone && matches!(anchor, Anchor::Caret(_));
 	ui.toggle_class(el, "ph-strip", strip);
 	// A suggestion continues the current input, including a slash command

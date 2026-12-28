@@ -39,17 +39,57 @@ pub const LARGE: [&str; 4] =
 /// at a glance.
 pub const MEDIUM: [&str; 1] = ["omp.overlay.jobs"];
 
-/// Roles of omp's sheets, or of the one view in a sheet, that ask for an
-/// answer (`.ph-asks`, as any sheet with an action bar): their title and
-/// controls wrap whole, where a panel to browse keeps its own.
-pub const ASKS: [&str; 6] = [
-	"omp.overlay.login",
-	"omp.overlay.form",
-	"omp.overlay.mcpAdd",
-	"omp.overlay.planSave",
-	"omp.overlay.alert",
-	"omp.dialog.move",
+/// omp's overlays (`omp.overlay.<name>`) that ask nothing: panels to read or
+/// browse and the parts they share. Every other one asks ([`asks`]), so a
+/// question Tern does not know yet still shows what its text hides.
+const PANELS: [&str; 22] = [
+	"advisor",
+	"annotateText",
+	"autoresearch",
+	"btw",
+	"btwHistory",
+	"cleanse",
+	"codeReview",
+	"console",
+	"context",
+	"fireworks",
+	"hints",
+	"hotkeys",
+	"jobs",
+	"omfg",
+	"pause",
+	"plugin-settings",
+	"report",
+	"sessionInfo",
+	"sessions",
+	"spotlight",
+	"tape",
+	"usage",
 ];
+
+/// Roles of omp's sheets that ask but lay out their own title, body and
+/// controls on a phone (`panels_phone.rs`, `forms_phone.rs`).
+pub const OWN_LAYOUT: [&str; 2] = ["omp.overlay.planReview", "omp.overlay.hook-editor"];
+
+/// Whether a node of omp's with `role` asks for an answer or is part of what
+/// does, in a sheet or in the chat (`data-asks`).
+///
+/// Its text draws the characters that hide in it as markers (`surface.css`),
+/// and its sheet wraps its title and controls on a phone (`.ph-asks`), where
+/// a panel to browse keeps its own.
+#[must_use]
+pub fn asks(role: &str) -> bool {
+	let mut parts = role.split('.');
+	if parts.next() != Some("omp") {
+		return false;
+	}
+	match (parts.next(), parts.next()) {
+		(Some("approval" | "ask" | "dialog" | "swipe"), _) | (Some("editor"), Some("ask")) => true,
+		(Some("overlay"), Some(name)) => !PANELS.contains(&name),
+		(Some(part), _) => part.starts_with("hook"),
+		(None, _) => false,
+	}
+}
 
 /// How far down (px) a released drag closes the sheet.
 pub const DISMISS: f32 = 96.0;

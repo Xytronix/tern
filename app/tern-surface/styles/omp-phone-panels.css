@@ -59,11 +59,8 @@
 			max-height: 24vh;
 			min-width: 0;
 			overflow: hidden auto;
-			scrollbar-width: none;
 			overscroll-behavior-y: contain;
 			text-align: center;
-			animation: ph-ask-more linear both;
-			animation-timeline: scroll(self block);
 			> * {
 				flex: none;
 			}

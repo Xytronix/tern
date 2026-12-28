@@ -61,7 +61,7 @@ pub(super) fn sync_region(cx: &mut Cx<'_>, id: &str, el: NodeId, reflow: bool) -
 		// The region keeps its element even if the program replaced its root.
 		m.kind = node.kind();
 		let p = Props(node.props());
-		set_attr_opt(cx.ui, el, "data-role", p.str("role"));
+		set_role(cx.ui, el, p.str("role"));
 	}
 	if id != "main" {
 		reconcile(cx, node, &mut m, el);

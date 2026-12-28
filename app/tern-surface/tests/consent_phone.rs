@@ -647,36 +647,14 @@ impl Pane {
 		self.pass(1000.0);
 	}
 
-	/// Whether scroller `el` draws the thumb that says it goes on.
+	/// Whether scroller `el` keeps the scrollbar that says it goes on.
 	fn marked(&self, el: NodeId) -> bool {
-		let style = &self.app.ui.node(el).style().computed;
-		style.get(Property::BackgroundImage).to_string() != "none"
-	}
-
-	/// Asserts that nothing `el` holds is painted over that thumb, at the
-	/// offset it is scrolled to.
-	fn thumb_in_sight(&self, el: NodeId, name: &str) {
 		let ui = &self.app.ui;
-		let view = ui.rect_now(el).raw();
-		let share = ui.node(el).scroll[1] / ui.max_scroll(el)[1];
-		let tall = view.h * 0.25;
-		let (left, top) = (view.x + view.w - 3.0, (view.h - tall).mul_add(share, view.y));
-		let mut under = ui.children(el).to_vec();
-		while let Some(n) = under.pop() {
-			under.extend(ui.children(n).iter().copied());
-			if ui.node(n).is_text() || !ui.rendered(n) {
-				continue;
-			}
-			let r = ui.rect_now(n).raw();
-			let over = r.x + r.w > left + 0.5 && r.y + r.h > top + 0.5 && r.y < top + tall - 0.5;
-			let style = &ui.node(n).style().computed;
-			let fill = style.color(Property::BackgroundColor);
-			assert!(
-				!over || r.w < 0.5 || fill.a() < 0.5,
-				"{name}: {:?} at {r:?} covers the bar of {view:?}",
-				ui.attr(n, "data-role")
-			);
-		}
+		let style = &ui.node(el).style().computed;
+		!style.is(Property::ScrollbarWidth, css::Keyword::None)
+			&& style
+				.px_opt(Property::StencilScrollbarShow, 0.0)
+				.is_some_and(|least| ui.max_scroll(el)[1] > least)
 	}
 
 	/// The boxes around `el` up to the dock's dialog or the sheet's card,
@@ -1678,10 +1656,7 @@ fn a_sheet_with_more_under_blank_lines_says_so() {
 			at += 1;
 		}
 		let scrolls = |&&n: &&NodeId| ui.user_scrollable(n)[1] && ui.max_scroll(n)[1] > 20.0;
-		let thumb = |&&n: &&NodeId| {
-			let style = &ui.node(n).style().computed;
-			style.get(Property::BackgroundImage).to_string() != "none"
-		};
+		let thumb = |&&n: &&NodeId| pane.marked(n);
 		let more: Vec<_> = all.iter().filter(scrolls).copied().collect();
 		let marked = more.iter().filter(thumb).count();
 		(more.len(), marked)
@@ -2302,15 +2277,10 @@ fn a_sheet_that_scrolls_as_a_whole_says_so() {
 			if pane.app.ui.user_scrollable(el)[1] && end > 1.0 {
 				whole += 1;
 				assert!(pane.marked(el), "{role} at {height} hides that it goes on");
-				let name = format!("{role} at {height}, {chat:?}");
-				pane.thumb_in_sight(el, &name);
 				let view = pane.app.ui.rect_now(el).raw();
 				assert!(pane.drawn_at(el, view.y + view.h - 0.5) < 0.1, "{role} at {height} fades");
-				// The bar's room may have wrapped a line more.
-				let end = pane.app.ui.max_scroll(el)[1];
 				pane.app.ui.set_scroll(el, 0.0, end);
 				pane.pass(100.0);
-				pane.thumb_in_sight(el, &name);
 				assert!(pane.drawn_at(el, view.y + view.h - 0.5) > 0.99, "{role}: its end is drawn");
 			}
 			if role == "omp.overlay.hook-input" && height > 300.0 {
@@ -2781,7 +2751,11 @@ fn a_console_keeps_its_blank_cells_where_a_question_marks_them() {
 			("omp.overlay.mcpAdd", true),
 			("omp.overlay.planReview", true),
 			("omp.overlay.planSave", true),
+			("omp.overlay.linkBrowser", true),
+			("omp.overlay.approval", true),
 			("omp.dialog.move", true),
+			// A kind of question Tern does not know yet.
+			("omp.overlay.somethingNew", true),
 		] {
 			let mut pane = if phone {
 				Pane::consent(390.0, 844.0)
@@ -2793,8 +2767,9 @@ fn a_console_keeps_its_blank_cells_where_a_question_marks_them() {
 			} else {
 				("ansi", ".tv-mini-rows")
 			};
-			// Move's role is on the card in its sheet.
-			let (sheet, view, held) = if role == "omp.dialog.move" {
+			// The role of these is on the card in their sheet.
+			let (sheet, view, held) = if ["omp.dialog.move", "omp.overlay.linkBrowser"].contains(&role)
+			{
 				(Value::Null, json!(role), "card")
 			} else {
 				(json!(role), Value::Null, "col")
@@ -2805,6 +2780,11 @@ fn a_console_keeps_its_blank_cells_where_a_question_marks_them() {
 				{"id": "out", "k": kind, "p": {"text": graph}}
 			]}]}));
 			assert_eq!(marks(&pane, drawn), asks, "{role}, phone {phone}");
+			// What asks is also what wraps on a phone; a plan has a layout of its
+			// own.
+			let wraps = pane.app.ui.has_class(pane.only(".sf-overlay"), "ph-asks");
+			let own = role == "omp.overlay.planReview";
+			assert_eq!(wraps, asks && phone && !own, "{role} wraps, phone {phone}");
 		}
 		let mut pane = if phone {
 			Pane::consent(390.0, 844.0)
@@ -2818,4 +2798,196 @@ fn a_console_keeps_its_blank_cells_where_a_question_marks_them() {
 		assert!(marks(&pane, ".sf-picker"), "a picker's own text, phone {phone}");
 		assert!(!marks(&pane, ".tv-mini-rows"), "the output it previews, phone {phone}");
 	}
+}
+
+impl Pane {
+	/// The scrollers under `root` that say they go on, by a bar or a fade.
+	fn say_more(&self, root: NodeId) -> Vec<NodeId> {
+		let ui = &self.app.ui;
+		let (mut all, mut at) = (vec![root], 0);
+		while at < all.len() {
+			all.extend(ui.children(all[at]).iter().copied());
+			at += 1;
+		}
+		all.retain(|&n| {
+			if ui.node(n).is_text() || !ui.rendered(n) {
+				return false;
+			}
+			let mask = ui
+				.node(n)
+				.style()
+				.computed
+				.get(Property::MaskImage)
+				.to_string();
+			let shown = ui
+				.node(n)
+				.style()
+				.computed
+				.px_opt(Property::StencilScrollbarShow, 0.0);
+			shown.is_some() && (self.marked(n) || mask != "none")
+		});
+		all
+	}
+
+	/// Asserts that whatever says under `root` that it goes on has text out
+	/// of sight, not the room under its last line.
+	fn says_more_of_text(&self, root: NodeId, name: &str) {
+		let ui = &self.app.ui;
+		for el in self.say_more(root) {
+			let view = ui.rect_now(el).raw();
+			let foot = "[data-role='omp.actions']";
+			let row = ui
+				.query_all(foot)
+				.expect("a selector")
+				.into_iter()
+				.find(|&n| {
+					ui.inclusive_ancestors(n).any(|at| at == el)
+						&& ui
+							.node(n)
+							.style()
+							.computed
+							.is(Property::Position, css::Keyword::Sticky)
+				});
+			let end = row.map_or(view.y + view.h, |n| ui.rect_now(n).raw().y);
+			let (mut under, mut last) = (vec![el], view.y);
+			while let Some(n) = under.pop() {
+				if Some(n) == row {
+					continue;
+				}
+				under.extend(ui.children(n).iter().copied());
+				if ui.node(n).is_text() {
+					let text = ui.text_content(n);
+					let ends = (TextPos::new(ui, n, 0), TextPos::new(ui, n, text.len()));
+					for (_, range, r) in ui.char_rects(ends.0, ends.1) {
+						if !text[range].trim().is_empty() {
+							last = last.max(r.y + r.h);
+						}
+					}
+				}
+			}
+			assert!(
+				last > end + 1.0,
+				"{name}: {:?}.{:?} says it goes on past {end} by {:?}, but its text ends at {last}",
+				ui.attr(el, "data-role"),
+				ui.attr(el, "class"),
+				ui.max_scroll(el)
+			);
+		}
+	}
+}
+
+/// A question of two lines never scrolls while its answers do, wherever it is
+/// asked, and nothing says that more follows over a rest of a pixel or the
+/// room under the last line.
+#[test]
+fn a_question_that_fits_never_fades() {
+	let question = "Which of these should be handled first, and where should the rest of them go?";
+	let answers = json!({"id": "acts", "k": "row", "p": {"role": "omp.actions"}, "c": [
+		button("skip", "Skip"), button("submit", "Submit")
+	]});
+	let item = |i: usize| {
+		json!({"id": format!("o{i}"), "k": "item", "p": {
+			"role": "omp.ask.option", "label": format!("Part {i}"),
+			"detail": "Its backup stays until the next cleanup of the build host"
+		}})
+	};
+	let text = |id: &str, role: &str| json!({"id": id, "k": "text", "p": {"role": role, "text": question, "wrap": "word"}});
+	let mut overflowing = 0;
+	for count in [2, 3, 5, 9] {
+		let items: Vec<_> = (0..count).map(item).collect();
+		let list = |role: &str| json!({"id": "opts", "k": "list", "p": {"role": role}, "c": items});
+		let sheets = [
+			(
+				"editor",
+				json!({"id": "ask", "k": "col", "p": {"role": "omp.editor.ask"}, "c": [
+					{"id": "q", "k": "md", "p": {"role": "omp.ask.question", "text": question}},
+					list("omp.ask.options"), answers
+				]}),
+			),
+			(
+				"dialog",
+				json!({"id": "ask", "k": "col", "p": {"role": "omp.overlay.hook-select"}, "c": [
+					{"id": "q", "k": "col", "p": {"role": "omp.hook-select.head"}, "c": [
+						text("title", "omp.hook-select.title")
+					]},
+					list("omp.hook-select.options"), answers
+				]}),
+			),
+			(
+				"layer",
+				json!({"id": "ask", "k": "overlay", "p": {
+				"role": "omp.overlay.form", "modal": true, "head": question
+			}, "c": [{"id": "form", "k": "col", "c": [list("omp.ask.options"), answers]}]}),
+			),
+			(
+				"layer",
+				json!({"id": "ask", "k": "picker", "p": {
+					"title": question, "noun": "options", "size": "md", "layout": "rows",
+					"preview": "none", "selected": "o0",
+					"items": (0..count).map(|i| json!({"id": format!("o{i}"), "label": format!("Part {i}")}))
+						.collect::<Vec<_>>(),
+					"actions": [{"id": "confirm", "label": "Select", "keys": ["enter"], "primary": true}]
+				}}),
+			),
+		];
+		for (place, sheet) in &sheets {
+			for (width, height, font) in [
+				(390.0, 844.0, 13.0),
+				(390.0, 700.0, 13.0),
+				(390.0, 611.0, 13.0),
+				(320.0, 568.0, 13.0),
+				(390.0, 844.0, 20.0),
+			] {
+				let asks = sheet["p"]["role"].as_str().unwrap_or("a picker");
+				let name = format!("{asks}, {count} answers at {width}x{height}, text {font}");
+				let mut pane = Pane::consent(width, height);
+				pane.ui_font = font;
+				match *place {
+					"dialog" => pane.docked(sheet),
+					"layer" => pane.layered(sheet),
+					_ => {
+						let ui = &mut pane.app.ui;
+						let dock = ui.children(ui.body())[1];
+						ui.set_style(dock, DOCK.to_owned());
+						pane.frame(json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+							{"id": "composer", "k": "col", "c": [sheet]}
+						]}]]));
+						pane.sync();
+						pane.sync();
+						pane.pass(1000.0);
+					},
+				}
+				let title = match (*place, asks) {
+					("layer", "a picker") => ".pk-title",
+					("layer", _) => ".sf-ov-title",
+					_ => "[data-id='q']",
+				};
+				let ui = &pane.app.ui;
+				let title = pane.only(title);
+				let tall = ui.scroll_size(title).h;
+				println!("{name}: {tall} in {:?}", ui.client_size(title).h);
+				if tall < height * 0.24 {
+					let more = ui.max_scroll(title)[1];
+					assert!(more < 1.0, "{name}: the question scrolls by {more}");
+				}
+				let root = pane.only(match *place {
+					"layer" if asks == "a picker" => ".pk-sheet",
+					"layer" => ".sf-ov-card",
+					_ => "[data-id='ask']",
+				});
+				assert!(!pane.say_more(root).contains(&title) || tall >= height * 0.24, "{name}");
+				overflowing += pane.say_more(root).len();
+				pane.says_more_of_text(root, &name);
+			}
+		}
+	}
+	assert!(overflowing > 20, "the answers overflow: {overflowing}");
+	// Under a long command the two answers have the least room they get: all
+	// they need.
+	let command = "rsync -a --delete build/ deploy@build-host:/srv/www/\n".repeat(20);
+	let mut pane = Pane::consent(320.0, 568.0);
+	pane.question("Allow tool: bash", &command);
+	assert!(pane.marked(pane.only(".pk-title")), "the command goes on");
+	let rows = pane.only(".pk-scroll");
+	assert_eq!(pane.app.ui.max_scroll(rows)[1], 0.0, "two answers fit with their padding");
 }

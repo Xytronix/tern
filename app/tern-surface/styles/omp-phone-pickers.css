@@ -158,14 +158,9 @@
 					height: min(var(--pk-fit, 540px), 100% - 6px);
 					max-height: none;
 				}
+				/* two answers of a line each show whole, with the list's padding (omp-pickers.css) */
 				.pk-body {
-					min-height: min(108px, 50%);
-				}
-				/* a row brought into view stays clear of the fade (fit.rs) */
-				.pk-scroll {
-					scroll-padding-bottom: var(--ph-fade);
-					animation: ph-ask-more linear both;
-					animation-timeline: scroll(self block);
+					min-height: min(2 * 52px + 10px, 50%);
 				}
 				.pk-head {
 					flex: 0 1 auto;
@@ -196,9 +191,6 @@
 					text-align: start;
 					overflow-y: auto;
 					overscroll-behavior-y: contain;
-					scrollbar-width: none;
-					animation: ph-ask-more linear both;
-					animation-timeline: scroll(self block);
 					.t,
 					.sub {
 						overflow: visible;
@@ -212,9 +204,8 @@
 						color: var(--t2);
 					}
 				}
-				/* the answers wrap too: each row as tall as its text (over the height the list gives) */
+				/* the answers wrap too: each row as tall as its text (picker.rs gives it no height) */
 				.pk-row:not(.grp) {
-					height: auto !important;
 					min-height: 52px;
 					padding-block: 12px;
 					white-space: pre-wrap;
@@ -248,7 +239,6 @@
 				min-height: var(--pk-strip, 0px);
 			}
 			.pk-confirm {
-				height: auto !important;
 				min-height: 52px;
 				flex-wrap: wrap;
 				justify-content: flex-end;
@@ -261,9 +251,6 @@
 					max-height: 25vh;
 					overflow: hidden auto;
 					overscroll-behavior-y: contain;
-					scrollbar-width: none;
-					animation: ph-ask-more linear both;
-					animation-timeline: scroll(self block);
 					white-space: pre-wrap;
 					overflow-wrap: anywhere;
 				}

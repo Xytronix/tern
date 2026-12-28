@@ -774,8 +774,8 @@ struct Shown {
 	look:   u64,
 	/// It carries the column heads (the first group header).
 	heads:  bool,
-	/// Its height (CSS px bits).
-	height: u32,
+	/// The height it is given (CSS px bits), unless its text sets it.
+	height: Option<u32>,
 }
 
 /// The `State::timers` key of the `elapsed` fact in column `col` of the
@@ -1031,6 +1031,9 @@ struct PickerState {
 	/// The phone sheet's parts and state; `None` off a phone and for a
 	/// phone's mention bar ([`Self::tap`]).
 	phone:        Option<picker_phone::Phone>,
+	/// A question on a phone (`.pk-ask`): its answers are as tall as their
+	/// text.
+	wraps:        bool,
 	/// A mention bar on a phone (`.pk-tap`, [`touch_bar`]): the desktop's
 	/// bar and list at touch sizes, a row tap applies.
 	tap:          bool,
@@ -1340,7 +1343,8 @@ impl PickerState {
 			let Some(entry) = self.entries.get(i) else {
 				continue;
 			};
-			let height = entry_h(self.layout, &self.items, entry, density, self.pend_h);
+			let height = (!self.wraps || matches!(entry, Entry::Group { .. }))
+				.then(|| entry_h(self.layout, &self.items, entry, density, self.pend_h));
 			let shown = Shown {
 				entry: entry.clone(),
 				item: match entry {
@@ -1357,7 +1361,7 @@ impl PickerState {
 				cur: matches!(entry, Entry::Item(id) if self.current.contains(id)),
 				look,
 				heads: i == 0 && self.heads && !self.inline,
-				height: height.to_bits(),
+				height: height.map(f32::to_bits),
 			};
 			let row = self.rows.entry(key).or_insert_with(|| DrawnRow {
 				el,
@@ -1369,7 +1373,14 @@ impl PickerState {
 			});
 			if row.shown.as_ref() != Some(&shown) || (self.arrive && row.drawn_at != self.generation) {
 				row.drawn_at = self.generation;
-				ui.style(row.el).set(P::Height, height);
+				match height {
+					Some(height) => {
+						ui.style(row.el).set(P::Height, height);
+					},
+					None => {
+						ui.style(row.el).clear(P::Height);
+					},
+				}
 				let stagger = (self.arrive && !self.up)
 					.then(|| i.saturating_sub(wanted.start))
 					.filter(|&d| d < STAGGER_MAX);
