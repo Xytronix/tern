@@ -2683,7 +2683,13 @@ impl Doc {
 	/// Whether the unsaved text has changes of this window's. Text still to be
 	/// put back may be; which of a buffer's it opened on are is not known.
 	fn edits(&self) -> bool {
-		!self.sync.is_synced() || self.settling || self.own.is_some_and(|own| self.clean < Some(own))
+		self.settling || self.typed()
+	}
+
+	/// Whether the hub's text has, or is to get, changes of this window's that
+	/// are not on disk.
+	fn typed(&self) -> bool {
+		!self.sync.is_synced() || self.own.is_some_and(|own| self.clean < Some(own))
 	}
 
 	/// Whether it has text to give back to its hub.
@@ -2701,6 +2707,7 @@ impl Doc {
 		// dropped goes nowhere.
 		let unsaved = self.loaded && self.differs() && !self.forsaken();
 		let pending = !self.sync.is_synced();
+		let own = self.typed() && !self.forsaken();
 		if unsaved && recovers {
 			self.lost.push(Lost {
 				text: None,
@@ -2713,7 +2720,9 @@ impl Doc {
 			});
 		}
 		self.sync = ot::Client::new(version);
-		self.own = None;
+		// Put back over the hub's text, or that has it already from a journal.
+		// One a hub `recovers` is known once it is taken.
+		self.own = (own && !recovers).then_some(version);
 		self.clean = meta.clean.then_some(version);
 		self.base = meta.disk;
 		self.loaded = false;

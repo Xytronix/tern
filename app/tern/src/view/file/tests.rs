@@ -2241,6 +2241,41 @@ fn back_asks_about_text_typed_while_its_own_was_saved() {
 	}
 }
 
+/// The hub is replaced and the next one has the window's text from its
+/// journal: that text is still this window's, for auto-save to write.
+#[test]
+fn auto_save_writes_own_text_a_replaced_hub_restored() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let start = || {
+		let journals = dir.path().join("buffers");
+		Arc::new(crate::files::hub::Hub::start(Some(journals)).expect("hub"))
+	};
+	let old = start();
+	let (mut app, block) = window_on(&old, dir.path());
+	app.session.settings.files.auto_save = crate::settings::AutoSave::OnFocusChange;
+	let path = dir.path().join("block.md");
+	type_before(&mut app, block, "mine ");
+	let doc = app.files.doc_of_block(block).map(|d| d.id).expect("bound");
+	saves::edited_for_auto_save(&mut app, doc, true);
+	acknowledged(&mut app);
+	old.flush().expect("journaled");
+	let seq = app.files.doc(doc).expect("open").disk_seq;
+	app.files.client.disconnect(LOCAL);
+	drop(old);
+	app.files.client.in_process(LOCAL, &start());
+	until(&mut app, "the restored text", |app| {
+		app.files
+			.doc(doc)
+			.is_some_and(|d| d.disk_seq > seq && d.mine.is_none() && d.load == Load::Ready)
+	});
+	assert_eq!(shows(&app, block).as_deref(), Some("mine "));
+	assert_eq!(std::fs::read_to_string(&path).expect("the file"), "");
+	saves::window_blurred(&mut app);
+	until(&mut app, "the auto-save", |_| {
+		std::fs::read_to_string(&path).is_ok_and(|text| text == "mine ")
+	});
+}
+
 /// Whether file block `block` left.
 fn app_left(app: &Tern, block: u64) -> bool {
 	app.session.pane(block).and_then(Pane::file).is_none()
