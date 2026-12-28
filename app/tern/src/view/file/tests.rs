@@ -2086,11 +2086,13 @@ enum Way {
 
 /// A desktop window on `a.md`, and a phone's file page on it, open before
 /// "theirs " was typed in the desktop's; the phone's auto-save is `auto`.
-fn phone_page(auto: crate::settings::AutoSave) -> (tempfile::TempDir, FileRef, [(Tern, u64); 2]) {
+fn phone_page(
+	auto: crate::settings::AutoSave,
+) -> (tempfile::TempDir, FileRef, [(Box<Tern>, u64); 2]) {
 	let dir = tempfile::tempdir().expect("tmp");
 	let hub = hub();
-	let (mut desk, _) = window_on(&hub, dir.path());
-	let (mut phone, _) = window_on(&hub, dir.path());
+	let window = || Box::new(window_on(&hub, dir.path()).0);
+	let (mut desk, mut phone) = (window(), window());
 	phone.ui.set_viewport(390.0, 844.0, 1.0);
 	phone.session.settings.files.auto_save = auto;
 	let on = crate::view::phone::Script::Phone(None);
