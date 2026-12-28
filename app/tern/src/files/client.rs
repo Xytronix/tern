@@ -1911,9 +1911,9 @@ impl Files {
 		self.hold(doc, Held::Revert { leaving: true });
 	}
 
-	/// Why `doc` takes no change from a view that asks nothing about unsaved text
-	/// (a board): its hub has yet to hear that the text here was given up, and
-	/// what goes in before that goes with it.
+	/// Why `doc` takes no change from a view that asks nothing about unsaved
+	/// text (a board): its hub has yet to hear that the text here was given up,
+	/// and what goes in before that goes with it.
 	pub fn leaving(&self, doc: u64) -> Option<String> {
 		let d = self.docs.get(&doc)?;
 		let link = self.links.get(&d.host);

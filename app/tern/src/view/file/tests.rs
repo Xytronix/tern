@@ -2918,8 +2918,8 @@ fn a_block_two_windows_share_asks_in_the_one_that_did_not_type() {
 }
 
 /// Text given up beside a board without a link, looked at only once the link
-/// is back and all has settled: the board takes no card before that, and its next
-/// one does not write the text.
+/// is back and all has settled: the board takes no card before that, and its
+/// next one does not write the text.
 #[cfg(desktop)]
 #[test]
 fn text_given_up_offline_is_not_written_by_a_board_later_known() {
