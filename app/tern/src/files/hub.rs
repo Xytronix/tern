@@ -204,6 +204,9 @@ const PAST: usize = 16;
 /// Renames remembered for windows still asking for an old path.
 const RENAMES: usize = 64;
 
+/// Buffers let go of that are remembered, for windows still asking for one.
+const GONE: usize = 1024;
+
 /// Keys of renames remembered, so one told again moves nothing again.
 const TAKEN: usize = 1024;
 
@@ -1681,6 +1684,8 @@ struct State {
 	/// The last [`RENAMES`] renames taken, oldest first, and the handle the
 	/// next buffer got then.
 	renamed:        VecDeque<(PathBuf, PathBuf, u64)>,
+	/// The last [`GONE`] buffers let go of, and where the file of each is now.
+	gone:           VecDeque<(u64, PathBuf)>,
 	/// Daemon-side language server manager (default disabled).
 	lsp:            super::lsp::HubLsp,
 }
@@ -1755,6 +1760,7 @@ impl State {
 			probing: false,
 			waiting: Vec::new(),
 			renamed: VecDeque::new(),
+			gone: VecDeque::new(),
 			lsp: super::lsp::HubLsp::new(),
 		}
 	}
@@ -2870,7 +2876,22 @@ impl State {
 			self.waiting.push((conn, id, result, was));
 			return;
 		}
-		if let Some(was) = was
+		// The file of the buffer its window had, whatever has the name it had
+		// then by now.
+		let known = was.and_then(|was| {
+			let open = self.files.get(&was).map(|e| &e.path);
+			open.or_else(|| self.gone.iter().find(|(h, _)| *h == was).map(|(_, at)| at))
+		});
+		if let Some(known) = known {
+			if !matches!(&result, Ok((path, _)) if path == known) {
+				let (tx, known) = (self.tx.clone(), known.clone());
+				self.pool.run(move || {
+					let result = resolve(&known, true).map_err(Error::from);
+					let _ = tx.send(Msg::Resolved { conn, id, result, note: None, was: None });
+				});
+				return;
+			}
+		} else if let Some(was) = was
 			&& let Ok((path, _)) = &result
 			&& let Some(now) = self.renamed_path(path, was)
 		{
@@ -3843,6 +3864,11 @@ impl State {
 				self.unwatch(&old);
 				self.tell_stat(key.0, key.1, &new);
 			}
+			for (_, path) in &mut self.gone {
+				if let Some(now) = below(path, &from, &to) {
+					*path = now;
+				}
+			}
 			self.renamed.push_back((from, to, self.next_handle));
 			if self.renamed.len() > RENAMES {
 				self.renamed.pop_front();
@@ -3893,12 +3919,16 @@ impl State {
 				// The renamed file, opened again by its new name: one buffer.
 				let from = std::mem::replace(
 					&mut self.files.get_mut(&handle).expect("looked up above").path,
-					to,
+					to.clone(),
 				);
 				self.broadcast_meta(handle);
 				self.files.get_mut(&handle).expect("looked up above").path = from;
 				self.say_saves(handle, true);
-				return self.give_way(handle);
+				self.give_way(handle);
+				if let Some((_, at)) = self.gone.back_mut().filter(|(h, _)| *h == handle) {
+					*at = to;
+				}
+				return;
 			}
 			if let Some(aside) = aside.filter(|_| !there.is_clean()) {
 				there.disk = None;
@@ -4349,6 +4379,10 @@ impl State {
 			self.watch_git(&[], &entry.probes);
 			if entry.note.is_none() {
 				self.lsp.did_close(&entry.path);
+				if self.gone.len() == GONE {
+					self.gone.pop_front();
+				}
+				self.gone.push_back((handle, entry.path));
 			}
 		}
 	}

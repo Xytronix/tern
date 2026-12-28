@@ -500,6 +500,100 @@ fn a_window_of_an_older_build_is_served_as_before() {
 	a.until(|w| w.text() == "one base\n");
 }
 
+/// The file was renamed, and another came to its old name, before the window
+/// with the dropped text returned: the text goes to the renamed file.
+#[test]
+fn a_returning_text_follows_a_rename_past_a_file_of_the_old_name() {
+	for shown in [true, false] {
+		let (_dir, old, hub, mut a) = dropped_while_away();
+		let new = old.with_file_name("new.txt");
+		let mut c = Window::open(&hub, &old);
+		rename(&mut c, &old, &new);
+		c.until(|w| is_named(w, "new.txt"));
+		if !shown {
+			c.files.close(c.doc);
+		}
+		std::fs::write(&old, "base\n").unwrap();
+		a.files.in_process(LOCAL, &hub);
+		a.until(|w| w.heard(|e| matches!(e, FileEvent::Returned { held: true, .. })));
+		save(&mut a);
+		assert_eq!(std::fs::read_to_string(&old).unwrap(), "base\n", "shown {shown}");
+		assert_eq!(std::fs::read_to_string(&new).unwrap(), "mine base\n", "shown {shown}");
+	}
+}
+
+/// Renamed with the link down, and the hub replaced before it is back: the
+/// text goes on at the new path, from the journal or from the window.
+#[test]
+fn text_renamed_while_away_finds_its_path_at_a_replaced_hub() {
+	for journaled in [false, true] {
+		let (dir, old) = fixture("old.txt", "base\n");
+		let new = old.with_file_name("new.txt");
+		let start = || if journaled { hub_in(dir.path()) } else { hub() };
+		let first = start();
+		let mut a = Window::open(&first, &old);
+		type_known(&mut a, "mine ");
+		a.files.disconnect(LOCAL);
+		rename(&mut a, &old, &new);
+		drop(first);
+		a.loaded = false;
+		a.files.in_process(LOCAL, &start());
+		a.until(|w| w.loaded && w.text() == "mine base\n");
+		save(&mut a);
+		assert!(!old.exists(), "journaled {journaled}: the old name came back");
+		assert_eq!(std::fs::read_to_string(&new).unwrap(), "mine base\n");
+	}
+}
+
+/// Text reverted with the link down does not come back with the window, as
+/// text or as a note, and what someone else typed since stays.
+#[test]
+fn text_reverted_while_away_stays_dropped() {
+	let (_dir, path, hub, mut a) = dropped_while_away();
+	let mut c = Window::open(&hub, &path);
+	type_known(&mut c, "theirs ");
+	a.files.revert(a.doc);
+	a.loaded = false;
+	a.files.in_process(LOCAL, &hub);
+	a.until(|w| w.loaded);
+	// The hub heard all the window had to say by the time it answers this.
+	type_known(&mut a, "more ");
+	c.until(|w| w.text().starts_with("more "));
+	assert_eq!((a.text(), c.text()), ("more theirs base\n".into(), "more theirs base\n".into()));
+	assert!(drafts(&a).is_empty());
+}
+
+/// Don't Save with the link down, a rename, and a hub that has the text from
+/// its journal: the text is gone all the same.
+#[test]
+fn text_discarded_while_away_is_not_restored_from_a_journal() {
+	for renames in [false, true] {
+		let (dir, old) = fixture("old.txt", "base\n");
+		let new = old.with_file_name("new.txt");
+		let first = hub_in(dir.path());
+		let mut a = Window::open(&first, &old);
+		type_known(&mut a, "mine ");
+		a.files.disconnect(LOCAL);
+		dont_save(&mut a);
+		if renames {
+			rename(&mut a, &old, &new);
+		}
+		drop(first);
+		assert_eq!(journals(dir.path()), 1);
+		let second = hub_in(dir.path());
+		a.files.in_process(LOCAL, &second);
+		let start = Instant::now();
+		while journals(dir.path()) > 0 {
+			// No block shows the file any more: only the link goes on.
+			a.files.poll().for_each(drop);
+			assert!(start.elapsed() < PATIENCE, "renames {renames}: the text is still kept");
+			thread::sleep(Duration::from_millis(2));
+		}
+		let path = if renames { &new } else { &old };
+		assert_eq!(Window::open(&second, path).text(), "base\n", "renames {renames}");
+	}
+}
+
 /// `path` as a request says it.
 fn path_of(path: &Path) -> String {
 	path.to_string_lossy().into_owned()

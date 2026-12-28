@@ -182,12 +182,13 @@ pub enum FileEvent {
 		error: Error,
 	},
 	/// What a file's window held of a lost buffer is settled with its hub
-	/// ([`Files::keep`]); what was asked meanwhile waits for
-	/// [`Files::settled`].
+	/// ([`Files::keep`]), or the user dropped it before the hub had another
+	/// text; what was asked meanwhile waits for [`Files::settled`].
 	Returned {
 		/// The document.
 		doc:  u64,
-		/// The buffer holds it (else it comes as a [`Self::Draft`]).
+		/// The buffer holds it (else it comes as a [`Self::Draft`], unless it was
+		/// dropped).
 		held: bool,
 	},
 	/// Bytes [`Files::bytes`] or [`Files::thumbnail`] asked for.
@@ -1715,13 +1716,11 @@ impl Files {
 
 	/// The window leaves `doc` without saving: its unsaved changes go, unless
 	/// another window shows them, which then asks about them itself. An older
-	/// hub cannot tell and is asked nothing: it drops the text once the last
-	/// window closes the file.
+	/// hub cannot tell and is asked nothing ([`Files::pump`]): it drops the text
+	/// once the last window closes the file.
 	pub fn discard(&mut self, doc: u64) {
 		self.forsake(doc);
-		if self.answers_saves(doc) {
-			self.hold(doc, Held::Revert { leaving: true });
-		}
+		self.hold(doc, Held::Revert { leaving: true });
 	}
 
 	/// The user drops file `doc`'s unsaved text: what waits to go back to its
@@ -1877,6 +1876,9 @@ impl Files {
 			})
 			.count();
 		for held in d.held.drain(..due) {
+			if one && matches!(held, Held::Revert { leaving: true }) {
+				continue;
+			}
 			closed |= matches!(held, Held::Close);
 			link.send(match held {
 				Held::Save { save, to, over, create_dirs } => {
@@ -1941,6 +1943,13 @@ impl Files {
 				self.ask_open(doc);
 				continue;
 			};
+			// Where this window's renames put it: a hub that never had its buffer
+			// knows it by its path alone.
+			let path = self
+				.renames
+				.iter()
+				.filter(|r| r.host == host)
+				.fold(d.path.clone(), |path, r| renamed(&path, &r.from, &r.to).unwrap_or(path));
 			let ticket = self.ticket();
 			let d = self.docs.get_mut(&doc).expect("listed above");
 			d.resuming = Some(ticket);
@@ -1950,13 +1959,13 @@ impl Files {
 			let request = if d.loaded || d.create {
 				Request::Resume {
 					id: ticket,
-					path: d.path.clone(),
+					path,
 					handle,
 					replica: d.replica,
 					version: if d.loaded { d.sync.version() } else { u64::MAX },
 				}
 			} else {
-				Request::Open { id: ticket, path: d.path.clone(), create: d.create }
+				Request::Open { id: ticket, path, create: d.create }
 			};
 			self.tickets.insert(ticket, Ticket::Resume(doc));
 			self.ask(host, ticket, request);
@@ -2096,6 +2105,12 @@ impl Files {
 					// Text of a hub that is gone goes back over what this one has.
 					&& (d.is_note()
 						|| was >> HUB_BITS != 0 && was >> HUB_BITS == handle >> HUB_BITS);
+				// Its hub let go of the buffer whose text the user dropped: this
+				// one has nothing of it, only what others typed.
+				let other = d.forsaken()
+					&& old.is_some_and(|old| {
+						old != handle && old >> HUB_BITS != 0 && old >> HUB_BITS == handle >> HUB_BITS
+					});
 				let dirty = d.restart(was, &meta, version, recovers);
 				d.replica = replica;
 				if follows && resumed.is_some() && d.path != meta.path && !d.is_note() {
@@ -2113,7 +2128,11 @@ impl Files {
 						.events
 						.push(FileEvent::Meta { doc, meta, version, size, first: true });
 				} else {
-					let dropped = d.hold_back();
+					let mut dropped = d.hold_back();
+					if other {
+						dropped.extend(d.spare(meta.clean));
+						self.events.push(FileEvent::Returned { doc, held: false });
+					}
 					// The saves sent were for the lost buffer; the others wait.
 					self.fail_saves(doc, false, link_down());
 					if !dropped.is_empty() {
@@ -2611,8 +2630,9 @@ impl Doc {
 	/// does when that `recovers` it. Of a note's, whose hub saves it, only
 	/// what the hub never had counts.
 	fn restart(&mut self, was: u64, meta: &Meta, version: u64, recovers: bool) -> bool {
-		// A piece of a text is nothing this window wrote.
-		let unsaved = self.loaded && self.differs();
+		// A piece of a text is nothing this window wrote, and what the user
+		// dropped goes nowhere.
+		let unsaved = self.loaded && self.differs() && !self.forsaken();
 		let pending = !self.sync.is_synced();
 		if unsaved && recovers {
 			self.lost.push(Lost {
@@ -2631,6 +2651,26 @@ impl Doc {
 		self.loaded = false;
 		self.latest = None;
 		unsaved && (pending || !self.is_note())
+	}
+
+	/// Whether the user dropped this file's unsaved text, which its hub has not
+	/// heard yet. Not when a save asked before that still waits for the text.
+	fn forsaken(&self) -> bool {
+		let first = self.held.iter().find(|h| !matches!(h, Held::Close));
+		!self.is_note() && matches!(first, Some(Held::Revert { .. } | Held::Reopen(_)))
+	}
+
+	/// Leaves the text of others in a buffer this window never saw alone, after
+	/// [`Self::forsaken`]: what was asked of the one before is not asked of it.
+	/// A `clean` one may still be read again or saved. The saves dropped.
+	fn spare(&mut self, clean: bool) -> Vec<u64> {
+		if clean {
+			self.held.retain(|h| !matches!(h, Held::Revert { .. }));
+			return Vec::new();
+		}
+		let dropped = self.held.iter().filter_map(Held::save).collect();
+		self.held.retain(|h| matches!(h, Held::Close));
+		dropped
 	}
 
 	/// Has what is held wait for the app to put its text back; the saves
