@@ -253,7 +253,7 @@ function __ksi_unhint --description "Puts back what the pager hints replaced"
 end
 
 function __ksi_preexec --on-event fish_preexec --description "Marks the start of a command's output"
-	test "$__ksi_marks_on" = 1; and __ksi_printf '\e]133;C;cmdline_url=%s;tern_fish=1\a' (string escape --style=url -- "$argv[1]")
+	test "$__ksi_marks_on" = 1; and __ksi_printf '\e]133;C;cmdline_fish=1;cmdline_url=%s\a' (string escape --style=url -- "$argv[1]")
 	__ksi_hint "$argv[1]"
 	__ksi_title "$argv[1]"
 	test "$__ksi_cursor_on" = 1; and __ksi_printf '\e[2 q'

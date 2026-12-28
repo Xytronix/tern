@@ -618,8 +618,10 @@ impl Screen {
 				self.grid[self.cursor.row].prompt = Prompt::Output;
 				self.shell.command_row = Some(self.scroll.pushed + self.cursor.row as u64);
 				// Everything after `C;` starts with `cmdline=` or
-				// `cmdline_url=`.
-				let fish = params.and_then(|p| p.strip_suffix(b";tern_fish=1"));
+				// `cmdline_url=`, after the fish integration's own
+				// `cmdline_fish=1;`: a Tern that does not know it skips it there,
+				// but would take it for the command's end after `cmdline_url=`.
+				let fish = params.and_then(|p| p.strip_prefix(b"cmdline_fish=1;"));
 				let (cmdline, expanded) = fish
 					.or(params)
 					.filter(|params| params.starts_with(b"cmdline"))
@@ -1594,7 +1596,7 @@ mod tests {
 			// Recorded on fish 4.0.2 with a user conf.d fish_preexec hook
 			// running `echo hook` before Tern's vendor hook.
 			let trace = "\x1b]133;C;cmdline_url=make%20-j\x07\x1b[?2004l\x1b[>4;0m\x1b[=0u\x1b>hook\\
-			             r\n\x1b]133;C;cmdline_url=make%20-j;tern_fish=1\x07";
+			             r\n\x1b]133;C;cmdline_fish=1;cmdline_url=make%20-j\x07";
 			assert_eq!(run(before, &[trace]), (vec![(line(), false), (line(), true)], vec![true]));
 			// Marks a program may have written: no second mark of the start.
 			for (what, first, second) in [
