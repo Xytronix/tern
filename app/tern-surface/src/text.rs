@@ -553,12 +553,11 @@ fn append_run(ui: &mut Document, parent: NodeId, spans: &[Span], i: usize) -> No
 		ui.add_class(el, "sf-link");
 		ui.set_attr(el, "data-href", href.clone());
 		ui.set_attr(el, "title", link_title(href));
-		if crate::files::names_path(href)
-			&& !classes.contains(&"icon")
-			&& !has_leading_icon(&span.t)
-			&& !follows_linked_icon(spans, i, href)
-		{
-			crate::files::note(ui, el);
+		if crate::files::names_path(href) {
+			let own_icon = classes.contains(&"icon")
+				|| has_leading_icon(&span.t)
+				|| follows_linked_icon(spans, i, href);
+			crate::files::note(ui, el, own_icon);
 		}
 	}
 	if let Some(color) = theme {

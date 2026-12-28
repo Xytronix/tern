@@ -66,17 +66,21 @@ impl Repo {
 		Ok(command)
 	}
 
-	/// The output of `git args`, for a short answer; `None` when git failed,
-	/// `cancel` was raised or `until` passed, which end it. Only for the
-	/// executable: the git in this process ([`crate::builtin`]) cannot be
-	/// ended, and has none of it.
+	/// What `git args` answered, for a short answer and without its errors;
+	/// `None` when it did not run to its end: `cancel` was raised or `until`
+	/// passed, which end it. Only for the executable: the git in this process
+	/// ([`crate::builtin`]) cannot be ended, and has none of it.
 	#[cfg(desktop)]
 	pub(crate) fn git_until(
 		&self,
 		args: &[&str],
 		cancel: &AtomicBool,
 		until: Instant,
-	) -> Option<Vec<u8>> {
+	) -> Option<Answer> {
+		let over = || cancel.load(Ordering::Relaxed) || Instant::now() >= until;
+		if over() {
+			return None;
+		}
 		let started = Instant::now();
 		let mut child = self
 			.command(args)
@@ -97,7 +101,7 @@ impl Repo {
 			});
 		let out = reader.ok().and_then(|_| {
 			loop {
-				if cancel.load(Ordering::Relaxed) || Instant::now() >= until {
+				if over() {
 					return None;
 				}
 				match rx.recv_timeout(Duration::from_millis(20)) {
@@ -112,7 +116,7 @@ impl Repo {
 		}
 		let status = child.wait().ok()?;
 		log_exit(args, status.code(), out.as_ref().map_or(0, Vec::len), started);
-		out.filter(|_| status.success())
+		Some(Answer { code: status.code(), stdout: out?, stderr: Vec::new() })
 	}
 
 	/// Whether a Jujutsu workspace shares this worktree's root.
@@ -225,6 +229,14 @@ pub(crate) struct Answer {
 	pub stdout: Vec<u8>,
 	/// Its errors.
 	pub stderr: Vec<u8>,
+}
+
+#[cfg(desktop)]
+impl Answer {
+	/// The output of a git that succeeded.
+	pub(crate) fn ok(self) -> Option<Vec<u8>> {
+		(self.code == Some(0)).then_some(self.stdout)
+	}
 }
 
 /// Runs `command` as [`run`] does, whatever its exit code: in this process

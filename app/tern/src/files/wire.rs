@@ -642,7 +642,8 @@ pub struct Located {
 	pub root:    String,
 	/// The files found, best first.
 	pub near:    Vec<Near>,
-	/// The search ended at a bound before it saw every file.
+	/// The search ended at a bound before it saw every file, or before git
+	/// had told all.
 	pub capped:  bool,
 	/// Its last version, when git shows it was deleted.
 	pub deleted: Option<LastVersion>,

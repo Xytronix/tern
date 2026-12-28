@@ -1,9 +1,9 @@
 //! What became of a file that is not on disk any more: moved, or deleted, and
 //! where its last version is.
 
-use std::{sync::atomic::AtomicBool, time::Instant};
+use std::{cell::Cell, sync::atomic::AtomicBool, time::Instant};
 
-use crate::{Repo, model::Oid};
+use crate::{Repo, model::Oid, run::Answer};
 
 /// The most moves in a row [`of`] follows.
 const HOPS: usize = 8;
@@ -22,16 +22,58 @@ pub enum Fate {
 	},
 }
 
-/// What became of `path` (from `repo`'s root, `/`-separated), which is not on
-/// disk; `None` when `HEAD`'s history never held it, it was a folder, or git
-/// had no answer by `until` or before `cancel` was raised.
+/// Git asked about a repository until a deadline or a cancel.
+struct Ask<'a> {
+	repo:   &'a Repo,
+	cancel: &'a AtomicBool,
+	until:  Instant,
+	/// That ended git before it answered.
+	cut:    Cell<bool>,
+}
+
+impl<'a> Ask<'a> {
+	const fn new(repo: &'a Repo, cancel: &'a AtomicBool, until: Instant) -> Self {
+		Self { repo, cancel, until, cut: Cell::new(false) }
+	}
+
+	/// What `git args` answered.
+	fn answer(&self, args: &[&str]) -> Option<Answer> {
+		let answer = self.repo.git_until(args, self.cancel, self.until);
+		if answer.is_none() {
+			self.cut.set(true);
+		}
+		answer
+	}
+
+	/// The output of `git args`, unless it failed.
+	fn git(&self, args: &[&str]) -> Option<Vec<u8>> {
+		self.answer(args)?.ok()
+	}
+}
+
+/// What became of `path`, which is not on disk, and whether `until` or
+/// `cancel` ended the look before git had told all.
+///
+/// `path` is from `repo`'s root, `/`-separated. `None` when `HEAD`'s history
+/// never held it, it was a folder, or git was ended before it told anything.
 ///
 /// A file `HEAD` still holds was deleted (or moved, once staged) without a
 /// commit. A delete a merge commit alone made is not seen. Where a moved file
 /// cannot be followed further, its version before that move is the last known.
 /// Another file that took its new path since is not taken for it.
-pub fn of(repo: &Repo, path: &str, cancel: &AtomicBool, until: Instant) -> Option<Fate> {
-	let git = |args: &[&str]| repo.git_until(args, cancel, until);
+pub fn of(repo: &Repo, path: &str, cancel: &AtomicBool, until: Instant) -> (Option<Fate>, bool) {
+	let ask = Ask::new(repo, cancel, until);
+	let mut last = None;
+	let fate = follow(&ask, path, &mut last).or(last);
+	(fate, ask.cut.get())
+}
+
+/// Follows `path` for [`of`] to where it is or its last version is; `None`
+/// where it cannot be followed further than to `last`, the version before the
+/// last move followed.
+fn follow(ask: &Ask<'_>, path: &str, last: &mut Option<Fate>) -> Option<Fate> {
+	let repo = ask.repo;
+	let git = |args: &[&str]| ask.git(args);
 	// Whether `<rev>:<path>` is a file.
 	let is_file = |rev: &str, path: &str| {
 		git(&["cat-file", "-t", &format!("{rev}:{path}")])
@@ -66,7 +108,6 @@ pub fn of(repo: &Repo, path: &str, cancel: &AtomicBool, until: Instant) -> Optio
 	let mut path = path.to_owned();
 	// The commit that put the file at `path`, once it was followed there.
 	let mut since: Option<String> = None;
-	let mut last = None;
 	for _ in 0..HOPS {
 		let held = is_file("HEAD", &path);
 		// Added after the file came to `path`: maybe another one of that name.
@@ -95,12 +136,10 @@ pub fn of(repo: &Repo, path: &str, cancel: &AtomicBool, until: Instant) -> Optio
 			let rev = line(&head)?.to_owned();
 			return Some(to.map_or(Fate::Deleted { path, rev }, Fate::Moved));
 		}
-		let Some((commit, rev)) = change("D", since.as_deref(), &path)? else {
-			return last;
-		};
+		let (commit, rev) = change("D", since.as_deref(), &path)??;
 		// The log of a folder is that of the files below it.
 		if !is_file(&rev, &path) {
-			return last;
+			return None;
 		}
 		if let Some((back, _)) = again {
 			let texts = git(&["rev-parse", &format!("{rev}:{path}"), &format!("{back}:{path}")])?;
@@ -122,22 +161,19 @@ pub fn of(repo: &Repo, path: &str, cancel: &AtomicBool, until: Instant) -> Optio
 			&commit,
 		]);
 		let to = moves.and_then(|moves| moved_to(&moves, &path));
-		last = Some(Fate::Deleted { path, rev });
-		let Some(to) = to else {
-			return last;
-		};
-		path = to;
+		*last = Some(Fate::Deleted { path, rev });
+		path = to?;
 		since = Some(commit);
 	}
-	last
+	None
 }
 
-/// Which of the files `found` is `path`, moved without telling git.
+/// Which of the files `found` is `path`, moved without telling git, and
+/// whether `until` or `cancel` ended the look before all were compared.
 ///
 /// It is the first with the text commit `rev` holds at `path` that `rev` does
-/// not hold itself, as a copy or another empty file would be. Paths are from
-/// `repo`'s root, `/`-separated. `None` also when git had no answer by `until`
-/// or before `cancel` was raised.
+/// not hold itself, as a copy or another empty file would be. A file git
+/// cannot read is passed over. Paths are from `repo`'s root, `/`-separated.
 pub fn moved_unstaged(
 	repo: &Repo,
 	path: &str,
@@ -145,13 +181,18 @@ pub fn moved_unstaged(
 	found: &[&str],
 	cancel: &AtomicBool,
 	until: Instant,
-) -> Option<usize> {
+) -> (Option<usize>, bool) {
+	let ask = Ask::new(repo, cancel, until);
+	(same_text(&ask, path, rev, found), ask.cut.get())
+}
+
+fn same_text(ask: &Ask<'_>, path: &str, rev: &str, found: &[&str]) -> Option<usize> {
 	if found.is_empty() {
 		return None;
 	}
 	let mut list = vec!["ls-tree", "--name-only", "-z", rev, "--"];
 	list.extend(found);
-	let held = repo.git_until(&list, cancel, until)?;
+	let held = ask.git(&list)?;
 	let new: Vec<usize> = (0..found.len())
 		.filter(|&i| {
 			!held
@@ -162,16 +203,21 @@ pub fn moved_unstaged(
 	if new.is_empty() {
 		return None;
 	}
-	let blob = repo.git_until(&["rev-parse", &format!("{rev}:{path}")], cancel, until)?;
+	let blob = ask.git(&["rev-parse", &format!("{rev}:{path}")])?;
 	let blob = line(&blob)?;
-	let mut hash = vec!["hash-object", "--"];
-	hash.extend(new.iter().map(|&i| found[i]));
-	let hashes = repo.git_until(&hash, cancel, until)?;
-	let at = std::str::from_utf8(&hashes)
-		.ok()?
-		.lines()
-		.position(|hash| hash == blob)?;
-	new.get(at).copied()
+	let mut rest = &new[..];
+	while !rest.is_empty() {
+		let mut args = vec!["hash-object", "--"];
+		args.extend(rest.iter().map(|&i| found[i]));
+		let hashes = ask.answer(&args)?.stdout;
+		let hashes: Vec<&str> = std::str::from_utf8(&hashes).ok()?.lines().collect();
+		if let Some(at) = hashes.iter().position(|hash| *hash == blob) {
+			return rest.get(at).copied();
+		}
+		// Git tells each hash as it goes and ends at a file it cannot read.
+		rest = rest.get(hashes.len() + 1..)?;
+	}
+	None
 }
 
 /// The first line of `out`, unless empty.
@@ -248,7 +294,10 @@ mod tests {
 	}
 
 	fn fate(repo: &Repo, path: &str) -> Option<Fate> {
-		of(repo, path, &AtomicBool::new(false), Instant::now() + Duration::from_secs(30))
+		let until = Instant::now() + Duration::from_secs(30);
+		let (fate, cut) = of(repo, path, &AtomicBool::new(false), until);
+		assert!(!cut, "git had the time");
+		fate
 	}
 
 	fn head(repo: &Repo) -> String {
@@ -421,12 +470,27 @@ mod tests {
 		let rev = head(&repo);
 		let moved = |path: &str, found: &[&str]| {
 			let until = Instant::now() + Duration::from_secs(30);
-			moved_unstaged(&repo, path, &rev, found, &AtomicBool::new(false), until)
+			let (at, cut) = moved_unstaged(&repo, path, &rev, found, &AtomicBool::new(false), until);
+			assert!(!cut, "git had the time");
+			at
 		};
 		fs::rename(dir.path().join("a/old.rs"), dir.path().join("old.rs")).expect("a move");
 		put("other.rs", "other");
 		assert_eq!(moved("a/old.rs", &["a/kept.rs", "other.rs", "old.rs"]), Some(2));
 		assert_eq!(moved("a/old.rs", &["other.rs"]), None, "another text");
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt as _;
+
+			for name in ["locked.rs", "shut.rs"] {
+				put(name, "locked");
+				let none = fs::Permissions::from_mode(0o000);
+				fs::set_permissions(dir.path().join(name), none).expect("the mode");
+			}
+			let found = ["locked.rs", "other.rs", "shut.rs", "old.rs"];
+			assert_eq!(moved("a/old.rs", &found), Some(3), "after files that cannot be read");
+			assert_eq!(moved("a/old.rs", &found[..3]), None, "only others");
+		}
 		fs::remove_file(dir.path().join("a/empty.rs")).expect("the file");
 		assert_eq!(moved("a/empty.rs", &["empty.rs"]), None, "it was there before");
 	}
@@ -434,6 +498,49 @@ mod tests {
 	#[test]
 	fn git_is_not_waited_for_past_the_deadline() {
 		let (_dir, repo) = repo("late");
-		assert_eq!(of(&repo, "a/gone.rs", &AtomicBool::new(false), Instant::now()), None);
+		let (go, now) = (AtomicBool::new(false), Instant::now());
+		assert_eq!(of(&repo, "a/gone.rs", &go, now), (None, true));
+		let moved = moved_unstaged(&repo, "a/gone.rs", "HEAD", &["gone.rs"], &go, now);
+		assert_eq!(moved, (None, true));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_look_ended_after_a_move_tells_the_version_before_it() {
+		use std::{os::unix::fs::PermissionsExt as _, sync::atomic::Ordering};
+
+		let (dir, repo) = repo("ended");
+		let held = head(&repo);
+		git(dir.path(), &["mv", "a/old.rs", "new.rs"]);
+		git(dir.path(), &["commit", "-qm", "moved"]);
+		git(dir.path(), &["rm", "-q", "new.rs"]);
+		git(dir.path(), &["commit", "-qm", "deleted"]);
+		// Its log of the new path tells the pipe that it began and never ends.
+		let (pipe, shim) = (dir.path().join(".git/began"), dir.path().join(".git/shim"));
+		let made = Command::new("mkfifo").arg(&pipe).status();
+		assert!(made.expect("mkfifo runs").success());
+		let script = format!(
+			"#!/bin/sh\ncase \"$*\" in *' -- new.rs') : > '{}'; exec sleep 600 ;; esac\nexec git \
+			 \"$@\"\n",
+			pipe.display()
+		);
+		fs::write(&shim, script).expect("the shim");
+		fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("the mode");
+		let program = shim.to_str().expect("UTF-8").to_owned();
+		let repo = Repo::open(dir.path(), GitConfig { program, ..GitConfig::default() })
+			.expect("a repository");
+		let cancel = AtomicBool::new(false);
+		let until = Instant::now() + Duration::from_secs(30);
+		let told = std::thread::scope(|scope| {
+			stencil_thread::Builder::new("began", stencil_thread::Qos::User)
+				.spawn_scoped(scope, || {
+					fs::read(&pipe).expect("the log began");
+					cancel.store(true, Ordering::Relaxed);
+				})
+				.expect("a thread");
+			of(&repo, "a/old.rs", &cancel, until)
+		});
+		let deleted = Fate::Deleted { path: String::from("a/old.rs"), rev: held };
+		assert_eq!(told, (Some(deleted), true));
 	}
 }

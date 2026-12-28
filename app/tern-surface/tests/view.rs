@@ -16430,6 +16430,43 @@ fn a_link_to_nothing_is_dimmed_until_its_file_is_there() {
 }
 
 #[test]
+fn a_link_that_brings_its_own_icon_is_dimmed_with_it() {
+	let mut pane = Pane::new();
+	let href = "skills/review/SKILL.md";
+	pane.main(&[
+		json!({"id": "skill", "k": "text", "p": {"spans": [
+			{"t": "✦ review", "s": "customMessageLabel strong", "href": href},
+		]}}),
+		json!({"id": "split", "k": "text", "p": {"spans": [
+			{"t": "\u{f03e}", "s": "accent icon", "href": href},
+			{"t": "#1", "s": "path", "href": href},
+		]}}),
+		json!({"id": "plain", "k": "text", "p": {"spans": [{"t": "plain", "href": href}]}}),
+	]);
+	let color = |pane: &mut Pane, text: &str| {
+		let link = link_text(pane, text);
+		pane.app.ui.update(pane.now);
+		let style = pane.app.ui.node(link).style();
+		style.computed.get(Property::Color).clone()
+	};
+	let own = color(&mut pane, "✦ review");
+	let [(id, path)]: [_; 1] = stats(&mut pane).try_into().expect("one path");
+	assert_eq!(path, href);
+	pane.view.file_stat(id, tern_surface::FileKind::Missing);
+	pane.sync();
+	let dim = color(&mut pane, "plain");
+	for text in ["✦ review", "\u{f03e}", "#1"] {
+		assert_eq!(color(&mut pane, text), dim, "{text} is dimmed as any link");
+	}
+	pane.view.file_stat(id, tern_surface::FileKind::File);
+	pane.sync();
+	assert_eq!(color(&mut pane, "✦ review"), own, "its file is there");
+	for text in ["✦ review", "\u{f03e}", "#1"] {
+		assert_eq!(icon_of(&pane, link_text(&pane, text)), None, "{text} gets no second icon");
+	}
+}
+
+#[test]
 fn a_partial_path_leads_to_the_file_the_history_names() {
 	let full = "file:///work/x/crates/x/src/view/peek.rs";
 	let mut pane = Pane::new();

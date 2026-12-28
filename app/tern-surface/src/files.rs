@@ -5,11 +5,11 @@
 //! host what is there ([`Output::StatFile`], answered by
 //! [`crate::View::file_stat`]). One to a file or a folder wears its icon
 //! before its text, as the Files pane draws it: `.sf-file` or `.sf-dir` >
-//! `i.sf-file-ic > svg.ico` first. A generic file or folder icon before the
-//! link ([`mark_entry`]) then gives way to it. Resting on a file's link
-//! previews its lines in a hover card ([`crate::hovercard`]): the first
-//! [`LINES`], or those around its line, read through the host
-//! ([`Output::ReadFile`], at most [`HEAD_BYTES`]; [`head`]).
+//! `i.sf-file-ic > svg.ico` first, unless it brings an icon of its own. A
+//! generic file or folder icon before the link ([`mark_entry`]) then gives way
+//! to it. Resting on a file's link previews its lines in a hover card
+//! ([`crate::hovercard`]): the first [`LINES`], or those around its line, read
+//! through the host ([`Output::ReadFile`], at most [`HEAD_BYTES`]; [`head`]).
 //!
 //! A partial path the host does not find (`view/peek.rs`, written short
 //! for a path the agent read in full) leads to the path in the history that
@@ -64,13 +64,15 @@ const LINE_CHARS: usize = 240;
 /// Texts read for previews a view keeps.
 const KEEP: usize = 8;
 
-/// Links drawn since their views last swept ([`note`]).
+/// Links drawn since their views last swept, and whether each has an icon of
+/// its own ([`note`]).
 #[derive(Default)]
-struct Noted(Vec<NodeId>);
+struct Noted(Vec<(NodeId, bool)>);
 
-/// Notes link `el` for its view's next [`sweep`].
-pub(crate) fn note(ui: &mut UiDocument, el: NodeId) {
-	ui.ext::<Noted>().0.push(el);
+/// Notes link `el` for its view's next [`sweep`]. One with an icon of its own
+/// (`own_icon`) is only dimmed: it gets neither a second icon nor a preview.
+pub(crate) fn note(ui: &mut UiDocument, el: NodeId, own_icon: bool) {
+	ui.ext::<Noted>().0.push((el, own_icon));
 }
 
 /// Notes the Markdown links (`a[href]`) under `root`, a chunk just drawn,
@@ -83,7 +85,7 @@ pub(crate) fn note_links(ui: &mut UiDocument, root: NodeId) {
 			&& ui.attr(n, "href").is_some()
 			&& ui.attr(n, "data-claimed").is_none()
 		{
-			links.push(n);
+			links.push((n, false));
 		}
 		stack.extend_from_slice(ui.children(n));
 	}
@@ -255,15 +257,17 @@ pub(crate) struct Files {
 /// A drawn link that names a path.
 struct FileLink {
 	/// Its element.
-	el:     NodeId,
+	el:       NodeId,
 	/// The path it was written with.
-	path:   String,
+	path:     String,
 	/// The paths from the history it was led through since ([`alias`]), the
 	/// one it leads to last.
-	longer: Vec<String>,
+	longer:   Vec<String>,
 	/// It was drawn without an icon once nothing was found: it gets none
 	/// later, which would push the text after it.
-	missed: bool,
+	missed:   bool,
+	/// It has an icon of its own ([`note`]).
+	own_icon: bool,
 }
 
 /// A preview's text ([`head`]).
@@ -315,7 +319,7 @@ pub(crate) fn sweep(cx: &mut Cx<'_>) -> bool {
 	// on what was known until then.
 	follow_turn(cx.st, doc);
 	let mut others = Vec::new();
-	for el in noted {
+	for (el, own_icon) in noted {
 		if !cx.ui.contains(el) {
 			continue;
 		}
@@ -325,13 +329,13 @@ pub(crate) fn sweep(cx: &mut Cx<'_>) -> bool {
 			.any(|a| cx.st.regions.contains(&a))
 		{
 			if let Some((path, _)) = href(cx.ui, el).and_then(|href| target(&href)) {
-				let mut link = FileLink { el, path, longer: Vec::new(), missed: false };
+				let mut link = FileLink { el, path, longer: Vec::new(), missed: false, own_icon };
 				changed |= resolve(cx.ui, cx.st, doc, &mut link);
 				cx.st.resources.files.links.push(link);
 			}
 		} else if cx.ui.is_attached(el) {
 			// Another view's: its own sweep takes it.
-			others.push(el);
+			others.push((el, own_icon));
 		}
 	}
 	if !others.is_empty() {
@@ -555,13 +559,17 @@ fn retarget(ui: &mut UiDocument, el: NodeId, path: &str) {
 }
 
 /// Puts the icon of what `path` is ([`icon`]) first in `link`, once, unless
-/// the link was drawn without one; true when it changed the link.
+/// the link was drawn without one. One with its own is only pointed there.
+/// True when the link looks different.
 fn decorate(ui: &mut UiDocument, link: &FileLink, path: &str, kind: FileKind) -> bool {
 	let el = link.el;
 	let Some(glyph) = icon(path, kind) else {
 		return false;
 	};
 	retarget(ui, el, path);
+	if link.own_icon {
+		return false;
+	}
 	let class = if kind == FileKind::Dir {
 		"sf-dir"
 	} else {

@@ -38,8 +38,9 @@ pub fn find(
 ) -> Located {
 	let mut roots = vec![project_root(existing(dir))];
 	let renamed = renamed(&roots[0], path, written, renames);
+	let mut capped = false;
 	#[cfg(desktop)]
-	let fate = history::ask(&mut roots, path, written, stop);
+	let fate = history::ask(&mut roots, path, written, stop, &mut capped);
 	let name = if written.is_empty() {
 		path_string(path)
 	} else {
@@ -47,9 +48,10 @@ pub fn find(
 	};
 	// A plain folder, as the home folder, can use up the whole look: last.
 	roots.sort_by_key(|root| !matches!(stencil_vcs::detect(root), Ok(Some(_))));
-	let (near, capped) = locate::by_name(&roots, &name, stop, Instant::now() + SEARCH_FOR);
+	let (near, part) = locate::by_name(&roots, &name, stop, Instant::now() + SEARCH_FOR);
+	capped |= part;
 	#[cfg(desktop)]
-	let (near, deleted) = history::apply(fate, near, &roots, stop);
+	let (near, deleted) = history::apply(fate, near, &roots, stop, &mut capped);
 	#[cfg(not(desktop))]
 	let deleted = None;
 	let mut near: Vec<wire::Near> = near
@@ -150,12 +152,14 @@ mod history {
 
 	/// What became of the file at `path`, written as `written`, and the
 	/// repository that says so. Adds the other worktrees of the project
-	/// `roots` holds, and `path`'s own repository, to `roots`.
+	/// `roots` holds, and `path`'s own repository, to `roots`. Sets `capped`
+	/// when git had no time to tell all.
 	pub(super) fn ask(
 		roots: &mut Vec<PathBuf>,
 		path: &Path,
 		written: &str,
 		stop: &AtomicBool,
+		capped: &mut bool,
 	) -> Option<(Repo, Fate)> {
 		let mut told = None;
 		let other = locate::nearest_dir(path).map(project_root);
@@ -176,7 +180,11 @@ mod history {
 				.into_iter()
 				// The link may start at another folder than the file it names.
 				.filter(|rel| repo.root.join(rel).symlink_metadata().is_err())
-				.find_map(|rel| fate::of(&repo, &rel, stop, until));
+				.find_map(|rel| {
+					let (fate, cut) = fate::of(&repo, &rel, stop, until);
+					*capped |= cut;
+					fate
+				});
 			told = fate.map(|fate| (repo, fate));
 		}
 		told
@@ -184,12 +192,14 @@ mod history {
 
 	/// Puts where the file moved first in `near`, the files with its name;
 	/// else tells its last version. A move git was not told of (a plain `mv`)
-	/// is seen by the file's text.
+	/// is seen by the file's text; sets `capped` when there was no time to
+	/// compare all.
 	pub(super) fn apply(
 		told: Option<(Repo, Fate)>,
 		mut near: Vec<Near>,
 		roots: &[PathBuf],
 		stop: &AtomicBool,
+		capped: &mut bool,
 	) -> (Vec<Near>, Option<LastVersion>) {
 		match told {
 			None => (near, None),
@@ -214,7 +224,9 @@ mod history {
 					.collect();
 				let rels: Vec<&str> = here.iter().map(|(_, rel)| rel.as_str()).collect();
 				let until = Instant::now() + COMPARE_FOR;
-				if let Some(i) = fate::moved_unstaged(&repo, &path, &rev, &rels, stop, until) {
+				let (at, cut) = fate::moved_unstaged(&repo, &path, &rev, &rels, stop, until);
+				*capped |= cut;
+				if let Some(i) = at {
 					near[..=here[i].0].rotate_right(1);
 					return (near, None);
 				}
@@ -341,6 +353,21 @@ mod tests {
 		let found = look(&root, "src/gone.rs");
 		assert_eq!(paths(&found), [root.join("new/gone.rs"), root.join("lib/src/gone.rs")]);
 		assert_eq!(found.deleted, None);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_look_git_had_no_time_to_answer_says_it_is_partial() {
+		let (_dir, root) = shop(&["src/gone.rs", "a.rs"]);
+		git(&root, &["rm", "-q", "src/gone.rs"]);
+		git(&root, &["commit", "-qm", "two"]);
+		// A history that takes too long: `git log` waits for the other end.
+		let pipe = root.join(".git/mailmap");
+		let made = Command::new("mkfifo").arg(&pipe).status();
+		assert!(made.expect("mkfifo runs").success());
+		git(&root, &["config", "mailmap.file", pipe.to_str().expect("UTF-8")]);
+		let found = look(&root, "src/gone.rs");
+		assert_eq!((found.near, found.deleted, found.capped), (Vec::new(), None, true));
 	}
 
 	/// The hub keeps renames with their folders' symlinks resolved.

@@ -667,7 +667,8 @@ message Reply {
     string root = 2;
     // The files found, best first.
     repeated Near near = 3;
-    // The search ended at a bound before it saw every file.
+    // The search ended at a bound before it saw every file, or before git had
+    // told all.
     bool capped = 4;
     // Set when git shows the file was deleted.
     LastVersion deleted = 5;
