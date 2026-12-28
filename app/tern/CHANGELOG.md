@@ -72,6 +72,7 @@ versions (`src/changelog.rs`).
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
 - Lock Screen and notification buttons could answer a request not shown whole there, one with further answers, or one that changed or came up since; they now open Tern, or on a phone show the current request again
+- An approval or question answered from its Needs You card or notification while the host was disconnected could answer a later request; it is no longer sent
 - A notification, banner, toast or tray row of a program waiting for you could hide or reorder characters; they now show as markers such as `<U+200B>`
 
 #### Browser blocks

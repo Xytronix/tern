@@ -1574,7 +1574,7 @@ ui.node("questions", {
 | `items[].choices[].detail` | string | none | A second line on a choice card (`steps` only). |
 | `items[].multi` | boolean | `false` | Several picks: the answer is an array of values. |
 | `items[].other` | `{ placeholder? }` \| boolean | none | Takes a free-text answer from the `input` child keyed `<id>.other`. |
-| `items[].required` | boolean | `false` | No Skip; Next waits for its answer, Submit for every required one. On the Lock Screen only a first question that is required can have buttons. |
+| `items[].required` | boolean | `false` | No Skip; Next waits for its answer, Submit for every required one. On the Lock Screen only a first question that is required can have buttons, and in `steps` and `list` only if no choice has a blank `value`, which counts as no answer. |
 | `step` | number | `0` | The current question's index, from 0 (clamped to the items). |
 | `answers` | object of id → string \| array of strings | `{}` | The answers: a choice value, an array of values (`multi`), or text (Other). |
 | `variant` | `"steps"` \| `"inline"` \| `"list"` | `"steps"` | The look. |

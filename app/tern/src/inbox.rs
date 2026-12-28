@@ -153,14 +153,21 @@ pub fn notice_body(alert: Alert, label: &str, detail: &str) -> String {
 	let said = phrase(alert);
 	match line(alert, label, detail) {
 		(line, _) if line != said && !line.chars().all(|c| is_icon(c) || c == ' ') => {
-			let body = without_icons(format!("{said}: {line}"));
-			if alert == Alert::Waiting {
-				attention::shown(body)
-			} else {
-				body
-			}
+			notice_words(alert, format!("{said}: {line}"))
 		},
 		_ => said,
+	}
+}
+
+/// `text` as a notification of `alert` shows it, in its title, its session or
+/// its body: [`without_icons`], and of a program that waits with the characters
+/// that hide in it marked.
+pub fn notice_words(alert: Alert, text: String) -> String {
+	let text = without_icons(text);
+	if alert == Alert::Waiting {
+		attention::shown(text)
+	} else {
+		text
 	}
 }
 

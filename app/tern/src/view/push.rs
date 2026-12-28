@@ -824,17 +824,25 @@ mod tests {
 	type Sent = std::sync::Arc<parking_lot::Mutex<Vec<u8>>>;
 
 	/// A remote program's link that keeps what it is sent.
-	struct Keeps(Sent);
+	struct Keeps {
+		sent: Sent,
+		/// Whether it is lost: what it is sent would wait for it to be back.
+		lost: bool,
+	}
 
 	impl stencil_term::Link for Keeps {
 		fn write(&mut self, bytes: &[u8]) {
-			self.0.lock().extend_from_slice(bytes);
+			self.sent.lock().extend_from_slice(bytes);
 		}
 
 		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
 
 		fn paste(&mut self, text: &str, _: Vec<(String, Vec<u8>)>) {
-			self.0.lock().extend_from_slice(text.as_bytes());
+			self.sent.lock().extend_from_slice(text.as_bytes());
+		}
+
+		fn holds_input(&self) -> bool {
+			self.lost
 		}
 
 		fn exit_status(&mut self) -> Option<i32> {
@@ -857,6 +865,16 @@ mod tests {
 
 	/// [`asking`], the asking node with `props`.
 	fn asking_with(session: &mut Session, pane: u64, props: &serde_json::Value) -> Sent {
+		asking_through(session, pane, props, false)
+	}
+
+	/// [`asking_with`], through a link that is `lost` or not.
+	fn asking_through(
+		session: &mut Session,
+		pane: u64,
+		props: &serde_json::Value,
+		lost: bool,
+	) -> Sent {
 		let sent = Sent::default();
 		let mut screen = stencil_term::Screen::with_config(80, 24, stencil_term::Config {
 			surfaces: true,
@@ -877,7 +895,8 @@ mod tests {
 			screen.feed(format!("\x1b_tsp;{verb};{body}\x1b\\").as_bytes());
 		}
 		let inbox = stencil_term::Inbox::new();
-		let mut term = stencil_term::Terminal::remote(screen, Keeps(Sent::clone(&sent)), &inbox);
+		let link = Keeps { sent: Sent::clone(&sent), lost };
+		let mut term = stencil_term::Terminal::remote(screen, link, &inbox);
 		term.respond(|_| {});
 		session.pane_mut(pane).expect("the pane").term = Some(term);
 		sent.lock().clear();
@@ -997,6 +1016,86 @@ mod tests {
 				assert_eq!(!sent.lock().is_empty(), allowed, "{case}");
 				assert!(!notices::take_raise(&mut app), "a button leaves a phone behind: {case}");
 			}
+		}
+	}
+
+	/// A phone behind other apps that shows a notification with buttons about
+	/// the pane of a host, whose program is [`asking`].
+	fn notified() -> (Tern, u64) {
+		use stencil_window::system::AppPhase;
+
+		use super::super::notices;
+		use crate::session::Alert;
+
+		let mut app = phone();
+		let home = app.session.space;
+		let host = app.session.stage_host("me@devbox").expect("a host");
+		app.session.new_space_on(host, Some(String::from("api")));
+		let pane = app
+			.session
+			.panes
+			.iter()
+			.find(|p| host_of(p.id) == host)
+			.map(|p| p.id)
+			.expect("a pane on the host");
+		asking(&mut app.session, pane);
+		app.session.switch_space(home);
+		notices::phase(&mut app, AppPhase::Background);
+		app.session
+			.record(pane, Alert::Waiting, String::from("Allow edit?"));
+		notices::sync(&mut app);
+		(app, pane)
+	}
+
+	/// The notification `app` shows; `null` without one.
+	fn notification(app: &Tern) -> serde_json::Value {
+		app.system.json()["notifications"][0].clone()
+	}
+
+	#[test]
+	fn a_press_over_a_lost_link_sends_nothing_and_leaves_the_request_shown() {
+		use super::super::notices;
+
+		let edit = serde_json::json!({ "text": "Allow edit?", "status": "ask" });
+		let (mut app, pane) = notified();
+		let before = notification(&app);
+		let held = asking_through(&mut app.session, pane, &edit, true);
+		assert!(notices::pressed(&mut app, pane));
+		assert!(held.lock().is_empty(), "nothing waits for the link to be back");
+		let after = notification(&app);
+		assert_eq!(after["body"], "Allow edit?");
+		assert_eq!(after["actions"], before["actions"]);
+		let sent = asking_with(&mut app.session, pane, &edit);
+		assert!(notices::pressed(&mut app, pane));
+		assert!(!sent.lock().is_empty(), "once it is back the same button answers");
+	}
+
+	#[test]
+	fn a_refused_press_takes_down_only_a_request_known_to_be_over() {
+		use super::super::notices;
+
+		let lost: fn(&mut Pane) = |pane| pane.term = None;
+		let outlined: fn(&mut Pane) = |pane| {
+			let term = pane.term.as_mut().expect("its terminal");
+			term.screen_mut().outline();
+		};
+		let exited: fn(&mut Pane) = |pane| {
+			let mut term = pane.term.take().expect("its terminal");
+			term.screen_mut().close_live_surfaces();
+			pane.ended = Some(term);
+		};
+		let kept = (Some("Waiting for you: Allow edit?"), Some(0));
+		for (case, change, left) in [
+			("its host is lost", lost, kept),
+			("only an outline is left of it", outlined, kept),
+			("its program exited", exited, (None, None)),
+		] {
+			let (mut app, pane) = notified();
+			change(app.session.pane_mut(pane).expect("the pane"));
+			assert!(notices::pressed(&mut app, pane));
+			let shown = notification(&app);
+			let buttons = shown["actions"].as_array().map(Vec::len);
+			assert_eq!((shown["body"].as_str(), buttons), left, "{case}");
 		}
 	}
 

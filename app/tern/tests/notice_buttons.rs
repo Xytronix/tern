@@ -403,6 +403,24 @@ fn a_request_under_a_title_that_may_wrap_has_no_buttons() {
 }
 
 #[test]
+fn a_title_marks_what_hides_in_it_also_once_answered() {
+	for away in AWAY {
+		let dir = tempfile::tempdir().expect("a folder");
+		let mut window = Asking::open("button-marked", dir.path(), &bash("ls"), &bash("ls"));
+		window.title(dir.path(), "o\u{200b}mp");
+		window.run(away);
+		assert!(window.offers("Bash ls?"), "{away}: it shows whole");
+		let shown = window.shown().expect("one posted")["title"].clone();
+		assert_eq!(shown, "o<U+200B>mp", "{away}");
+		let button = window.button("allow-once").expect("its button");
+		let said = window.pressed(&button).expect("it answers");
+		assert!(said.contains("o<U+200B>mp"), "{away}: {said}");
+		let shown = window.shown().expect("its outcome")["title"].clone();
+		assert_eq!(shown, "o<U+200B>mp", "{away}: answered");
+	}
+}
+
+#[test]
 fn a_request_pushed_down_by_what_stands_before_it_has_no_buttons() {
 	for away in AWAY {
 		let dir = tempfile::tempdir().expect("a folder");

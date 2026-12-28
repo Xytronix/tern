@@ -1365,6 +1365,7 @@ fn find_questions_prompt(doc: &Document, scope: &Node, sf: &str, cap: usize) -> 
 	let detail = Some(summarize_question(description, 72)).filter(|d| !d.is_empty());
 	whole &= detail.as_deref().unwrap_or("") == description.trim();
 	let multi = item.get("multi").and_then(Value::as_bool).unwrap_or(false);
+	let inline = props.get("variant").and_then(Value::as_str) == Some("inline");
 	let mut labels = Vec::new();
 	let mut sent = Vec::new();
 	let mut values = Vec::new();
@@ -1379,7 +1380,9 @@ fn find_questions_prompt(doc: &Document, scope: &Node, sf: &str, cap: usize) -> 
 				(c.get("value").and_then(Value::as_str), c.get("label").and_then(Value::as_str))
 			{
 				let label = summarize_question(lbl, 28);
+				// A blank value is no answer in Tern: Next and Submit stay off.
 				whole &= label == lbl.trim()
+					&& (inline || !val.trim().is_empty())
 					&& c
 						.as_object()
 						.is_some_and(|c| says_only(c, &["value", "label"]));
@@ -1407,7 +1410,7 @@ fn find_questions_prompt(doc: &Document, scope: &Node, sf: &str, cap: usize) -> 
 			choice_values: values,
 			answers,
 			is_last,
-			inline: props.get("variant").and_then(Value::as_str) == Some("inline"),
+			inline,
 		}
 	} else {
 		PromptAction::DisplayOnly
@@ -2865,6 +2868,18 @@ mod tests {
 			let sent: Vec<Value> = std::iter::once(change.clone()).chain(then).collect();
 			assert!(on_lock_screen(&asked), "{variant} {several}");
 			assert_eq!(prompted(&asked, "").events(Answer::Option(0)), sent, "{variant} {several}");
+		}
+	}
+
+	#[test]
+	fn a_choice_that_is_no_answer_opens_in_tern_unless_its_chip_sends_the_same() {
+		for (variant, value, answers) in
+			[("steps", "", false), ("steps", " ", false), ("inline", "", true)]
+		{
+			let choices = json!([{"value": value, "label": "None"}, {"value": "y", "label": "Yes"}]);
+			let mut asked = questions("Keep it?", choices, json!({}));
+			asked["p"]["variant"] = json!(variant);
+			assert_eq!(on_lock_screen(&asked), answers, "{variant} {value:?}");
 		}
 	}
 

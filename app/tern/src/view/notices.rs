@@ -78,7 +78,7 @@
 use std::collections::HashMap;
 
 use stencil_i18n::tr;
-use stencil_term::Screen;
+use stencil_term::{Screen, Terminal};
 use stencil_window::system::{
 	AppPhase, Notification, NotificationAction, NotificationChannel, Sound,
 };
@@ -90,7 +90,7 @@ use super::{
 };
 use crate::{
 	attention::{self, Answer, Prompt},
-	inbox::{Entry, notice_body, notice_request, without_icons},
+	inbox::{Entry, notice_body, notice_request, notice_words},
 	session::{
 		Alert, Session,
 		hosts::{Host, HostId, HostState, host_of},
@@ -575,8 +575,11 @@ const fn on_phone(app: &Tern) -> bool {
 /// It posts without a sound, with buttons by the same rules as the first post
 /// ([`offer`]). A request with buttons that is no longer asked takes its
 /// notification down and is news when asked again, one without is posted as it
-/// was, and an answer's outcome is left alone. So is a pane this process posted
-/// nothing about: after a relaunch Tern does not know what the program asks.
+/// was, and an answer's outcome is left alone. While Tern has no screen to read
+/// the request from (its host is lost, or the pane is only an outline), it is
+/// posted as it was, without buttons. A pane this process posted nothing about
+/// is left alone too: after a relaunch Tern does not know what the program
+/// asks.
 fn repost(app: &mut Tern, pane: u64) {
 	if !app.notices.shown.contains(&pane) {
 		return;
@@ -589,12 +592,14 @@ fn repost(app: &mut Tern, pane: u64) {
 	else {
 		return;
 	};
-	let asked = app
+	let screen = app
 		.session
 		.pane(pane)
-		.and_then(|p| p.term.as_ref())
-		.and_then(|term| attention::prompt(term.screen(), ""));
-	if asked.is_none() && last.offer.is_some() {
+		.and_then(|p| p.term.as_ref().or(p.ended.as_ref()))
+		.map(Terminal::screen)
+		.filter(|screen| !screen.is_outline());
+	let asked = screen.and_then(|screen| attention::prompt(screen, ""));
+	if screen.is_some() && asked.is_none() && last.offer.is_some() {
 		app.system.remove_notification(&id(pane));
 		app.notices.posted.remove(&pane);
 		app.notices.shown.retain(|&shown| shown != pane);
@@ -638,6 +643,7 @@ fn repost(app: &mut Tern, pane: u64) {
 			n.actions = offer.actions();
 		}
 	} else {
+		last.offer = None;
 		n.body.clone_from(&last.body);
 	}
 	app.system.notify(n);
@@ -746,10 +752,10 @@ fn notification(s: &Session, e: &Entry) -> Option<Notification> {
 		.map(|t| t.space)
 		.filter(|&space| space != s.space)
 		.and_then(|space| s.space_of(space))
-		.map(|sp| without_icons(sp.name.clone()));
+		.map(|sp| notice_words(row.alert, sp.name.clone()));
 	Some(Notification {
 		id: id(row.pane),
-		title: without_icons(row.label),
+		title: notice_words(row.alert, row.label),
 		subtitle: session,
 		body,
 		channel: Some(channel(row.alert)),
@@ -814,7 +820,7 @@ fn say_outcome(app: &mut Tern, pane: u64, answer: Answer) {
 	let label = app
 		.session
 		.pane(pane)
-		.map_or_default(|p| without_icons(p.label()));
+		.map_or_default(|p| notice_words(Alert::Waiting, p.label()));
 	let body = if answer == Answer::Deny {
 		String::from(answer.outcome())
 	} else {
@@ -967,6 +973,22 @@ mod tests {
 			.map(|n| (n.title.as_str(), n.body.as_str()))
 			.collect();
 		assert_eq!(shown, [("BUN: Fix CPU", "Finished")]);
+	}
+
+	#[test]
+	fn what_waits_marks_what_hides_in_its_title_and_session() {
+		let mut s = session(AgentSettings::default());
+		let home = s.space;
+		s.new_space(Some(String::from("a\u{200b}pi")));
+		let pane = s.focus_id().expect("a pane");
+		s.pane_mut(pane).expect("the pane").title = String::from("o\u{202e}mp");
+		// Back in the first session: the pane's is another one.
+		s.switch_space(home);
+		let from = s.inbox.next();
+		s.record(pane, Alert::Waiting, String::from("Allow edit?"));
+		let posted = due(&s, from, false, &[], &mut HashMap::new());
+		assert_eq!(posted[0].title, "o<U+202E>mp");
+		assert_eq!(posted[0].subtitle.as_deref(), Some("a<U+200B>pi"));
 	}
 
 	#[test]

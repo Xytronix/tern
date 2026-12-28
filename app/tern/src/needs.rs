@@ -772,7 +772,8 @@ impl Needs {
 /// It goes through the prompt's surface events ([`Prompt::events`]), for a
 /// needs-you card's buttons and a notification's ([`crate::view::notices`]),
 /// and only while the pane still asks that very request, as `read` reads it
-/// from the screen the answer goes through. False when nothing went.
+/// from the screen the answer goes through, over a link that is not lost.
+/// False when nothing went.
 pub fn deliver(
 	s: &mut Session,
 	pane: u64,
@@ -787,6 +788,11 @@ pub fn deliver(
 	let Some(term) = s.pane_mut(pane).and_then(|p| p.term.as_mut()) else {
 		return false;
 	};
+	// What a lost link holds goes out once it is back, to whatever the program
+	// asks by then.
+	if term.input_held() {
+		return false;
+	}
 	let mut asks = false;
 	term.respond(|screen| {
 		asks = read(screen).as_ref() == Some(asked);
