@@ -781,6 +781,60 @@ fn a_phone_keeps_a_chat_whose_program_has_not_read_what_was_typed() {
 	assert!(holds(&phone));
 }
 
+/// Text an input method commits into a chat whose screen is still on its way
+/// back waits for its composer, as typed text does.
+#[test]
+fn a_phone_keeps_a_commit_made_before_its_chat_is_back() {
+	let mut phone = PhoneHost::new();
+	phone.load(1, 100.0);
+	phone.show(0, 200.0);
+	let now = outlast(&mut phone.app, 200.0);
+	assert_eq!(phone.outlined(), [false, true, true]);
+	phone.show(1, now + 50.0);
+	assert_eq!(phone.outlined(), [false, true, true], "its screen has not come");
+
+	let chat = phone.panes[1];
+	let input = phone.app.stage.grid(&phone.app.ui, chat).unwrap().input();
+	// A tap raises the keyboard.
+	crate::view::softkeys::resume(&mut phone.app, true);
+	phone.app.render();
+	phone
+		.app
+		.ui
+		.handle_input(InputEvent::Preedit { text: "かな".into(), cursor: None });
+	phone.app.render();
+	frame_at(&mut phone.app, now + 60.0);
+	let preedit = phone.app.ui.node(input).input().preedit();
+	assert_eq!(preedit.map(|p| p.text.as_str()), Some("かな"), "it is composed there");
+	phone.sent.lock().clear();
+	for event in
+		[InputEvent::Preedit { text: String::new(), cursor: None }, InputEvent::Text("かな".into())]
+	{
+		phone.app.stage.lend_terms(&mut phone.app.session);
+		phone.app.ui.handle_input(event);
+	}
+	deliver(&mut phone.app);
+	let typed = |phone: &PhoneHost| {
+		let mut typed = Vec::new();
+		for request in phone.sent.lock().iter() {
+			if let wire::Request::Input { pane, bytes } = request {
+				assert_eq!(*pane, PhoneHost::native(chat));
+				typed.extend_from_slice(bytes);
+			}
+		}
+		String::from_utf8(typed).unwrap()
+	};
+	assert!(!typed(&phone).contains("かな"), "it waits for the composer");
+
+	phone.send_screen(1);
+	phone.app.render();
+	frame_at(&mut phone.app, now + 100.0);
+	deliver(&mut phone.app);
+	assert_eq!(phone.outlined(), [false, false, true]);
+	let got = typed(&phone);
+	assert_eq!(got.matches("かな").count(), 1, "{got:?}");
+}
+
 /// A chat the user scrolled back in keeps its place out of sight, which a
 /// fresh screen would not have, until memory runs short.
 #[test]
@@ -3602,6 +3656,52 @@ fn a_composition_ends_when_the_focus_moves_within_the_composer() {
 		&serde_json::json!([["add", "title", "composer", null, title], ["focus", "title"]]),
 	);
 	t.assert_dropped();
+}
+
+/// omp's composer changes mode around its focused editor (a shell command, a
+/// side question): the composition goes on there. A question that takes the
+/// composer's place around the same editor ends it, and one in the question
+/// outlasts its parking.
+#[test]
+fn a_composition_outlasts_its_composer_changing_mode() {
+	let role = |s: u32, role: &str| {
+		surface_frame("s1", s, &serde_json::json!([["set", "composer", {"role": role}]]))
+	};
+	let part = "\"composerPart\":\"composer\"";
+	let chat = String::from_utf8(chat_surface(1)).unwrap();
+	assert!(chat.contains(part));
+	let mut screen = cells();
+	screen.feed(chat.replace(part, "\"role\":\"omp.editor\"").as_bytes());
+	let mut t = Composing::new();
+	let rx = t.wake(screen);
+
+	let mut s = 1;
+	for mode in [".bash", "", ".python", "", ".btw-ask", ".btw", ""] {
+		let mode = format!("omp.editor{mode}");
+		t.compose("かな");
+		s += 1;
+		t.feed(&role(s, &mode));
+		t.assert_composing("かな");
+		let mut requests = Vec::new();
+		t.app.ui.drain_host_requests(&mut requests);
+		assert!(!requests.contains(&HostRequest::EndComposition), "{mode}: {requests:?}");
+	}
+
+	// Committed before a frame shows the change.
+	received(&rx);
+	t.hear(&role(s + 1, "omp.editor.bash"));
+	t.input(InputEvent::Text("かな".into()));
+	let got = received(&rx);
+	assert_eq!(got.matches("かな").count(), 1, "{got:?}");
+
+	t.frame();
+	t.compose("かな");
+	t.feed(&role(s + 2, "omp.editor.ask"));
+	t.assert_dropped();
+
+	t.compose("かな");
+	t.feed(&role(s + 3, "omp.editor.ask.hidden"));
+	t.assert_composing("かな");
 }
 
 /// So does one whose first text comes in the very frame that moves the focus,

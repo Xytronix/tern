@@ -223,8 +223,8 @@ struct Field {
 	sf:       String,
 	/// The field's node id.
 	id:       String,
-	/// It is the chat's prompt composer, which may come back under another
-	/// node id after a wake.
+	/// It is the chat's composer ([`is_composer`]), which may come back under
+	/// another node id after a wake.
 	composer: bool,
 }
 
@@ -284,13 +284,20 @@ fn focused_field(surface: &stencil_term::Surface) -> Option<&str> {
 	matches!(doc.get(id)?.kind(), Kind::Editor | Kind::Input | Kind::Otp).then_some(id)
 }
 
-/// Whether field `id` of `surface` is in the chat's prompt composer, not in a
-/// question that stands in its place.
+/// Whether field `id` of `surface` is in the chat's composer, whatever mode
+/// the program has it in (a prompt, a shell command, a side question), not in
+/// a question that stands in its place, omp's parked one
+/// (`omp.editor.ask.hidden`) included.
 fn is_composer(surface: &stencil_term::Surface, id: &str) -> bool {
 	let doc = surface.doc();
 	std::iter::successors(doc.get(id), |node| node.parent().and_then(|id| doc.get(id)))
 		.find(|node| part::composer(node) == Some("composer"))
-		.is_some_and(part::takes_prompts)
+		.is_some_and(|node| {
+			!part::asks(node)
+				&& !node
+					.role()
+					.is_some_and(|role| role.starts_with("omp.editor.ask"))
+		})
 }
 
 /// The document's capture listener for `Input`, which drops a composition
@@ -311,7 +318,11 @@ pub fn commit_event(doc: &mut Document, ev: &mut stencil_ui::Event) {
 	let root = grid.root();
 	let left = grid.with(doc, |_, doc, term| {
 		let typing = doc.state::<Typing>(root)?;
-		(!typing.holds(term?.screen().surfaces())).then_some(typing.field.is_none())
+		let screen = term?.screen();
+		// An outline knows no focus. A chat's grid holds the text until its
+		// composer is there ([`super::composer::hold`]).
+		let moved = !screen.is_outline() && !typing.holds(screen.surfaces());
+		moved.then_some(typing.field.is_none())
 	});
 	let Some(Some(at_cells)) = left else {
 		return;
