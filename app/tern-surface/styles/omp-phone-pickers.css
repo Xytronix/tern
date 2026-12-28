@@ -150,6 +150,124 @@
 					color: var(--t3);
 				}
 			}
+			/* a question (`.pk-ask`, picker/render.rs): it wraps whole under Done, a search under it, the
+			   sheet as tall as the pane allows. A longer one scrolls in the head, fading
+			   where it goes on: it gives way to the answers, up to half the sheet, and the footer */
+			&.pk-ask {
+				> .pk-sheet {
+					height: min(var(--pk-fit, 540px), 100% - 6px);
+					max-height: none;
+				}
+				.pk-body {
+					min-height: min(108px, 50%);
+				}
+				/* a row brought into view stays clear of the fade (fit.rs) */
+				.pk-scroll {
+					scroll-padding-bottom: var(--ph-fade);
+					animation: ph-ask-more linear both;
+					animation-timeline: scroll(self block);
+				}
+				.pk-head {
+					flex: 0 1 auto;
+					min-height: 0;
+					height: auto;
+					align-items: stretch;
+					padding: calc(5px + var(--tp-ctl, 44px)) 20px 14px;
+				}
+				&:not(.no-query) .pk-head {
+					flex-direction: column;
+					justify-content: flex-start;
+					padding-left: 20px;
+					> .pk-title {
+						flex: 0 1 auto;
+						max-width: none;
+						min-height: 22px;
+						align-items: stretch;
+						text-align: start;
+					}
+					> .pk-search {
+						flex: none;
+					}
+				}
+				.pk-title {
+					flex: 1 1 auto;
+					align-items: stretch;
+					gap: 6px;
+					text-align: start;
+					overflow-y: auto;
+					overscroll-behavior-y: contain;
+					scrollbar-width: none;
+					animation: ph-ask-more linear both;
+					animation-timeline: scroll(self block);
+					.t,
+					.sub {
+						overflow: visible;
+						white-space: pre-wrap;
+						overflow-wrap: anywhere;
+					}
+					.sub {
+						display: block;
+						max-height: none;
+						font-size: 14px;
+						color: var(--t2);
+					}
+				}
+				/* the answers wrap too: each row as tall as its text (over the height the list gives) */
+				.pk-row:not(.grp) {
+					height: auto !important;
+					min-height: 52px;
+					padding-block: 12px;
+					white-space: pre-wrap;
+				}
+				.pk-txt,
+				.pk-l1,
+				.pk-l2 {
+					height: auto;
+					overflow: visible;
+				}
+				.pk-label,
+				.pk-detail,
+				.pk-detail > .t {
+					flex-shrink: 1;
+					height: auto;
+					overflow: visible;
+					white-space: pre-wrap;
+					line-height: 1.3;
+					overflow-wrap: anywhere;
+				}
+				/* the plate is the answer Select takes; the current one has its check */
+				.pk-row.cur {
+					background-color: transparent;
+				}
+				.pk-row.sel {
+					background-color: var(--fill-2);
+				}
+			}
+			/* what goes for good, in full over its two buttons; its row is as tall (fit.rs) */
+			.pk-rows.confirming .pk-row.sel {
+				min-height: var(--pk-strip, 0px);
+			}
+			.pk-confirm {
+				height: auto !important;
+				min-height: 52px;
+				flex-wrap: wrap;
+				justify-content: flex-end;
+				padding-block: 10px;
+				background-color: var(--bg-6);
+				background-image: linear-gradient(var(--bad-tint), var(--bad-tint));
+				/* a long one scrolls: both buttons stay in sight */
+				.pk-ct {
+					flex: 1 1 calc(100% - 40px);
+					max-height: 25vh;
+					overflow: hidden auto;
+					overscroll-behavior-y: contain;
+					scrollbar-width: none;
+					animation: ph-ask-more linear both;
+					animation-timeline: scroll(self block);
+					white-space: pre-wrap;
+					overflow-wrap: anywhere;
+				}
+			}
 			.pk-esc,
 			.pk-esc.dup {
 				position: absolute;

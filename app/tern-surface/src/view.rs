@@ -2149,6 +2149,16 @@ impl Scrolling {
 	}
 }
 
+/// A sheet over a phone's composer, as last fit to its pane.
+struct DockSheet {
+	/// The sheet's element.
+	el:      NodeId,
+	/// The height its pane had.
+	room:    f32,
+	/// Nothing in it had the focus yet ([`reveal_focus`]).
+	opening: bool,
+}
+
 /// Keyboard focus and the editors the host's text input draws into.
 #[derive(Default)]
 pub struct Editing {
@@ -2159,6 +2169,9 @@ pub struct Editing {
 	/// The focus moved to a node since the last fit, which brings it into
 	/// view ([`reveal_focus`]).
 	focus_moved: bool,
+	/// The sheet over a phone's composer that fits its pane
+	/// ([`fit_dock_sheet`]).
+	sheet: Option<DockSheet>,
 	/// The editor drawing the host's IME composition ([`View::compose`]).
 	composing: Option<String>,
 	/// The editor whose caret and selection the host's text interaction

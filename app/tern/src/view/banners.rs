@@ -62,7 +62,9 @@ use stencil_ui::{
 	Document, EventKind, NodeId, PointerButton, Sheet, Tag,
 	anim::Fill,
 	css::{Property as P, TimingFunction, Transform},
-	sheet, ui,
+	sheet,
+	text::{HiddenText, marked},
+	ui,
 };
 use tern_icons::Icon;
 
@@ -666,7 +668,11 @@ fn patch(ui: &mut Document, card: NodeId, s: &Session, e: &Entry) -> bool {
 	ui.patch_attr(
 		card,
 		"aria-label",
-		tr!("phone.banners.notification_item", label = &label, line = &line,),
+		tr!(
+			"phone.banners.notification_item",
+			label = &label,
+			line = &*marked(&line, HiddenText::Mark),
+		),
 	);
 	let phone = ui.has_class(ui.root(), "tn-phone");
 	ui.patch_attr(card, "data-gesture-drag", if phone { "both" } else { "x" });

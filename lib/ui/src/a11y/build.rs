@@ -59,7 +59,7 @@ use crate::{
 	gfx,
 	input::{self, edit::EditState},
 	layout, paint, style,
-	text::Direction,
+	text::{Direction, HiddenText, marked},
 };
 
 /// A recorded change bit: the node changed (see [`super::Change::Node`]).
@@ -224,6 +224,8 @@ struct Shown {
 	hidden:   bool,
 	/// Whitespace is preserved rather than collapsed.
 	preserve: bool,
+	/// How its hidden characters draw.
+	marks:    HiddenText,
 }
 
 impl Shown {
@@ -239,6 +241,7 @@ impl Shown {
 				style.keyword(Property::WhiteSpace),
 				Some(Keyword::Pre | Keyword::PreWrap | Keyword::PreLine | Keyword::BreakSpaces)
 			),
+			marks:    style::hidden_text(style),
 		}
 	}
 }
@@ -2093,10 +2096,11 @@ impl<'a> Walk<'a> {
 		if shown.hidden {
 			return None;
 		}
+		let text = marked(text, shown.marks);
 		let value = if shown.preserve {
 			text.trim_matches('\n').to_owned()
 		} else {
-			names::collapse(text)
+			names::collapse(&text)
 		};
 		if value.trim().is_empty() {
 			return None;

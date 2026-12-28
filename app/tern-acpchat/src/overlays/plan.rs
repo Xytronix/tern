@@ -20,6 +20,8 @@ use crate::{
 
 /// One `cursor/create_plan` request on screen.
 pub struct PlanSheet {
+	/// The sheet's key, its request's own: the next plan is drawn anew.
+	key:    String,
 	/// The agent's name.
 	agent:  String,
 	/// The JSON-RPC id to answer.
@@ -31,12 +33,20 @@ pub struct PlanSheet {
 }
 
 impl PlanSheet {
-	/// The plan sheet's key.
-	pub const KEY: &str = "plan";
-
 	/// The sheet for `agent`'s plan request `id`.
 	pub fn new(agent: &str, id: Value, plan: cursor::CreatePlan) -> Self {
-		Self { agent: agent.to_owned(), id, plan, reason: Composer::new(History::default()) }
+		Self {
+			key: Self::key_for(&id),
+			agent: agent.to_owned(),
+			id,
+			plan,
+			reason: Composer::new(History::default()),
+		}
+	}
+
+	/// The overlay key of the sheet for request `id`.
+	pub fn key_for(id: &Value) -> String {
+		format!("plan-{id}")
 	}
 
 	/// Answers with `outcome` and closes.
@@ -121,7 +131,7 @@ fn items(todos: &[cursor::Todo]) -> Vec<ChecklistItem> {
 
 impl Overlay for PlanSheet {
 	fn key(&self) -> &str {
-		Self::KEY
+		&self.key
 	}
 
 	fn docked(&self) -> bool {
@@ -133,7 +143,7 @@ impl Overlay for PlanSheet {
 	}
 
 	fn node(&self, _id: &str) -> Node<Msg> {
-		let key = Self::KEY;
+		let key = self.key.clone();
 		let head = if let Some(name) = self.plan.name.as_deref().filter(|n| !n.trim().is_empty()) {
 			stencil_i18n::tr!(
 				"overlays_plan.proposes_named_plan",
@@ -176,18 +186,18 @@ impl Overlay for PlanSheet {
 					stencil_i18n::tr!("overlays_plan.type_what_to_change_to_ask_for_a_revision")
 						.into_owned(),
 				)
-				.on_edit(move |e| msg(key, Action::Edit(e.clone())))
-				.on_undo(msg(key, Action::Undo)),
+				.on_edit(move |e| msg(&key, Action::Edit(e.clone())))
+				.on_undo(msg(&self.key, Action::Undo)),
 		);
 		let revise = stencil_i18n::tr!("overlays_plan.revise");
 		let accept = stencil_i18n::tr!("overlays_plan.accept");
 		let accept_hint = stencil_i18n::tr!("overlays_plan.enter_type_to_revise");
 		let revising = self.reason().is_some();
 		ui::col()
-			.key(key)
+			.key(self.key.as_str())
 			.role("omp.overlay.ask")
 			.child(body)
-			.child(actions_row(key, &[
+			.child(actions_row(&self.key, &[
 				Button {
 					act:     "cancel",
 					label:   &stencil_i18n::tr!("overlays_plan.cancel"),

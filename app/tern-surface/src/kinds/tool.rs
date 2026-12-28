@@ -44,7 +44,11 @@ use stencil_term::{
 	Kind, Node,
 	surface::{Derived, part},
 };
-use stencil_ui::{Document, EventKind, Key, NodeId, Tag, css::Length};
+use stencil_ui::{
+	Document, EventKind, Key, NodeId, Tag,
+	css::Length,
+	text::{HiddenText, marked},
+};
 use tern_icons::Icon;
 
 use crate::{
@@ -804,7 +808,13 @@ fn props(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 	} else {
 		text::plain(&title)
 	};
-	let label = [verb, text::plain(&target), status_word(status).to_owned()]
+	// A command waiting for approval says every character that hides, as it is
+	// drawn (`surface.css`): the head around it leaves what spells emoji.
+	let mut said = text::plain(&target);
+	if status == "ask" && tk == "command" {
+		said = marked(&said, HiddenText::MarkAll).into_owned();
+	}
+	let label = [verb, said, status_word(status).to_owned()]
 		.into_iter()
 		.filter(|t| !t.is_empty())
 		.collect::<Vec<_>>()

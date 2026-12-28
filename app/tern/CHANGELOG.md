@@ -70,6 +70,7 @@ versions (`src/changelog.rs`).
 - A malformed TIFF image could crash Tern by running it out of memory
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
+- Notification Center cards could hide or reorder characters; they now show as markers such as `<U+200B>`, also in tooltips and for screen readers
 
 #### Browser blocks
 
@@ -78,6 +79,10 @@ versions (`src/changelog.rs`).
 #### iOS & Android
 
 - A program's title and message in the phone's Needs You list could hide or reorder characters; they now show as markers such as `<U+200B>`
+- Questions from omp and plugins and their answers were cut, also in lists with a search; they now wrap whole, and a long one scrolls
+- A command waiting for approval was squeezed beside its badge; it now has the full width, over larger buttons
+- Answers that say what they allow and an approval's tool name were cut; they now wrap whole
+- Submit in an agent's form, and Cancel and Continue in its sign-in under a long message, could lie out of reach; they now stay on the sheet
 
 #### macOS
 
@@ -95,6 +100,8 @@ versions (`src/changelog.rs`).
 - Text just typed in omp's composer disappeared for a moment after an arrow key, a paste or a word delete while omp was busy
 - Code blocks in your own messages showed dark or light squares behind their top corners in the Reader chat style
 - The light around an agent working on Carly's prompt ran through green, the color for done, in some themes
+- An agent's next question or plan could open scrolled to where the one before it was left
+- Commands waiting for approval and questions could hide invisible characters; they now show as markers such as `<U+200B>`, also in tooltips and for screen readers
 
 #### Plugins
 

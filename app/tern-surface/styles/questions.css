@@ -412,3 +412,46 @@
 		transition: none;
 	}
 }
+
+/* on a phone the question asked now and its answers wrap whole; a tap opens another of a `list` */
+@scope (html.tn-phone) {
+	html.tn-phone .sf-questions {
+		:is(.q-prompt, .q-desc, .q-detail, .q-hint) {
+			overflow-wrap: anywhere;
+		}
+		.q-q.open .q-head {
+			align-items: baseline;
+		}
+		.q-q.open .q-prompt,
+		.q-choice .q-label {
+			overflow: visible;
+			white-space: pre-wrap;
+			overflow-wrap: anywhere;
+		}
+		.q-chip {
+			max-width: 100%;
+			.q-label {
+				min-width: 0;
+				padding-block: 6px;
+			}
+		}
+		.q-foot {
+			flex-wrap: wrap;
+			.sf-button {
+				flex: 0 1 auto;
+				min-width: 0;
+				max-width: 100%;
+				height: auto;
+				min-height: 22px;
+				padding-block: 3px;
+				line-height: 1.3;
+				white-space: normal;
+				overflow-wrap: anywhere;
+			}
+			.sf-button > [part='label'] {
+				min-width: 0;
+				overflow: visible;
+			}
+		}
+	}
+}

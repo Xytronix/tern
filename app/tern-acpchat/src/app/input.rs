@@ -20,12 +20,7 @@ use crate::{
 	osc,
 	overlay::{Effect, Outcome},
 	overlays::{
-		ask::{self, Ask},
-		auth::Method,
-		completion,
-		link::Link,
-		permission::Permission,
-		picker,
+		ask::Ask, auth::Method, completion, link::Link, permission::Permission, picker,
 		plan::PlanSheet,
 	},
 	paste::PasteStep,
@@ -621,7 +616,8 @@ impl App {
 			Waiting::Ask(id, message, form) => {
 				let blocker = question(message.clone());
 				self.overlays.open(Ask::new(id.clone(), message, &form));
-				(id, ask::KEY.to_owned(), blocker)
+				let key = Ask::key_for(&id);
+				(id, key, blocker)
 			},
 			Waiting::Link(id, message, url) => {
 				let key = Link::key_for(&url.elicitation_id.0);
@@ -637,7 +633,8 @@ impl App {
 					.or_else(|| asked.questions.first().map(|q| q.prompt.clone()))
 					.unwrap_or_else(|| stencil_i18n::tr!("app_input.question").into_owned());
 				self.overlays.open(Ask::cursor(id.clone(), *asked));
-				(id, ask::KEY.to_owned(), question(msg))
+				let key = Ask::key_for(&id);
+				(id, key, question(msg))
 			},
 			Waiting::CursorPlan(id, plan) => {
 				let msg = plan
@@ -646,7 +643,8 @@ impl App {
 					.unwrap_or_else(|| stencil_i18n::tr!("app_input.plan").into_owned());
 				let sheet = PlanSheet::new(self.name(), id.clone(), *plan);
 				self.overlays.open(sheet);
-				(id, PlanSheet::KEY.to_owned(), question(msg))
+				let key = PlanSheet::key_for(&id);
+				(id, key, question(msg))
 			},
 		};
 		self.requests.show(Shown { id, key, sheet, scope, blocker });

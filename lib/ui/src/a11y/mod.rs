@@ -28,7 +28,9 @@
 //!   (`<label>`, `alt`, a field's `title` then `placeholder`) > content (for
 //!   name-from-content roles: buttons, links, headings, cells, menu items,
 //!   options, tabs, …) > `title`. Descriptions come from `aria-describedby`,
-//!   else a `title` not used as the name.
+//!   else a `title` not used as the name. These and the text nodes' values say
+//!   hidden characters as `-stencil-hidden-text` draws them; a field's value
+//!   stays as typed.
 //! - States: disabled (`disabled` on controls, `aria-disabled`), focusable and
 //!   focused, `aria-checked` (with `mixed`), `aria-pressed`, `aria-expanded`,
 //!   `aria-selected`, `aria-current`, `aria-haspopup`, `aria-level`,
@@ -223,14 +225,15 @@ pub(crate) enum Change {
 
 /// Whether a computed style change from `old` to `new` changes what the
 /// accessibility tree shows of an element beyond geometry: the longhands
-/// the tree reads (pruning, visibility, text whitespace, scroll
-/// containers) and whether it is a layer (a space root, see
+/// the tree reads (pruning, visibility, text whitespace, hidden characters,
+/// scroll containers) and whether it is a layer (a space root, see
 /// [`build::layer`]).
 pub(crate) fn reads_style(old: &ComputedStyle, new: &ComputedStyle) -> bool {
 	[
 		Property::Display,
 		Property::Visibility,
 		Property::WhiteSpace,
+		Property::StencilHiddenText,
 		Property::OverflowX,
 		Property::OverflowY,
 	]

@@ -1,0 +1,21 @@
+# A question with its answers on a phone (omp-picker-hook-question): the question and its
+# explanation wrap whole under Done, over Yes and No. Then a long command up for approval on the
+# smallest phone: it scrolls in the head, to its last line, the answers staying under it.
+size 390 844 3
+phone
+home-indicator 34
+ready
+surface-play "goldens/fixtures/omp-picker-hook-question.jsonl" until 1
+wait 700
+freeze-anims
+shot phone-omp-question
+thaw
+size 320 568 3
+surface-play "goldens/fixtures/omp-picker-hook-question-long.jsonl" until 1
+wait 700
+freeze-anims
+shot phone-omp-question-long
+hover .pk-title
+wheel 0 4000
+wait 300
+shot phone-omp-question-long-end

@@ -5252,6 +5252,15 @@ pub(super) fn font_selection<'a>(get: impl Fn(Property) -> &'a Value) -> text::T
 	}
 }
 
+/// How the characters nobody sees draw in text styled by `style`.
+pub fn hidden_text(style: &ComputedStyle) -> text::HiddenText {
+	match style.keyword(Property::StencilHiddenText) {
+		Some(Keyword::Mark) => text::HiddenText::Mark,
+		Some(Keyword::MarkAll) => text::HiddenText::MarkAll,
+		_ => text::HiddenText::Normal,
+	}
+}
+
 /// The text style for runs styled by `style`.
 pub fn text_style(style: &ComputedStyle) -> text::TextStyle {
 	let line_height = match style.get(Property::LineHeight) {
@@ -5277,11 +5286,7 @@ pub fn text_style(style: &ComputedStyle) -> text::TextStyle {
 			Some(Keyword::Capitalize) => text::TextTransform::Capitalize,
 			_ => text::TextTransform::None,
 		},
-		hidden: match style.keyword(Property::StencilHiddenText) {
-			Some(Keyword::Mark) => text::HiddenText::Mark,
-			Some(Keyword::MarkAll) => text::HiddenText::MarkAll,
-			_ => text::HiddenText::Normal,
-		},
+		hidden: hidden_text(style),
 		nowrap: matches!(white_space(style), text::WhiteSpace::NoWrap | text::WhiteSpace::Pre),
 		emoji: match style.keyword(Property::FontVariantEmoji) {
 			Some(Keyword::Text) => text::EmojiVariant::Text,

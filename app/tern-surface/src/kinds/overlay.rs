@@ -41,17 +41,18 @@
 //!
 //! On a phone ([`crate::Env::phone`]) every card not anchored to a node or
 //! caret is a bottom sheet ([`crate::kinds::phone_sheet`]): `.ph` on the
-//! element (`.ph-lg` at the large detent), a grabber
+//! element (`.ph-lg` at the large detent, `.ph-asks` when it asks for an
+//! answer), a grabber
 //! (`div.sf-ov-grab`) first in the card, and for the read-only panels a
 //! Done capsule (`button.sf-ov-done`) at the head's end. A caret-anchored
 //! card (`/` and `@` suggestions) docks above the composer as a full-width
 //! strip instead (`.ph-strip`).
 
 use serde_json::Value;
-use stencil_term::{Node, surface::Derived};
+use stencil_term::{Kind, Node, surface::Derived};
 use stencil_ui::{
 	Document, InlineStyle, NodeId, Tag,
-	css::Length,
+	css::{Keyword, Length, Property},
 	gfx,
 	placement::Side,
 	top_layer::{Anchor as BoxAnchor, AnchorPlacement, AnchorSizing, LayerTier},
@@ -309,6 +310,13 @@ fn draw(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 			}
 		});
 	}
+	// A sheet with an action bar asks; omp shows some questions as a view
+	// inside a plain sheet.
+	let asks = parts(node).1.is_some()
+		|| std::iter::once(node)
+			.chain(cx.doc().children(node))
+			.filter_map(|n| Props(n.props()).str("role"))
+			.any(|role| phone_sheet::ASKS.contains(&role));
 	let ui = &mut *cx.ui;
 	if pass.first || m.get::<Ov>().is_none_or(|o| o.card.is_none()) {
 		let dim = ui.create(Tag::Div);
@@ -410,6 +418,7 @@ fn draw(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	// A read-only panel's phone sheet closes with Done at its head's end.
 	let done = sheet && LIGHT_DISMISS.contains(&role);
 	ui.toggle_class(el, "ph", sheet);
+	ui.toggle_class(el, "ph-asks", sheet && asks);
 	let strip = cx.env.phone && matches!(anchor, Anchor::Caret(_));
 	ui.toggle_class(el, "ph-strip", strip);
 	// A suggestion continues the current input, including a slash command
@@ -634,14 +643,38 @@ pub(crate) fn float(st: &State, ui: &Document, m: &Mounted, layer: NodeId) -> Op
 	}
 }
 
+/// How tall the action row is that sticks to the lower edge of overlay
+/// `node`'s body (omp's `omp.actions` ending the body's column), in CSS px.
+fn stuck_row(cx: &Cx<'_>, node: &Node) -> Option<f32> {
+	let doc = cx.doc();
+	let row = doc
+		.children(node)
+		.filter(|column| column.kind() == Kind::Col)
+		.filter_map(|column| doc.children(column).last())
+		.find(|row| Props(row.props()).str("role") == Some("omp.actions"))?;
+	let el = cx.st.nodes.get(row.id())?.el;
+	let sticks =
+		cx.ui.node(el).style().computed.keyword(Property::Position) == Some(Keyword::Sticky);
+	(sticks && cx.ui.rendered(el)).then(|| cx.ui.box_size(el).h / cx.st.zoom)
+}
+
 /// Places a node- or caret-anchored card beside its anchor (layout is up
 /// to date); hides it while the anchor is not drawn.
-pub fn fit(cx: &mut Cx<'_>, _node: &Node, m: &mut Mounted) {
+///
+/// A phone sheet that asks gets the height of its stuck action row
+/// (`--ph-foot` on the body), over which its content fades.
+pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	let el = m.el;
 	let Some(o) = m.get::<Ov>() else { return };
 	let (Some(card), Some(body)) = (o.card, o.body) else {
 		return;
 	};
+	if cx.ui.has_class(el, "ph-asks") {
+		match stuck_row(cx, node) {
+			Some(h) => cx.ui.style(body).var("--ph-foot", Length::Px(h)),
+			None => cx.ui.style(body).clear_var("--ph-foot"),
+		};
+	}
 	let ui = &mut *cx.ui;
 	let layer = cx.st.regions[2];
 	let tier = if ui.has_class(el, "modal") {

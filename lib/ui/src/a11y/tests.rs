@@ -879,6 +879,52 @@ fn content_names_join_inline_text_without_inventing_word_boundaries() {
 	assert_eq!(node(&tree(&mut app), button).label(), Some("Read more now"));
 }
 
+/// Names, descriptions and texts say what hides as the element holding it
+/// draws it, and follow its style; what a field holds stays as typed.
+#[test]
+fn what_hides_reads_as_it_draws() {
+	let (sent, shown) = ("# \u{202e}gnp", "# <U+202E>gnp");
+	let mut app = app();
+	let body = app.ui.body();
+	let button = el(&mut app, body, Tag::Button, &[("title", sent)]);
+	let inner = el(&mut app, button, Tag::Span, &[]);
+	app.ui.append_text(inner, sent);
+	let named = el(&mut app, body, Tag::Button, &[("aria-label", sent)]);
+	let p = el(&mut app, body, Tag::P, &[]);
+	let text = app.ui.append_text(p, sent);
+	let field = el(&mut app, body, Tag::Input, &[("placeholder", sent)]);
+	app.ui.set_input_value(field, sent);
+	// A secret's value is in no name, marked or not.
+	let holder = el(&mut app, body, Tag::Button, &[]);
+	app.ui.append_text(holder, "Reveal");
+	let secret = el(&mut app, holder, Tag::Input, &[("type", "password"), ("id", "secret")]);
+	app.ui.set_input_value(secret, sent);
+	let pointing = el(&mut app, body, Tag::Button, &[
+		("aria-labelledby", "secret"),
+		("aria-describedby", "secret"),
+	]);
+	let mut platform = Platform::new(&mut app);
+	for (style, says) in [("", sent), ("-stencil-hidden-text:mark", shown), ("", sent)] {
+		app.ui.set_style(body, style);
+		platform.sync(&mut app, style);
+		let update = tree(&mut app);
+		assert_eq!(node(&update, button).label(), Some(says), "{style}: from content");
+		assert_eq!(node(&update, named).label(), Some(says), "{style}: from an attribute");
+		assert_eq!(node(&update, text).value(), Some(says), "{style}: a text");
+		assert_eq!(node(&update, field).label(), Some(says), "{style}: a placeholder");
+		assert_eq!(node(&update, field).value(), Some(sent), "{style}: a field's value");
+		assert_eq!(node(&update, holder).label(), Some("Reveal"), "{style}: a secret inside");
+		for said in [node(&update, pointing).label(), node(&update, pointing).description()] {
+			assert!(!said.unwrap_or_default().contains("gnp"), "{style}: {said:?}");
+		}
+	}
+	app.ui.set_style(inner, "-stencil-hidden-text:mark");
+	platform.sync(&mut app, "marked inside");
+	let update = tree(&mut app);
+	assert_eq!(node(&update, button).label(), Some(shown), "its content is drawn marked");
+	assert_eq!(node(&update, button).description(), Some(sent), "its title is not");
+}
+
 #[test]
 fn hidden_subtrees_are_pruned() {
 	let mut app = app();

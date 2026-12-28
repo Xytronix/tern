@@ -35,6 +35,20 @@ pub(super) fn place_selbar(ui: &mut Document, dom: Dom, ps: &mut PickerState, zo
 	}
 }
 
+/// Puts the confirm strip over the selected row, whose top follows the rows
+/// above it: a phone's change their height, so the fit after layout places it
+/// again, as the selection bar.
+pub(super) fn place_confirm(ui: &mut Document, dom: Dom, ps: &PickerState, zoom: f32) {
+	if ps.confirm
+		&& let Some(i) = ps.selected_index()
+	{
+		let top = ui.item_top(dom.rows, i) / ps.kz(zoom);
+		ui.style(dom.confirm)
+			.set(P::Top, top)
+			.set(P::Height, ps.entry_h(i));
+	}
+}
+
 // ---------------------------------------------------------------- render
 
 /// Whether prop `key` differs from what was drawn (and records it).
@@ -479,14 +493,18 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		}
 	}
 	let query = p.str("query");
+	// An md sheet that asks a question shows its title, subtitle and answers
+	// whole. One without a search has the head to its title alone, and with one
+	// a bare title asks, while an icon beside it names a list to browse.
+	let asks = size == "md"
+		&& (query.is_none() || p.str("icon").is_none() && !text::plain(&p.text("title")).is_empty());
+	ui.toggle_class(root, "pk-ask", asks);
 	if changed(
 		&mut ps.drawn,
 		"search",
 		&json!([get("query"), get("cursor"), get("placeholder"), get("noun")]),
 	) {
 		ui.toggle_class(dom.search, "sf-hidden", query.is_none());
-		// Without a search an md sheet's head is the title's alone: it wraps
-		// there whole, the subtitle under it (a question with its options).
 		ui.toggle_class(root, "no-query", query.is_none());
 		let q = query.unwrap_or("");
 		ps.filtering = !q.is_empty();
@@ -636,7 +654,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		let order = p.arr("order");
 		// A phone's roles fold their fallbacks into the role's page.
 		let folded = ps.phone.is_some() && p.str("noun") == Some("roles");
-		let tracked = ps.selection_in_view(ui, ps.kz(cx.st.zoom));
+		let tracked = ps.selection_in_view(ui, cx.st.zoom);
 		let old = std::mem::take(&mut ps.entries);
 		let loaded = |o: &Value| {
 			o.as_str()
@@ -753,21 +771,17 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 	// Confirm strip over the selected row: it slides with the selection, its
 	// buttons rebuilt only when its own props change (so they keep focus).
 	let confirm = p.obj("confirm");
-	let at = ps.selected_index();
-	let showing = confirm.is_some() && at.is_some();
+	let showing = confirm.is_some() && ps.selected_index().is_some();
 	if showing != ps.confirm {
 		ps.confirm = showing;
 		ui.toggle_class(dom.rows, "confirming", showing);
 		ui.toggle_class(dom.confirm, "sf-hidden", !showing);
 	}
-	if let (Some(c), Some(i)) = (confirm, at) {
-		let top = ui.item_top(dom.rows, i) / ps.kz(cx.st.zoom);
-		ui.style(dom.confirm)
-			.set(P::Top, top)
-			.set(P::Height, ps.entry_h(i));
-		if changed(&mut ps.drawn, "confirm", get("confirm")) {
-			draw_confirm(ui, dom, c);
-		}
+	place_confirm(ui, dom, ps, cx.st.zoom);
+	if let Some(c) = confirm.filter(|_| showing)
+		&& changed(&mut ps.drawn, "confirm", get("confirm"))
+	{
+		draw_confirm(ui, dom, c);
 	}
 
 	// The search and head actions where `search` puts them.

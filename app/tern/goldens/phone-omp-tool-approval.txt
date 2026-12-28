@@ -1,0 +1,11 @@
+# A command waiting for approval on a phone (omp-tool-approval): icon and name on one line, every
+# line of the command under them at the row's full width, its chip below, then Deny, Always and
+# Allow at 44pt. The finished command above keeps its one-line row.
+size 390 844 3
+phone
+home-indicator 34
+ready
+surface-play "goldens/fixtures/omp-tool-approval.jsonl" until 1
+wait 500
+freeze-anims
+shot phone-omp-tool-approval

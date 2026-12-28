@@ -22,7 +22,8 @@
 		/* ---------- head: leading text action · centered title over a mono subtitle · Done/Later */
 		.sf-ov-head {
 			display: grid;
-			grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+			grid-template-columns: 1fr minmax(0, auto) 1fr;
+			grid-template-rows: minmax(0, 1fr);
 			align-items: center;
 			column-gap: 8px;
 			padding: 0 12px;
@@ -36,46 +37,50 @@
 				grid-column: 1;
 				justify-self: start;
 			}
-			/* the title spans the head, kept clear of the text actions on either side so a long subtitle
-			   ellipsizes instead of covering them */
+			/* the title has what the text actions on either side leave, and wraps in it */
 			> .pp-ht {
-				grid-column: 1 / -1;
-				margin: 0 96px;
+				grid-column: 2;
+				align-self: stretch;
+				white-space: normal;
 			}
 			> :is(.sf-ov-done, .pp-trail, .sf-ov-end) {
 				grid-column: 3;
 				justify-self: end;
 			}
 		}
-		/* the title block takes a hold (usage's refresh): at least 34px tall */
+		/* the title block takes a hold (usage's refresh): at least 34px tall; a long one scrolls over
+		   the body and the footer */
 		.pp-ht {
 			display: flex;
 			flex-direction: column;
 			align-items: center;
-			justify-content: center;
+			justify-content: safe center;
 			min-height: 34px;
+			max-height: 24vh;
 			min-width: 0;
+			overflow: hidden auto;
+			scrollbar-width: none;
+			overscroll-behavior-y: contain;
 			text-align: center;
+			animation: ph-ask-more linear both;
+			animation-timeline: scroll(self block);
+			> * {
+				flex: none;
+			}
 		}
 		.pp-title {
 			max-width: 100%;
-			overflow: hidden;
-			text-overflow: ellipsis;
-			white-space: nowrap;
 			font: 600 17px/22px var(--sans);
 			letter-spacing: -0.02em;
 			color: var(--t1);
 			user-select: none;
 			-webkit-user-select: none;
+			overflow-wrap: anywhere;
 		}
-		/* a block, so a long subtitle ends in an ellipsis instead of cutting both ends */
 		.pp-sub {
 			display: block;
 			text-align: center;
 			max-width: 100%;
-			overflow: hidden;
-			white-space: nowrap;
-			text-overflow: ellipsis;
 			font: 13px/17px var(--sans);
 			color: var(--t3);
 			/* usage's "Updated 25s ago", moved here, reads as the mono phrase */
@@ -88,6 +93,7 @@
 					color: inherit;
 				}
 			}
+			overflow-wrap: anywhere;
 		}
 		/* the head's actions are text: the leading one quiet, the trailing one (Done, Later) accent */
 		:is(.pp-lead, .pp-trail) {
@@ -130,17 +136,14 @@
 		.pp-go {
 			flex: 1 1 auto;
 			min-width: 0;
-			height: var(--pp-go);
-			padding: 0 20px;
+			min-height: var(--pp-go);
+			padding: 10px 20px;
 			border: 0;
 			border-radius: var(--ctl-r-touch);
 			background-color: var(--accent-fill);
-			font: 600 17px/1 var(--sans);
+			font: 600 17px/1.2 var(--sans);
 			letter-spacing: -0.01em;
 			color: #fff;
-			white-space: nowrap;
-			overflow: hidden;
-			text-overflow: ellipsis;
 			&:active {
 				background-color: var(--accent-fill-press);
 			}
@@ -151,6 +154,7 @@
 					background-color: var(--bad-fill-press);
 				}
 			}
+			overflow-wrap: anywhere;
 		}
 		.pp-more {
 			flex: none;
@@ -373,6 +377,16 @@
 			box-shadow:
 				0 0 0 0.5px var(--pop-edge),
 				0 24px 60px -12px rgba(0, 0, 0, 0.6);
+			white-space: normal;
+			.sf-menu-item {
+				height: auto;
+				min-height: var(--tp-ctl, 44px);
+				padding-block: 8px;
+			}
+			:is(.sf-menu-label, .sf-menu-detail) {
+				overflow: visible;
+				overflow-wrap: anywhere;
+			}
 			.sf-menu-item.rich {
 				min-height: 56px;
 				padding-right: 14px;
@@ -662,13 +676,16 @@
 			text-align: center;
 		}
 		[data-role='omp.login.code'] {
-			height: 112px;
+			height: auto;
+			min-height: 112px;
+			padding-block: 32px;
 			border-radius: 22px;
 			background-color: rgb(0 0 0 / 22%);
 			box-shadow: inset 0 0 0 1px var(--l1);
+			overflow-wrap: anywhere;
 			.sf-t-mono,
 			&.sf-text {
-				font: 500 38px/112px var(--sans);
+				font: 500 38px/48px var(--sans);
 				font-variant-numeric: tabular-nums;
 				letter-spacing: 0.16em;
 			}
@@ -690,8 +707,9 @@
 			}
 		}
 		[data-role='omp.login.link'] {
-			height: 56px;
-			padding: 0 12px 0 16px;
+			height: auto;
+			min-height: 56px;
+			padding: 10px 12px 10px 16px;
 			gap: 10px;
 			border-radius: var(--ctl-r-touch);
 			background: var(--fill-2);

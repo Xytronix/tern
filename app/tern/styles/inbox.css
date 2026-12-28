@@ -482,6 +482,7 @@
 		margin-bottom: 8px;
 	}
 	.tn-ib-card {
+		-stencil-hidden-text: mark;
 		position: relative;
 		display: flex;
 		align-items: flex-start;

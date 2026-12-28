@@ -31,9 +31,10 @@
 //! children. A `tabs` strip sends `select` with the tab id.
 //!
 //! DOM:
-//! - `list`: `div.sf-list(role=listbox) > div.sf-list-scroll(.max: own
-//!   scroller) > div.sf-list-slot (item elements; virtual: the wanted
-//!   div.sf-item rows)] + div.sf-list-empty`.
+//! - `list`: `div.sf-list(role=listbox; .ph-several: on a phone, more than one
+//!   item, also in a form it holds) > div.sf-list-scroll(.max: own scroller) >
+//!   div.sf-list-slot (item elements; virtual: the wanted div.sf-item rows)] +
+//!   div.sf-list-empty`.
 //! - `item`: `div.sf-item(role=option in a list, .sel, .off) > span.sf-item-ic
 //!   (icon, tinted by `tone`) + span.sf-item-label (`mark.sf-mark` hits; hidden
 //!   while the item has children) + span.sf-item-field (its children, built
@@ -923,6 +924,13 @@ impl Limit {
 	}
 }
 
+/// Whether `node` holds items side by side, itself or in a form's list inside
+/// it.
+fn several(doc: &Document, node: &Node) -> bool {
+	let items = doc.children(node).filter(|n| n.kind() == Kind::Item);
+	items.take(2).count() == 2 || doc.children(node).any(|n| several(doc, n))
+}
+
 /// Builds or patches a `list` and places its items.
 fn render_list(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	let doc = cx.surface.doc();
@@ -980,6 +988,7 @@ fn render_list(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	}
 	ui.toggle_class(dom.empty, "sf-hidden", !ids.is_empty() || ls.empty.is_empty());
 	ui.toggle_class(dom.scroller, "sf-hidden", ids.is_empty());
+	ui.toggle_class(el, "ph-several", cx.env.phone && several(doc, node));
 	let selected = p.str("selected");
 	if ls.selected.as_deref() != selected {
 		ls.selected = selected.map(str::to_owned);
@@ -1153,7 +1162,15 @@ fn scroll_to_item(cx: &mut Cx<'_>, id: &str, ls: &mut ListState, item: &str, at:
 		(s.x, s.y)
 	};
 	let view_h = ui.client_size(dom.scroller).h;
-	let y = reveal_offset(top, h, current, view_h, at);
+	// A list that fades where it goes on keeps the fade's height clear under
+	// the item (`scroll-padding-bottom`), as far as the item leaves room.
+	let fade = ui
+		.node(dom.scroller)
+		.style()
+		.computed
+		.px(P::ScrollPaddingBottom, view_h)
+		.min((view_h - h).max(0.0));
+	let y = reveal_offset(top, h + fade, current, view_h, at);
 	ui.scroll_to(dom.scroller, left, y, ScrollBehavior::Instant);
 	true
 }

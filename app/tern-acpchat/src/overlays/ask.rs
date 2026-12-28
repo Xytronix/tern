@@ -33,9 +33,6 @@ use crate::{
 	},
 };
 
-/// The question sheet's key.
-pub const KEY: &str = "ask";
-
 /// Suffix of omp's free-text "Other" property: `<key>__other` answers choice
 /// `<key>` in the user's own words.
 const OTHER_SUFFIX: &str = "__other";
@@ -636,6 +633,9 @@ enum Reply {
 
 /// One question request on screen.
 pub struct Ask {
+	/// The sheet's key, its request's own: the next question is drawn anew,
+	/// at its start, and takes no click still on its way to this one.
+	key:       String,
 	/// The JSON-RPC id to answer.
 	id:        Value,
 	/// Who asked.
@@ -705,7 +705,7 @@ impl Ask {
 		} else {
 			message
 		};
-		Self { id, reply: Reply::Elicitation, message, fields, at: 0, submitted: false }
+		Self::of(id, Reply::Elicitation, message, fields)
 	}
 
 	/// The sheet for Cursor's `cursor/ask_question` `id`: one choice block
@@ -735,7 +735,17 @@ impl Ask {
 			.unwrap_or_else(|| {
 				stencil_i18n::tr!("overlays_ask.the_agent_has_a_question").into_owned()
 			});
-		Self { id, reply: Reply::Cursor, message, fields, at: 0, submitted: false }
+		Self::of(id, Reply::Cursor, message, fields)
+	}
+
+	/// The sheet for request `id`, asking `message` over `fields`.
+	fn of(id: Value, reply: Reply, message: String, fields: Vec<Field>) -> Self {
+		Self { key: Self::key_for(&id), id, reply, message, fields, at: 0, submitted: false }
+	}
+
+	/// The overlay key of the sheet for request `id`.
+	pub fn key_for(id: &Value) -> String {
+		format!("ask-{id}")
 	}
 
 	/// The answer when the user turns the question down (Decline, Skip).
@@ -822,9 +832,10 @@ impl Ask {
 		}
 	}
 
-	/// The field node `f<i>` an event's node id names.
+	/// The field node `f<i>` an event's node id names: the last such part, as
+	/// the request's id in the sheet's key may hold any text.
 	fn field_of(id: &str) -> Option<usize> {
-		id.split('.')
+		id.rsplit('.')
 			.find_map(|seg| seg.strip_prefix('f').and_then(|n| n.parse().ok()))
 	}
 
@@ -854,6 +865,7 @@ impl Ask {
 			);
 		}
 		col = if field.typed() {
+			let sheet = self.key.clone();
 			let input = ui::input()
 				.key("input")
 				.role("omp.ask.input")
@@ -861,9 +873,9 @@ impl Ask {
 				.text(field.shown())
 				.cursor(field.text.cursor)
 				.placeholder(field.placeholder())
-				.on_edit(|e| msg(KEY, Action::Edit(e.clone())))
-				.on_undo(msg(KEY, Action::Undo))
-				.on_focus(msg(KEY, Action::Focus(key)));
+				.on_edit(move |e| msg(&sheet, Action::Edit(e.clone())))
+				.on_undo(msg(&self.key, Action::Undo))
+				.on_focus(msg(&self.key, Action::Focus(key)));
 			col.child(input)
 		} else {
 			let many = matches!(field.kind, Kind::Many { .. });
@@ -888,7 +900,7 @@ impl Ask {
 				})
 				.collect();
 			let selected = if i == self.at { self.focus(id) } else { None };
-			col.child(option_list(KEY, &choices, selected))
+			col.child(option_list(&self.key, &choices, selected))
 		};
 		if (self.submitted || field.touched)
 			&& let Some(problem) = field.problem()
@@ -918,7 +930,7 @@ impl Ask {
 
 impl Overlay for Ask {
 	fn key(&self) -> &str {
-		KEY
+		&self.key
 	}
 
 	fn docked(&self) -> bool {
@@ -964,10 +976,10 @@ impl Overlay for Ask {
 			Reply::Cursor => ("skip", stencil_i18n::tr!("overlays_ask.skip").into_owned()),
 		};
 		ui::col()
-			.key(KEY)
+			.key(self.key.as_str())
 			.role("omp.overlay.ask")
 			.child(body)
-			.child(actions_row(KEY, &[
+			.child(actions_row(&self.key, &[
 				Button {
 					act:     decline,
 					label:   &decline_label,
@@ -1433,6 +1445,14 @@ mod tests {
 			accepted(ask.key_press(&Key::named("enter"))),
 			json!({"db": "(Recommended) SQLite"})
 		);
+	}
+
+	#[test]
+	fn a_request_id_that_looks_like_a_field_takes_no_click() {
+		let mut ask = cursor_ask();
+		let id = format!("dock.composer.dialog.{}", Ask::key_for(&json!("a.f1.b")));
+		ask.action(Action::Select(format!("{id}.body.f0.options.1")));
+		assert_eq!((ask.fields[0].chosen, ask.fields[1].picked.len()), (Some(1), 0));
 	}
 
 	#[test]

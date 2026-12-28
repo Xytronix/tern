@@ -8,7 +8,8 @@
 //! dragging it (or flinging it) down parks the question, as omp's Hide does,
 //! which the phone calls Later (its label, and `.ph-later` on that button
 //! where it floats at the head's end). Note stays in the footer: it acts on
-//! the highlighted answer, which is not necessarily a checked answer.
+//! the highlighted answer, which is not necessarily a checked answer. With a
+//! preview the sheet is taller (`.ph-preview`).
 //! Styles: `omp-phone.css`.
 
 use serde_json::json;
@@ -28,10 +29,16 @@ const PARKED: &str = "omp.editor.ask.hidden";
 /// The park button's label on the phone (omp's Hide).
 const LATER: &str = "Later";
 
-/// Marks an ask column for [`fit`] on the phone.
-pub fn mark(cx: &Cx<'_>, node: &Node, m: &mut Mounted) {
+/// Marks an ask column for [`fit`] on the phone, and one with a preview for
+/// its styles.
+pub fn mark(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	if cx.env.phone && node.kind() == Kind::Col && matches!(role(node), ASK | PARKED) {
 		m.fit = Some(FitWhen { always: true, ..FitWhen::default() });
+		let preview = cx
+			.doc()
+			.children(node)
+			.any(|kid| role(kid) == "omp.ask.preview");
+		cx.ui.toggle_class(m.el, "ph-preview", preview);
 	}
 }
 

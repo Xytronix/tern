@@ -1327,6 +1327,26 @@ fn tooltip_shows_once_the_pointer_rests_on_the_nearest_title() {
 }
 
 #[test]
+fn a_tooltip_marks_what_hides_where_its_anchor_does() {
+	use crate::css::{Keyword, Property};
+	let (mut app, a, b, _) = tooltip_app();
+	for button in [a, b] {
+		app.ui.set_attr(button, "title", "# \u{202e}gnp.exe");
+	}
+	let body = app.ui.body();
+	app.ui
+		.style(body)
+		.set(Property::StencilHiddenText, Keyword::Mark);
+	app.ui
+		.style(b)
+		.set(Property::StencilHiddenText, Keyword::Normal);
+	send(&mut app, move_to(), Some(a));
+	assert_eq!(tip_at(&mut app, 500.0), Some((a, "# <U+202E>gnp.exe".to_owned())));
+	send(&mut app, move_to(), Some(b));
+	assert_eq!(tip_at(&mut app, 501.0), Some((b, "# \u{202e}gnp.exe".to_owned())));
+}
+
+#[test]
 fn tooltip_stays_warm_across_neighbors() {
 	let (mut app, a, b, gap) = tooltip_app();
 	send(&mut app, move_to(), Some(a));

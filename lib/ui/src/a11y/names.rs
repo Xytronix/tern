@@ -7,6 +7,7 @@ use super::Names;
 use crate::{
 	AttrValue, Document, Node, NodeId, NodeKind, SvgElement, Tag,
 	css::{Keyword, Property},
+	style, text,
 };
 
 /// The same nonempty element ID used by [`Document::get_element_by_id`].
@@ -71,11 +72,23 @@ fn str_value(value: &AttrValue) -> Option<&str> {
 	}
 }
 
-/// The trimmed attribute text, when non-empty.
+/// `text` with its hidden characters as element `n` draws them
+/// (`-stencil-hidden-text`).
+fn drawn<'a>(n: &Node, text: &'a str) -> Cow<'a, str> {
+	text::marked(text, style::hidden_text(&n.style.computed))
+}
+
+/// The attribute text, when not blank, its hidden characters as `n` draws
+/// them.
 pub(super) fn attr_text(n: &Node, name: crate::Atom) -> Option<Cow<'_, str>> {
-	n.attr(name)
+	let text = n
+		.attr(name)
 		.and_then(AttrValue::text)
-		.filter(|text| !text.trim().is_empty())
+		.filter(|text| !text.trim().is_empty())?;
+	Some(match text {
+		Cow::Borrowed(text) => drawn(n, text),
+		number @ Cow::Owned(_) => number,
+	})
 }
 
 /// Accname's flat string, normalized as its parts arrive. An inline child
@@ -180,7 +193,7 @@ fn referenced(doc: &Document, names: &Names, n: &Node, attr: crate::Atom) -> Opt
 			text.push(&label);
 		} else if t.tag().is_some_and(Tag::is_text_field) {
 			if !doc.is_secret(target) {
-				text.push(&t.input.field().value);
+				text.push(&drawn(t, &t.input.field().value));
 			}
 		} else if t.tag() == Some(Tag::Svg) {
 			if let Some(title) = svg_metadata(doc, target, SvgElement::Title) {
@@ -220,14 +233,15 @@ fn field_name(doc: &Document, names: &Names, field: NodeId) -> Option<String> {
 /// field's value), a space around block-level elements; skips `skip` (the
 /// field a `<label>` names).
 fn content(doc: &Document, names: &Names, node: NodeId, skip: NodeId, out: &mut FlatText) {
-	for &child in &doc.node(node).children {
+	let holder = doc.node(node);
+	for &child in &holder.children {
 		let c = doc.node(child);
 		if c.pseudo.is_some() || child == skip {
 			continue;
 		}
 		let tag = match &c.kind {
 			NodeKind::Text(text) => {
-				out.push(text);
+				out.push(&drawn(holder, text));
 				continue;
 			},
 			NodeKind::Element(tag) => *tag,
@@ -250,7 +264,7 @@ fn content(doc: &Document, names: &Names, node: NodeId, skip: NodeId, out: &mut 
 			}
 		} else if tag.is_text_field() {
 			if !doc.is_secret(child) {
-				out.push(&c.input.field().value);
+				out.push(&drawn(c, &c.input.field().value));
 			}
 		} else if tag == Tag::Svg {
 			if let Some(title) = svg_metadata(doc, child, SvgElement::Title) {
@@ -272,7 +286,7 @@ pub(super) fn svg_metadata(doc: &Document, id: NodeId, element: SvgElement) -> O
 		.iter()
 		.copied()
 		.find(|&child| doc.node(child).tag() == Some(Tag::SvgElement(element)))?;
-	let text = collapse(&doc.text_content(child));
+	let text = collapse(&drawn(doc.node(id), &doc.text_content(child)));
 	(!text.is_empty()).then_some(text)
 }
 

@@ -517,6 +517,15 @@
 			/* the head's room for Cancel at its end; the clear button's disc */
 			--hi-end: 104px;
 			--hi-clear: 36px;
+			/* a long question scrolls over the field and Submit, the sheet on the pane; where the keyboard
+			   leaves large text no room for that, the sheet scrolls as a whole */
+			min-height: 0;
+			max-height: 80vh;
+			overflow: hidden auto;
+			scrollbar-width: none;
+			overscroll-behavior-y: contain;
+			animation: ph-ask-more linear both;
+			animation-timeline: scroll(self block);
 			margin: 0;
 			padding: 0 0 calc(var(--tn-home) * 0.4);
 			border-radius: var(--ph-sheet-top-r);
@@ -525,6 +534,8 @@
 				0 -12px 36px -12px rgba(0, 0, 0, 0.5),
 				inset 0 1px 0 var(--glass-hi);
 			> .sf-col[data-role='omp.hook-input.head'] {
+				flex: 0 1 auto;
+				min-height: 0;
 				gap: 6px;
 				padding: 18px var(--hi-end) 4px var(--hi-x);
 				box-shadow: none;
@@ -533,6 +544,30 @@
 					flex-wrap: wrap;
 					gap: 8px 10px;
 				}
+				/* the title beside Cancel and the detail under both scroll on their own, so neither
+				   passes under Cancel */
+				> :is(.sf-row, .sf-text) {
+					overflow-y: auto;
+					scrollbar-width: none;
+					overflow-wrap: anywhere;
+					overscroll-behavior-y: contain;
+					animation: ph-ask-more linear both;
+					animation-timeline: scroll(self block);
+				}
+				> .sf-row {
+					flex: 0 1 auto;
+					min-height: 22px;
+					max-height: 24vh;
+				}
+				/* the detail gives way before the title */
+				> .sf-text {
+					flex: 0 1000 auto;
+					min-height: 20px;
+				}
+			}
+			/* with a detail (forms_phone.rs), never less than a line of it and of the title */
+			&.ph-detail > .sf-col[data-role='omp.hook-input.head'] {
+				min-height: 70px;
 			}
 			.sf-text[data-role='omp.hook-input.title'] {
 				flex: 0 1 auto;
@@ -558,6 +593,7 @@
 				color: var(--t3);
 			}
 			> .sf-col[data-role='omp.hook-input.field'] {
+				flex: none;
 				position: relative;
 				padding: 10px var(--hi-x) 4px;
 				background: none;
@@ -617,6 +653,7 @@
 				}
 			}
 			> .sf-row[data-role='omp.actions']:last-child {
+				flex: none;
 				gap: 12px;
 				padding: 12px var(--hi-x) 12px;
 				box-shadow: none;
@@ -677,23 +714,30 @@
 			flex-direction: column;
 			gap: 0;
 			padding: 0 0 calc(var(--tn-home) * 0.4);
+			/* what is asked stands whole under the bar; a long one scrolls over the text */
 			> .sf-col[data-role='omp.hook-editor.head'] {
 				order: 0;
+				flex: 0 1 auto;
 				gap: 4px;
-				padding: calc(var(--he-bar-y) + var(--he-bar-h) + 10px) 20px 10px;
+				min-height: 32px;
+				max-height: 40%;
+				margin-top: calc(var(--he-bar-y) + var(--he-bar-h));
+				padding: 4px 20px 10px;
 				box-shadow: none;
+				overflow-y: auto;
+				scrollbar-width: none;
+				overscroll-behavior-y: contain;
+				animation: ph-ask-more linear both;
+				animation-timeline: scroll(self block);
+				> * {
+					flex: none;
+				}
 			}
 			.sf-text:is([data-role='omp.hook-editor.title'], [data-role='omp.hook-editor.eyebrow']) {
-				position: absolute;
-				top: var(--he-bar-y);
-				left: 112px;
-				right: 112px;
-				height: var(--he-bar-h);
-				overflow: hidden;
-				text-align: center;
-				white-space: nowrap;
-				text-overflow: ellipsis;
-				font: 600 17px/var(--he-bar-h) var(--sans);
+				overflow: visible;
+				white-space: pre-wrap;
+				overflow-wrap: anywhere;
+				font: 600 17px/22px var(--sans);
 				letter-spacing: -0.02em;
 				color: var(--t1);
 			}

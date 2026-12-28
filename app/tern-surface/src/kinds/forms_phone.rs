@@ -17,13 +17,18 @@
 //!   selection haptic per step, a rigid one at its ends.
 //! - **Hook prompt** (`omp.overlay.hook-input`, [`fit`]): docked on the
 //!   keyboard, the dock's status strip hidden under it ([`sync`]: `.ph-hook` on
-//!   the dock); a clear button in its field (`.ph-clear`), an error haptic and
-//!   one shake as omp refuses a submit.
+//!   the dock); `.ph-detail` while a detail explains it, a clear button in its
+//!   field (`.ph-clear`), an error haptic and one shake as omp refuses a
+//!   submit.
 //! - **Hook editor** (`omp.overlay.hook-editor`): full height, Cancel and
 //!   Submit in its head; the detail's file list as a collapsible bar
 //!   (`.ph-staged`), a subject counter for a commit message (`.ph-subject`,
 //!   [`SUBJECT`]), and chips inserting the files' names at the caret
 //!   (`.ph-insert`); Open in editor hides.
+//! - **An agent's form and sign-in** (`omp.overlay.ask`, `omp.overlay.login`
+//!   over the composer, [`sync`]): `.ph-fit` on the sheet, which then fits the
+//!   room its pane leaves ([`crate::view`]), and `.ph-field` on each field with
+//!   its label, brought into view together.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -39,7 +44,7 @@ use super::{chips::append_icon, editing::Op, editor, phone_sheet};
 use crate::{
 	Haptic,
 	props::Props,
-	view::{Cx, FitWhen, Mounted, Output, State},
+	view::{Cx, FitWhen, Mounted, Output, State, composer_dialog_node},
 };
 
 /// The hook prompt's role.
@@ -60,10 +65,13 @@ fn hook_role(ui: &UiDoc, el: NodeId) -> Option<&'static str> {
 	[HOOK_INPUT, HOOK_EDITOR].into_iter().find(|r| *role == **r)
 }
 
-/// Marks the dock `.ph-hook` while it holds a hook sheet on a phone: the
-/// status strip under it hides, the sheet sits on the keyboard (after the
-/// dock's sync).
+/// Marks what the dock holds on a phone (after the dock's sync).
+///
+/// The dock itself is `.ph-hook` over a hook sheet: the status strip under it
+/// hides, the sheet sits on the keyboard. An agent's form has marks of its own
+/// ([`mark_form`]).
 pub fn sync(cx: &mut Cx<'_>) {
+	mark_form(cx);
 	let dock = cx.st.regions[1];
 	let ui = &*cx.ui;
 	let on = cx.env.phone
@@ -75,6 +83,27 @@ pub fn sync(cx: &mut Cx<'_>) {
 		});
 	if cx.ui.has_class(dock, "ph-hook") != on {
 		cx.ui.toggle_class(dock, "ph-hook", on);
+	}
+}
+
+/// Marks an agent's form or sign-in over the composer (`.ph-fit`) and its
+/// fields (`.ph-field`).
+fn mark_form(cx: &mut Cx<'_>) {
+	let doc = cx.doc();
+	let Some(sheet) =
+		composer_dialog_node(cx.st, doc).and_then(|dialog| doc.children(dialog).next())
+	else {
+		return;
+	};
+	let form = cx.env.phone && matches!(role(sheet), "omp.overlay.ask" | "omp.overlay.login");
+	let fields = doc
+		.children(sheet)
+		.flat_map(|part| doc.children(part))
+		.filter(|part| matches!(role(part), "omp.ask.field" | "omp.ask.other"));
+	for (node, class) in std::iter::once((sheet, "ph-fit")).chain(fields.map(|f| (f, "ph-field"))) {
+		if let Some(m) = cx.st.nodes.get(node.id()) {
+			cx.ui.toggle_class(m.el, class, form);
+		}
 	}
 }
 
@@ -432,10 +461,16 @@ fn deco(ui: &UiDoc, el: NodeId, class: &str) -> Option<NodeId> {
 		.find(|&c| ui.has_class(c, class))
 }
 
-/// The hook prompt: its field's clear button, and the shake and error
-/// haptic as omp refuses a submit (the field's `tone` turns `error`).
+/// The hook prompt: whether a detail explains it, its field's clear button,
+/// and the shake and error haptic as omp refuses a submit (the field's `tone`
+/// turns `error`).
 fn fit_input(cx: &mut Cx<'_>, node: &Node, el: NodeId) {
 	let doc = cx.doc();
+	let detail = find(doc, node, &|n| role(n) == "omp.hook-input.detail")
+		.is_some_and(|n| !Props(n.props()).flag("hidden"));
+	if cx.ui.has_class(el, "ph-detail") != detail {
+		cx.ui.toggle_class(el, "ph-detail", detail);
+	}
 	let Some(input) = find(doc, node, &|n| matches!(n.kind(), Kind::Input | Kind::Editor)) else {
 		return;
 	};

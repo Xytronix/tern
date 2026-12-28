@@ -37,6 +37,44 @@ pub(super) fn fit_popup_rows(cx: &mut Cx<'_>) -> bool {
 	true
 }
 
+/// Classes the dock of a phone by the room its pane leaves a sheet over the
+/// composer that fits it (`.ph-fit`), in the px the sheets are set in:
+/// `ph-tight` where the answers have to share lines, `ph-short`, as over a
+/// keyboard, where the sheet scrolls as a whole in the composer's place.
+/// Measured on the pane, which neither class moves.
+pub(super) fn fit_dock_sheet(cx: &mut Cx<'_>) -> bool {
+	let dock = cx.st.regions[1];
+	let sheet = if cx.env.phone {
+		composer_dialog(cx)
+			.and_then(|dialog| cx.ui.children(dialog).first().copied())
+			.filter(|&sheet| cx.ui.has_class(sheet, "ph-fit"))
+	} else {
+		None
+	};
+	let room = sheet.map(|_| {
+		let pane = cx.ui.closest(dock, ".tv").unwrap_or_else(|| cx.ui.root());
+		cx.ui.box_size(pane).h / cx.st.zoom
+	});
+	let editing = &mut cx.st.editing;
+	match (&mut editing.sheet, sheet.zip(room)) {
+		(Some(was), Some((el, room))) if was.el == el => {
+			// A keyboard that came up leaves the field typed in out of sight.
+			editing.focus_moved |= room < was.room - 0.5 && editing.focus.is_some();
+			was.room = room;
+		},
+		(was, now) => *was = now.map(|(el, room)| DockSheet { el, room, opening: true }),
+	}
+	let mut changed = false;
+	for (class, under) in [("ph-tight", 400.0), ("ph-short", 260.0)] {
+		let on = room.is_some_and(|h| h <= under);
+		if cx.ui.has_class(dock, class) != on {
+			cx.ui.toggle_class(dock, class, on);
+			changed = true;
+		}
+	}
+	changed
+}
+
 /// Redraws the nodes whose focus changed (editors show their caret).
 pub(super) fn refocus(cx: &mut Cx<'_>) -> bool {
 	let focus = cx.doc().focus().map(str::to_owned);
@@ -173,6 +211,9 @@ pub(super) fn reveal(cx: &mut Cx<'_>) -> bool {
 	if !in_main {
 		if let Some(el) = cx.st.nodes.get(&r.id).map(|m| m.el) {
 			cx.ui.scroll_into_view(el, block);
+			if cx.env.phone && block == ScrollBlock::Nearest {
+				uncut(cx, el);
+			}
 		}
 		return false;
 	}
@@ -186,16 +227,40 @@ pub(super) fn reveal(cx: &mut Cx<'_>) -> bool {
 	unfolded
 }
 
+/// Shows `el` whole in each scroll container of its sheet it fits: the
+/// `scroll-padding` that keeps it clear of a phone's fade gives way where the
+/// two do not fit together, rather than cut `el` at the other edge.
+fn uncut(cx: &mut Cx<'_>, el: NodeId) {
+	let mut at = cx.ui.parent(el);
+	while let Some(scroller) = at.filter(|at| !cx.st.regions.contains(at)) {
+		at = cx.ui.parent(scroller);
+		if !cx.ui.user_scrollable(scroller)[1] {
+			continue;
+		}
+		let (item, view) = (cx.ui.rect_now(el).raw(), cx.ui.rect_now(scroller).raw());
+		let room = view.h - item.h;
+		if room < 0.0 {
+			continue;
+		}
+		let top = item.y - view.y;
+		let off = top - top.clamp(0.0, room);
+		if off.abs() > 0.5 {
+			let from = cx.ui.node(scroller).scroll;
+			cx.ui
+				.scroll_to(scroller, from.x, from.y + off, ScrollBehavior::Instant);
+		}
+	}
+}
+
 /// Brings the node the focus moved to into view, after the fits so heights
 /// are current, as a `reveal` to `nearest` would: a field the program
 /// focuses below the fold of a form or a sheet scrolls into it. Only inside
 /// a scroll view of `dock` or `layer`, so the composer and what sits beside
 /// it never move, and the pane stays put; a node in `main` is the host's to
-/// scroll.
+/// scroll. A phone's sheet that fits its pane (`.ph-fit`) opens at its start,
+/// and later brings a field into view with its label.
 pub(super) fn reveal_focus(cx: &mut Cx<'_>) {
-	if !std::mem::take(&mut cx.st.editing.focus_moved) {
-		return;
-	}
+	let moved = std::mem::take(&mut cx.st.editing.focus_moved);
 	let focused = cx
 		.st
 		.editing
@@ -205,6 +270,10 @@ pub(super) fn reveal_focus(cx: &mut Cx<'_>) {
 	let Some(el) = focused.map(|m| m.el) else {
 		return;
 	};
+	let opening = opens_sheet(cx, el);
+	if !moved {
+		return;
+	}
 	let regions = cx.st.regions;
 	let mut scrolls = false;
 	let region = cx.ui.inclusive_ancestors(el).skip(1).find(|&at| {
@@ -215,8 +284,51 @@ pub(super) fn reveal_focus(cx: &mut Cx<'_>) {
 		false
 	});
 	if scrolls && region.is_some_and(|region| region != regions[0]) {
+		if opening {
+			return;
+		}
+		let el = if cx.env.phone { labeled(cx, el) } else { el };
 		cx.ui.scroll_into_view(el, ScrollBlock::Nearest);
+		if cx.env.phone {
+			uncut(cx, el);
+		}
 	}
+}
+
+/// Whether the focus on `el` is the one its sheet ([`fit_dock_sheet`]) opened
+/// with: the first in it, on a node that came with it. The focus may follow
+/// the sheet a layout later; a field that joins an open sheet is not its
+/// start.
+fn opens_sheet(cx: &mut Cx<'_>, el: NodeId) -> bool {
+	let Some(sheet) = &mut cx.st.editing.sheet else {
+		return false;
+	};
+	let top = sheet.el;
+	if !cx.ui.inclusive_ancestors(el).any(|at| at == top) || !std::mem::take(&mut sheet.opening) {
+		return false;
+	}
+	let doc = cx.doc();
+	let node = cx.st.editing.focus.as_deref().and_then(|id| doc.get(id));
+	let born = node.map(|node| doc.birth_epoch(node));
+	std::iter::successors(node, |node| doc.get(node.parent()?))
+		.find(|node| cx.st.nodes.get(node.id()).is_some_and(|m| m.el == top))
+		.is_some_and(|sheet| born == Some(doc.birth_epoch(sheet)))
+}
+
+/// The field of a sheet (`.ph-field`) that holds `el`, its label over it,
+/// where every box that scrolls it has room for both; else `el` alone.
+fn labeled(cx: &Cx<'_>, el: NodeId) -> NodeId {
+	let Some(field) = cx.ui.closest(el, ".ph-field") else {
+		return el;
+	};
+	let tall = cx.ui.rect_now(field).raw().h;
+	let fits = cx
+		.ui
+		.inclusive_ancestors(field)
+		.skip(1)
+		.take_while(|at| !cx.st.regions.contains(at))
+		.all(|at| !cx.ui.user_scrollable(at)[1] || cx.ui.rect_now(at).raw().h >= tall);
+	if fits { field } else { el }
 }
 
 /// Handles a new `scroll` request, after the fits so heights are current:

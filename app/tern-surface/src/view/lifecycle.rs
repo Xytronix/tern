@@ -827,6 +827,7 @@ impl View {
 			changed |= kinds::md::ease(cx.ui, cx.st);
 			crate::transition::play(&mut cx);
 			changed |= fit_popup_rows(&mut cx);
+			changed |= fit_dock_sheet(&mut cx);
 			// The dock and transcript can make progress together. Its facts
 			// and glide wait for the bar's last width trial, never a natural
 			// size the host measured only to decide what to cut.

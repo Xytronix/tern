@@ -180,13 +180,16 @@ pub fn composer(cx: &Cx<'_>) -> Option<NodeId> {
 }
 
 /// The dialog omp draws over its composer (`omp.dock.dialog`: the call
-/// panel, a question, a waiting approval) as drawn; the upper one of two.
+/// panel, a question, a waiting approval); the upper one of two.
+pub fn composer_dialog_node<'d>(st: &State, doc: &'d Document) -> Option<&'d Node> {
+	let column = doc.get(composer_node(st, doc)?.parent()?)?;
+	doc.children(column)
+		.find(|n| Props(n.props()).str("role") == Some("omp.dock.dialog"))
+}
+
+/// That dialog ([`composer_dialog_node`]) as drawn.
 pub fn composer_dialog(cx: &Cx<'_>) -> Option<NodeId> {
-	let doc = cx.doc();
-	let column = doc.get(composer_node(cx.st, doc)?.parent()?)?;
-	let dialog = doc
-		.children(column)
-		.find(|n| Props(n.props()).str("role") == Some("omp.dock.dialog"))?;
+	let dialog = composer_dialog_node(cx.st, cx.doc())?;
 	Some(cx.st.nodes.get(dialog.id())?.el)
 }
 

@@ -122,6 +122,8 @@
 .tv-mini {
 	position: relative;
 	overflow: hidden;
+	/* a blank cell (U+2800) stays blank, whatever the content around it marks */
+	-stencil-hidden-text: normal;
 	color: var(--tv-fg);
 	font-family: var(--tv-font);
 	font-weight: var(--tv-weight, 400);

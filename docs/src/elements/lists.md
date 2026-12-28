@@ -1419,7 +1419,10 @@ selectable list in your own layout use [`list`](#list).
   stays), and the subtitle hides. A side preview moves below the list under 980px
   (`.pv-below-auto`); under 640px the preview hides and so does the count
   (`.pv-hide`). An `md` sheet shows its subtitle only without a `query`:
-  the head is then the title with the subtitle on a line under it.
+  the head is then the title with the subtitle on a line under it. On a
+  phone an `md` sheet that asks a question (`.pk-ask`: no `query`, or a `title`
+  and no `icon`) wraps its title, subtitle, labels and details whole, the
+  search under them.
 - **Rows** are virtualized with fixed heights per layout: `rows` 36px,
   `cards` 54px, `timeline` 26px (34px for `node = "user"`), `tree` 24px; group
   headers 32px. One selection bar (`.pk-selbar`) slides between rows. The
@@ -1644,7 +1647,7 @@ Scrolling back to those missing rows requests them again.
 | Size, layout, preview | `.sz-md` `.sz-lg` `.sz-screen`, `.lay-rows` `.lay-cards` `.lay-timeline` `.lay-tree` `.lay-tiles`, `.pv-side` `.pv-below` `.pv-none` `.pv-aside` (`.aside-off` while the card hides) |
 | Tiles | `.pk-tiles`, `.pk-cell`, `.pk-cell.sel/.hot/.off`, `.pk-cell[data-icon=…]`, `.pk-cell-ic`, `.pk-cell-l`, `.pk-cell-s`, `.pk-cell-n`, `.pk-tdesc .k/.d`, `.tf-short`, `.tf-icon` (inner, may change) |
 | Width states | `.narrow`, `.pv-below-auto`, `.pv-hide`, `.fold-esc`, `.fold-keys`, `.h0`–`.h7` (column hidden) |
-| Content states | `.no-title`, `.no-query`, `.has-cur`, `.st-loading`, `.st-error` |
+| Content states | `.no-title`, `.no-query`, `.pk-ask` (an `md` sheet that asks a question), `.has-cur`, `.st-loading`, `.st-error` |
 | Backdrop, sheet | `.pk-dim`, `.pk-sheet`, `.pk-sheet.f-<focus>` (inner, may change) |
 | Head | `.pk-head`, `.pk-ic`, `.pk-title .t`, `.pk-title .sub`, `.pk-search .q/.ph/.caret`, `.pk-count`, `.pk-esc`, `.pk-scopebtn` (inner, may change) |
 | Scopes | `.pk-scopes`, `.pk-scope`, `.pk-scope.on`, `.pk-scope.dis`, `.pk-sgh`, `.pk-ssep`, `.pk-lock` (inner, may change) |

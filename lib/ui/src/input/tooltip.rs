@@ -22,13 +22,14 @@
 
 use std::borrow::Cow;
 
-use crate::{Atom, AttrValue, Document, NodeId, Tag, gfx};
+use crate::{Atom, AttrValue, Document, NodeId, Tag, gfx, style, text};
 
 /// A tooltip the document wants shown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tooltip {
-	/// Its text: the anchor's `title` or `aria-label`, verbatim (kit renders
-	/// the house `"Label  ⌘B"` shortcut suffix as keycaps).
+	/// Its text: the anchor's `title` or `aria-label`, its hidden characters
+	/// as the anchor's `-stencil-hidden-text` draws them (kit renders the
+	/// house `"Label  ⌘B"` shortcut suffix as keycaps).
 	pub text:    String,
 	/// The element carrying the text.
 	pub anchor:  NodeId,
@@ -316,6 +317,9 @@ pub(super) fn tick(doc: &mut Document) {
 		doc.input.tooltip = None;
 		return;
 	};
+	// Drawn outside the anchor, it does not inherit the anchor's style.
+	let hidden = style::hidden_text(&doc.node(anchor).style().computed);
+	let text = text::marked(&text, hidden);
 	// The same text stays put; new text on the same element (a terminal's
 	// next link under the pointer) moves to where the pointer is now. Only
 	// a new or moved tooltip reads where its element is (which lays out).

@@ -1821,6 +1821,53 @@ fn an_approval_names_the_subagent_that_asks() {
 	assert_eq!(sheet("s1", "call_RC"), None, "the chat's own agent");
 }
 
+/// The next form or plan waiting is a sheet of its own: Tern draws it anew, at
+/// the start of its question, and nothing of the one before it, a scroll or a
+/// click on its way, carries over.
+#[test]
+fn the_next_question_waiting_is_a_sheet_of_its_own() {
+	/// The node id of the sheet that has the keys, less its `field`.
+	fn sheet(chat: &Chat, field: &str) -> String {
+		let focus = chat.app.overlays.focus(INPUT_ID, DIALOG_ID);
+		let focus = focus.expect("a field with the keys");
+		focus
+			.strip_suffix(field)
+			.expect("the sheet's field")
+			.to_owned()
+	}
+	let mut chat = Chat::agy();
+	for id in [1, 2] {
+		let request = serde_json::from_value(json!({"mode": "form", "sessionId": "s1",
+			"message": format!("Question {id}"), "requestedSchema": {"type": "object",
+				"properties": {"name": {"type": "string", "title": "Name"}}}}))
+		.expect("a form request");
+		chat
+			.app
+			.event(&mut chat.ui, Event::Elicitation { id: json!(id), request });
+	}
+	for id in [3, 4] {
+		let method = cursor::CREATE_PLAN.to_owned();
+		let params = json!({"toolCallId": format!("p{id}"), "plan": "1. Split"});
+		chat
+			.app
+			.event(&mut chat.ui, Event::Request { id: json!(id), method, params });
+	}
+	chat.app.show_waiting();
+	let mut seen = Vec::new();
+	for (field, act) in [
+		(".body.f0.input", "submit"),
+		(".body.f0.input", "submit"),
+		(".body.reason", "accept"),
+		(".body.reason", "accept"),
+	] {
+		let id = sheet(&chat, field);
+		assert!(!seen.contains(&id), "{id} is the sheet before it again");
+		chat.act(&format!("{id}.actions.{act}"), "click", Value::Null);
+		seen.push(id);
+	}
+	assert!(chat.app.overlays.dialog(DIALOG_ID).is_none(), "each was answered");
+}
+
 /// agy 1.6.1's `session/new` answer, trimmed: Gemini Neon at thinking level
 /// high.
 fn agy_session() -> Value {

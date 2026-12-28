@@ -2948,6 +2948,51 @@ mod tests {
 		);
 	}
 
+	/// A history card's tooltip and accessible name say what hides in its line
+	/// as its body draws it.
+	#[test]
+	fn a_history_card_speaks_its_line_as_drawn() {
+		use stencil_ui::{InputEvent, Pointer};
+
+		let mut app = app(Layout::Tiles, TabOrientation::Horizontal);
+		let pane = app.session.focus_id().expect("a pane");
+		app.session.new_tab();
+		let detail = done_detail("# \u{202e}gnp.exe", 0, None);
+		app.session.record(pane, Alert::Done(0), detail);
+		app.ui.set_viewport(1440.0, 900.0, 1.0);
+		app.render();
+		stencil_window::update(&mut app, 1000.0);
+		open(&mut app, Select::First);
+		stencil_window::update(&mut app, 1000.0);
+		stencil_window::update(&mut app, 2400.0);
+
+		let shown = "# <U+202E>gnp.exe";
+		let card = app.ui.query_all(".tn-ib-card").expect("a selector")[0];
+		let tree = app.ui.accessibility_tree(None);
+		let id = stencil_ui::a11y::node_id(card);
+		let (_, node) = tree
+			.nodes
+			.iter()
+			.find(|(node, _)| *node == id)
+			.expect("exposed");
+		let name = node.label().expect("a name");
+		assert!(name.contains(shown) && !name.contains('\u{202e}'), "{name:?}");
+
+		let body = app.ui.query_all(".tn-ib-b").expect("a selector")[0];
+		let at = app.ui.rect_now(body).raw().center();
+		app.ui.handle_input(InputEvent::PointerMove {
+			x:       at.x,
+			y:       at.y,
+			pointer: Pointer::MOUSE,
+			mods:    Modifiers::default(),
+		});
+		app.drain_deferred();
+		stencil_window::update(&mut app, 4000.0);
+		let tip = app.ui.input().tooltip().expect("a tooltip");
+		assert_eq!(tip.anchor, card);
+		assert!(tip.text.contains(shown) && !tip.text.contains('\u{202e}'), "{:?}", tip.text);
+	}
+
 	#[test]
 	fn the_history_folds_per_tab_and_keeps_needs_you_entries_out() {
 		let mut app = app(Layout::Tiles, TabOrientation::Horizontal);

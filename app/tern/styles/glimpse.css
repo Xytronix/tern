@@ -219,6 +219,7 @@
 		font-weight: 600;
 	}
 	.tn-sm-asks {
+		-stencil-hidden-text: mark;
 		flex: 1 1 auto;
 		min-width: 0;
 		overflow: hidden;

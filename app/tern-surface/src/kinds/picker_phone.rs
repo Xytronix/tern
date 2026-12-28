@@ -1491,7 +1491,10 @@ fn pointer(st: &mut State, ui: &mut Document, ev: &mut Event, id: &str) {
 			let on_sheet_head = ui
 				.inclusive_ancestors(ev.target)
 				.any(|n| n == ph.grab || ui.parent(ph.f.title) == Some(n));
-			if on_sheet_head && ui.closest(ev.target, "button,[role=searchbox]").is_none() {
+			// A question longer than its room scrolls under the finger instead.
+			let reads = ui.inclusive_ancestors(ev.target).any(|n| n == ph.f.title)
+				&& ui.scroll_size(ph.f.title).h > ui.client_size(ph.f.title).h;
+			if on_sheet_head && !reads && ui.closest(ev.target, "button,[role=searchbox]").is_none() {
 				ph.drag = Some(Drag { from: ev.y, at: ev.y, t: now, v: 0.0 });
 				ev.prevent();
 			}

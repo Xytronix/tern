@@ -219,9 +219,10 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	// first placement lands at once instead of gliding in from where the
 	// unplaced sheet sat (the layer's edge).
 	ui.toggle_class(root, "moored", ps.placed.is_some());
-	// The rows are laid out now: the selection bar takes the selected row's
-	// real top (the render placed it before they were).
+	// The rows are laid out now: the selection bar and the confirm strip take
+	// the selected row's real top (the render placed them before they were).
 	super::render::place_selbar(ui, dom, ps, zoom);
+	super::render::place_confirm(ui, dom, ps, zoom);
 	// A list reading up keeps its selection by the bar as its height
 	// changes (the pane resizes, the room above the composer shrinks).
 	let view_h = ui.client_size(dom.scroll).h;
@@ -229,16 +230,43 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		ps.reveal = true;
 	}
 	ps.view_h = view_h;
+	// A phone's confirm strip is as tall as its text and the buttons under it:
+	// its row makes room for it (`--pk-strip`), and it shows whole.
+	let strip = if ps.confirm && ps.phone.is_some() {
+		ui.box_size(dom.confirm).h
+	} else {
+		0.0
+	};
+	if (strip - ps.strip_h).abs() > 0.5 {
+		ps.strip_h = strip;
+		if strip > 0.0 {
+			let h = Length::Px(strip / ps.kz(zoom));
+			ui.style(dom.rows).var("--pk-strip", h);
+			ps.reveal = true;
+			cx.st.refit.push(node.id().to_owned());
+			return;
+		}
+	}
 	// A reveal scrolling the list leaves the rows mounted where it was
 	// until the next layout: they are not the rows to ask for.
 	let mut scrolled = false;
-	if ps.reveal {
-		ps.reveal = false;
+	// A list not shown (tiles, a picker loading or failed) has no box to
+	// scroll: its reveal waits until it shows.
+	if ps.reveal && ui.layout_ready(dom.scroll) {
+		let selected = ps.selected_index();
+		// A phone's row is as tall as its text, or the strip over it, only once
+		// it is laid out: until then this brings it in, and the next fit shows
+		// it whole.
+		ps.reveal = ps.phone.is_some()
+			&& selected.is_some_and(|i| {
+				let row = ui.item_extent(dom.rows, i);
+				row.epoch == 0 || row.px + 0.5 < strip
+			});
 		let (left, current) = {
 			let s = ui.node(dom.scroll).scroll;
 			(s.x, s.y)
 		};
-		let at = match ps.selected_index() {
+		let at = match selected {
 			// A list reading up shows its end by the bar, its padding and
 			// the header under the first group too, while the row by the
 			// bar (or none) is selected.
@@ -247,13 +275,35 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 			},
 			Some(i) => {
 				let y = ui.offset_in(dom.rows, dom.scroll)[1] + ui.item_top(dom.rows, i);
-				let kz = ps.kz(zoom);
-				let h = ps.entry_h(i) * kz;
+				let h = ps.row_extent(ui, dom, i, zoom).max(strip);
 				// Keep the sticky header's height clear on its side of the
-				// row: above it, or under it in a list reading up.
-				let group = ps.density().group_h() * kz;
+				// row: above it, or under it in a list reading up. A row that
+				// only fits without it takes that room.
+				let group = ps.density().group_h() * ps.kz(zoom);
+				// The same for the room a list that fades where it goes on
+				// keeps under the row (`scroll-padding-bottom`; its end clamps
+				// it away): it yields to a header there is, not to the room
+				// for one.
+				let fade = ui
+					.node(dom.scroll)
+					.style()
+					.computed
+					.px(P::ScrollPaddingBottom, view_h);
+				let (group, fade) = if h > view_h {
+					(group, 0.0)
+				} else {
+					let room = view_h - h;
+					let header = if ps.entries[..i].iter().any(Entry::is_group) {
+						group.min(room)
+					} else {
+						0.0
+					};
+					let fade = fade.min(room - header);
+					(group.min(room - fade), fade)
+				};
 				let top = if ps.up { y } else { y - group };
-				Some(list::reveal_offset(top, h + group, current, view_h, RevealAt::Nearest))
+				let span = h + group + fade;
+				Some(list::reveal_offset(top, span, current, view_h, RevealAt::Nearest))
 			},
 			None => None,
 		};
@@ -262,7 +312,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		{
 			ui.scroll_to(dom.scroll, left, at.max(0.0), ScrollBehavior::Instant);
 			ps.sticky(ui);
-			scrolled = true;
+			scrolled = (ui.node(dom.scroll).scroll.y - current).abs() > 0.5;
 		}
 	}
 	// The tab chips scroll inside the row's wrap (`div.pk-tabs-in`). A
@@ -339,7 +389,14 @@ fn fit_tiles(
 /// its fixed head and footer, so include its own overflow in the chrome.
 fn fitted_height(ui: &Document, root: NodeId, dom: Dom, ps: &PickerState, zoom: f32) -> f32 {
 	let overflow = ui.scroll_size(dom.sheet).h - ui.client_size(dom.sheet).h;
-	let sheet = ui.box_size(dom.sheet).h + overflow;
+	// A phone's question scrolls in its head once the sheet is as tall as it
+	// goes: the sheet still wants all of it.
+	let read = if ui.has_class(root, "ph") {
+		ui.scroll_size(dom.title).h - ui.client_size(dom.title).h
+	} else {
+		0.0
+	};
+	let sheet = ui.box_size(dom.sheet).h + overflow + read;
 	if let Some(limit) = ps.popup_rows
 		&& !ui.has_class(dom.state, "sf-hidden")
 	{

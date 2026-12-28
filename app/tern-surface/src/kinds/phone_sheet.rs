@@ -39,6 +39,18 @@ pub const LARGE: [&str; 4] =
 /// at a glance.
 pub const MEDIUM: [&str; 1] = ["omp.overlay.jobs"];
 
+/// Roles of omp's sheets, or of the one view in a sheet, that ask for an
+/// answer (`.ph-asks`, as any sheet with an action bar): their title and
+/// controls wrap whole, where a panel to browse keeps its own.
+pub const ASKS: [&str; 6] = [
+	"omp.overlay.login",
+	"omp.overlay.form",
+	"omp.overlay.mcpAdd",
+	"omp.overlay.planSave",
+	"omp.overlay.alert",
+	"omp.dialog.move",
+];
+
 /// How far down (px) a released drag closes the sheet.
 pub const DISMISS: f32 = 96.0;
 /// How far up (px) a drag takes a medium sheet to the large detent.
@@ -117,7 +129,12 @@ pub fn hook(
 	let drag = Rc::new(Cell::new(Drag::default()));
 	let d = Rc::clone(&drag);
 	cx.on(el, EventKind::PointerDown, move |_st: &mut State, ui, ev| {
-		if ev.button != PointerButton::Primary || on_button(ui, ev.target, el) {
+		// A title longer than its room scrolls under the finger instead.
+		let reads = ui
+			.inclusive_ancestors(ev.target)
+			.take_while(|&n| n != el)
+			.any(|n| ui.user_scrollable(n)[1]);
+		if ev.button != PointerButton::Primary || reads || on_button(ui, ev.target, el) {
 			return;
 		}
 		d.set(Drag { from: ev.y, at: ev.y, t: ui.now, v: 0.0, held: true });

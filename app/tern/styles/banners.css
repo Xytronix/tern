@@ -250,6 +250,7 @@
 		}
 	}
 	.tn-bn-b {
+		-stencil-hidden-text: mark;
 		display: -webkit-box;
 		-webkit-box-orient: vertical;
 		-webkit-line-clamp: 2;

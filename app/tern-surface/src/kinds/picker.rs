@@ -61,8 +61,8 @@
 //!
 //! DOM: `div.sf-picker.sz-<size>.lay-<layout>[.pv-side|.pv-below|.pv-none|
 //! .pv-aside][.aside-off][.narrow][.pv-hide][.has-cur][.no-title]
-//! [.fold-esc][.fold-keys][.at-composer][.drop][.moored][.sc-rail][.sq-bar]
-//! [.sq-held][.filtering][.flow-up] >
+//! [.pk-ask][.fold-esc][.fold-keys][.at-composer][.drop][.moored][.sc-rail]
+//! [.sq-bar] [.sq-held][.filtering][.flow-up] >
 //! [div.pk-dim, div.pk-sheet(role=dialog) > [
 //! div.pk-head > [span.pk-ic, div.pk-title, button.pk-scopebtn,
 //! div.pk-search, span.pk-count, span.pk-hacts, button.pk-esc], div.pk-body >
@@ -938,6 +938,9 @@ struct PickerState {
 	clicked:      Option<String>,
 	current:      HashSet<String>,
 	confirm:      bool,
+	/// A phone's confirm strip's height as last scrolled into view (layout
+	/// px), 0 while it is hidden.
+	strip_h:      f32,
 	generation:   u64,
 	/// The row set changed: rows drawn this generation stagger in (in a
 	/// list reading up, those not in sight before fade up instead).
@@ -1189,7 +1192,17 @@ impl PickerState {
 		let top = Self::rows_scroll(ui, dom);
 		let h = ui.client_size(dom.scroll).h;
 		let y = ui.item_top(dom.rows, i);
-		y + self.entry_h(i) * zoom > top && y < top + h
+		y + self.row_extent(ui, dom, i, zoom) > top && y < top + h
+	}
+
+	/// Entry `i`'s height in layout px: on a phone, where rows wrap, as laid
+	/// out; else the fixed one, also while a card still grows to it.
+	fn row_extent(&self, ui: &Document, dom: Dom, i: usize, zoom: f32) -> f32 {
+		if self.phone.is_some() {
+			ui.item_extent(dom.rows, i).px
+		} else {
+			self.entry_h(i) * self.kz(zoom)
+		}
 	}
 
 	/// Entry `i`'s height (the region's CSS px).

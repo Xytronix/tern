@@ -266,6 +266,7 @@
 		/* ---------- a card: the platter */
 		.tn-nd-card {
 			--leave: 240ms;
+			-stencil-hidden-text: mark;
 			position: relative;
 			box-sizing: border-box;
 			border-radius: var(--plat-r);

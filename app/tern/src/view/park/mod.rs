@@ -1011,6 +1011,30 @@ mod tests {
 		assert!(cards.iter().all(|&card| app.ui.has_class(card, "landed")), "dealt at rest");
 	}
 
+	/// A screen reader hears what hides in a card's title as the card draws it.
+	#[test]
+	fn a_card_of_the_hand_speaks_its_title_as_drawn() {
+		let (mut app, deck) = parked(1);
+		let pane = app.session.pane_mut(deck[0]).expect("parked");
+		pane.commands.running = Some(crate::session::Running {
+			line:    String::from("# \u{202e}gnp.exe"),
+			started: stencil_time::clock::instant(),
+		});
+		app.render();
+		hand::show(&mut app, true);
+		app.ui.update(3000.0);
+		let card = stencil_ui::a11y::node_id(hand_cards(&app)[0]);
+		let tree = app.ui.accessibility_tree(None);
+		let (_, node) = tree
+			.nodes
+			.iter()
+			.find(|(id, _)| *id == card)
+			.expect("exposed");
+		let name = node.label().expect("a name");
+		assert!(name.starts_with("# <U+202E>gnp.exe"), "{name:?}");
+		assert!(!name.contains('\u{202e}'), "{name:?}");
+	}
+
 	/// The selection after each of `keys`, pressed in turn.
 	fn walk(app: &mut Tern, keys: &[Key]) -> Vec<u64> {
 		let mut at = Vec::with_capacity(keys.len());
