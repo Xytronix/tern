@@ -633,6 +633,8 @@ impl Screen {
 				if params.is_some_and(|params| params.starts_with(b"cmdline")) {
 					self.host.status.command();
 				}
+				// Only the fish integration's own mark may follow printed
+				// output: a user preexec hook can run before the vendor hook.
 				// fish 4 marks a start itself, 4.0.0 without the line, and then
 				// the integration does with it. Any other mark while a command
 				// runs may be a program's own, which is no start.
@@ -1586,6 +1588,10 @@ mod tests {
 				assert_eq!(run(before, &[&whole]), expected, "{before:?} {whole:?}");
 				assert_eq!(run(before, &[first, MODES, LINE]), expected, "{before:?} {first:?}");
 			}
+			// Recorded on fish 4.0.2 with a user conf.d fish_preexec hook
+			// running `echo hook` before Tern's vendor hook.
+			let trace = "\x1b]133;C;cmdline_url=make%20-j\x07\x1b[?2004l\x1b[>4;0m\x1b[=0u\x1b>hook\r\n\x1b]133;C;cmdline_url=make%20-j;tern_fish=1\x07";
+			assert_eq!(run(before, &[trace]), (vec![(line(), false), (line(), true)], vec![true]));
 			// Marks a program may have written: no second mark of the start.
 			for (what, first, second) in [
 				("after output", LINE, "Hi\x1b]133;C;cmdline_url=make%20-j\x07"),
