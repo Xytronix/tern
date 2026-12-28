@@ -2237,57 +2237,6 @@ fn a_save_in_one_window_keeps_what_another_saved() {
 }
 
 #[test]
-fn a_notice_names_a_command_only_by_a_plain_program_name() {
-	assert_eq!(notice_name("cargo test --token abc"), Some("cargo"));
-	assert_eq!(notice_name("TOKEN=abc /usr/bin/g++ a.cc"), Some("g++"));
-	assert_eq!(notice_name("env A=b ./deploy.sh 2>&1 | tee log"), Some("deploy.sh"));
-	assert_eq!(notice_name("make &>log"), Some("make"));
-	assert_eq!(notice_name("/usr/bin/env A=b ~/bin/run_all x=y"), Some("run_all"));
-	assert_eq!(notice_name("time cargo build"), Some("cargo"));
-	assert_eq!(notice_name("A=time time B=1 sudo /usr/bin/apt upgrade"), Some("apt"));
-	assert_eq!(notice_name("/usr/bin/time env A=b make"), Some("make"));
-	assert_eq!(notice_name("./time prod-token"), Some("time"), "not the shell's");
-	for line in [
-		"time",
-		"time -p make",
-		"time $(cat key)",
-		"time TOKEN=\"two words\" deploy",
-		"sudo -u alice make",
-		"nice -n 10 make",
-		"repeat 3 make",
-		"",
-		"A=1",
-		"TOKEN=\"two words\" deploy",
-		"TOKEN=two\\ words deploy",
-		"T=$(cat key) deploy",
-		"$TOOL run",
-		"(make)",
-		"env -u HOME secret",
-		"cd app && make",
-		"make; make install",
-		"make || true",
-		"sleep 60 &",
-		"for f in *",
-		"cat</run/secrets/prod-token",
-		">/tmp/acme-merger.log make",
-		"TOKEN+=/cd/s3cret deploy",
-		"TOKEN+=/cd/tern plain s3cret",
-		"KEYS[0]=/cd/s3cret deploy",
-		"\"/srv/Acme Merger/run.sh\" --all",
-		"/srv/Acme\\ Merger/run.sh",
-		"$(cat /run/token)/run.sh",
-		"make|/opt/s3cret",
-		"A=1< /run/secrets/prod-token make",
-		"A=1|cat prod-token",
-		"cat</run/env prod-token",
-		"./env prod-token",
-		"TOKEN=two\u{a0}/words deploy",
-	] {
-		assert_eq!(notice_name(line), None, "{line}");
-	}
-}
-
-#[test]
 fn command_words_skip_assignments_and_env() {
 	assert_eq!(command_word_of("FOO=1 agy -i"), Some("agy"));
 	assert_eq!(command_word_of("env A=1 tern plain agy -i"), Some("agy"));

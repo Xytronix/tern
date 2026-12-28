@@ -1,6 +1,7 @@
 //! The window's per-frame pass over its panes and hosts ([`Session::poll`]).
 
 use stencil_filetype::{clipboard::Text, mime};
+use tern_lens::command::notice_name;
 
 use super::{exits::Exit, *};
 use crate::inbox::CommandRun;

@@ -4975,69 +4975,6 @@ fn command_word_of(line: &str) -> Option<&str> {
 	)
 }
 
-/// The name of the program command line `line` runs, fit to show outside
-/// Tern (a system notification, on a lock screen).
-///
-/// Only a plain name: arguments and assignments may hold secrets, so a line
-/// that does not certainly start with a program's name has none, nor does a
-/// list of commands, which no single one names.
-pub(crate) fn notice_name(line: &str) -> Option<&str> {
-	// An option of a prefix is not skipped, as its value could pass for the
-	// program: `sudo -u alice make` has no name.
-	let before = |word: &&str| {
-		is_assignment(word)
-			|| word_base(word) == "env"
-			|| matches!(*word, "noglob" | "nocorrect" | "not")
-			|| tern_lens::command::PREFIXES.contains(&word.strip_prefix("/usr/bin/").unwrap_or(word))
-	};
-	let word = crate::program::display_command(line.split_whitespace().skip_while(before))?;
-	// A program with its directories: the `=`, `<` or quote that tells an
-	// argument from one may stand before the last `/`.
-	let path = |word: &str| {
-		word
-			.chars()
-			.all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '+' | '-' | '~'))
-	};
-	// An assignment with a quote, an escape or an operator may go on past its
-	// first space, and another `env` than the system's takes what follows as
-	// its arguments.
-	let sure = line
-		.split_whitespace()
-		.take_while(|before| !std::ptr::eq(*before, word))
-		.all(|before| match before {
-			"env" | "/usr/bin/env" => true,
-			_ if is_assignment(before) => {
-				!before.contains(['"', '\'', '\\', '$', '`', '(', '<', '>', '|'])
-			},
-			_ => path(before) && word_base(before) != "env",
-		});
-	// `2>&1` and `&>log` only redirect; any other `&` starts or joins one more.
-	let bytes = line.as_bytes();
-	let joined = bytes.iter().enumerate().any(|(i, &b)| {
-		b == b'&'
-			&& !(i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
-			&& bytes.get(i + 1) != Some(&b'>')
-	});
-	// A shell splits words at spaces and tabs alone.
-	let odd = |c: char| c == ';' || (c.is_whitespace() && !matches!(c, ' ' | '\t'));
-	// Of a newline bash and zsh quote as `$'\n'`, `$\n` is left.
-	let lines = line.contains("$\\");
-	if !path(word) || !sure || joined || lines || line.contains(odd) || line.contains("||") {
-		return None;
-	}
-	let name = word_base(word);
-	let plain = name.len() <= 32
-		&& name.starts_with(|c: char| c.is_ascii_alphanumeric())
-		&& name
-			.chars()
-			.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
-	let keyword = matches!(
-		name,
-		"for" | "while" | "until" | "if" | "case" | "select" | "function" | "repeat" | "foreach"
-	);
-	(plain && !keyword && !word.starts_with('-')).then_some(name)
-}
-
 /// Command word `word` without directories or the `-` that marks a login
 /// shell ([`Pane::program_name`]).
 fn word_base(word: &str) -> &str {

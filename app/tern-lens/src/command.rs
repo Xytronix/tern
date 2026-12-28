@@ -13,7 +13,7 @@ use std::path::Path;
 use stencil_term::Invocation;
 
 /// Wrappers that only say how the program named after them runs.
-pub const PREFIXES: &[&str] =
+const PREFIXES: &[&str] =
 	&["sudo", "doas", "exec", "time", "nice", "nohup", "env", "command", "builtin", "caffeinate"];
 
 /// Wrappers that fetch the program they run. These and [`PREFIXES`] are
@@ -220,6 +220,66 @@ pub fn program_name(line: &str) -> Option<String> {
 		.filter(|p| !p.is_empty())
 }
 
+/// A plain program name fit for a lock screen. Unlike [`program_name`], never
+/// guess where wrapper options end: their values may be secrets.
+#[must_use]
+pub fn notice_name(line: &str) -> Option<&str> {
+	// The shell separates words at spaces and tabs only. A quoted newline
+	// may also reach us as `$\n` after shell integration stripped the quotes.
+	if line.contains("$\\")
+		|| line.contains(|c: char| c.is_whitespace() && !matches!(c, ' ' | '\t'))
+	{
+		return None;
+	}
+	let mut lexer = Lexer::new(line, true);
+	let mut rest = line;
+	loop {
+		rest = rest.trim_start_matches([' ', '\t']);
+		lexer.skip_blanks();
+		let word = lexer.word()?;
+		if word.quoted || word.subst || word.param || word.glob || word.text.is_empty() {
+			return None;
+		}
+		// No quote removal or expansion: the original word is still verbatim.
+		let (path, tail) = rest.split_at(word.text.len());
+		if !tail.is_empty() && !tail.starts_with([' ', '\t']) {
+			return None;
+		}
+		rest = tail;
+		if assignment(path).is_some() {
+			continue;
+		}
+		if path.starts_with('-')
+			|| !path
+				.chars()
+				.all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '+' | '-' | '~'))
+		{
+			return None;
+		}
+		if PREFIXES.contains(&path.strip_prefix("/usr/bin/").unwrap_or(path))
+			|| matches!(path, "noglob" | "nocorrect" | "not")
+		{
+			continue;
+		}
+		let name = basename(path);
+		let keyword = matches!(
+			name,
+			"env" | "for" | "while" | "until" | "if" | "case" | "select" | "function" | "repeat"
+				| "foreach"
+		);
+		if keyword
+			|| name.len() > 32
+			|| !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+			|| !name.is_ascii()
+			|| name.contains('~')
+		{
+			return None;
+		}
+		lexer.notice_tail()?;
+		return Some(name);
+	}
+}
+
 /// `word` without leading status glyphs (`✳`, spinner dots, bullets).
 fn unglyph(word: &str) -> &str {
 	word.trim_start_matches(|c: char| {
@@ -381,6 +441,27 @@ impl Lexer {
 	/// Whether `c` ends a word in strict mode.
 	const fn operator(c: char) -> bool {
 		matches!(c, '|' | ';' | '&' | '(' | ')' | '<' | '>' | '\n')
+	}
+
+	/// Arguments cannot name a notice. Allow pipes and redirections, but not
+	/// a list of commands, which no one program names.
+	fn notice_tail(&mut self) -> Option<()> {
+		loop {
+			self.skip_blanks();
+			match self.peek(0) {
+				None => return Some(()),
+				Some('|') if self.peek(1) != Some('|') => self.at += 1,
+				Some('&') if self.peek(1) == Some('>') => self.at += 2,
+				Some('>' | '<') => {
+					self.at += 1;
+					if self.peek(0) == Some('&') {
+						self.at += 1;
+					}
+				},
+				Some(c) if Self::operator(c) => return None,
+				_ => drop(self.word()?),
+			}
+		}
 	}
 
 	/// Every word, or `None` when a strict line isn't a simple command.
@@ -685,6 +766,65 @@ impl Lexer {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_notice_names_a_command_only_by_a_plain_program_name() {
+		assert_eq!(notice_name("cargo test --token abc"), Some("cargo"));
+		assert_eq!(notice_name("TOKEN=abc /usr/bin/g++ a.cc"), Some("g++"));
+		assert_eq!(notice_name("env A=b ./deploy.sh 2>&1 | tee log"), Some("deploy.sh"));
+		assert_eq!(notice_name("make &>log"), Some("make"));
+		assert_eq!(notice_name("/usr/bin/env A=b ~/bin/run_all x=y"), Some("run_all"));
+		assert_eq!(notice_name("time cargo build"), Some("cargo"));
+		assert_eq!(notice_name("A=time time B=1 sudo /usr/bin/apt upgrade"), Some("apt"));
+		assert_eq!(notice_name("/usr/bin/time env A=b make"), Some("make"));
+		assert_eq!(notice_name("./time prod-token"), Some("time"), "not the shell's");
+		assert_eq!(notice_name("TOKEN=abc sudo make --key 'two words'"), Some("make"));
+		assert_eq!(notice_name("npx private-token"), Some("npx"));
+		for line in [
+			"env TOKEN=$secret make",
+			"sudo --user prod-token make",
+			"sudo 'make' secret",
+			"`cat key` secret",
+			"A=1 sudo ${PROGRAM} secret",
+			"A=1 sudo g* secret",
+			"time",
+			"time -p make",
+			"time $(cat key)",
+			"time TOKEN=\"two words\" deploy",
+			"sudo -u alice make",
+			"nice -n 10 make",
+			"repeat 3 make",
+			"",
+			"A=1",
+			"TOKEN=\"two words\" deploy",
+			"TOKEN=two\\ words deploy",
+			"T=$(cat key) deploy",
+			"$TOOL run",
+			"(make)",
+			"env -u HOME secret",
+			"cd app && make",
+			"make; make install",
+			"make || true",
+			"sleep 60 &",
+			"for f in *",
+			"cat</run/secrets/prod-token",
+			">/tmp/acme-merger.log make",
+			"TOKEN+=/cd/s3cret deploy",
+			"TOKEN+=/cd/tern plain s3cret",
+			"KEYS[0]=/cd/s3cret deploy",
+			"\"/srv/Acme Merger/run.sh\" --all",
+			"/srv/Acme\\ Merger/run.sh",
+			"$(cat /run/token)/run.sh",
+			"make|/opt/s3cret",
+			"A=1< /run/secrets/prod-token make",
+			"A=1|cat prod-token",
+			"cat</run/env prod-token",
+			"./env prod-token",
+			"TOKEN=two\u{a0}/words deploy",
+		] {
+			assert_eq!(notice_name(line), None, "{line}");
+		}
+	}
 
 	fn parse(line: &str) -> Option<Command<'_>> {
 		Command::parse(&Invocation { line, typed: line, cwd: None })

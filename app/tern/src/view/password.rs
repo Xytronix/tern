@@ -37,10 +37,11 @@ use stencil_i18n::tr;
 use stencil_term::{Capture, CaptureFormat, Terminal};
 use stencil_ui::{NodeId, TimerId, gfx::Rect};
 use stencil_window::system::Notification;
+use tern_lens::command::notice_name;
 use web_time::Instant;
 
 use super::{Tern, notices, reactive::defer_tracked, services::Capability};
-use crate::session::{Pane, Session, notice_name};
+use crate::session::{Pane, Session};
 
 /// How long a prompt rests before it is told of.
 const STEADY: Duration = Duration::from_secs(2);
@@ -123,16 +124,18 @@ impl Prompt {
 			return false;
 		};
 		let screen = term.screen();
-		if (mark.screen, mark.version) == (term.screen_id(), screen.version()) {
+		if mark.screen == term.screen_id() {
+			if mark.printed != screen.printed() {
+				return true;
+			}
+			// Only reflow changes the baseline a new link will be compared to.
+			if mark.size != (screen.cols(), screen.rows()) {
+				*mark = Mark::of(term);
+			}
 			return false;
 		}
 		let now = Mark::of(term);
-		let passed = if mark.screen == now.screen {
-			mark.printed != now.printed
-		} else {
-			(&mark.text, mark.cursor) != (&now.text, now.cursor)
-		};
-		// A resize moves the text a new link's screen is compared to.
+		let passed = (&mark.text, mark.cursor) != (&now.text, now.cursor);
 		*mark = now;
 		passed
 	}
@@ -142,8 +145,8 @@ impl Prompt {
 struct Mark {
 	/// The screen ([`Terminal::screen_id`]).
 	screen:  u64,
-	/// Its state as last compared ([`stencil_term::Screen::version`]).
-	version: u64,
+	/// Its size when the text was taken.
+	size:    (u16, u16),
 	/// What was printed on it by then ([`stencil_term::Screen::printed`]).
 	printed: u64,
 	/// The text it showed and the cursor's cell: what tells the prompt on the
@@ -153,12 +156,19 @@ struct Mark {
 	cursor:  (i64, u16),
 }
 
+#[cfg(test)]
+thread_local! {
+	static CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Mark {
 	fn of(term: &Terminal) -> Self {
+		#[cfg(test)]
+		CAPTURES.set(CAPTURES.get() + 1);
 		let screen = term.screen();
 		Self {
 			screen:  term.screen_id(),
-			version: screen.version(),
+			size:    (screen.cols(), screen.rows()),
 			printed: screen.printed(),
 			text:    screen.capture(CaptureFormat::Text, Capture::default()),
 			cursor:  screen.cursor_cell_range(),
@@ -462,7 +472,7 @@ mod tests {
 			hosts::{HostId, LOCAL, host_of, native},
 		},
 		settings::{Settings, agents::AgentSettings},
-		view::{ask, file, guard, palette, peek, prefs, report},
+		view::{ask, guard, palette, peek, prefs},
 	};
 
 	/// A program's far end that says whether it reads a password, and notes
@@ -1109,6 +1119,27 @@ mod tests {
 	}
 
 	#[test]
+	fn selecting_text_at_a_prompt_does_not_replay_the_block() {
+		let mut away = Away::new(true);
+		away.run("make%20install");
+		away.wait(10.0);
+		away.print("Password: ");
+		away.hide(true);
+		away.wait(2.0);
+		assert_eq!(away.shown().len(), 1);
+		let captures = CAPTURES.get();
+		away.app.stage.reclaim_terms(&mut away.app.session);
+		let pane = away.app.session.pane_mut(away.pane).expect("the pane");
+		let screen = pane.term.as_mut().expect("its terminal").screen_mut();
+		assert!(screen.capturing().is_some());
+		let version = screen.version();
+		screen.select((0, 0), (0, 3));
+		assert_ne!(screen.version(), version);
+		away.wait(1.0);
+		assert_eq!(CAPTURES.get(), captures);
+	}
+
+	#[test]
 	fn a_prompt_seen_before_a_resize_stays_silent_after() {
 		let mut away = Away::new(true);
 		away.look(true);
@@ -1399,50 +1430,31 @@ mod tests {
 		}
 	}
 
-	/// Mounts something over the cell the program is at.
-	type Cover = fn(&mut Away) -> NodeId;
-
-	/// What is drawn over the window and lets the pointer through without being
-	/// a layer.
-	const UNLAYERED: [(&str, Cover); 2] = [
-		("the signature help of an editor beside it", |away| {
-			let (_, cell) = place(&away.app, away.pane).expect("its cell");
-			let caret = Rect::new(cell.x - 100.0, cell.y + 35.0, 1.0, cell.h);
-			let label = "fn install(package: &str, into: &Path, force: bool) -> Result<()>";
-			file::lsp::signature_at(&mut away.app.ui, caret, label)
-		}),
-		("the notice as profiling starts", |away| {
-			let body = away.app.ui.body();
-			report::notice(&mut away.app.ui, body)
-		}),
-	];
-
 	#[test]
 	fn a_prompt_under_what_lets_the_pointer_through_is_not_seen() {
-		for (what, cover) in UNLAYERED {
-			let mut away = Away::new(true);
-			away.look(true);
-			away.wait(10.0);
-			away.print("\x1b[H");
-			// In the middle of the window, where the notice is.
-			let (_, first) = place(&away.app, away.pane).expect("its cell");
-			let row = ((400.0 - first.y) / first.h).round();
-			let col = ((640.0 - first.x) / first.w).round() - 10.0;
-			away.print(&format!("\x1b[{row};{col}H"));
-			let cover = cover(&mut away);
-			away.frames();
-			away.print("Password: ");
-			away.hide(true);
-			away.look(false);
-			away.wait(2.0);
-			assert_eq!(away.shown().len(), 1, "{what} hid it");
-			away.look(true);
-			away.frames();
-			assert_eq!(away.shown().len(), 1, "{what} hides it still");
-			away.app.ui.remove(cover);
-			away.frames();
-			assert!(away.shown().is_empty(), "without {what} it is in sight");
-		}
+		let mut away = Away::new(true);
+		away.look(true);
+		away.wait(10.0);
+		let ui = &mut away.app.ui;
+		let body = ui.body();
+		let cover = ui.create(stencil_ui::Tag::Div);
+		ui.set_style(
+			cover,
+			"position: fixed; z-index: 95; inset: 0; pointer-events: none; background: black",
+		);
+		ui.append(body, cover);
+		away.frames();
+		away.print("Password: ");
+		away.hide(true);
+		away.look(false);
+		away.wait(2.0);
+		assert_eq!(away.shown().len(), 1);
+		away.look(true);
+		away.frames();
+		assert_eq!(away.shown().len(), 1);
+		away.app.ui.remove(cover);
+		away.frames();
+		assert!(away.shown().is_empty());
 	}
 
 	#[test]

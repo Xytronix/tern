@@ -2313,17 +2313,6 @@ fn show_signature(app: &mut Tern, block: u64, sig: &SignatureHelp) {
 	place_popup(&mut app.ui, root, anchor, 440.0, 36.0, true);
 }
 
-/// The bar with signature `label` for a caret at `anchor`, without a server
-/// (window tests).
-#[cfg(all(test, desktop))]
-pub(in crate::view) fn signature_at(ui: &mut Document, anchor: gfx::Rect, label: &str) -> NodeId {
-	let parent = ui.root();
-	let content = SignatureContent::Plain(label.to_owned());
-	let root = ui.mount_component::<SignaturePopup>(parent, (0, content));
-	place_popup(ui, root, anchor, 440.0, 36.0, true);
-	root
-}
-
 fn close_signature(app: &mut Tern) {
 	app.files
 		.lsp

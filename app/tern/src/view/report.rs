@@ -297,17 +297,6 @@ pub fn performance(app: &mut Tern) {
 		});
 		true
 	});
-	let notice = notice(ui, body);
-	sheets(ui);
-	ui.add_class(body, "tn-perf-on");
-	let fade = ui.after_for(notice, NOTICE_MS, |doc| super::defer(doc, fade_notice));
-	app.desktop.report.perf =
-		Some(Perf { profile: Some(profile), started, pill, notice: Some((notice, fade)) });
-	app.render();
-}
-
-/// Mounts the notice that profiling started into `body`.
-pub(super) fn notice(ui: &mut Document, body: NodeId) -> NodeId {
 	let lead =
 		tr!("stage.report.tern_is_profiling_itself_for_seconds", seconds = PROFILE_MS / 1000.0,);
 	let notice = ui!(retain ui, body =>
@@ -320,7 +309,12 @@ pub(super) fn notice(ui: &mut Document, body: NodeId) -> NodeId {
 		</div>
 	);
 	ui.attach_component_sheets(notice, PERF_HOST, &[REPORT]);
-	notice
+	sheets(ui);
+	ui.add_class(body, "tn-perf-on");
+	let fade = ui.after_for(notice, NOTICE_MS, |doc| super::defer(doc, fade_notice));
+	app.desktop.report.perf =
+		Some(Perf { profile: Some(profile), started, pill, notice: Some((notice, fade)) });
+	app.render();
 }
 
 /// Fades the notice away.
