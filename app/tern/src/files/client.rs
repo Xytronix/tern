@@ -716,6 +716,9 @@ struct Doc {
 	latest:   Option<(Meta, u64, u64)>,
 	/// Its file was renamed after the open under way was asked.
 	astray:   bool,
+	/// The new path it was resumed by, until its hub names another: a hub
+	/// whose buffer is there already says nothing of it.
+	asked:    Option<String>,
 	/// Texts to give back to its hub, oldest first.
 	lost:     Vec<Lost>,
 	/// The hub it was read again from, as its handles name it: the copy was
@@ -958,6 +961,7 @@ impl Files {
 			loaded: false,
 			latest: None,
 			astray: false,
+			asked: None,
 			lost: Vec::new(),
 			was: 0,
 			create,
@@ -1949,10 +1953,13 @@ impl Files {
 				.renames
 				.iter()
 				.filter(|r| r.host == host)
-				.fold(d.path.clone(), |path, r| renamed(&path, &r.from, &r.to).unwrap_or(path));
+				.fold(d.asked.as_ref().unwrap_or(&d.path).clone(), |path, r| {
+					renamed(&path, &r.from, &r.to).unwrap_or(path)
+				});
 			let ticket = self.ticket();
 			let d = self.docs.get_mut(&doc).expect("listed above");
 			d.resuming = Some(ticket);
+			d.asked = (path != d.path).then(|| path.clone());
 			// The rest of a text cut off as it loaded never comes: catching up
 			// from its version would leave the replica a piece of it. A version
 			// no buffer has reads it again whole.
@@ -2051,6 +2058,7 @@ impl Files {
 						.push(FileEvent::Moved { doc, to: meta.path.clone() });
 				}
 				d.path.clone_from(&meta.path);
+				d.asked = None;
 				if meta.clean {
 					d.clean = Some(version);
 					d.base = meta.disk;
@@ -2119,6 +2127,7 @@ impl Files {
 						.push(FileEvent::Moved { doc, to: meta.path.clone() });
 				}
 				d.path.clone_from(&meta.path);
+				d.asked = None;
 				d.total = size;
 				d.resuming = None;
 				d.refused = false;
@@ -2554,6 +2563,12 @@ impl Files {
 					return;
 				};
 				d.resuming = None;
+				if let Some(to) = d.asked.take()
+					&& !d.is_note()
+				{
+					d.path.clone_from(&to);
+					self.events.push(FileEvent::Moved { doc, to });
+				}
 				let Some(link) = self.links.get(&host) else {
 					return;
 				};

@@ -545,6 +545,27 @@ fn text_renamed_while_away_finds_its_path_at_a_replaced_hub() {
 	}
 }
 
+/// The hub took the rename and the link went before its answer: the window
+/// that made it still learns where the file is.
+#[test]
+fn a_rename_whose_answer_was_lost_is_followed() {
+	let (_dir, old) = fixture("old.txt", "base\n");
+	let new = old.with_file_name("new.txt");
+	let hub = hub();
+	let (mut a, mut b) = (Window::open(&hub, &old), Window::open(&hub, &old));
+	type_known(&mut a, "mine ");
+	rename(&mut a, &old, &new);
+	b.until(|w| is_named(w, "new.txt"));
+	a.files.disconnect(LOCAL);
+	a.files.in_process(LOCAL, &hub);
+	// The hub answers in order: the rename and the return before this.
+	type_known(&mut a, "more ");
+	assert!(is_named(&a, "new.txt"), "{:?}", told(&a));
+	save(&mut a);
+	assert!(!old.exists());
+	assert_eq!(std::fs::read_to_string(&new).unwrap(), "more mine base\n");
+}
+
 /// Text reverted with the link down does not come back with the window, as
 /// text or as a note, and what someone else typed since stays.
 #[test]
