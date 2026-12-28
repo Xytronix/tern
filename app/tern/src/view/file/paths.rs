@@ -186,6 +186,7 @@ fn canonical_or_normalized(path: &Path) -> PathBuf {
 
 /// A one-shot stat or byte range needs no session identity. The hub's stat
 /// worker canonicalizes the name; opening a range follows symlinks too.
+#[derive(PartialEq, Eq)]
 pub(in crate::view) enum HubPath {
 	/// The hub can resolve this name directly.
 	Ready(FileRef),

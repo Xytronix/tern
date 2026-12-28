@@ -421,7 +421,9 @@ fn resolve(ui: &mut UiDocument, st: &mut State, doc: &Document, link: &mut FileL
 		ask(st, path);
 		let files = &mut st.resources.files;
 		match files.kinds.get(path).copied() {
-			None | Some(FileKind::Unknown) => return false,
+			// Asked again after a turn: as it was until the answer.
+			None => return false,
+			Some(FileKind::Unknown) => return set_gone(ui, link.el, false),
 			// A longer path each time: the lookup ends.
 			Some(FileKind::Missing) => {
 				let found = if ui.has_class(link.el, "ilink") {
@@ -766,6 +768,10 @@ mod tests {
 		let mut chat = Chat::new(&[link("away", "src/away.rs")]);
 		chat.tell("src/away.rs", FileKind::Unknown);
 		assert!(!chat.dimmed("away"));
+		chat.tell("src/away.rs", FileKind::Missing);
+		assert!(chat.dimmed("away"));
+		chat.tell("src/away.rs", FileKind::Unknown);
+		assert!(!chat.dimmed("away"), "it may be there by now");
 	}
 
 	#[test]

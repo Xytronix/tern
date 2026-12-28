@@ -92,10 +92,22 @@ impl Lost {
 ///
 /// Another machine's answer may take a while: it is dropped once the user went
 /// on ([`cancel`], or another block took the focus).
-pub(super) fn follow(app: &mut Tern, pane: u64, link: Link, how: Where, routes: Routes) {
+pub(super) fn follow(app: &mut Tern, pane: u64, mut link: Link, how: Where, routes: Routes) {
 	cancel(app);
 	#[cfg(native)]
-	if crate::session::hosts::on_this_machine(link.file.host) {
+	let here = crate::session::hosts::on_this_machine(link.file.host);
+	// The Files pane shows a folder under the name the link gives it.
+	#[cfg(native)]
+	if here && link.file.path.is_dir() {
+		go(app, pane, link, how, routes, Ok(EntryKind::Dir));
+		return;
+	}
+	// The path looked at is the one that opens: a `file://` URL's may still
+	// hold a `..`.
+	link.file.path =
+		file::resolve_at(link.file.host, &link.file.path, || file::pane_dir(app, pane).to_path_buf());
+	#[cfg(native)]
+	if here {
 		let kind = match std::fs::metadata(&link.file.path) {
 			Ok(meta) if meta.is_dir() => Ok(EntryKind::Dir),
 			Ok(_) => Ok(EntryKind::File),
@@ -473,6 +485,35 @@ pub(super) mod tests {
 		let (dir, mut app) = tern();
 		let root = dunce::canonicalize(dir.path()).expect("a folder");
 		follows_links(&mut app, LOCAL, &root);
+	}
+
+	#[test]
+	fn a_file_url_is_looked_at_where_it_opens() {
+		let (dir, mut app) = tern();
+		let root = dunce::canonicalize(dir.path()).expect("a folder");
+		std::fs::create_dir_all(root.join("far/deep")).expect("folders");
+		std::fs::write(root.join("far/c.rs"), "").expect("the file behind the symlink");
+		std::os::unix::fs::symlink("far/deep", root.join("near")).expect("a symlink");
+		let pane = app.session.focused().expect("a pane").id;
+
+		// Its folder went, as a compiler's build folder does.
+		let here = root.join("src/a.rs");
+		let url = format!("file://{}/none/../src/a.rs", root.display());
+		crate::view::follow_link(&mut app, pane, &url, stencil_ui::Modifiers::default(), true);
+		assert!(!palette::is_open(&app), "the file is there");
+		assert!(opened(&app, LOCAL, &here));
+
+		let host = attach(&mut app, &root, wire::VERSION);
+		app.session.focus(pane);
+		app.session.pane_mut(pane).expect("a pane").dir.path = root.clone();
+		click(&mut app, host, &root.join("none/../src/a.rs"));
+		until(&mut app, "the file", |app| opened(app, host, &here));
+
+		// Another machine's symlinks are not followed for a `..`.
+		app.session.focus(pane);
+		click(&mut app, host, &root.join("near/../c.rs"));
+		until(&mut app, "the look", |app| app.lost.link.is_some() && !app.lost.searching());
+		assert!(!opened(&app, host, &root.join("c.rs")), "no new file in its place");
 	}
 
 	#[test]
