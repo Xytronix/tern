@@ -2634,7 +2634,7 @@ impl Tern {
 		state["faces"] = Value::Object(faces);
 		state["tabs_out"] = json!(super::sidebar::out(self));
 		state["tabs_resizable"] = json!(self.session.settings.tabs_resizable);
-		state["tabs_width"] = json!(self.session.settings.tabs_width);
+		state["tabs_width"] = json!(super::sidebar::width(self));
 		#[cfg(hosts)]
 		{
 			state["update"] = super::update::state(self);

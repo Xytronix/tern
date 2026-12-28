@@ -3652,10 +3652,9 @@ fn annotate_hands_the_host_the_picture_or_the_program_the_act() {
 
 #[test]
 fn raster_errors_become_truthful_placeholders_without_uploads() {
-	for (blob, wire) in [
-		image_blob(b"\x89PNG\r\n\x1a\nnot a valid PNG", "image/png"),
-		image_png(tern_surface::kinds::media::MAX_SIDE + 1, 1),
-	] {
+	for (blob, wire) in
+		[image_blob(b"\x89PNG\r\n\x1a\nnot a valid PNG", "image/png"), image_png(16_385, 1)]
+	{
 		let mut pane = Pane::new();
 		pane.screen.feed(&wire);
 		pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
@@ -4204,6 +4203,59 @@ fn a_paced_fill_ends_while_the_timeline_stands_still() {
 		}
 	}
 	panic!("the fill never ends while `now` stands at {}", pane.now);
+}
+
+#[test]
+fn replacing_user_cards_with_folded_calls_does_not_show_the_old_messages() {
+	for (ids, separate) in [(["u1", "u2"], false), (["t1", "t2"], false), (["u1", "u2"], true)] {
+		let mut pane = Pane::new();
+		pane.work = true;
+		pane.app.ui.set_reduced_motion(true);
+		pane.main(&[
+			json!({"id": "u1", "k": "card", "p": {"role": "omp.user"}, "c": [
+				{"id": "u1.body", "k": "md", "p": {"text": "Earlier message one"}}
+			]}),
+			json!({"id": "u2", "k": "card", "p": {"role": "omp.user"}, "c": [
+				{"id": "u2.body", "k": "md", "p": {"text": "Earlier message two"}}
+			]}),
+			answer("answer"),
+		]);
+		pane.pass(500.0);
+		let old = [pane.el("u1").unwrap(), pane.el("u2").unwrap()];
+		assert!(old.iter().all(|&el| pane.app.ui.node(el).layout().has_box));
+
+		let mut ops = vec![json!(["del", "u1"]), json!(["del", "u2"])];
+		if separate {
+			pane.frame(json!(std::mem::take(&mut ops)));
+			pane.sync();
+		}
+		ops.extend([
+			json!(["add", ids[0], "main", "answer", ran(ids[0], "First step", "done")]),
+			json!(["add", ids[1], "main", "answer", ran(ids[1], "Second step", "done")]),
+		]);
+		pane.frame(json!(ops));
+		pane.sync();
+
+		let ui = &pane.app.ui;
+		assert!(
+			!old
+				.iter()
+				.any(|&el| ui.contains(el) && ui.node(el).layout().has_box),
+			"deleted user cards must not be visible (ids: {ids:?}, separate frame: {separate})"
+		);
+		assert_eq!(work_lines(&pane), ["First step", "Second step"]);
+		for (id, step) in ids.into_iter().zip(["First step", "Second step"]) {
+			let output = format!("{id}.output");
+			assert!(
+				pane
+					.el(&output)
+					.is_none_or(|el| !pane.app.ui.node(el).layout().has_box)
+			);
+			pane.click(work_line(&pane, step));
+			pane.sync();
+			assert!(pane.app.ui.node(pane.el(&output).unwrap()).layout().has_box);
+		}
+	}
 }
 
 #[test]
@@ -8433,6 +8485,25 @@ fn the_composer_bar_shows_only_the_host_chips_it_takes() {
 	pane.frame(json!([["set", "bar", {"hostChips": null}]]));
 	pane.sync();
 	assert_eq!(shown(&pane), [true, true, true], "a bar naming none takes them all");
+}
+
+#[test]
+fn a_hibernated_composer_shows_its_last_generation_rate_on_first_paint() {
+	let mut pane = Pane::new();
+	pane.frame(json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+		{"id": "n", "k": "col", "p": {"role": "omp.editor"}, "c": [
+			{"id": "bar", "k": "row", "p": {"role": "omp.composer.bar"}, "c": [
+				{"id": "rate", "k": "rate", "p": {"role": "omp.composer.rate", "value": 29.4, "unit": "tok/s"}},
+			]},
+		]},
+	]}]]));
+	assert!(pane.screen.hibernate_live_surfaces());
+	pane.sync();
+
+	let ui = &pane.app.ui;
+	let rate = pane.el("rate").expect("the last generation rate");
+	assert!(pane.shown(rate));
+	assert_eq!(ui.node(rate).style().computed.number(Property::Opacity), Some(1.0));
 }
 
 #[test]
@@ -16536,10 +16607,11 @@ fn an_svg_read_fills_its_tile_and_appears_in_folded_work_when_its_blob_arrives()
 	folded.work = true;
 	folded.main(&[bash("t", "Inspect icons", "done"), reads, answer("a")]);
 	let shot = with_class(&folded, "sf-work-shot")[0];
-	assert!(folded.app.ui.children(shot).is_empty());
+	assert!(!folded.app.ui.has_class(shot, "sf-thumb-ready"));
 	folded.screen.feed(&wire);
 	folded.sync();
-	let frame = folded.app.ui.children(shot)[0];
+	assert!(folded.app.ui.has_class(shot, "sf-thumb-ready"));
+	let frame = *folded.app.ui.children(shot).last().expect("its picture");
 	assert_eq!(folded.app.ui.box_size(frame), folded.app.ui.box_size(shot));
 	folded.click(shot);
 	folded.sync();
@@ -18356,9 +18428,68 @@ fn what_the_reads_showed_rides_with_the_run_over_its_head_in_a_mosaic() {
 	assert_eq!(cells(&pane), loading, "the cells stay put as the pictures land");
 	for &b in &boxes {
 		let ui = &pane.app.ui;
-		let thumb = ui.children(b)[0];
+		let thumb = *ui.children(b).last().expect("its picture");
 		assert_eq!(ui.box_size(thumb), ui.box_size(b), "each covers its cell");
 	}
+}
+
+#[test]
+fn a_runs_page_long_screenshots_fill_their_tiles_and_a_broken_one_reads_its_name() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let blobs = [
+		image_png(1200, 5440),
+		image_png(5440, 300),
+		image_blob(b"\x89PNG\r\n\x1a\nnot a valid PNG", "image/png"),
+	];
+	for (_, wire) in &blobs {
+		pane.screen.feed(wire);
+	}
+	let image = |i: usize, name: &str| json!({"id": format!("i{i}"), "k": "image", "p": {"role": "omp.reads.image", "blob": blobs[i].0, "alt": name}});
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+		bash("t0", "Shoot it", "done"),
+		json!({"id": "g", "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": "g.r", "k": "col", "p": {"role": "omp.reads"}, "c": [
+				{"id": "g.r.i", "k": "row", "p": {"role": "omp.reads.images"}, "c": [
+					image(0, "page.png"),
+					image(1, "strip.png"),
+					image(2, "broken.png"),
+				]},
+			]},
+		]}),
+		bash("t1", "Shoot again", "done"),
+		answer("a"),
+	]);
+	let tiles = with_class(&pane, "sf-work-shot");
+	assert_eq!(tiles.len(), 3);
+	let names = with_class(&pane, "sf-work-shot-ph");
+	pane.app.ui.update(pane.now);
+	let named = |pane: &Pane| -> Vec<bool> {
+		names
+			.iter()
+			.map(|&n| pane.app.ui.box_size(n).h > 0.0)
+			.collect()
+	};
+	assert_eq!(named(&pane), [false; 3], "quiet while they load");
+	image_callbacks_until(&mut pane, |pane| {
+		let has = |tile: NodeId, class: &str| pane.app.ui.has_class(tile, class);
+		has(tiles[0], "sf-thumb-ready")
+			&& has(tiles[1], "sf-thumb-ready")
+			&& has(tiles[2], "sf-thumb-failed")
+	});
+	pane.app.ui.update(pane.now);
+	assert_eq!(named(&pane), [false, false, true], "only what can't be drawn is named");
+	// The folded gallery's own `image` nodes hold no full-size copies.
+	let mut held: Vec<[u32; 2]> = pane
+		.app
+		.ui
+		.images
+		.values()
+		.map(|image| image.size)
+		.collect();
+	held.sort_unstable();
+	assert_eq!(held, [[768, 1536], [1200, 300]]);
 }
 
 /// The lightbox steps through tool results and read galleries in transcript

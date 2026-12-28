@@ -218,6 +218,9 @@ wasm-bindgen-futures.workspace = true
 web-time = { workspace = true, optional = true }
 web-sys = { workspace = true, features = ["HtmlImageElement"] }
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
 [[example]]
 name = "tray"
 required-features = ["tray"]
