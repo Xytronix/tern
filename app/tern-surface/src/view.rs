@@ -1091,6 +1091,13 @@ pub enum Output {
 	},
 }
 
+impl Output {
+	/// Whether it is the user's input for the program, lost if it is dropped.
+	pub const fn is_input(&self) -> bool {
+		matches!(self, Self::Event(_) | Self::Typed(_) | Self::Escape | Self::Press(_))
+	}
+}
+
 /// What a commit chip's hover card shows of its commit, as the host found
 /// it ([`Output::ReadCommit`], [`View::commit_read`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1503,6 +1510,8 @@ pub struct Mounted {
 	pub el:                 NodeId,
 	/// Where container kinds put their children (default: `el`).
 	pub slot:               Option<NodeId>,
+	/// The birth of this node, even if it is only a folded stub.
+	born:                   EpochId,
 	/// The `version` drawn.
 	pub version:            Option<EpochId>,
 	/// The `subtree` stamp drawn.

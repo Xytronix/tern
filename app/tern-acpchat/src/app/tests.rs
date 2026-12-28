@@ -814,7 +814,7 @@ fn a_subagents_pictures_upload_once_it_opens_the_latest_first() {
 	// From step 8 on they are wider than Tern draws.
 	let result = |step: u64| {
 		let path = dir.path().join(format!("media_{step}.png"));
-		let width = if step < 8 { 1 } else { 5_000 };
+		let width = if step < 8 { 1 } else { 20_000 };
 		let mut png = Vec::new();
 		stencil_image::encode_png(width, 1, &vec![Default::default(); width as usize], &mut png)
 			.expect("a PNG");
@@ -1267,8 +1267,8 @@ impl Chat {
 		self.wire_until(|sent| sent.len() >= count)
 	}
 
-	/// The dock's limit facts: each fact's text and tooltip.
-	fn limit_facts(&self) -> Vec<(String, Option<String>)> {
+	/// The idle chat's dock, with its limits and thought level.
+	fn dock(&self) -> Vec<Node<Msg>> {
 		let cx = Dock {
 			composer:    &self.app.draft.composer,
 			placeholder: "".into(),
@@ -1284,18 +1284,37 @@ impl Chat {
 			child:       None,
 			now:         10_000,
 			model:       "Model",
-			effort:      None,
+			effort:      self.app.active_effort(),
 			mode:        None,
 			context:     None,
 			cost:        None,
 			ghost:       "",
 			folded:      false,
 		};
+		dock::nodes(&cx, None)
+	}
+
+	/// The dock's limit facts: each fact's text and tooltip.
+	fn limit_facts(&self) -> Vec<(String, Option<String>)> {
 		let mut facts = Vec::new();
-		for node in dock::nodes(&cx, None) {
+		for node in self.dock() {
 			collect_facts(&node, &mut facts);
 		}
 		facts
+	}
+
+	/// The level the composer's thinking ring draws, and its tooltip.
+	fn ring(&self) -> Option<(String, String)> {
+		fn find(nodes: &[Node<Msg>]) -> Option<(String, String)> {
+			nodes.iter().find_map(|node| {
+				let prop = |name| node.props().get(name).and_then(Value::as_str);
+				if prop("role") == Some("omp.composer.model.effort") {
+					return Some((prop("level")?.to_owned(), prop("title")?.to_owned()));
+				}
+				find(node.child_nodes())
+			})
+		}
+		find(&self.dock())
 	}
 
 	/// The texts of the prompts sent to the agent, once `count` went out.
@@ -1867,6 +1886,23 @@ fn a_saved_antigravity_model_lands_before_the_launch_prompt() {
 		"session/set_config_option",
 		"session/prompt"
 	]);
+}
+
+#[test]
+fn shift_tab_to_antigravitys_extra_level_fills_the_ring_as_xhigh() {
+	let mut chat = Chat::agy();
+	chat.app.transcript.session.config =
+		serde_json::from_value(agy_session()["configOptions"].clone()).expect("options");
+	let shows = |level: &str, name: &str| {
+		let title = stencil_i18n::tr!("view_dock.thinking_title", effort = name);
+		Some((level.to_owned(), title))
+	};
+	assert_eq!(chat.ring(), shows("high", "High"));
+	chat
+		.app
+		.input(&mut chat.ui, tern_sdk::Input::Key(chord("shift+tab")));
+	// The ring knows levels by id; the tooltip keeps agy's name.
+	assert_eq!(chat.ring(), shows("xhigh", "Extra"));
 }
 
 /// A thought level option with `levels`, at `current`.

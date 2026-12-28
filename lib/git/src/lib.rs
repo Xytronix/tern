@@ -31,10 +31,12 @@ pub mod ai_stage;
 pub mod asset;
 pub mod avatars;
 pub mod blame;
-#[cfg(desktop)]
+#[cfg(native)]
+pub mod builtin;
+#[cfg(native)]
 pub mod cache;
 pub mod diff;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod fastforward;
 #[cfg(desktop)]
 pub mod fixture;
@@ -42,25 +44,25 @@ pub mod forge;
 pub mod formatting;
 pub mod graph;
 mod i18n;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod lines;
 pub mod model;
 pub mod notes;
 #[cfg(desktop)]
 pub mod omp;
 pub mod ops;
-#[cfg(desktop)]
+#[cfg(native)]
 mod ovnfs;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod read;
 pub mod repo;
 pub mod repos;
-#[cfg(desktop)]
+#[cfg(native)]
 mod run;
 pub mod settings;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod stream;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod undo;
 mod wire;
 pub mod worker;
@@ -70,18 +72,19 @@ use std::{
 	path::{Component, Path, PathBuf},
 };
 
-#[cfg(desktop)]
+#[cfg(native)]
 pub use run::{base_command, discover, run};
-#[cfg(desktop)]
-pub(crate) use run::{log_exit, redact};
+#[cfg(native)]
+pub(crate) use run::{output, redact};
 use serde::{Deserialize, Serialize};
 use stencil_i18n::tr;
 
 /// Whether this build runs git in process.
 ///
 /// That is its own repositories with the `git` executable, worker threads,
-/// omp and avatar fetches. A browser tab and iOS run none of that; their
-/// repositories run on an attached host.
+/// omp and avatar fetches. A browser tab and iOS start no programs; their
+/// repositories run on an attached host, which may be in the app itself and
+/// run them on [`builtin`].
 pub const IN_PROCESS: bool = cfg!(desktop);
 
 /// A failed git call or repository operation.
@@ -215,7 +218,8 @@ impl Encoding {
 /// Settings every git call honors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitConfig {
-	/// The git executable (Preferences › Experimental).
+	/// The git executable (Preferences › Experimental), or
+	/// `builtin::PROGRAM` for the one in this process.
 	pub program:      String,
 	/// Author and committer override for commits, tags and merges.
 	pub identity:     Option<Identity>,

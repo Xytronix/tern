@@ -519,7 +519,8 @@ impl Head {
 /// The pictures a run's tools showed, in boxes
 /// shaped like them right under its head: `div.sf-deco.sf-work-shots >
 /// div.sf-work-shot×n`, each a thumbnail ([`media::thumb`]) a click zooms and
-/// a rest previews larger (the hover card) as its `image` node would.
+/// a rest previews larger (the hover card) as its `image` node would. One that
+/// can't be drawn reads its name instead (`div.sf-work-shot-ph`).
 struct Shots {
 	el:    NodeId,
 	/// The pictures drawn, a box each.
@@ -635,6 +636,11 @@ fn sync_shots_dom(cx: &mut Cx<'_>, key: &str) {
 			ev.stop();
 			view::run_zoom(st, ui, &id, gallery.clone(), ev.mods);
 		});
+		let ph = el_in(cx.ui, b, Tag::Div, "sf-work-shot-ph");
+		let icon = el_in(cx.ui, ph, Tag::Span, "sf-img-ic");
+		chips::append_icon(cx.ui, icon, Icon::Image);
+		let name = el_in(cx.ui, ph, Tag::Span, "sf-img-alt");
+		cx.ui.append_text(name, &shot.name);
 		media::thumb(cx, &shot.key(), b, Some(&shot.blob), 8.0);
 		drawn.push(b);
 	}

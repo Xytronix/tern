@@ -3,16 +3,16 @@
 
 use std::path::PathBuf;
 
-#[cfg(desktop)]
+#[cfg(native)]
 pub use exec::{clone, execute, init};
-#[cfg(desktop)]
+#[cfg(native)]
 pub(crate) use exec::{
 	current_branch, delete_branches, git, git_input, kind, operand, rev, switch_to,
 };
 
 use crate::model::{LfsOp, LineSel, Oid, PullMode, Record, ResetMode, Scope};
 
-#[cfg(desktop)]
+#[cfg(native)]
 mod exec;
 #[cfg(test)]
 pub(crate) use exec::{local_exists, tests};

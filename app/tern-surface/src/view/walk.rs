@@ -197,13 +197,14 @@ const LINEAR_LOOKUP: usize = 16;
 
 impl Mounted {
 	/// A fresh record for `node`'s element `el`.
-	pub(super) fn new(node: &Node, el: NodeId) -> Self {
+	pub(super) fn new(node: &Node, el: NodeId, born: EpochId) -> Self {
 		Self {
 			kind: node.kind(),
 			tag: kinds::tag(node),
 			children: kinds::children(node),
 			el,
 			slot: None,
+			born,
 			version: None,
 			subtree: None,
 			kids: Vec::new(),
@@ -266,21 +267,21 @@ pub(super) fn sync_node(cx: &mut Cx<'_>, id: &str) -> Option<NodeId> {
 		Some((key, m)) => (key, Some(m)),
 		None => (id.to_owned().into(), None),
 	};
+	let born = cx.doc().birth_epoch(node);
 	let (tag, children) = (kinds::tag(node), kinds::children(node));
 	let (mut m, first) = match existing {
-		Some(mut m) if m.folded_stub => {
+		Some(mut m) if m.folded_stub && m.born == born && m.tag == tag => {
 			// A folded block's stub hydrates in place: its element stays, so
 			// `main`'s order and the fold's placement never glitch, and the
 			// kind draws for the first time.
 			m.folded_stub = false;
-			m.kind = kind;
-			m.tag = tag;
 			m.children = children;
 			cx.ui.add_class(m.el, &format!("sf-{}", kind.as_str()));
 			(m, true)
 		},
 		Some(m)
-			if m.kind == kind
+			if !m.folded_stub
+				&& m.kind == kind
 				&& m.tag == tag
 				&& m.children == children
 				&& !kinds::device_stale(&m, cx.env.phone) =>
@@ -289,9 +290,8 @@ pub(super) fn sync_node(cx: &mut Cx<'_>, id: &str) -> Option<NodeId> {
 		},
 		old => {
 			if let Some(old) = old {
-				// The kind or the element (an `el`'s `tag`) changed under the
-				// same id, or the device mode under parts built once: start
-				// over.
+				// The old mount cannot draw this node: discard its element
+				// and state before drawing the replacement.
 				drop_mounted(cx.ui, cx.st, cx.surface.doc(), id, old);
 			}
 			let el = cx.ui.create(tag);
@@ -315,7 +315,7 @@ pub(super) fn sync_node(cx: &mut Cx<'_>, id: &str) -> Option<NodeId> {
 					arm_flip(cx.ui, cx.st, None);
 				}
 			}
-			(Mounted::new(node, el), true)
+			(Mounted::new(node, el, born), true)
 		},
 	};
 	let epoch = cx.doc().node_epoch(node);
@@ -371,6 +371,7 @@ pub(super) fn sync_node(cx: &mut Cx<'_>, id: &str) -> Option<NodeId> {
 		// The kind no longer fits (a list that stopped virtualizing).
 		cx.st.fit.fitters.remove(id);
 	}
+	m.born = born;
 	m.version = Some(epoch);
 	m.subtree = Some(subtree);
 	m.drawn = drawn;

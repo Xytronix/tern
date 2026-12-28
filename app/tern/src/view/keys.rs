@@ -1275,11 +1275,15 @@ pub(super) fn publish(app: &mut Tern) {
 	let ctrl_c = KeyPress::new(Key::Char('c'), Modifiers { primary: true, ..Modifiers::default() });
 	// Only visible panes (not hidden tabs with `.off`) can receive keyboard
 	// dispatch, so skip hidden panes to avoid locking background parsers or
-	// walking surface trees for off-screen tabs on every turn.
+	// walking surface trees for off-screen tabs on every turn. One whose grid
+	// still holds typing asks when to let it go.
 	let ids: Vec<u64> = app
 		.stage
 		.grid_handles()
-		.filter(|&(_, root, _)| !app.ui.has_class(root, "off"))
+		.filter(|&(_, root, grid)| {
+			!app.ui.has_class(root, "off")
+				|| grid.get(&app.ui).is_some_and(stencil_termview::Grid::holds)
+		})
 		.map(|(id, ..)| id)
 		.collect();
 	let mut panes = stencil_hash::HashMap::with_capacity_and_hasher(ids.len(), Default::default());

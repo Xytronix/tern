@@ -215,7 +215,7 @@ message Request {
   // Give file `handle` back the text a window held when it lost its buffer
   // (`was`): `Reply.Resumed` with `id` once the buffer holds what it lacked
   // of it, `Reply.Failed` when the file has another unsaved text and neither
-  // is known to be the newer one. For files other than notes from level 103.
+  // is known to be the newer one. For files other than notes from level 104.
   message Recover {
     uint64 id = 1;
     // The file, as the window has it open now.

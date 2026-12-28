@@ -151,6 +151,9 @@ pub enum Command {
 	/// Connect to a remote host (address or a tailnet peer).
 	#[key(label = "core.commands.add_remote_host", icon = Icon::Plus)]
 	AddRemoteHost,
+	/// Open the demo computer, which runs inside the app, and start its tour.
+	#[key(label = "core.commands.try_demo", icon = Icon::Play)]
+	TryDemo,
 	/// Show a QR code the phone's camera scans to connect to this machine.
 	#[key(label = "core.commands.connect_mobile", icon = Icon::Smartphone)]
 	ConnectMobile,
@@ -1672,6 +1675,9 @@ impl Command {
 		}
 		match self {
 			Self::BroadcastInput => super::broadcast::available(app),
+			Self::Carly | Self::CarlyNewConversation | Self::CarlyTasks | Self::NewCarlyBlock => {
+				super::carly::offered(app)
+			},
 			Self::Save | Self::SaveAs | Self::Revert => {
 				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
 			},
@@ -1871,6 +1877,8 @@ impl Command {
 			Self::UpdateRemoteHost => false,
 			// A window that saves the hosts it adds (a browser tab has none).
 			Self::ForgetHost => cfg!(native) && !app.session.is_ephemeral(),
+			// A device that runs no programs of its own.
+			Self::TryDemo => cfg!(all(unix, not(hosts))),
 			// A machine that serves its sessions: macOS, Linux and Windows.
 			Self::ConnectMobile => {
 				cfg!(desktop)
@@ -1917,6 +1925,11 @@ impl Command {
 					|| !crate::session::hosts::on_this_machine(app.session.current_host())
 			},
 			Self::NewFilesBlock => true,
+			// The demo computer has no display to show.
+			Self::NewScreenBlock => !app
+				.session
+				.host_spec(app.session.current_host())
+				.is_some_and(|spec| spec.is_demo()),
 			// Windows that ask GitHub (not headless sessions, phones or
 			// browser tabs).
 			Self::ListPullRequests | Self::ListIssues | Self::ListActionsRuns => {
@@ -2798,6 +2811,20 @@ impl Command {
 			},
 			Self::AddRemoteHost => {
 				hosts::open_dialog(app, "");
+				return;
+			},
+			Self::TryDemo => {
+				#[cfg(unix)]
+				match app.session.open_demo() {
+					Ok(_) => super::tour::start(app),
+					Err(error) => stencil_kit::toast_level(
+						&mut app.ui,
+						stencil_kit::ToastLevel::Error,
+						&stencil_i18n::tr!("core.commands.could_not_open_the_demo"),
+						&error,
+					),
+				}
+				app.render();
 				return;
 			},
 			Self::ConnectMobile => {

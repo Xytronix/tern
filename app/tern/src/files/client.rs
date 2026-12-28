@@ -3113,7 +3113,8 @@ mod save_tests {
 	/// one's window puts it back over the file itself.
 	#[test]
 	fn a_files_text_goes_back_to_daemons_that_weigh_it() {
-		for (level, weighs) in [(101, false), (102, false), (SAVE_ANSWERS_LEVEL, true)] {
+		for (level, weighs) in [(101, false), (102, false), (103, false), (SAVE_ANSWERS_LEVEL, true)]
+		{
 			let mut hub = OldHub::at(level);
 			let hub_of = |n: u64| 5 << HUB_BITS | n;
 			let meta = Meta {
