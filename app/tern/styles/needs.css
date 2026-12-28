@@ -266,7 +266,6 @@
 		/* ---------- a card: the platter */
 		.tn-nd-card {
 			--leave: 240ms;
-			-stencil-hidden-text: mark;
 			position: relative;
 			box-sizing: border-box;
 			border-radius: var(--plat-r);
@@ -287,6 +286,10 @@
 				box-shadow:
 					0 0 0 1px var(--t2),
 					var(--plat-shadow);
+			}
+			/* what waits on you shows the characters that hide in it as markers */
+			&.asks {
+				-stencil-hidden-text: mark;
 			}
 			/* a press lands at once (a card is wider than anything that dips: it
 		   tints); expanded, its rows take the presses */

@@ -243,7 +243,6 @@
 		height: 0;
 	}
 	.pk-card {
-		-stencil-hidden-text: mark;
 		position: absolute;
 		left: -35px;
 		bottom: -90px;
@@ -751,7 +750,6 @@
 
 	/* ---------- a card of the hand */
 	.pk-hc {
-		-stencil-hidden-text: mark;
 		position: absolute;
 		transform-origin: 50% 100%;
 		perspective: 900px;

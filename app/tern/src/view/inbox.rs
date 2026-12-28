@@ -2948,49 +2948,75 @@ mod tests {
 		);
 	}
 
-	/// A history card's tooltip and accessible name say what hides in its line
-	/// as its body draws it.
+	/// What waits on you shows and says what hides in it, on its card and its
+	/// banner; what finished or failed asks nothing and stays as it was sent.
 	#[test]
-	fn a_history_card_speaks_its_line_as_drawn() {
-		use stencil_ui::{InputEvent, Pointer};
+	fn only_what_waits_on_you_marks_what_hides() {
+		use stencil_term::{Screen, Terminal};
+		use stencil_ui::css::{Keyword, Property};
 
-		let mut app = app(Layout::Tiles, TabOrientation::Horizontal);
-		let pane = app.session.focus_id().expect("a pane");
-		app.session.new_tab();
-		let detail = done_detail("# \u{202e}gnp.exe", 0, None);
-		app.session.record(pane, Alert::Done(0), detail);
-		app.ui.set_viewport(1440.0, 900.0, 1.0);
-		app.render();
-		stencil_window::update(&mut app, 1000.0);
-		open(&mut app, Select::First);
-		stencil_window::update(&mut app, 1000.0);
-		stencil_window::update(&mut app, 2400.0);
+		use crate::session::tests::Played;
 
-		let shown = "# <U+202E>gnp.exe";
-		let card = app.ui.query_all(".tn-ib-card").expect("a selector")[0];
-		let tree = app.ui.accessibility_tree(None);
-		let id = stencil_ui::a11y::node_id(card);
-		let (_, node) = tree
-			.nodes
-			.iter()
-			.find(|(node, _)| *node == id)
-			.expect("exposed");
-		let name = node.label().expect("a name");
-		assert!(name.contains(shown) && !name.contains('\u{202e}'), "{name:?}");
+		const SENT: &str = "# \u{202e}gnp.exe";
+		/// Whether `text` draws marked, and the accessible name of `card`.
+		fn said(app: &Tern, card: &str, text: &str) -> (bool, String) {
+			let ui = &app.ui;
+			let card = ui.query_all(card).expect("a selector")[0];
+			let text = ui.query_all(text).expect("a selector")[0];
+			let style = &ui.node(text).style().computed;
+			let marks = style.keyword(Property::StencilHiddenText) == Some(Keyword::Mark);
+			let tree = ui.accessibility_tree(None);
+			let id = stencil_ui::a11y::node_id(card);
+			let (_, node) = tree.nodes.iter().find(|(n, _)| *n == id).expect("exposed");
+			(marks, node.label().expect("a name").to_owned())
+		}
+		let check = |app: &Tern, card: &str, text: &str, marked: bool| {
+			let (marks, name) = said(app, card, text);
+			assert_eq!(marks, marked, "{card} draws");
+			let shown = if marked { "# <U+202E>gnp.exe" } else { SENT };
+			assert!(name.contains(shown), "{card} says {name:?}");
+		};
+		let waits = |app: &mut Tern, pane: u64| {
+			let feed = stencil_term::Inbox::new();
+			app.session.pane_mut(pane).expect("the pane").term =
+				Some(Terminal::remote(Screen::new(80, 24), Played, &feed));
+			app.session.record(pane, Alert::Waiting, SENT.to_owned());
+		};
 
-		let body = app.ui.query_all(".tn-ib-b").expect("a selector")[0];
-		let at = app.ui.rect_now(body).raw().center();
-		app.ui.handle_input(InputEvent::PointerMove {
-			x:       at.x,
-			y:       at.y,
-			pointer: Pointer::MOUSE,
-			mods:    Modifiers::default(),
-		});
-		app.drain_deferred();
-		stencil_window::update(&mut app, 4000.0);
-		let tip = app.ui.input().tooltip().expect("a tooltip");
-		assert_eq!(tip.anchor, card);
-		assert!(tip.text.contains(shown) && !tip.text.contains('\u{202e}'), "{:?}", tip.text);
+		let mut desk = app(Layout::Tiles, TabOrientation::Horizontal);
+		desk.ui.set_viewport(1440.0, 900.0, 1.0);
+		let mut panes = Vec::new();
+		for _ in 0..3 {
+			panes.push(desk.session.focus_id().expect("a pane"));
+			desk.session.new_tab();
+		}
+		waits(&mut desk, panes[0]);
+		desk
+			.session
+			.record(panes[1], Alert::Failed, SENT.to_owned());
+		desk
+			.session
+			.record(panes[2], Alert::Done(0), done_detail(SENT, 0, None));
+		desk.render();
+		stencil_window::update(&mut desk, 1000.0);
+		check(&desk, ".g-waiting .tn-nd-card", ".g-waiting .tn-nd-t", true);
+		check(&desk, ".g-failed .tn-nd-card", ".g-failed .tn-nd-t", false);
+		check(&desk, ".tn-bn-card", ".tn-bn-b", false);
+		open(&mut desk, Select::First);
+		stencil_window::update(&mut desk, 2400.0);
+		check(&desk, ".tn-ib-hist .tn-ib-card", ".tn-ib-hist .tn-ib-b", false);
+
+		let mut phone = app(Layout::Tiles, TabOrientation::Horizontal);
+		phone.ui.set_viewport(390.0, 844.0, 1.0);
+		crate::view::phone::Script::Phone(None)
+			.run(&mut phone)
+			.expect("the phone shell");
+		let pane = phone.session.focus_id().expect("a pane");
+		phone.session.new_tab();
+		waits(&mut phone, pane);
+		phone.render();
+		stencil_window::update(&mut phone, 1000.0);
+		check(&phone, ".tn-bn-card", ".tn-bn-b", true);
 	}
 
 	#[test]

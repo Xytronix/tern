@@ -70,7 +70,7 @@ versions (`src/changelog.rs`).
 - A malformed TIFF image could crash Tern by running it out of memory
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
-- Notification Center cards could hide or reorder characters; they now show as markers such as `<U+200B>`, also in tooltips and for screen readers
+- Questions and approvals on Needs You cards and banners could hide or reorder characters; they now show as markers such as `<U+200B>`, also for screen readers
 
 #### Browser blocks
 

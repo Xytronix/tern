@@ -2536,6 +2536,35 @@ fn a_panel_that_asks_nothing_keeps_its_head_and_controls() {
 	let pinned = tall(&pane, source);
 	assert!((pinned - following).abs() < 0.5, "{following} grew to {pinned}");
 	assert!(tall(&pane, ".sf-ov-title") < 30.0, "the title keeps one line");
+
+	// A call's panel lies where a question over the composer does.
+	let mut pane = Pane::consent(390.0, 844.0);
+	pane.docked(&json!({"id": "live", "k": "card", "p": {"role": "omp.app.live"}, "c": [
+		{"id": "acts", "k": "row", "p": {"role": "omp.actions", "align": "center"}, "c": [
+			{"id": "phase", "k": "row", "p": {"role": "omp.app.live.phase", "align": "center"}, "c": [
+				{"id": "says", "k": "text", "p": {"text": "listening"}}
+			]},
+			{"id": "voice", "k": "button", "p": {
+				"role": "omp.app.qbtn", "text": "realtime-voice-preview-with-a-long-name ".repeat(3).trim()
+			}},
+			{"id": "controls", "k": "row", "p": {"role": "omp.app.live.controls"}, "c": [
+				{"id": "mute", "k": "button", "p": {"role": "omp.btn", "text": "Mute"}},
+				{"id": "end", "k": "button", "p": {"role": "omp.btn", "text": "End call"}}
+			]}
+		]}
+	]}));
+	for id in ["voice", "mute", "end"] {
+		let h = tall(&pane, &format!("[data-id='{id}']"));
+		assert!(h < 36.0, "{id} keeps its one line, not {h}");
+	}
+	let ui = &pane.app.ui;
+	let phase = ui.rect_now(pane.only("[data-id='phase']")).raw();
+	let voice = ui.rect_now(pane.only("[data-id='voice']")).raw();
+	assert!(
+		voice.x >= phase.x + phase.w && voice.y < phase.y + phase.h && phase.y < voice.y + voice.h,
+		"{voice:?} stands beside {phase:?}"
+	);
+	assert!(!pane.whole(pane.only("[data-id='voice']")), "its long name is cut short");
 }
 
 impl Pane {

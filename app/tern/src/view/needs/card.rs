@@ -464,6 +464,7 @@ pub fn patch(ui: &mut Document, c: &mut CardNodes, face: &Face, stage: bool) -> 
 	ui!(patch ui, c.root =>
 		<div class="tn-nd-card" role="listitem" class:done={face.answered.is_some()}
 			class:denied={face.answered == Some(Outcome::Denied)} class:xp={face.expanded}
+			class:asks={face.alert == Alert::Waiting}
 			aria-expanded={if face.expanded { "true" } else { "false" }}
 			aria-label={format!("{} · {}", face.title, face.place)}
 			on:pointerenter={Action::Hover(key, true)} on:pointerleave={Action::Hover(key, false)}

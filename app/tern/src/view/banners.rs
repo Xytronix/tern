@@ -665,14 +665,18 @@ fn patch(ui: &mut Document, card: NodeId, s: &Session, e: &Entry) -> bool {
 	let glyph = inbox::child(ui, card, "tn-bn-ic");
 	let text = inbox::child(ui, card, "tn-bn-tx");
 	let mut body = NodeId::default();
+	// What waits on you marks what hides in its text (`banners.css`).
+	let asks = e.alert == Alert::Waiting;
+	ui.toggle_class(card, "asks", asks);
+	let marks = if asks {
+		HiddenText::Mark
+	} else {
+		HiddenText::Normal
+	};
 	ui.patch_attr(
 		card,
 		"aria-label",
-		tr!(
-			"phone.banners.notification_item",
-			label = &label,
-			line = &*marked(&line, HiddenText::Mark),
-		),
+		tr!("phone.banners.notification_item", label = &label, line = &*marked(&line, marks),),
 	);
 	let phone = ui.has_class(ui.root(), "tn-phone");
 	ui.patch_attr(card, "data-gesture-drag", if phone { "both" } else { "x" });

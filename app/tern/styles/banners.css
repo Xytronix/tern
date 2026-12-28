@@ -250,7 +250,6 @@
 		}
 	}
 	.tn-bn-b {
-		-stencil-hidden-text: mark;
 		display: -webkit-box;
 		-webkit-box-orient: vertical;
 		-webkit-line-clamp: 2;
@@ -260,6 +259,10 @@
 		line-height: 17px;
 		letter-spacing: -0.003em;
 		color: var(--t1);
+		/* what waits on you shows the characters that hide in it as markers */
+		.tn-bn-card.asks & {
+			-stencil-hidden-text: mark;
+		}
 		/* a machine line in parts (inbox.rs detail) keeps to one line:
 	   its longest part (the command, a path) gives way, the facts beside
 	   it (`exit 1`, `1m 24s`) stay whole */

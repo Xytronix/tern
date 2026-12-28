@@ -1011,13 +1011,14 @@ mod tests {
 		assert!(cards.iter().all(|&card| app.ui.has_class(card, "landed")), "dealt at rest");
 	}
 
-	/// A screen reader hears what hides in a card's title as the card draws it.
+	/// A parked pane's title asks nothing: its card says it as it was sent.
 	#[test]
-	fn a_card_of_the_hand_speaks_its_title_as_drawn() {
+	fn a_card_of_the_hand_speaks_its_title_as_sent() {
 		let (mut app, deck) = parked(1);
+		let line = "# \u{202e}gnp.exe";
 		let pane = app.session.pane_mut(deck[0]).expect("parked");
 		pane.commands.running = Some(crate::session::Running {
-			line:    String::from("# \u{202e}gnp.exe"),
+			line:    line.to_owned(),
 			started: stencil_time::clock::instant(),
 		});
 		app.render();
@@ -1031,8 +1032,7 @@ mod tests {
 			.find(|(id, _)| *id == card)
 			.expect("exposed");
 		let name = node.label().expect("a name");
-		assert!(name.starts_with("# <U+202E>gnp.exe"), "{name:?}");
-		assert!(!name.contains('\u{202e}'), "{name:?}");
+		assert!(name.starts_with(line), "{name:?}");
 	}
 
 	/// The selection after each of `keys`, pressed in turn.

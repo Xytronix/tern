@@ -123,16 +123,14 @@ mod tests {
 		};
 		// The phone's Needs You list draws what happened in a pane and what
 		// the pane is called, and Back names the list itself.
-		// Attention cards, their previews, banners and
-		// parked cards draw the rest.
+		// Cards and banners of what waits on you, and the cards'
+		// previews, draw the rest.
 		check("phone.attention.needs_you");
 		for group in [
-			"blocks.park.",
 			"cli.inbox.",
 			"cli.session_pane.",
 			"daemon.server_persist.",
 			"phone.banners.",
-			"phone.inbox.",
 			"stage.needs.",
 		] {
 			assert!(keys.iter().any(|key| key.starts_with(group)), "no messages in {group}");
@@ -154,8 +152,8 @@ mod tests {
 		}
 
 		// The chat's sheets and pickers, with what they are handed to say, the
-		// titles its questions are announced by, and its tools, which a parked
-		// card names. Its notices, errors and dock draw no markers.
+		// titles its questions are announced by, and its tools, which wait for
+		// approval. Its notices, errors and dock draw no markers.
 		let chat = [
 			"app_answers.cancelled",
 			"app_answers.the_sign_in_was_cancelled",
