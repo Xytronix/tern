@@ -141,7 +141,8 @@ when a shell command on a desktop ends while Tern is in the background, at
 least as long after you last typed in its pane as you set (30 seconds by
 default), or after it started if you typed nothing. So a program you quit with
 a key stays quiet, and an install tells you even if you typed a password for it
-first. Click the time to enter 5 to 3,600 seconds. The notification is silent.
+first. Click the time to enter 5 to 3,600 seconds, rounded to the nearest 5. The
+notification is silent.
 One-off agent commands such as `claude -p` count too. It names the program and
 says how it ended and how long it took, never the arguments. It needs [shell
 integration](terminal.md) and stays quiet for full-screen programs, programs
