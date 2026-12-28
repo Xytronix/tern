@@ -414,7 +414,7 @@ pub fn status_text(record: Record) -> String {
 }
 
 /// `text` for where no style marks the characters that hide in it: a system
-/// notification, a Lock Screen ([`marked`]).
+/// notification, a Lock Screen, a toast, the tray's menu ([`marked`]).
 pub fn shown(text: String) -> String {
 	match marked(&text, HiddenText::Mark) {
 		Cow::Owned(marked) => marked,
