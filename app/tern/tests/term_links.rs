@@ -70,8 +70,11 @@ impl Window {
 		(link["underlined"] == true).then(|| link["path"].as_str().expect("a path").to_owned())
 	}
 
-	/// The files open in blocks once every click had its time.
+	/// The files open in blocks once every click had its time. The first
+	/// click on a path asks whether it exists, and the answer comes in real
+	/// time: `wait` alone runs the app's clock and may end before it.
 	fn opened(&mut self) -> Vec<String> {
+		self.run("link-read");
 		let double_click = stencil_platform::double_click_time().as_millis();
 		self.run(&format!("wait {}", double_click + 600));
 		self.run("state").expect("a state")["file_blocks"]
