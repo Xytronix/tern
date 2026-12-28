@@ -232,7 +232,7 @@ pub(crate) use fetch::{
 };
 pub(super) use fetch::{
 	end_locate, end_search, end_workspace_symbols, follow_path, locate, read_profile, replace,
-	search, search_with_options, unfollow_path, workspace_symbols,
+	search, search_with_options, stat_path, unfollow_path, workspace_symbols,
 };
 pub use fetch::{
 	fetch_bytes, fetch_range, fetch_thumbnail, fetched_bytes, fetched_bytes_under, stat,
@@ -506,8 +506,8 @@ pub(super) fn peeked_git(app: &Tern) -> Option<PeekGit> {
 /// A block's fetched file bytes ([`fetch_bytes`]), or why not.
 pub type Fetched = Result<Arc<[u8]>, String>;
 
-/// Where a [`stat`] answer goes.
-type StatReply = Box<dyn FnOnce(&mut Tern, Result<wire::Stat, wire::Error>)>;
+/// Where a [`stat_path`] answer goes.
+type StatReply = Box<dyn FnOnce(&mut Tern, Result<(String, wire::Stat), wire::Error>)>;
 
 /// A block's own document on a file ([`open_document`]): what a notebook,
 /// board or database block reads and writes its file through.

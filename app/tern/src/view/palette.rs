@@ -96,6 +96,7 @@ use super::{
 	services::Capability,
 };
 use crate::{
+	pathlink,
 	session::display_path,
 	settings::{LinkTarget, ThemePref},
 };
@@ -3107,18 +3108,22 @@ fn missing_items(app: &Tern, query: &str) -> Vec<Item> {
 	let mut targets = Vec::with_capacity(found.near.len());
 	for near in &found.near {
 		let path = Path::new(&near.path);
-		let dir = path.parent().unwrap_or(path);
+		let dir = pathlink::parent(path).unwrap_or(path);
 		let root = Path::new(&near.root);
 		let base = if near.root == found.root {
 			root
 		} else {
-			root.parent().unwrap_or(root)
+			pathlink::parent(root).unwrap_or(root)
 		};
-		let dir = crate::pathlink::below(dir, base).map_or_else(|| dir.display(), Path::display);
-		let dir = match dir.to_string() {
-			dir if dir.is_empty() => dir,
-			dir => format!("{dir}/"),
-		};
+		let dir = pathlink::below(dir, base).map_or_else(|| dir.display(), Path::display);
+		let mut dir = dir.to_string();
+		// Spelled as the Files scope spells folders, for the query too.
+		if pathlink::windows_absolute(&near.path).is_some() {
+			dir = dir.replace('\\', "/");
+		}
+		if !dir.is_empty() {
+			dir.push('/');
+		}
 		let file = FileRef { host: link.file.host, path: path.to_path_buf() };
 		if !query.is_empty() && file_score(query, &format!("{dir}{}", file.name())) <= 0.0 {
 			continue;

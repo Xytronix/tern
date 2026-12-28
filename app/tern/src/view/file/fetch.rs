@@ -368,6 +368,15 @@ pub fn stat(
 	file: &FileRef,
 	reply: impl FnOnce(&mut Tern, Result<wire::Stat, wire::Error>) + 'static,
 ) {
+	stat_path(app, file, move |app, stat| reply(app, stat.map(|(_, stat)| stat)));
+}
+
+/// [`stat`], whose `reply` also gets the file's canonical path.
+pub(in crate::view) fn stat_path(
+	app: &mut Tern,
+	file: &FileRef,
+	reply: impl FnOnce(&mut Tern, Result<(String, wire::Stat), wire::Error>) + 'static,
+) {
 	let ticket = app.files.client.stat(file);
 	let reply: StatReply = Box::new(reply);
 	app.files.stats.push((ticket, reply));

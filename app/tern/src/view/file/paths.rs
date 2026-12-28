@@ -107,18 +107,21 @@ pub(super) fn file_url_text(
 pub fn link_path(app: &Tern, id: u64, url: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
 	let (written, line, col) = crate::pathlink::linked(url)?;
 	let host = crate::session::hosts::host_of(id);
-	let home = if crate::session::hosts::on_this_machine(host) {
+	let home = host_home(host);
+	let cwd = app.session.pane(id).map_or(&home, |p| &p.dir.path);
+	let mut path = PathBuf::new();
+	crate::pathlink::resolve_in(&mut path, host, &written, cwd, &home);
+	Some((path, line, col))
+}
+
+/// The home folder links on `host` name `~`: another machine's stays as
+/// written.
+fn host_home(host: HostId) -> PathBuf {
+	if crate::session::hosts::on_this_machine(host) {
 		crate::session::home_dir()
 	} else {
 		PathBuf::from("~")
-	};
-	let cwd = app
-		.session
-		.pane(id)
-		.map_or_else(|| home.clone(), |p| p.dir.path.clone());
-	let mut path = PathBuf::new();
-	crate::pathlink::resolve_in(&mut path, host, &written, &cwd, &home);
-	Some((path, line, col))
+	}
 }
 
 /// `file`'s path as the session identifies it: absolute (relative paths
@@ -197,10 +200,26 @@ pub(in crate::view) enum HubPath {
 impl HubPath {
 	/// A path or `file://` URL from a pane on `host` working in `base`.
 	pub(in crate::view) fn at(host: HostId, path: &str, base: PathBuf) -> Self {
-		let url = file_url(path, host, &base);
-		let path = url
-			.as_ref()
-			.map_or_else(|| Path::new(path), |(path, ..)| path.as_path());
+		match file_url(path, host, &base) {
+			Some((path, ..)) => Self::under(host, &path, base),
+			None => Self::under(host, Path::new(path), base),
+		}
+	}
+
+	/// What a click on link target `written` opens from a pane on `host`
+	/// working in `base`: a `file://` URL's path ([`file_url`]), any other
+	/// read as [`link_path`] reads it.
+	pub(in crate::view) fn clicked(host: HostId, written: &str, base: PathBuf) -> Self {
+		if written.starts_with("file://") {
+			return Self::at(host, written, base);
+		}
+		let mut path = PathBuf::new();
+		crate::pathlink::resolve_in(&mut path, host, written, &base, &host_home(host));
+		Self::under(host, &path, base)
+	}
+
+	/// `path` on `host`, relative ones under `base`.
+	fn under(host: HostId, path: &Path, base: PathBuf) -> Self {
 		let path = anchored(host, path, || base);
 		if crate::session::hosts::on_this_machine(host) {
 			// A symlink before `..` must be followed before folding, but a

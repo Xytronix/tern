@@ -119,7 +119,7 @@ pub(super) fn follow(app: &mut Tern, pane: u64, mut link: Link, how: Where, rout
 	let file = link.file.clone();
 	let click = Rc::new(Click { pane, focus: app.session.focus_id() });
 	app.lost.click = Some(Rc::clone(&click));
-	file::stat(app, &file, move |app, stat| {
+	file::stat_path(app, &file, move |app, stat| {
 		if app
 			.lost
 			.click
@@ -130,7 +130,14 @@ pub(super) fn follow(app: &mut Tern, pane: u64, mut link: Link, how: Where, rout
 		}
 		let focus = app.session.focus_id();
 		if app.session.pane(pane).is_some() && (focus == click.focus || focus == Some(click.pane)) {
-			go(app, pane, link, how, routes, stat.map(|s| s.kind));
+			let kind = stat.map(|(path, stat)| {
+				// The Files pane reads no `~`, which only the host can expand.
+				if stat.kind == EntryKind::Dir && link.file.path.starts_with("~") {
+					link.file.path = PathBuf::from(path);
+				}
+				stat.kind
+			});
+			go(app, pane, link, how, routes, kind);
 		}
 	});
 }
@@ -553,6 +560,50 @@ pub(super) mod tests {
 		let pane = app.session.focused().expect("a pane").id;
 		app.session.pane_mut(pane).expect("a pane").dir.path = root.clone();
 		follows_links(&mut app, host, &root);
+	}
+
+	#[test]
+	fn a_folder_link_below_a_remote_home_shows_the_folder() {
+		let (dir, mut app) = tern();
+		let root = dunce::canonicalize(dir.path()).expect("a folder");
+		let host = attach(&mut app, &root, wire::VERSION);
+		// Up to `/`, where a further `..` stays.
+		let link = format!("~{}{}/src", "/..".repeat(32), root.display());
+		click(&mut app, host, Path::new(&link));
+		until(&mut app, "the answer", |app| !waiting(app));
+		let shown = app.session.files.root().expect("a folder shows");
+		assert_eq!((shown.key.host, &shown.key.path), (host, &root.join("src")));
+	}
+
+	#[test]
+	fn files_on_a_windows_host_are_listed_with_their_folders() {
+		let (_dir, mut app) = tern();
+		let near = |path: &str, root: &str| crate::files::wire::Near {
+			path: path.to_owned(),
+			root: root.to_owned(),
+		};
+		let shop = r"C:\w\shop";
+		let file = FileRef { host: 3, path: Path::new(r"C:\w\shop\b.rs").to_path_buf() };
+		app.lost.link = Some(Link { file, written: "b.rs".to_owned(), line: None, col: None });
+		app.lost.found = Located {
+			root: shop.to_owned(),
+			near: vec![
+				near(r"C:\w\shop\old\b.rs", shop),
+				near(r"C:\w\shop\src\new\b.rs", shop),
+				near(r"C:\w\tree\new\b.rs", r"C:\w\tree"),
+			],
+			..Located::default()
+		};
+		let mut listed = |query: &str| {
+			let rows = palette::find(&mut app, palette::Scope::Missing, query);
+			rows
+				.into_iter()
+				.map(|row| (row.label, row.sub))
+				.collect::<Vec<_>>()
+		};
+		let row = |dir: &str| ("b.rs".to_owned(), dir.to_owned());
+		assert_eq!(listed(""), [row("old/"), row("src/new/"), row("tree/new/")]);
+		assert_eq!(listed("src/new"), [row("src/new/")]);
 	}
 
 	#[test]

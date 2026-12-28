@@ -108,19 +108,7 @@ fn file_of(app: &Tern, pane: u64, path: &str) -> Result<file::HubPath, String> {
 /// What link target `written` names from `place`, as a click on it reads it.
 fn link_from(place: Option<&Place>, written: &str) -> Option<file::HubPath> {
 	let (host, cwd) = place?;
-	Some(as_clicked(file::HubPath::at(*host, written, cwd.clone()), written))
-}
-
-/// `path`, what link target `written` names, as a click on the link reads it:
-/// `..` leaves the folder as written, also where that is a symlink
-/// ([`crate::pathlink::resolve`]). A `file://` URL's is the system's to follow.
-fn as_clicked(path: file::HubPath, written: &str) -> file::HubPath {
-	match path {
-		file::HubPath::Resolve(path) if !written.starts_with("file://") => {
-			file::HubPath::Resolve(file::normalize(&path))
-		},
-		path => path,
-	}
+	Some(file::HubPath::clicked(*host, written, cwd.clone()))
 }
 
 /// Most names go straight to the hub. If local resolution must run first,
@@ -328,7 +316,7 @@ fn check_folder(app: &mut Tern, look: u64) {
 		.find(|s| s.look == look)
 		.and_then(|s| s.file.as_ref())
 		.and_then(|file| {
-			let path = file.path.parent()?.to_path_buf();
+			let path = crate::pathlink::parent(&file.path)?.to_path_buf();
 			Some(FileRef { host: file.host, path })
 		});
 	let Some(folder) = folder else {
@@ -498,11 +486,15 @@ mod tests {
 	use super::{FileRef, file::HubPath};
 	use crate::session::hosts::HostId;
 
-	fn requested(host: HostId, cwd: &Path, path: &str) -> FileRef {
-		match HubPath::at(host, path, cwd.to_owned()) {
+	fn resolved(path: HubPath) -> FileRef {
+		match path {
 			HubPath::Ready(file) => file,
 			HubPath::Resolve(path) => HubPath::resolve(&path),
 		}
+	}
+
+	fn requested(host: HostId, cwd: &Path, path: &str) -> FileRef {
+		resolved(HubPath::at(host, path, cwd.to_owned()))
 	}
 
 	#[test]
@@ -519,6 +511,23 @@ mod tests {
 		}
 	}
 
+	/// Whatever machine the client is: a Mac reads `C:\x\y` as one name.
+	#[test]
+	fn a_link_on_a_windows_host_is_looked_up_where_a_click_opens_it() {
+		let place = (3, Path::new(r"C:\Users\me\proj").to_path_buf());
+		for (written, expected) in [
+			("../lib/x.rs", r"C:\Users\me\lib\x.rs"),
+			(r"..\lib\x.rs", r"C:\Users\me\lib\x.rs"),
+			("./src/../x.rs", r"C:\Users\me\proj\x.rs"),
+			("D:/a/../x.rs", r"D:\x.rs"),
+			("~/../x.rs", "~/../x.rs"),
+			("file:///C:/Users/me/x.rs", "C:/Users/me/x.rs"),
+		] {
+			let file = resolved(super::link_from(Some(&place), written).expect("a place"));
+			assert_eq!((file.host, file.path.as_path()), (3, Path::new(expected)), "{written}");
+		}
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn a_link_out_of_a_symlink_is_looked_up_where_a_click_opens_it() {
@@ -530,11 +539,8 @@ mod tests {
 		std::fs::write(root.join("far/a.rs"), "").expect("the file behind the symlink");
 		let local = crate::session::hosts::LOCAL;
 		let asked = |written: &str| {
-			let path = HubPath::at(local, written, root.clone());
-			let HubPath::Resolve(path) = super::as_clicked(path, written) else {
-				panic!("`..` is resolved off the main thread");
-			};
-			HubPath::resolve(&path).path
+			let place = (local, root.clone());
+			resolved(super::link_from(Some(&place), written).expect("a place")).path
 		};
 		let mut clicked = std::path::PathBuf::new();
 		crate::pathlink::resolve(&mut clicked, "near/../a.rs", &root, Path::new("/home/me"));
@@ -709,6 +715,18 @@ mod tests {
 		until(&mut app, "the file to go", &|app| {
 			told(app, "src/gone.rs") == Some((FileKind::Missing, false))
 		});
+	}
+
+	/// Its folder is `C:\none`, not the home folder an empty path names. The
+	/// link is written as omp writes a drive path.
+	#[cfg(unix)]
+	#[test]
+	fn a_missing_windows_path_is_not_followed_without_its_folder() {
+		use super::FileKind;
+
+		let (_dir, mut app) = chat(r"[x](/C:\none\x.rs)");
+		until(&mut app, "the answer", &|app| told(app, r"C:\none\x.rs").is_some());
+		assert_eq!(told(&app, r"C:\none\x.rs"), Some((FileKind::Missing, false)));
 	}
 
 	/// A shell under a chat that ended goes to another folder: a click opens
