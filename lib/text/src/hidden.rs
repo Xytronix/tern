@@ -27,6 +27,10 @@ pub enum HiddenText {
 /// characters (zero-width and format characters, the joiners, variation
 /// selectors, blank fillers and tags), the blank braille pattern and the
 /// control characters; not spaces, tabs and line breaks (`\n`, `\r`).
+///
+/// This list is for showing them. `stencil_term::status::invisible` is a
+/// shorter one, for dropping them from a program's status line, and every
+/// character there belongs here too.
 pub const fn is_hidden(ch: char) -> bool {
 	matches!(
 		ch as u32,
