@@ -42,7 +42,7 @@ use windows_sys::{
 
 use super::{
 	Spawn, TermError, conpty, conpty_input, conpty_output,
-	reader::{self, Shared},
+	reader::{self, Received, Shared},
 };
 
 /// A program on a local pseudoconsole.
@@ -59,7 +59,7 @@ pub(super) struct Local {
 	/// The thread reading its output into the queue.
 	reader:  reader::Reader,
 	/// The previous pump's allocation, exchanged for the next output.
-	output:  Vec<u8>,
+	output:  Received,
 	/// Its exit code once known.
 	status:  Option<i32>,
 }
@@ -103,7 +103,7 @@ impl Local {
 		let input = start_writer(conpty_input::TspOverOsc::new(input))?;
 		watch_exit(&process, wake.clone())?;
 		let reader = reader::Reader::start(source, wake)?;
-		Ok(Self { console, process, input, reader, output: Vec::new(), status: None })
+		Ok(Self { console, process, input, reader, output: Received::default(), status: None })
 	}
 
 	/// The output queue.
@@ -112,9 +112,9 @@ impl Local {
 	}
 
 	/// Takes the output for this pump; the caller empties it after parsing.
-	pub(super) fn take_output(&mut self) -> (&mut Vec<u8>, Option<web_time::Instant>) {
-		let at = self.reader.shared().take(&mut self.output);
-		(&mut self.output, at)
+	pub(super) fn take_output(&mut self) -> &mut Received {
+		self.reader.shared().take(&mut self.output);
+		&mut self.output
 	}
 
 	/// Writes `bytes` to the program through its writer thread.

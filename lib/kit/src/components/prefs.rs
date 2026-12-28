@@ -4067,7 +4067,12 @@ pub fn stepper_input<M: PrefsModel>(
 	IconHandle::mount(Icon::Plus, doc, plus);
 	let root = prefs.root;
 	doc.on_event(step_root, EventKind::KeyDown, move |doc, ev| {
-		if ev.mods.primary || ev.mods.secondary || ev.mods.alt {
+		// In the number being typed ([`type_step`]) they move the caret.
+		if ev.mods.primary
+			|| ev.mods.secondary
+			|| ev.mods.alt
+			|| doc.node(ev.target).tag() == Some(Tag::Input)
+		{
 			return;
 		}
 		let button = match ev.key {

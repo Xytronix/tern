@@ -138,6 +138,36 @@ fn the_desktop_command_delay_accepts_an_hour_and_bounds_typed_values() {
 	}
 }
 
+#[test]
+fn arrows_in_a_typed_command_delay_move_the_caret_and_escape_keeps_the_old_value() {
+	const OPEN: &str = r#"click "[aria-label='Type Counts as long after']""#;
+	let (mut session, _dir) = booted("command-caret", 1160.0, 960.0, &["ready"]);
+	session.app().session.settings.agents.notify_long_command = true;
+	run(&mut session, "prefs agents");
+	run(&mut session, r#"prefs search "Counts as long after""#);
+	run(&mut session, "wait 600");
+	let seconds =
+		|session: &mut Session<Tern>| session.app().session.settings.agents.long_command_seconds;
+	assert_eq!(seconds(&mut session), 30);
+
+	run(&mut session, OPEN);
+	for key in ["ArrowLeft", "ArrowRight", "ArrowLeft"] {
+		run(&mut session, &format!("key {key}"));
+		assert_eq!(seconds(&mut session), 30, "{key} steps nothing");
+	}
+	run(&mut session, "type 1");
+	run(&mut session, "key Escape");
+	run(&mut session, "wait 300");
+	assert_eq!(seconds(&mut session), 30, "Escape drops what was typed");
+
+	run(&mut session, OPEN);
+	run(&mut session, "key ArrowLeft");
+	run(&mut session, "type 1");
+	run(&mut session, "key Enter");
+	run(&mut session, "wait 300");
+	assert_eq!(seconds(&mut session), 130, "typed before the 30");
+}
+
 /// Padding's hint says "across, then down": its steppers stay side by side
 /// where a phone has the room, also while one's number is typed.
 #[test]

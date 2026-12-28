@@ -134,7 +134,9 @@ pub enum Event {
 		/// printed no OSC 133 A or C of its own. A start that may be such a
 		/// mark of a program counts as one.
 		/// False for a command that already ran when this screen was restored:
-		/// it may be another run of the line shown before.
+		/// it may be another run of the line shown before. False too for one
+		/// that ran as its connection stalled ([`crate::Inbox::push_stall`]):
+		/// its end may have waited in transit.
 		plain:       bool,
 	},
 	/// A color escape code changed the terminal's colors (OSC 4/10/11/12/17/

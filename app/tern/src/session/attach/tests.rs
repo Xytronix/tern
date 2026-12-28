@@ -2835,12 +2835,17 @@ fn a_live_mark_after_synced_is_timed_in_the_same_pump() {
 fn a_stall_has_no_sync_boundary_to_date_an_in_flight_finish() {
 	use crate::daemon::client::LinkState;
 
-	for buffered in [true, false] {
+	// A busy window may hear of the stall while the start still waits.
+	for (polled, buffered) in [(true, true), (true, false), (false, true), (false, false)] {
 		let mut shell = FarShell::open();
 		shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07", 2);
-		shell.session.poll();
+		if polled {
+			shell.session.poll();
+		}
 		shell.client.link_state(LinkState::Stalled);
-		shell.session.poll();
+		if polled {
+			shell.session.poll();
+		}
 		stencil_time::clock::set_virtual(60_000.0);
 		shell.client.link_state(LinkState::Connected);
 		if !buffered {
@@ -2850,7 +2855,7 @@ fn a_stall_has_no_sync_boundary_to_date_an_in_flight_finish() {
 		}
 		shell.print(b"\x1b]133;D;0\x07", 3);
 		shell.session.poll();
-		assert!(!shell.told(), "buffered: {buffered}");
+		assert!(!shell.told(), "polled: {polled}, buffered: {buffered}");
 		shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=next\x07", 4);
 		shell.session.poll();
 		stencil_time::clock::set_virtual(180_000.0);

@@ -1000,8 +1000,7 @@ pub struct PaneCommands {
 	/// When the running command started, on the wall clock, and where its
 	/// output starts in the scrollback ([`stencil_term::Screen::command_row`]).
 	pub run_mark:       Option<(jiff::Timestamp, Option<u64>)>,
-	/// The running command started on replay or crossed a stall without a sync
-	/// boundary.
+	/// The running command started on replay.
 	pub untimed:        bool,
 	/// The running command reported its status or progress at least once,
 	/// so what it says, not its lifetime, says whether it works

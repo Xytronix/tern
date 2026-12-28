@@ -11,14 +11,19 @@ use std::{
 
 use stencil_thread::{Builder, Qos, Wake};
 
-use super::{Spawn, TermError, port::Port, reader::Shared, spawn};
+use super::{
+	Spawn, TermError,
+	port::Port,
+	reader::{Received, Shared},
+	spawn,
+};
 
 /// A program on a local pseudoterminal.
 pub(super) struct Local {
 	/// The pseudoterminal's master and what crosses it.
 	port:   Arc<Port>,
 	/// The previous pump's allocation, exchanged for the next output.
-	output: Vec<u8>,
+	output: Received,
 	/// The program: this process's child, or one another process handed
 	/// over.
 	pid:    libc::pid_t,
@@ -85,7 +90,7 @@ impl Local {
 	) -> Result<Self, TermError> {
 		stencil_os::fd::set_nonblocking(&master).map_err(|e| TermError::Io(e.to_string()))?;
 		let port = Port::new(master, Shared::new(wake), status.is_none().then_some(pid));
-		let local = Self { port, output: Vec::new(), pid, status };
+		let local = Self { port, output: Received::default(), pid, status };
 		local.port.read()?;
 		Ok(local)
 	}
@@ -101,9 +106,9 @@ impl Local {
 	}
 
 	/// Takes the output for this pump; the caller empties it after parsing.
-	pub(super) fn take_output(&mut self) -> (&mut Vec<u8>, Option<web_time::Instant>) {
-		let at = self.port.out().take(&mut self.output);
-		(&mut self.output, at)
+	pub(super) fn take_output(&mut self) -> &mut Received {
+		self.port.out().take(&mut self.output);
+		&mut self.output
 	}
 
 	/// Stops reading, with everything read queued (see [`Port::stop`]).

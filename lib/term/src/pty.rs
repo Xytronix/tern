@@ -405,6 +405,14 @@ enum Output {
 	Blob(RelayedBlob),
 	Image(RelayedImage),
 	SurfaceFrame(crate::surface::Frame),
+	/// The connection stalled here ([`Inbox::push_stall`]).
+	Stall,
+}
+
+/// Whether `bytes` may hold the end of an OSC string, as a shell mark's:
+/// such output keeps the time it was received.
+fn may_end_osc(bytes: &[u8]) -> bool {
+	memchr::memchr3(7, b'\\', 0x9c, bytes).is_some()
 }
 
 impl Inbox {
@@ -483,8 +491,7 @@ impl Inbox {
 		if let Some(Output::Bytes { bytes: last, credit: owed, at: previous }) = queue.back_mut()
 			&& (*previous == at
 				|| bytes.is_empty()
-				|| (previous.is_some() == at.is_some()
-					&& memchr::memchr3(7, b'\\', 0x9c, &bytes).is_none()))
+				|| (previous.is_some() == at.is_some() && !may_end_osc(&bytes)))
 			&& (bytes.is_empty() || bytes.len() <= SMALL && last.len() < 4096)
 		{
 			if !bytes.is_empty() {
@@ -509,6 +516,13 @@ impl Inbox {
 	/// output, not on a side channel racing the byte parser.
 	pub fn push_surface_frame(&self, frame: crate::surface::Frame) {
 		self.enqueue(Output::SurfaceFrame(frame));
+	}
+
+	/// Notes that the connection stalled at this point in the output: what
+	/// comes after may have waited in transit, so a command running here ends
+	/// at an unknown time ([`crate::Event::CommandFinished`]'s `plain`).
+	pub fn push_stall(&self) {
+		self.enqueue(Output::Stall);
 	}
 
 	fn enqueue(&self, output: Output) {
@@ -1291,25 +1305,38 @@ impl Terminal {
 		let mut changed = match &mut self.backend {
 			#[cfg(native)]
 			Backend::Pty(local) => {
-				let (bytes, at) = local.take_output();
-				let n = bytes.len();
+				let output = local.take_output();
+				let n = output.bytes.len();
 				if n != 0 {
 					let _span = tracing::trace_span!("pty_parse", bytes = n).entered();
 					let screen = self.state.screen_mut();
 					// The reader thread does not share the headless session's
 					// virtual clock.
-					screen.output_at = if stencil_time::clock::is_virtual() {
+					let at_once = if stencil_time::clock::is_virtual() {
 						Some(stencil_time::clock::instant())
+					} else if let [(_, at)] = output.times[..] {
+						Some(at)
 					} else {
-						at
+						None
 					};
-					parse::feed(screen, crate::parser::Feed::Owned(bytes), tee);
-					bytes.clear();
+					if at_once.is_some() {
+						screen.output_at = at_once;
+						parse::feed(screen, crate::parser::Feed::Owned(&mut output.bytes), tee);
+					} else {
+						let mut tee = tee;
+						let ends = output.times[1..].iter().map(|&(from, _)| from).chain([n]);
+						for (&(from, at), end) in output.times.iter().zip(ends) {
+							screen.output_at = Some(at);
+							let part = crate::parser::Feed::Borrowed(&output.bytes[from..end]);
+							parse::feed(screen, part, tee.as_deref_mut());
+						}
+					}
+					output.times.clear();
+					output.bytes.clear();
 					// An owned parser/tee buffer can be much larger than the
 					// queue's normal high-water mark. Don't circulate it forever.
-					if bytes.capacity() > 2 * reader::QUEUE_CAP {
-						bytes.clear();
-						bytes.shrink_to_fit();
+					if output.bytes.capacity() > 2 * reader::QUEUE_CAP {
+						output.bytes.shrink_to_fit();
 					}
 				}
 				n != 0

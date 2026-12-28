@@ -696,6 +696,12 @@ impl Screen {
 		}
 	}
 
+	/// The connection bringing the output stalled here: the end of a command
+	/// running now may wait in transit, so when it came tells nothing.
+	pub(crate) const fn output_stalled(&mut self) {
+		self.shell.command_plain = false;
+	}
+
 	/// Ends the current command, if one was started with `OSC 133;C` (kitty
 	/// ignores an end mark that has no matching start). `restore_input` gives
 	/// the shell's input modes back.

@@ -769,7 +769,21 @@ impl Shared {
 	pub(in crate::daemon) fn push(&self, update: Update) {
 		let open = matches!(update, Update::OpenCall { .. });
 		match update {
-			Update::Link(LinkState::Stalled) => self.meta.stalled.store(true, Ordering::Relaxed),
+			Update::Link(LinkState::Stalled) => {
+				self.meta.stalled.store(true, Ordering::Relaxed);
+				// In the output's own order: the window may hear of the stall
+				// before it parses what came ahead of it.
+				let inboxes: Vec<Inbox> = self
+					.panes
+					.lock()
+					.map
+					.values()
+					.filter_map(|state| state.inbox.clone())
+					.collect();
+				for inbox in inboxes {
+					inbox.push_stall();
+				}
+			},
 			Update::Link(LinkState::Reconnecting { .. }) => {
 				self.meta.stalled.store(false, Ordering::Relaxed);
 			},

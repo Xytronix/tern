@@ -2896,6 +2896,62 @@ fn shell_integration_resume_file_emits_command_lifecycle_in_bash_and_zsh() {
 	}
 }
 
+/// Output waiting for a busy window keeps the time each part was read: a
+/// command's end is no earlier than what it printed before.
+#[cfg(unix)]
+#[test]
+fn a_queued_end_mark_keeps_its_own_time_after_earlier_unread_output() {
+	const SCRIPT: &str = r"stty -echo
+printf '\033]133;C;cmdline=make\007'
+read _
+printf line
+read _
+printf '\033]133;D;0\007'
+read _";
+	let mut term = Terminal::spawn_command(
+		"/bin/sh",
+		&["-c", SCRIPT],
+		&std::env::temp_dir(),
+		80,
+		24,
+		Wake::Noop,
+	)
+	.expect("spawn /bin/sh");
+	let mut events = Vec::new();
+	let started = |e: &crate::Event| matches!(e, crate::Event::CommandStarted { .. });
+	assert!(wait_until(&mut term, Duration::from_secs(30), |term| {
+		events.extend(term.events());
+		events.iter().any(started)
+	}));
+
+	// Nothing pumps from here until both parts wait.
+	let queued = |term: &Terminal, least: usize| {
+		let Backend::Pty(local) = &term.backend else {
+			panic!("a local program")
+		};
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while local.out().queued() < least {
+			assert!(Instant::now() < deadline, "{} bytes queued", local.out().queued());
+			thread::sleep(Duration::from_millis(1));
+		}
+	};
+	term.write(b"\n");
+	queued(&term, "line".len());
+	let printed = Instant::now();
+	term.write(b"\n");
+	queued(&term, "line\x1b]133;D;0\x07".len());
+	let ended = Instant::now();
+	term.pump();
+	let at = term.events().into_iter().find_map(|event| match event {
+		crate::Event::CommandFinished { at, .. } => at,
+		_ => None,
+	});
+	let at = at.expect("the end is timed");
+	assert!(printed <= at, "read {:?} before it was printed", printed - at);
+	assert!(at <= ended, "timed {:?} after it was read", at - ended);
+	assert!(screen_text(&term).contains("line"));
+}
+
 #[test]
 fn only_keys_and_pastes_count_as_typed() {
 	type Act = fn(&mut Terminal);

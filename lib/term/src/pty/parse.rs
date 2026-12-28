@@ -187,6 +187,12 @@ impl Parsed {
 						break;
 					}
 				},
+				// Between two bytes, also inside a token: the rest of a mark
+				// it cut came after it.
+				Output::Stall => {
+					self.screen.output_stalled();
+					self.backlog.pop_front();
+				},
 				_ => match self.backlog.pop_front() {
 					Some(item) if !self.after_token.is_empty() => self.after_token.push(item),
 					Some(Output::SurfaceFrame(frame)) => {
@@ -208,7 +214,7 @@ impl Parsed {
 					Some(Output::Image(image)) => {
 						self.screen.queue_relayed_image(image);
 					},
-					_ => unreachable!("byte chunks are handled above"),
+					_ => unreachable!("byte chunks and stalls are handled above"),
 				},
 			}
 			if stop() {

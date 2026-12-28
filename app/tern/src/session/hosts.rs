@@ -1414,9 +1414,6 @@ impl Session {
 		#[cfg(desktop)]
 		self.resume_reconnecting_host(id, &link);
 		for pane in self.panes.iter_mut().filter(|p| host_of(p.id) == id) {
-			// A stall has no ordered replay boundary. Even after it answers,
-			// the finish of a command in flight may have waited in transit.
-			pane.commands.untimed |= link == LinkState::Stalled;
 			if let Some(term) = &mut pane.term {
 				term.input_disconnected(link != LinkState::Connected);
 			}

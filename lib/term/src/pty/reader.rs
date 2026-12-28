@@ -81,17 +81,34 @@ pub(super) const IDLE: Duration = Duration::from_secs(2);
 /// may be a UI or daemon loop busy elsewhere for a few milliseconds.
 pub(super) const QUEUE_CAP: usize = 1 << 20;
 
-struct Queue {
-	bytes: Vec<u8>,
-	/// Receipt of the first batch waiting for this pump.
-	at:    Option<web_time::Instant>,
+/// Output and when it was read, however long it waits for a pump.
+#[derive(Default)]
+pub(super) struct Received {
+	/// The output, in order.
+	pub(super) bytes: Vec<u8>,
+	/// Where in `bytes` output read at another time starts, and that time.
+	/// None without output, else the first starts at 0.
+	pub(super) times: Vec<(usize, web_time::Instant)>,
+}
+
+impl Received {
+	/// Notes that `next`, about to be appended, was read now. Only a shell
+	/// mark's end is timed: output that cannot hold one stays with what came
+	/// before it.
+	fn stamp(&mut self, next: &[u8]) {
+		if self.bytes.is_empty() || super::may_end_osc(next) {
+			self
+				.times
+				.push((self.bytes.len(), web_time::Instant::now()));
+		}
+	}
 }
 
 /// A terminal's output queue as the thread filling it and the consumer
 /// taking it share it.
 pub(super) struct Shared {
-	/// The bytes queued by the PTY reader.
-	queue:     Mutex<Queue>,
+	/// The output queued by the PTY reader.
+	queue:     Mutex<Received>,
 	/// Wakes the consumer.
 	wake:      Wake,
 	/// Signaled when the consumer takes the queue, or the thread must stop.
@@ -110,7 +127,7 @@ impl Shared {
 	/// A queue that runs `wake` for its consumer.
 	pub(super) const fn new(wake: Wake) -> Self {
 		Self {
-			queue: Mutex::new(Queue { bytes: Vec::new(), at: None }),
+			queue: Mutex::new(Received { bytes: Vec::new(), times: Vec::new() }),
 			wake,
 			taken: Condvar::new(),
 			stopping: AtomicBool::new(false),
@@ -136,9 +153,7 @@ impl Shared {
 		let wake = {
 			let mut queue = self.queue.lock();
 			let empty = queue.bytes.is_empty();
-			if empty {
-				queue.at = Some(web_time::Instant::now());
-			}
+			queue.stamp(&buf[..n]);
 			// Don't trade a tiny echo for a 64 KiB allocation that a quiet
 			// terminal then holds onto. Backlogged batches append in order.
 			if empty && n >= BATCH / 4 {
@@ -190,18 +205,17 @@ impl Shared {
 		self.stopping.load(Ordering::Relaxed)
 	}
 
-	/// Takes the queue into the consumer's empty `buf`, leaving its previous
-	/// allocation for the next read. A thread waiting for room goes on.
-	pub(super) fn take(&self, buf: &mut Vec<u8>) -> Option<web_time::Instant> {
-		debug_assert!(buf.is_empty());
+	/// Takes the queue into the consumer's empty `into`, leaving its previous
+	/// allocations for the next read. A thread waiting for room goes on.
+	pub(super) fn take(&self, into: &mut Received) {
+		debug_assert!(into.bytes.is_empty() && into.times.is_empty());
 		let mut queue = self.queue.lock();
 		if !queue.bytes.is_empty() {
-			std::mem::swap(&mut queue.bytes, buf);
-			if buf.len() >= QUEUE_CAP {
+			std::mem::swap(&mut *queue, into);
+			if into.bytes.len() >= QUEUE_CAP {
 				self.taken.notify_one();
 			}
 		}
-		queue.at.take()
 	}
 
 	/// What wakes the consumer.
@@ -232,9 +246,7 @@ impl Shared {
 		let wake = {
 			let mut queue = self.queue.lock();
 			let empty = queue.bytes.is_empty();
-			if empty {
-				queue.at = Some(web_time::Instant::now());
-			}
+			queue.stamp(bytes);
 			queue.bytes.extend_from_slice(bytes);
 			empty
 		};
@@ -449,24 +461,25 @@ fn read_pipe(source: &mut (impl Read + Send), shared: &Shared) {
 
 #[cfg(test)]
 mod tests {
-	use super::{BATCH, Shared, Wake};
+	use super::{BATCH, Received, Shared, Wake};
 
 	#[test]
 	fn taking_output_recycles_storage_and_rearms_one_wake_for_ordered_appends() {
 		let (wake, wakes) = flume::unbounded();
 		let shared = Shared::new(Wake::Channel(wake));
 		let mut reader = vec![b'a'; BATCH];
-		let mut consumer = Vec::with_capacity(BATCH);
-		let (first, spare) = (reader.as_ptr(), consumer.as_ptr());
+		let mut consumer = Received { bytes: Vec::with_capacity(BATCH), times: Vec::new() };
+		let (first, spare) = (reader.as_ptr(), consumer.bytes.as_ptr());
 
 		// The suffix of the read buffer didn't come from this read.
 		shared.push(&mut reader, BATCH / 2);
 		shared.take(&mut consumer);
-		assert_eq!(consumer.as_ptr(), first);
-		assert_eq!(consumer.len(), BATCH / 2);
-		assert!(consumer.iter().all(|&b| b == b'a'));
+		assert_eq!(consumer.bytes.as_ptr(), first);
+		assert_eq!(consumer.bytes.len(), BATCH / 2);
+		assert!(consumer.bytes.iter().all(|&b| b == b'a'));
 		assert_eq!(wakes.try_iter().count(), 1);
-		consumer.clear();
+		consumer.bytes.clear();
+		consumer.times.clear();
 
 		reader.resize(BATCH, b'b');
 		shared.push(&mut reader, BATCH / 2);
@@ -475,9 +488,9 @@ mod tests {
 		reader.extend_from_slice(b"end");
 		shared.push(&mut reader, 3);
 		shared.take(&mut consumer);
-		assert_eq!(consumer.len(), BATCH / 2 + 4);
-		assert!(consumer[..BATCH / 2].iter().all(|&b| b == b'b'));
-		assert_eq!(&consumer[BATCH / 2..], b"!end");
+		assert_eq!(consumer.bytes.len(), BATCH / 2 + 4);
+		assert!(consumer.bytes[..BATCH / 2].iter().all(|&b| b == b'b'));
+		assert_eq!(&consumer.bytes[BATCH / 2..], b"!end");
 		assert_eq!(wakes.try_iter().count(), 1);
 	}
 }
