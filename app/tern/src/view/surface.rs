@@ -252,18 +252,22 @@ impl Typing {
 			.filter(|surface| surface.id() == field.sf)
 			.is_some_and(|surface| match focused_field(surface) {
 				Some(id) => {
-					is_composer(surface, id) == field.composer && (field.composer || id == field.id)
+					is_composer(surface, id) == field.composer
+						&& (id == field.id || self.asleep && field.composer)
 				},
 				// A chat wakes over several frames, its focus maybe last.
 				None => self.asleep,
 			})
 	}
 
-	/// Notes that the chat of the field `surfaces` still give the keys to fell
-	/// asleep, or is awake with its focus back.
+	/// Goes on with `surfaces`, which it [`holds`](Self::holds) for, as their
+	/// chat falls asleep or is awake with its focus back.
 	fn follow(&mut self, surfaces: &stencil_term::Surfaces) {
-		self.asleep =
-			asleep(surfaces) || self.asleep && editing(surfaces).and_then(focused_field).is_none();
+		if asleep(surfaces) {
+			self.asleep = true;
+		} else if self.asleep && editing(surfaces).and_then(focused_field).is_some() {
+			*self = Self::of(surfaces);
+		}
 	}
 }
 

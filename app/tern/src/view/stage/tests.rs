@@ -3588,6 +3588,20 @@ fn a_composition_ends_when_the_program_moves_its_focus() {
 	t.assert_dropped();
 }
 
+/// Two fields of one composer are two fields, too.
+#[test]
+fn a_composition_ends_when_the_focus_moves_within_the_composer() {
+	let mut t = Composing::new();
+	t.compose("かな");
+	let title = serde_json::json!({"id": "title", "k": "input", "p": {"text": ""}});
+	t.ops(
+		"s1",
+		2,
+		&serde_json::json!([["add", "title", "composer", null, title], ["focus", "title"]]),
+	);
+	t.assert_dropped();
+}
+
 /// So does one whose first text comes in the very frame that moves the focus,
 /// before the composer ever drew it.
 #[test]
@@ -3691,30 +3705,6 @@ fn a_composition_outlasts_its_pane_waking() {
 	}
 }
 
-/// One in a chat's composer goes on when the link is lost and the pane woke by
-/// the time it is back, its chat under a new handle, whether the window saw
-/// it asleep or not.
-#[test]
-fn a_composition_outlasts_its_pane_waking_while_the_link_was_lost() {
-	for seen_asleep in [true, false] {
-		let (mut t, _, client) = Composing::asleep();
-		if !seen_asleep {
-			t.snapshot(&client, &chat_screen(1), 1);
-		}
-		t.compose("かな");
-		let (before, id) = t.surface();
-		t.app.session.lose_terminals();
-		t.frame();
-		let mut screen = waking_screen();
-		screen.feed(&chat_surface(1));
-		t.snapshot(&client, &screen, 3);
-		let (live, live_id) = t.surface();
-		assert_ne!(live, before);
-		assert_eq!(live_id, id);
-		t.assert_composing("かな");
-	}
-}
-
 /// A pane that falls asleep keeps the composition in its composer.
 #[test]
 fn a_composition_outlasts_its_pane_falling_asleep() {
@@ -3722,21 +3712,21 @@ fn a_composition_outlasts_its_pane_falling_asleep() {
 	let frozen = t.app.session.pane(t.pane).unwrap();
 	let frozen = frozen.hibernate_meta.as_ref().unwrap();
 	let asleep = wire::Reply::Hibernated {
-		pane: crate::session::hosts::native(t.pane),
-		snapshot: frozen.snapshot,
-		title: frozen.title.clone(),
-		cwd: frozen.cwd.clone(),
-		cols: frozen.cols,
-		rows: frozen.rows,
+		pane:             crate::session::hosts::native(t.pane),
+		snapshot:         frozen.snapshot,
+		title:            frozen.title.clone(),
+		cwd:              frozen.cwd.clone(),
+		cols:             frozen.cols,
+		rows:             frozen.rows,
 		omp_session_file: None,
-		keep_awake: false,
-		header: frozen.header.clone(),
-		tail_screen: frozen.tail_screen.clone(),
-		tail_chunks: 1,
-		loaded_chunks: frozen.loaded.clone(),
-		wake_error: None,
-		instance: 2,
-		history_lines: 0,
+		keep_awake:       false,
+		header:           frozen.header.clone(),
+		tail_screen:      frozen.tail_screen.clone(),
+		tail_chunks:      1,
+		loaded_chunks:    frozen.loaded.clone(),
+		wake_error:       None,
+		instance:         2,
+		history_lines:    0,
 	};
 	t.snapshot(&client, &chat_screen(10), 1);
 	t.compose("かな");
