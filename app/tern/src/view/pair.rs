@@ -16,7 +16,10 @@ use stencil_kit::ToastLevel;
 use super::Tern;
 #[cfg(desktop)]
 use super::services::Capability;
-use crate::daemon::remote::pair::{Link, is_pair_link};
+use crate::daemon::{
+	identity::marked_name,
+	remote::pair::{Link, is_pair_link},
+};
 
 #[cfg(desktop)]
 pub(in crate::view) fn install(app: &mut Tern) {
@@ -73,7 +76,7 @@ pub fn pair(app: &mut Tern, link: &Link) {
 		stencil_kit::toast_level(
 			&mut app.ui,
 			ToastLevel::Error,
-			&tr!("stage.pair.could_not_pair_with", link_name = AsRef::<str>::as_ref(&link.name)),
+			&tr!("stage.pair.could_not_pair_with", link_name = &*marked_name(&link.name)),
 			&error,
 		);
 	}

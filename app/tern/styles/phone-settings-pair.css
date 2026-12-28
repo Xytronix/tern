@@ -195,7 +195,7 @@
 		}
 
 		/* ---------- the confirm card, in the camera's place. Names and keys come from the code: they
-		   wrap, never cut */
+		   wrap, never cut; a character wider than its line shrinks the text */
 		.tn-pp-card {
 			margin: 12px 12px 0;
 			padding: 18px 0 4px;
@@ -203,6 +203,11 @@
 			background: var(--fill-1);
 			box-shadow: inset 0 0 0 1px var(--l1);
 			animation: tnPpRise 0.42s var(--out);
+			:is(.ps-val, .tn-pp-t, .tn-pp-m, .tn-pp-note) {
+				white-space: normal;
+				overflow-wrap: anywhere;
+				text-fit: shrink;
+			}
 			.ps-group {
 				margin: 14px 12px 0;
 				background: var(--fill-2);
@@ -223,8 +228,6 @@
 				font-size: 14px;
 				color: var(--t1);
 				text-align: end;
-				white-space: normal;
-				overflow-wrap: anywhere;
 			}
 		}
 		.tn-pp-who {
@@ -251,7 +254,6 @@
 		.tn-pp-id {
 			flex: 1;
 			min-width: 0;
-			overflow-wrap: anywhere;
 		}
 		.tn-pp-t {
 			font: 600 18px/23px var(--sans);
@@ -274,7 +276,6 @@
 			font: 13px/18px var(--sans);
 			color: var(--t3);
 			text-wrap: pretty;
-			overflow-wrap: anywhere;
 		}
 	}
 }

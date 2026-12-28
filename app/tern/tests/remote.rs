@@ -41,6 +41,7 @@ use stencil_color::Rgba8;
 use stencil_net::{pins::KnownHosts, testing::relay::LoopbackRelay};
 use stencil_sshkey::PrivateKey;
 use stencil_term::{Config, SurfaceEnv, SurfaceMode, Terminal, Theme};
+use stencil_ui::TextPos;
 use stencil_window::{ClipboardData, Doc, Image};
 use tern::{
 	browse::{Listing, Source},
@@ -1849,6 +1850,7 @@ fn switch_host_uses_the_keyboard_for_saved_and_attached_hosts() {
 /// marker.
 #[test]
 fn trusting_a_host_key_shows_all_of_the_name_and_the_key() {
+	use stencil_ui::{InputEvent, Modifiers, ScrollPhase};
 	use tern::{session::hosts::HostState, settings};
 
 	// Connecting reads the pinned keys of the process-wide configuration.
@@ -1896,6 +1898,7 @@ fn trusting_a_host_key_shows_all_of_the_name_and_the_key() {
 			stencil_window::update(app, now);
 		}
 	};
+	let mut raised = 0;
 	for (ui_font, (name, drawn)) in [13, 20]
 		.into_iter()
 		.flat_map(|font| names.iter().map(move |name| (font, name)))
@@ -1938,14 +1941,8 @@ fn trusting_a_host_key_shows_all_of_the_name_and_the_key() {
 					let (scroll, client) = (ui.scroll_size(el), ui.client_size(el));
 					assert!(scroll.w <= client.w + 1.0, "{part} at {ui_font} is cut across");
 					assert!(scroll.h <= client.h + 4.0, "{part} at {ui_font} is cut below");
-					// At Medium the page's foot is under the screen: scrolling
-					// brings the sheet up to it, then scrolls the page.
-					let page = ui.closest(el, ".ps-body");
-					let reached = page.is_some_and(|page| {
-						let p = ui.rect_now(page).raw();
-						r.y + r.h <= p.y + p.h + 0.5 || ui.max_scroll(page)[1] > 0.0
-					});
-					assert!(r.y >= 0.0 && (r.y + r.h <= 568.5 || reached), "{part}: {r:?}");
+					let pinned = ui.closest(el, ".ps-body").is_none();
+					assert!(!pinned || (r.y >= 0.0 && r.y + r.h <= 568.5), "{part}: {r:?}");
 				}
 			}
 			assert!(said.contains(drawn.as_str()), "the host's name: {said:?}");
@@ -1956,10 +1953,62 @@ fn trusting_a_host_key_shows_all_of_the_name_and_the_key() {
 					assert!(said.contains(block), "{block} of the key: {said}");
 				}
 			}
+			// The key's last character comes into view under the wheel, which
+			// brings the sheet up from Medium first.
+			let mid = app.ui.query_all(".ps-sheet.ps-mid").expect("a selector");
+			let mut turns = 0;
+			while !key_end_shows(&app, print, changed) {
+				let body = app.ui.query_all(".ps-sheet .ps-body").expect("a selector")[0];
+				let before = (app.ui.rect_now(body).raw().y, app.ui.node(body).scroll[1]);
+				let r = app.ui.rect_now(body).raw();
+				app.ui.handle_input(InputEvent::Wheel {
+					x:        r.x + r.w / 2.0,
+					y:        r.y + 20.0,
+					dx:       0.0,
+					dy:       40.0,
+					precise:  true,
+					phase:    ScrollPhase::Changed,
+					momentum: ScrollPhase::None,
+					mods:     Modifiers::default(),
+				});
+				frames(&mut app);
+				let after = (app.ui.rect_now(body).raw().y, app.ui.node(body).scroll[1]);
+				assert_ne!(before, after, "the key's end never shows: {name:?} at {ui_font}");
+				turns += 1;
+			}
+			if changed && turns > 0 {
+				assert_eq!(mid.len(), 1, "it opened at Medium");
+				let mid = app.ui.query_all(".ps-sheet.ps-mid").expect("a selector");
+				assert!(mid.is_empty(), "and rose to Large");
+				raised += 1;
+			}
 			view::phone_sheet::close(&mut app);
 			frames(&mut app);
 		}
 	}
+	assert!(raised > 0, "some key starts below the screen");
+}
+
+/// Whether the last character of the key `print` is in sight in the open
+/// sheet: in its body, above its foot and on the screen.
+fn key_end_shows(app: &Tern, print: &str, changed: bool) -> bool {
+	let ui = &app.ui;
+	let all = |selector| ui.query_all(selector).expect("a selector");
+	let r = if changed {
+		let text = ui.children(all(".tn-hc-say")[0])[0];
+		let end = ui.text_content(text).find(print).expect("the key") + print.len();
+		let ends = (TextPos::new(ui, text, end - 1), TextPos::new(ui, text, end));
+		ui.char_rects(ends.0, ends.1)[0].2
+	} else {
+		ui.rect_now(*all(".tn-hs-blk").last().expect("the key"))
+			.raw()
+	};
+	let body = ui.rect_now(all(".ps-sheet .ps-body")[0]).raw();
+	let foot = all(".ps-sheet > .ps-foot:not([hidden])")
+		.first()
+		.map_or(f32::INFINITY, |&foot| ui.rect_now(foot).raw().y);
+	let bottom = (body.y + body.h).min(foot).min(ui.viewport.h);
+	r.h > 0.0 && r.y >= body.y - 0.5 && r.y + r.h <= bottom + 0.5
 }
 
 #[test]

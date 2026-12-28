@@ -28,6 +28,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use stencil_os::user;
+use stencil_textbuf::segment::next_grapheme;
 use stencil_ui::text::is_hidden;
 
 /// Pane environment variable holding the pane's [`Identity`] as JSON.
@@ -236,26 +237,48 @@ pub fn hostname() -> String {
 	}
 }
 
+/// The most characters of one grapheme cluster [`marked_name`] keeps as they
+/// are, above what real spelling joins: a line cannot wrap inside a cluster,
+/// so one of dozens of letters could run off the screen, and marks stacked
+/// higher cover each other.
+const MAX_CLUSTER: usize = 6;
+
 /// Whether `c` in a computer's or user's name hides, reorders the text
 /// around it or leaves a gap: any white space but a space, which no name
 /// needs and some of which breaks the line (U+2028).
-pub const fn hides(c: char) -> bool {
+const fn hides(c: char) -> bool {
 	is_hidden(c) || (c.is_whitespace() && c != ' ')
 }
 
-/// `name` for a question about the computer's key, each character that
-/// [`hides`] as a marker (`<U+2028>`).
+/// `name`, a computer's or user's, for a question about trusting it: what
+/// would not show is a marker (`<U+2028>`).
+///
+/// These are characters that hide or reorder text, the spaces a line may
+/// collapse or drop where it wraps (at either end, or after another space) and
+/// the characters of a grapheme cluster past what a line has room for. A `<`
+/// that would spell such a marker is one too.
 pub fn marked_name(name: &str) -> Cow<'_, str> {
-	if !name.contains(hides) {
+	if name.bytes().all(|b| b.is_ascii_graphic() && b != b'<') {
 		return Cow::Borrowed(name);
 	}
 	let mut out = String::with_capacity(name.len() + 16);
-	for c in name.chars() {
-		if hides(c) {
-			let _ = write!(out, "<U+{:04X}>", u32::from(c));
-		} else {
-			out.push(c);
+	let (mut at, mut spaced) = (0, true);
+	while at < name.len() {
+		let end = next_grapheme(name, at);
+		for (i, (offset, c)) in name[at..end].char_indices().enumerate() {
+			let rest = &name[at + offset..];
+			let marked = hides(c)
+				|| i >= MAX_CLUSTER
+				|| (c == ' ' && (spaced || rest.len() == 1))
+				|| rest.starts_with("<U+");
+			if marked {
+				let _ = write!(out, "<U+{:04X}>", u32::from(c));
+			} else {
+				out.push(c);
+			}
+			spaced = c == ' ';
 		}
+		at = end;
 	}
 	Cow::Owned(out)
 }
@@ -267,6 +290,29 @@ mod tests {
 	/// A remote hop.
 	fn hop(principal: &str, host: &str) -> Hop {
 		Hop::new(principal, Method::Tailscale, "100.64.0.9", host, "me")
+	}
+
+	#[test]
+	fn a_name_shows_whatever_a_line_would_not() {
+		for (name, shown) in [
+			("build-01", "build-01"),
+			("Build Team", "Build Team"),
+			("Build  Team", "Build <U+0020>Team"),
+			(" Build ", "<U+0020>Build<U+0020>"),
+			("\u{2028}studio\u{a0}", "<U+2028>studio<U+00A0>"),
+			("می\u{200c}خواهم", "می<U+200C>خواهم"),
+			("a\u{202e}b", "a<U+202E>b"),
+			("a<U+202E>b", "a<U+003C>U+202E>b"),
+			("a<b", "a<b"),
+			("工作站 स्त्री", "工作站 स्त्री"),
+		] {
+			assert_eq!(marked_name(name), shown, "{name:?}");
+		}
+		// Hangul's leading letters join without end.
+		assert_eq!(
+			marked_name(&"\u{1100}".repeat(8)),
+			format!("{}<U+1100><U+1100>", "\u{1100}".repeat(6))
+		);
 	}
 
 	#[test]

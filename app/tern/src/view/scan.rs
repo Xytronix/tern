@@ -38,7 +38,10 @@ use super::{
 	stage,
 	touch::{self, Haptic},
 };
-use crate::daemon::remote::pair::{Link, SECRET_LEN, is_pair_link, sample_host};
+use crate::daemon::{
+	identity::marked_name,
+	remote::pair::{Link, SECRET_LEN, is_pair_link, sample_host},
+};
 
 const SCAN: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/scan.css");
 
@@ -135,9 +138,9 @@ fn mount_feed(app: &mut Tern, root: NodeId, feed: NodeId) {
 
 /// A code read on the phone, waiting for Pair or Cancel.
 struct Found {
-	/// The link as read.
+	/// The link as read: what Pair pairs with.
 	url:       String,
-	/// What the user is being asked to trust.
+	/// What the user is being asked to trust, as [`marked_name`] shows it.
 	name:      String,
 	user:      String,
 	/// The host key's whole fingerprint.
@@ -620,8 +623,8 @@ fn found(app: &mut Tern, url: String) {
 	touch::haptic(app, Haptic::Medium);
 	app.scan.found = Some(Found {
 		url,
-		name: link.name,
-		user: link.user,
+		name: marked_name(&link.name).into_owned(),
+		user: marked_name(&link.user).into_owned(),
 		key: link.fingerprint,
 		whole_key: false,
 		expires: link.expires,

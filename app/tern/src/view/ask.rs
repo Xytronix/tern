@@ -46,6 +46,7 @@ use super::{
 	reactive::{self, Change, Phase, Reaction},
 };
 use crate::{
+	daemon::identity::marked_name,
 	limits::Limits,
 	paste::{self, Paste, Target},
 	session::{
@@ -851,9 +852,9 @@ pub fn resume_session(app: &mut Tern, host: HostId, file: String, on: &str) {
 /// keys ([`super::pair::pair`]).
 #[cfg(native)]
 pub fn pair(app: &mut Tern, link: crate::daemon::remote::pair::Link) {
-	let name = paste::replace_controls(&link.name);
-	let mut facts =
-		vec![tr!("stage.ask.address", link_spec = stencil_i18n::Arg::display(&(link.spec())),)];
+	let name = marked_name(&link.name);
+	let address = link.spec().to_string();
+	let mut facts = vec![tr!("stage.ask.address", link_spec = &*marked_name(&address))];
 	if !link.addrs.is_empty() {
 		let addrs: Vec<String> = link.addrs.iter().map(ToString::to_string).collect();
 		facts.push(tr!(
@@ -868,14 +869,14 @@ pub fn pair(app: &mut Tern, link: crate::daemon::remote::pair::Link) {
 	let detail = tr!(
 		"stage.ask.pairing_detail",
 		facts = facts.join("\n"),
-		name = &name,
-		user = paste::replace_controls(&link.user)
+		name = &*name,
+		user = &*marked_name(&link.user)
 	);
 	if let Some(open) = app.asks.pairing.take() {
 		open.close(&mut app.ui);
 	}
 	let scope = over(app);
-	let handle = Dialog::new(tr!("stage.ask.pair_with", name = AsRef::<str>::as_ref(&name)))
+	let handle = Dialog::new(tr!("stage.ask.pair_with", name = &*name))
 		.alert()
 		.icon(Icon::Smartphone)
 		.primary(tr!("stage.ask.pair"), move |doc| {
