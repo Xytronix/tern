@@ -96,13 +96,13 @@ fn skin() -> SwitchSkin {
 	}
 }
 
-/// The program never heard of `node`'s flip: it flips back ([`super::undo`]).
+/// The program never heard of `node`'s flip: it shows the state heard last
+/// ([`super::undo`]).
 pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
 	let Some(on) = event.get("value").and_then(Value::as_bool) else {
 		return false;
 	};
-	st.local.checks.insert(local_key(node).into_owned(), !on);
-	true
+	st.local.checks.undo(&local_key(node), |&made| made == on)
 }
 
 /// Builds or patches a `switch` node on the kit's retained [`Switch`].
@@ -120,7 +120,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	sw.prop = Some(prop);
 	sw.key = Some(key.clone().into_owned());
 	sw.disabled = reason.is_some();
-	let on = cx.st.local.checks.get(&key).copied().unwrap_or(prop);
+	let on = cx.st.local.checks.made(&key).unwrap_or(prop);
 	sw.shown = Some(on);
 	// A compact switch is the row (label + track) the sheet reverses.
 	let layout = match new.variant {
@@ -176,7 +176,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 			if let Some(m) = st.nodes.get_mut(&id) {
 				m.state::<Sw>().shown = Some(next);
 			}
-			st.local.checks.insert(key, next);
+			st.local.checks.make(key, next, st.taken);
 			st.event(json!({ "ev": "change", "id": id, "value": next }));
 			st.dirty = true;
 			true

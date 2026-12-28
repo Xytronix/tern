@@ -144,9 +144,6 @@ struct El {
 	reported: Option<EpochId>,
 	/// The control, when the element is one.
 	control:  Option<Drawn>,
-	/// The radio of its group this one took over from when last picked, by
-	/// node id.
-	was:      Option<String>,
 }
 
 /// The `tag` prop (`div` when absent).
@@ -418,7 +415,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 			}
 		}
 	}
-	let on = cx.st.local.checks.get(&c.key).copied().unwrap_or(c.checked);
+	let on = cx.st.local.checks.made(&c.key).unwrap_or(c.checked);
 	let id = node.id().to_owned();
 	// The kit checkbox carries the role, `aria-checked`, the state classes
 	// and pointer-only focus; surface keeps the `checked` attribute its glyph
@@ -474,7 +471,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 			}
 			// The glyph reads `checked`, which the kit does not set.
 			draw_checked(ui, el, next);
-			st.local.checks.insert(key, next);
+			st.local.checks.make(key, next, st.taken);
 			st.flipped(&id);
 			st.dirty = true;
 			true
@@ -589,7 +586,7 @@ pub fn values(doc: &Document, node: &Node, st: &State) -> Option<Value> {
 		let Some(name) = c.name else {
 			continue;
 		};
-		let on = st.local.checks.get(&c.key).copied().unwrap_or(c.checked);
+		let on = st.local.checks.made(&c.key).unwrap_or(c.checked);
 		let member = (c.check, c.value, on);
 		match groups.iter_mut().find(|(g, _)| *g == name) {
 			Some((_, members)) => members.push(member),
@@ -641,7 +638,7 @@ fn flip(st: &mut State, ui: &mut UiDoc, id: &str) -> bool {
 	}
 	let key = c.key.clone();
 	draw_checked(ui, el, !on);
-	st.local.checks.insert(key, !on);
+	st.local.checks.make(key, !on, st.taken);
 	st.flipped(id);
 	true
 }
@@ -671,26 +668,26 @@ fn click_label(st: &mut State, ui: &mut UiDoc, label: NodeId, ev: &mut Event) {
 	}
 }
 
-/// The program never heard of control `node`'s flip: a checkbox flips back, a
-/// radio gives way to the one it took over from ([`super::undo`]).
+/// The program never heard of control `node`'s flip: it shows the state heard
+/// last, and so does the rest of a radio's group, which its pick unchecked
+/// ([`super::undo`]).
 pub fn undo(st: &mut State, doc: &Document, node: &Node, event: &Value) -> bool {
 	let (Some(c), Some(on)) = (control(node), event.get("checked").and_then(Value::as_bool)) else {
 		return false;
 	};
-	let was = st
-		.nodes
-		.get_mut(node.id())
-		.and_then(|m| m.state::<El>().was.take());
-	if let Some(peer) = was.and_then(|id| doc.get(&id))
-		&& let Some(pc) = control(peer)
-	{
-		st.local.checks.insert(pc.key.into_owned(), true);
-		if let Some(m) = st.nodes.get_mut(peer.id()) {
-			m.version = None;
-		}
-		st.redraw(peer.id());
+	if !st.local.checks.undo(&c.key, |&made| made == on) {
+		return false;
 	}
-	st.local.checks.insert(c.key.into_owned(), !on);
+	for peer in group(doc, node, &c) {
+		if let Some(pc) = control(peer)
+			&& st.local.checks.undo(&pc.key, |_| true)
+		{
+			if let Some(m) = st.nodes.get_mut(peer.id()) {
+				m.version = None;
+			}
+			st.redraw(peer.id());
+		}
+	}
 	true
 }
 
@@ -701,32 +698,19 @@ pub fn changed(cx: &mut Cx<'_>, node: &Node) {
 		return;
 	};
 	let doc = cx.doc();
-	let on = cx.st.local.checks.get(&c.key).copied().unwrap_or(c.checked);
+	let on = cx.st.local.checks.made(&c.key).unwrap_or(c.checked);
 	if on {
-		let mut was = None;
 		for peer in group(doc, node, &c) {
 			let Some(pc) = control(peer) else {
 				continue;
 			};
-			if cx
-				.st
-				.local
-				.checks
-				.get(&pc.key)
-				.copied()
-				.unwrap_or(pc.checked)
-			{
-				was = Some(peer.id().to_owned());
-			}
-			cx.st.local.checks.insert(pc.key.into_owned(), false);
+			let batch = cx.st.taken;
+			cx.st.local.checks.make(pc.key.into_owned(), false, batch);
 			if let Some(m) = cx.st.nodes.get(peer.id())
 				&& cx.ui.contains(m.el)
 			{
 				draw_checked(cx.ui, m.el, false);
 			}
-		}
-		if let Some(m) = cx.st.nodes.get_mut(node.id()) {
-			m.state::<El>().was = was;
 		}
 	}
 	let mut ev = json!({ "ev": "change", "id": node.id(), "value": c.value, "checked": on });

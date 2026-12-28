@@ -230,6 +230,15 @@ impl Chat {
 	}
 
 	fn release(&mut self, at: Vec2, pointer: Pointer, button: PointerButton) {
+		self.lift(at, pointer, button);
+		// A frame of the document alone may come before the window's.
+		self.now += 1.0;
+		frame_at(&mut self.app, self.now);
+		self.frame();
+	}
+
+	/// [`Self::release`] before any frame.
+	fn lift(&mut self, at: Vec2, pointer: Pointer, button: PointerButton) {
 		self.input(InputEvent::PointerUp {
 			x: at.x,
 			y: at.y,
@@ -237,10 +246,31 @@ impl Chat {
 			pointer,
 			mods: Modifiers::default(),
 		});
-		// A frame of the document alone may come before the window's.
-		self.now += 1.0;
-		frame_at(&mut self.app, self.now);
+	}
+
+	/// Clicks at each of `spots` before the next frame, so that the program is
+	/// told of all of it at once or, the link turning `before` the first press
+	/// and `during` it, of nothing: what reached it.
+	fn click_at_once(
+		&mut self,
+		spots: &[Vec2],
+		before: usize,
+		during: usize,
+	) -> (Vec<u8>, Vec<String>) {
+		(0..before).for_each(|_| self.turn());
+		for (i, &at) in spots.iter().enumerate() {
+			self.down(at);
+			if i == 0 {
+				(0..during).for_each(|_| self.turn());
+			}
+			self.lift(at, Pointer::MOUSE, PointerButton::Primary);
+		}
 		self.frame();
+		if (before + during) % 2 == 1 {
+			self.turn();
+		}
+		self.frame();
+		self.said()
 	}
 
 	/// What reached the program since the last call: the keys pressed for it,
@@ -801,6 +831,12 @@ fn a_dropped_radio_gives_way_to_the_pick_heard_before() {
 			assert_eq!(now, [false, false, true], "{id}: {before}, {during}");
 		}
 	}
+	let spots = ["m", "s"].map(|id| chat.at(&format!("[data-id='{id}']")));
+	for (before, during) in STALE {
+		assert_eq!(chat.click_at_once(&spots, before, during).1, [""; 0]);
+		let now = checked(&chat, "[data-id='form'] [role='radio']");
+		assert_eq!(now, [false, false, true], "two at once: {before}, {during}");
+	}
 	let at = chat.at("[data-id='go']");
 	chat.down(at);
 	chat.up(at);
@@ -857,6 +893,19 @@ fn a_dropped_menu_check_is_taken_back() {
 				assert_eq!(got, (vec![], heard.clone()), "{title} {act}: {before}, {during}");
 			}
 		}
+		// Two picks, the menu opened again between them, before a frame.
+		for acts in [["follow", "follow"], ["m", "s"]] {
+			for (before, during) in STALE {
+				chat.click(title, 0, 0);
+				(0..3).for_each(|_| chat.frame());
+				let [first, second] =
+					acts.map(|act| chat.at(&format!("[data-id='it'] [data-act='{act}']")));
+				let spots = [first, chat.at(title), second];
+				assert_eq!(chat.click_at_once(&spots, before, during).1, [""; 0]);
+				let now = checked(&chat, "[data-id='it'] .sf-menu-item");
+				assert_eq!(now, heard, "{title} {acts:?}: {before}, {during}");
+			}
+		}
 	}
 }
 
@@ -907,13 +956,12 @@ fn a_dropped_drag_goes_back_to_the_step_heard_last() {
 	}
 }
 
-/// A control shows what the program knows again once its change was dropped, so
-/// that the next click asks for the change anew.
-#[test]
-fn a_control_whose_change_was_dropped_shows_the_programs_value() {
+/// Controls that show a change before the program answers it, each as the ops
+/// drawing it as `it` and what a click on it hits.
+fn controls() -> Vec<(Value, &'static str)> {
 	let slide =
 		|n: usize| json!({"id": format!("i{n}"), "k": "text", "p": {"text": format!("Slide {n}")}});
-	let controls = [
+	[
 		(json!({"k": "switch", "p": {"label": "Fast", "on": false}}), "[role='switch']"),
 		(json!({"k": "el", "p": {"tag": "input", "type": "checkbox"}}), "[data-id='it']"),
 		(json!({"k": "slider", "p": {"min": 0, "max": 100, "value": 0}}), ".sf-slider-track"),
@@ -939,8 +987,9 @@ fn a_control_whose_change_was_dropped_shows_the_programs_value() {
 			]}]}}),
 			".pf-sw",
 		),
-	];
-	for (mut node, selector) in controls {
+	]
+	.into_iter()
+	.map(|(mut node, selector)| {
 		node["id"] = json!("it");
 		let ops = if node["k"] == "prefs" {
 			json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
@@ -948,20 +997,32 @@ fn a_control_whose_change_was_dropped_shows_the_programs_value() {
 		} else {
 			json!([["add", "it", "main", null, node]])
 		};
+		(ops, selector)
+	})
+	.collect()
+}
+
+/// What the control `it` of [`controls`] says and shows as its value.
+fn look(chat: &Chat) -> (String, Vec<String>) {
+	let ui = &chat.app.ui;
+	let root = ui.query_all("[data-id='it']").expect("a selector")[0];
+	let states = ui
+		.query_all("[data-id='it'], [data-id='it'] *")
+		.expect("a selector")
+		.into_iter()
+		.flat_map(|n| ["aria-checked", "aria-valuenow", "checked"].map(|name| ui.attr(n, name)))
+		.flatten()
+		.filter_map(|value| value.text().map(|text| text.into_owned()))
+		.collect();
+	(ui.text_content(root), states)
+}
+
+/// A control shows what the program knows again once its change was dropped, so
+/// that the next click asks for the change anew.
+#[test]
+fn a_control_whose_change_was_dropped_shows_the_programs_value() {
+	for (ops, selector) in controls() {
 		let mut chat = Chat::new(false, &ops);
-		let look = |chat: &Chat| {
-			let ui = &chat.app.ui;
-			let root = ui.query_all("[data-id='it']").expect("a selector")[0];
-			let states: Vec<String> = ui
-				.query_all("[data-id='it'], [data-id='it'] *")
-				.expect("a selector")
-				.into_iter()
-				.flat_map(|n| ["aria-checked", "aria-valuenow", "checked"].map(|name| ui.attr(n, name)))
-				.flatten()
-				.filter_map(|value| value.text().map(|text| text.into_owned()))
-				.collect();
-			(ui.text_content(root), states)
-		};
 		let was = look(&chat);
 		for (before, during) in STALE {
 			assert_eq!(chat.click(selector, before, during).1, [""; 0], "{selector}");
@@ -970,6 +1031,35 @@ fn a_control_whose_change_was_dropped_shows_the_programs_value() {
 		}
 		assert_eq!(chat.click(selector, 0, 0).1, ["change"], "{selector}");
 		assert_ne!(look(&chat), was, "{selector}: the link is up");
+	}
+}
+
+/// So it does when two of its changes are dropped at once, both before the
+/// program heard of any and after it heard of one.
+#[test]
+fn a_control_with_two_changes_dropped_at_once_shows_the_programs_value() {
+	for (ops, selector) in controls() {
+		let mut chat = Chat::new(false, &ops);
+		for heard in [false, true] {
+			// A settings row always draws the document's value, which this program
+			// does not change.
+			if heard && !selector.starts_with(".pf-") {
+				assert_eq!(chat.click(selector, 0, 0).1, ["change"], "{selector}");
+			}
+			let was = look(&chat);
+			let spots = [chat.at(selector); 2];
+			for (before, during) in STALE {
+				let got = chat.click_at_once(&spots, before, during);
+				assert_eq!(got.1, [""; 0], "{selector}: {before}, {during}");
+				assert_eq!(look(&chat), was, "{selector}: {before}, {during}, {heard}");
+			}
+		}
+		// The second click on a slider's track is where its thumb already is.
+		let changes = if selector == ".sf-slider-track" { 1 } else { 2 };
+		let mut chat = Chat::new(false, &ops);
+		let spots = [chat.at(selector); 2];
+		let (_, events) = chat.click_at_once(&spots, 0, 0);
+		assert_eq!(events, vec!["change"; changes], "{selector}: the link is up");
 	}
 }
 

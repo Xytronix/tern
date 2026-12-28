@@ -39,6 +39,7 @@ use crate::{
 	icons,
 	kinds::{
 		chips,
+		choice::Choice,
 		menu::{self, Item, Opts, Variant},
 	},
 	props::Props,
@@ -90,11 +91,9 @@ struct Local {
 	/// The menu shown open.
 	shown:  Option<String>,
 	/// Check rows the pointer flipped, by menu id then row id.
-	checks: HashMap<String, HashMap<String, bool>>,
+	checks: HashMap<String, HashMap<String, Choice<bool>>>,
 	/// Radio groups' picked row, by menu id then group.
-	radios: HashMap<String, HashMap<String, String>>,
-	/// What [`Self::radios`] had for the group last picked in.
-	was:    Option<String>,
+	radios: HashMap<String, HashMap<String, Choice<String>>>,
 	/// Every row's `checked` prop, depth first: a change drops the flips.
 	marks:  Vec<Option<bool>>,
 	/// The drawn titles, in order.
@@ -129,12 +128,12 @@ fn apply(items: &mut [Item], local: &Local, id: &str) {
 		if i.checked.is_some() {
 			match &i.radio {
 				Some(group) => {
-					if let Some(picked) = radios.and_then(|r| r.get(group)) {
+					if let Some(picked) = radios.and_then(|r| r.get(group)?.get()) {
 						i.checked = Some(*picked == i.act);
 					}
 				},
 				None => {
-					if let Some(&on) = checks.and_then(|c| c.get(&i.act)) {
+					if let Some(&on) = checks.and_then(|c| c.get(&i.act)?.get()) {
 						i.checked = Some(on);
 					}
 				},
@@ -309,7 +308,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 }
 
 /// The program never heard of the check or radio row picked in a menu of
-/// `node`: a check flips back, a radio group shows the row picked before
+/// `node`: the check, or the radio group, shows what it heard last
 /// ([`super::undo`]).
 pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
 	let (Some(act), Some(on), Some(menu), Some(m)) = (
@@ -327,24 +326,18 @@ pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
 		}
 	}
 	let mut local = m.state::<Bar>().local.borrow_mut();
-	let was = local.was.take();
-	// A choice the program's own change replaced meanwhile stays gone.
-	match groups.remove(act) {
-		Some(group) => {
-			if let Some(radios) = local.radios.get_mut(menu)
-				&& radios.remove(&group).is_some()
-				&& let Some(was) = was
-			{
-				radios.insert(group, was);
-			}
-		},
-		None => {
-			if let Some(flip) = local.checks.get_mut(menu).and_then(|c| c.get_mut(act)) {
-				*flip = !on;
-			}
-		},
+	match groups.get(act) {
+		Some(group) => local
+			.radios
+			.get_mut(menu)
+			.and_then(|radios| radios.get_mut(group))
+			.is_some_and(|picked| picked.undo(|row| row == act)),
+		None => local
+			.checks
+			.get_mut(menu)
+			.and_then(|checks| checks.get_mut(act))
+			.is_some_and(|flip| flip.undo(|&made| made == on)),
 	}
-	true
 }
 
 /// Takes the props into `local` before a redraw: a changed `open` wins
@@ -453,17 +446,20 @@ fn draw_menu(
 			let mut l = pl.borrow_mut();
 			match groups.get(act) {
 				Some(group) => {
-					l.was = l
-						.radios
+					l.radios
 						.entry(mid.clone())
 						.or_default()
-						.insert(group.clone(), act.to_owned());
+						.entry(group.clone())
+						.or_default()
+						.make(act.to_owned(), st.taken);
 				},
 				None => {
 					l.checks
 						.entry(mid.clone())
 						.or_default()
-						.insert(act.to_owned(), on);
+						.entry(act.to_owned())
+						.or_default()
+						.make(on, st.taken);
 				},
 			}
 		}

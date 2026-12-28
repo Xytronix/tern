@@ -110,8 +110,8 @@ pub fn undo(
 		(Some("change"), Kind::El) => el::undo(st, doc, node, event),
 		(Some("change"), Kind::Switch) => switch::undo(st, node, event),
 		(Some("change"), Kind::Message) => message::undo(st, node, event),
-		(Some("change"), Kind::Carousel) => carousel::undo(st, node),
-		(Some("change"), Kind::Pager) => pager::undo(st, node),
+		(Some("change"), Kind::Carousel) => carousel::undo(st, node, event),
+		(Some("change"), Kind::Pager) => pager::undo(st, node, event),
 		(Some("change"), Kind::Prefs) => prefs::undo(st, node, event),
 		(Some("change" | "input"), Kind::Slider) => slider::undo(st, node),
 		// A check or radio row picked.

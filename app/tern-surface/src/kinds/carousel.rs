@@ -27,7 +27,7 @@
 //! local position. `loop` wraps past either end; without it the ends stop
 //! (their buttons disabled). Inert surfaces draw but never move.
 
-use serde_json::json;
+use serde_json::{Value, json};
 use stencil_i18n::tr;
 use stencil_term::{Kind, Node, surface::Derived};
 use stencil_ui::{
@@ -36,7 +36,7 @@ use stencil_ui::{
 use tern_icons::Icon;
 
 use crate::{
-	kinds::{chips, media},
+	kinds::{chips, choice::Choice, media},
 	props::{Extent, Props},
 	view::{Cx, Mounted, Pass, State},
 };
@@ -123,9 +123,7 @@ struct Carousel {
 	/// The `index` prop last drawn.
 	prop:   Option<usize>,
 	/// Where the user moved to, until the program changes `index`.
-	local:  Option<usize>,
-	/// [`Self::local`] before the last move.
-	before: Option<usize>,
+	local:  Choice<usize>,
 	/// The slide shown.
 	shown:  usize,
 	/// The strip's mounted thumbnail keys ([`media::thumb`]).
@@ -238,12 +236,16 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	// The program's change of `index` wins over the user's moves.
 	let prop = p.count("index").unwrap_or(0);
 	if c.prop.is_some_and(|old| old != prop) {
-		c.local = None;
-		c.before = None;
+		c.local.clear();
 	}
 	c.prop = Some(prop);
 	c.looped = p.flag("loop");
-	c.shown = c.local.unwrap_or(prop).min(n.saturating_sub(1));
+	c.shown = c
+		.local
+		.get()
+		.copied()
+		.unwrap_or(prop)
+		.min(n.saturating_sub(1));
 	draw(cx.ui, c);
 	m.kids = kids;
 }
@@ -436,6 +438,7 @@ fn go(st: &mut State, ui: &mut Document, id: &str, to: To) {
 	if !st.host.listens {
 		return;
 	}
+	let taken = st.taken;
 	let Some(c) = st
 		.nodes
 		.get_mut(id)
@@ -447,24 +450,27 @@ fn go(st: &mut State, ui: &mut Document, id: &str, to: To) {
 	let Some(next) = target(to, c.shown, c.slides.len(), c.looped).filter(|&n| n != c.shown) else {
 		return;
 	};
-	c.before = c.local;
-	c.local = Some(next);
+	c.local.make(next, taken);
 	c.shown = next;
 	draw(ui, c);
 	st.event(json!({ "ev": "change", "id": id, "value": next }));
 	st.dirty = true;
 }
 
-/// The program never heard of `node`'s last move: back to the slide before it
+/// The program never heard of `node`'s move: back to the slide it heard last
 /// ([`super::undo`]).
-pub fn undo(st: &mut State, node: &Node) -> bool {
-	let Some(m) = st.nodes.get_mut(node.id()) else {
+pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
+	let (Some(slide), Some(m)) =
+		(event.get("value").and_then(Value::as_u64), st.nodes.get_mut(node.id()))
+	else {
 		return false;
 	};
 	let c = m.state::<Carousel>();
-	c.local = c.before;
-	c.props.clear();
-	true
+	let undone = c.local.undo(|&at| at as u64 == slide);
+	if undone {
+		c.props.clear();
+	}
+	undone
 }
 
 /// How far a swipe's full progress pulls the track, in slides.

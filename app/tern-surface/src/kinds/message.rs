@@ -34,7 +34,7 @@ use tern_icons::Icon;
 
 use crate::{
 	icons,
-	kinds::chips,
+	kinds::{chips, choice::Choice},
 	props::Props,
 	view::{self, Cx, LocalKey, Mounted, Pass, State, local_key},
 };
@@ -297,19 +297,20 @@ fn patch(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, p: Props<'_>, avatar: bo
 	}
 }
 
-/// The program never heard of the reaction toggled on `node`: its chip flips
-/// back ([`super::undo`]).
+/// The program never heard of the reaction toggled on `node`: its chip shows
+/// the state heard last ([`super::undo`]).
 pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
 	let (Some(text), Some(on)) =
 		(event.get("value").and_then(Value::as_str), event.get("on").and_then(Value::as_bool))
 	else {
 		return false;
 	};
-	st.local.checks.insert(local_key(node).part(text), !on);
-	if let Some(m) = st.nodes.get_mut(node.id()) {
+	let chip = local_key(node).part(text);
+	let undone = st.local.checks.undo(&chip, |&made| made == on);
+	if undone && let Some(m) = st.nodes.get_mut(node.id()) {
 		m.state::<Msg>().props.clear();
 	}
-	true
+	undone
 }
 
 /// The `reactions` prop: entries without text are dropped.
@@ -404,7 +405,7 @@ fn draw_actions(ui: &mut Document, row: NodeId, actions: &[Action]) {
 /// the program) has it.
 fn draw_reactions(
 	ui: &mut Document,
-	checks: &view::LocalState,
+	checks: &view::LocalState<Choice<bool>>,
 	row: NodeId,
 	key: &LocalKey<'_>,
 	reactions: &[Reaction],
@@ -413,7 +414,7 @@ fn draw_reactions(
 	ui.reconcile_children(
 		row,
 		reactions.iter().enumerate().map(|(i, r)| {
-			let on = checks.get(&key.part(&r.text)).copied().unwrap_or(r.on);
+			let on = checks.made(&key.part(&r.text)).unwrap_or(r.on);
 			(row, i, (r, on))
 		}),
 		|ui, parent, &i, (r, on)| {
@@ -476,12 +477,12 @@ fn react(st: &mut State, ui: &mut Document, id: &str, chip: NodeId) {
 		return;
 	};
 	let chip_key = key.part(&r.text);
-	let on = !st.local.checks.get(&chip_key).copied().unwrap_or(r.on);
+	let on = !st.local.checks.made(&chip_key).unwrap_or(r.on);
 	let Some(&count) = ui.children(chip).get(1) else {
 		return;
 	};
 	draw_chip(ui, chip, count, &r.text, shown_count(&r, on), on);
-	st.local.checks.insert(chip_key, on);
+	st.local.checks.make(chip_key, on, st.taken);
 	st.event(json!({ "ev": "change", "id": id, "value": r.text, "on": on }));
 	st.dirty = true;
 }

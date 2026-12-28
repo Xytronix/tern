@@ -1276,7 +1276,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 		cx.st.local.checks.remove(&local);
 	}
 	ed.reveal = secret.then_some(asked);
-	let showing = secret && cx.st.local.checks.get(&local).copied().unwrap_or(asked);
+	let showing = secret && cx.st.local.checks.made(&local).unwrap_or(asked);
 	ed.key = secret.then(|| local.into_owned());
 	let redrawn = ed.addons.as_ref() != Some(&addons);
 	if redrawn {
@@ -3272,7 +3272,7 @@ fn flip_secret(st: &mut State, ui: &mut Document, id: &str) {
 		d.preedit = preedit;
 		draw(ui, flow, caret, d);
 	}
-	st.local.checks.insert(key, showing);
+	st.local.checks.make(key, showing, st.taken);
 	st.refit.push(id.to_owned());
 	st.dirty = true;
 }

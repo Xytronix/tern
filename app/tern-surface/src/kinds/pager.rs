@@ -48,7 +48,7 @@
 //! sends `action` with `act: "more"`. A surface closed or opened with
 //! `listen: false` draws but sends nothing and does not page.
 
-use serde_json::json;
+use serde_json::{Value, json};
 use stencil_i18n::tr;
 use stencil_kit::{
 	PageAction, Pager as KitPager, PagerFace, PagerMore, PagerSkin, PagerSlot, PagerStep,
@@ -59,6 +59,7 @@ use stencil_ui::{Document, EventKind, NodeId, PointerButton};
 use tern_icons::Icon;
 
 use crate::{
+	kinds::choice::Choice,
 	props::Props,
 	view::{Cx, Mounted, Pass, State},
 };
@@ -318,10 +319,10 @@ fn skin() -> PagerSkin {
 struct Pager {
 	/// The props last drawn.
 	model:  Model,
+	/// The user's page, until the program changes its own.
+	picked: Choice<usize>,
 	/// The page shown.
 	page:   usize,
-	/// The page shown before the last step.
-	before: usize,
 }
 
 impl Pager {
@@ -435,11 +436,10 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	}
 	let pg = m.state::<Pager>();
 	// The program's page wins when it changes; the user's click holds until.
-	if pass.first || model.page != pg.model.page {
-		pg.page = model.page;
-		pg.before = model.page;
+	if model.page != pg.model.page {
+		pg.picked.clear();
 	}
-	pg.page = model.clamp(pg.page);
+	pg.page = model.clamp(pg.picked.get().copied().unwrap_or(model.page));
 	pg.model = model;
 	let props = KitPager::<()>::default().face(Some(pg.face()));
 	if pass.first {
@@ -449,15 +449,17 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	}
 }
 
-/// The program never heard of `node`'s last step: back to the page before it
+/// The program never heard of `node`'s step: back to the page it heard last
 /// ([`super::undo`]).
-pub fn undo(st: &mut State, node: &Node) -> bool {
-	let Some(m) = st.nodes.get_mut(node.id()) else {
+pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
+	let (Some(page), Some(m)) =
+		(event.get("value").and_then(Value::as_u64), st.nodes.get_mut(node.id()))
+	else {
 		return false;
 	};
-	let pg = m.state::<Pager>();
-	pg.page = pg.before;
-	true
+	m.state::<Pager>()
+		.picked
+		.undo(|&picked| picked as u64 == page)
 }
 
 /// The kind's page boundary: a step or pill pages at once (the shown page
@@ -471,6 +473,7 @@ fn actioned(st: &mut State, ui: &mut Document, id: &str, el: NodeId, action: &Pa
 			st.event(json!({ "ev": "action", "id": id, "act": "more" }));
 		},
 		PageAction::Page(to) => {
+			let taken = st.taken;
 			let Some(m) = st.nodes.get_mut(id) else {
 				return false;
 			};
@@ -479,7 +482,8 @@ fn actioned(st: &mut State, ui: &mut Document, id: &str, el: NodeId, action: &Pa
 			if to == pg.page {
 				return true;
 			}
-			pg.before = std::mem::replace(&mut pg.page, to);
+			pg.picked.make(to, taken);
+			pg.page = to;
 			let props = KitPager::<()>::default().face(Some(pg.face()));
 			ui.patch_component::<KitPager<()>>(el, props);
 			st.event(json!({ "ev": "change", "id": id, "value": to }));

@@ -135,6 +135,7 @@ use crate::{
 	fold,
 	kinds::{
 		self, Children, chips,
+		choice::Choice,
 		editing::{Motion, Op as EditOp, Sent as EditSent},
 		editor::{Copied, Edited, Misspelling},
 		run::{Ran, RunId, Shell},
@@ -1458,18 +1459,18 @@ fn hidden_thought(node: &Node) -> bool {
 	is_thought(node) && part::live(node) && Props(node.props()).flag("collapsed")
 }
 
-/// Boolean view state, with keyed siblings separate from unkeyed node ids.
+/// View state, with keyed siblings separate from unkeyed node ids.
 #[derive(Default)]
-pub struct LocalState {
+pub struct LocalState<T = bool> {
 	/// State of keyed nodes, grouped by parent id.
-	keyed: HashMap<String, HashMap<String, bool>>,
+	keyed: HashMap<String, HashMap<String, T>>,
 	/// State of nodes without a `key`.
-	ids:   HashMap<String, bool>,
+	ids:   HashMap<String, T>,
 }
 
-impl LocalState {
+impl<T> LocalState<T> {
 	/// Reads a local choice without allocating an owned identity.
-	pub fn get(&self, key: &LocalKey<'_>) -> Option<&bool> {
+	pub fn get(&self, key: &LocalKey<'_>) -> Option<&T> {
 		match &key.parent {
 			Some(parent) => self.keyed.get(parent.as_ref())?.get(key.value.as_ref()),
 			None => self.ids.get(key.value.as_ref()),
@@ -1477,23 +1478,58 @@ impl LocalState {
 	}
 
 	/// Remembers a local choice.
-	pub fn insert(&mut self, key: LocalKey<'static>, value: bool) {
-		match key.parent {
-			Some(parent) => self.keyed.entry(parent.into_owned()).or_default(),
-			None => &mut self.ids,
-		}
-		.insert(key.value.into_owned(), value);
+	pub fn insert(&mut self, key: LocalKey<'static>, value: T) {
+		self
+			.beside(key.parent)
+			.insert(key.value.into_owned(), value);
 	}
 
 	/// Lets a changed program prop take ownership again.
 	pub fn remove(&mut self, key: &LocalKey<'_>) {
-		let states = match &key.parent {
-			Some(parent) => self.keyed.get_mut(parent.as_ref()),
-			None => Some(&mut self.ids),
-		};
-		if let Some(states) = states {
+		if let Some(states) = self.siblings(key) {
 			states.remove(key.value.as_ref());
 		}
+	}
+
+	/// The states beside `key`'s, if there are any.
+	fn siblings(&mut self, key: &LocalKey<'_>) -> Option<&mut HashMap<String, T>> {
+		match &key.parent {
+			Some(parent) => self.keyed.get_mut(parent.as_ref()),
+			None => Some(&mut self.ids),
+		}
+	}
+
+	/// The states of the nodes keyed under `parent`, or of those without a key.
+	fn beside(&mut self, parent: Option<Cow<'static, str>>) -> &mut HashMap<String, T> {
+		match parent {
+			Some(parent) => self.keyed.entry(parent.into_owned()).or_default(),
+			None => &mut self.ids,
+		}
+	}
+}
+
+impl LocalState<Choice<bool>> {
+	/// The user's own choice, if the program has not replaced it.
+	pub fn made(&self, key: &LocalKey<'_>) -> Option<bool> {
+		self.get(key)?.get().copied()
+	}
+
+	/// The user chose `value`, sent in batch `batch` ([`Choice::make`]).
+	pub fn make(&mut self, key: LocalKey<'static>, value: bool, batch: u64) {
+		self
+			.beside(key.parent)
+			.entry(key.value.into_owned())
+			.or_default()
+			.make(value, batch);
+	}
+
+	/// The program never heard of the choice that `is` the one dropped
+	/// ([`Choice::undo`]).
+	pub fn undo(&mut self, key: &LocalKey<'_>, is: impl FnOnce(&bool) -> bool) -> bool {
+		self
+			.siblings(key)
+			.and_then(|states| states.get_mut(key.value.as_ref()))
+			.is_some_and(|choice| choice.undo(is))
 	}
 }
 
@@ -2219,7 +2255,7 @@ pub struct Local {
 	pub raw:       LocalState,
 	/// Local checked state, until the program changes the control
 	/// ([`kinds::el`]).
-	pub checks:    LocalState,
+	pub checks:    LocalState<Choice<bool>>,
 	/// Pane fractions the user dragged a `split` to, until the program
 	/// changes its `sizes` ([`kinds::split`]).
 	pub splits:    HashMap<String, Vec<f32>>,
