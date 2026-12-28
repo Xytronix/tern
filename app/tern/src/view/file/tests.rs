@@ -2254,6 +2254,11 @@ fn auto_save_writes_own_text_a_replaced_hub_restored() {
 	let (mut app, block) = window_on(&old, dir.path());
 	app.session.settings.files.auto_save = crate::settings::AutoSave::OnFocusChange;
 	let path = dir.path().join("block.md");
+	until(&mut app, "the load", |app| {
+		app.files
+			.doc_of_block(block)
+			.is_some_and(|d| d.load == Load::Ready)
+	});
 	type_before(&mut app, block, "mine ");
 	let doc = app.files.doc_of_block(block).map(|d| d.id).expect("bound");
 	saves::edited_for_auto_save(&mut app, doc, true);
