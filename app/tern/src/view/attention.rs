@@ -828,7 +828,8 @@ fn mute(app: &mut Tern, pane: u64) {
 	touch::haptic(app, Haptic::Rigid);
 	app.render();
 	let taken = Rc::new(RefCell::new(Some(taken)));
-	phone_sheet::undo_toast(app, &tr!("phone.attention.muted_alerts", name = &name), move |app| {
+	let name = &*marked(&name, HiddenText::Mark);
+	phone_sheet::undo_toast(app, &tr!("phone.attention.muted_alerts", name = name), move |app| {
 		app.session.mute_tab(tab, false);
 		if let Some(taken) = taken.borrow_mut().take() {
 			app.session.restore_entries(taken);
@@ -1111,10 +1112,11 @@ pub(super) fn run_in(app: &mut Tern, pane: u64, line: &str) {
 		});
 	let Some(term) = p.term.as_mut().filter(|_| ready && !busy) else {
 		let name = p.label();
+		let name = &*marked(&name, HiddenText::Mark);
 		let why = if ready {
-			tr!("phone.attention.not_run_busy", name = &name)
+			tr!("phone.attention.not_run_busy", name = name)
 		} else {
-			tr!("phone.attention.not_run_unready", name = &name)
+			tr!("phone.attention.not_run_unready", name = name)
 		};
 		touch::haptic(app, Haptic::Warning);
 		// A warning shows even while an Undo toast is up.
@@ -1188,7 +1190,7 @@ fn more_menu(app: &mut Tern, more: NodeId) {
 		);
 	}
 	items.push(
-		MenuItem::new(tr!("phone.attention.mute_alerts", tab = &tab))
+		MenuItem::new(tr!("phone.attention.mute_alerts", tab = &*marked(&tab, HiddenText::Mark)))
 			.lead(Icon::Bell)
 			.on_click(move |doc| {
 				crate::view::defer(doc, move |app| {
@@ -1309,7 +1311,10 @@ mod tests {
 	use stencil_ui::TextPos;
 
 	use super::*;
-	use crate::{session::tests::Played, settings::Settings};
+	use crate::{
+		session::tests::{Played, heard_pane},
+		settings::Settings,
+	};
 
 	/// The list open on a phone after a program out of sight sent `sent`, and
 	/// the entry that made.
@@ -1365,6 +1370,71 @@ mod tests {
 		// The header may cut it short between its buttons.
 		let title = drawn(&app.ui, "#ps-title");
 		assert!(!title.is_empty() && title.is_sorted_by(|a, b| a.x < b.x), "{title:?}");
+
+		// Back from Carly's page over it is heard as it is drawn.
+		push_carly(&mut app);
+		app.render();
+		let back = app.ui.get_element_by_id("ps-back").expect("Back");
+		let spoken = app.ui.attr(back, "aria-label").and_then(|v| v.text());
+		assert!(spoken.as_deref().is_some_and(|name| name.contains(shown)), "{spoken:?}");
+		let label = app.ui.get_element_by_id("ps-back-t").expect("its label");
+		assert_eq!(app.ui.text_content(label), shown);
+	}
+
+	/// A finished command's page draws what hides in the command, its output
+	/// and its directory as markers; Copy and Run again take the command as it
+	/// was sent.
+	#[test]
+	fn a_finished_commands_page_marks_what_hides_and_runs_it_as_sent() {
+		// `mark` would leave the selector that spells the emoji.
+		let line = "rm a\u{202e}gnp.exe\u{202c} \u{2764}\u{fe0f}";
+		let (mut app, seq) = waiting("\x1b]9;Deploy?\x07");
+		let pane = app.session.inbox.entries()[0].pane;
+		app.session.dismiss_entry(seq);
+		let (feed, written) = heard_pane(&mut app.session, pane);
+		feed.push(b"\x1b]133;A\x07$ \x1b]133;B\x07\r\n\x1b]133;C;cmdline_url=rm\x07");
+		feed.push("de\u{200b}leted\r\n".as_bytes());
+		feed.push(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+		app.session.poll();
+		let dir = "/srv/de\u{202e}mo";
+		app.session.pane_mut(pane).expect("the pane").dir.path = dir.into();
+		let detail = crate::inbox::done_detail(line, 0, None);
+		app.session.record(pane, Alert::Done(0), detail);
+		let seq = app.session.inbox.entries()[0].seq;
+		app.render();
+		push_entry(&mut app, seq);
+		app.render();
+		app.ui.update(3000.0);
+
+		let mut unmarked = Vec::new();
+		for (selector, sent, mode) in [
+			(".at-code-x", line, HiddenText::MarkAll),
+			(".at-out", "de\u{200b}leted", HiddenText::Mark),
+			(".at-chip:last-child", dir, HiddenText::Mark),
+		] {
+			if drawn(&app.ui, selector).len() != marked(sent, mode).chars().count() {
+				unmarked.push(selector);
+			}
+		}
+		// The header may cut its line short; unmarked, it runs backwards.
+		let sub = drawn(&app.ui, "#ps-sub");
+		if sub.is_empty() || !sub.is_sorted_by(|a, b| a.x < b.x) {
+			unmarked.push("#ps-sub");
+		}
+		assert!(unmarked.is_empty(), "{unmarked:?}");
+
+		let buttons = app.ui.query_all(".at-code-b").expect("a selector");
+		let [run, copy] = buttons[..] else {
+			panic!("Run again and Copy: {buttons:?}");
+		};
+		assert!(app.ui.click(copy));
+		app.drain_deferred();
+		assert_eq!(app.ui.copied(), Some(line));
+		written.lock().clear();
+		assert!(app.ui.click(run));
+		app.drain_deferred();
+		let written = String::from_utf8(written.lock().clone()).expect("text");
+		assert!(written.contains(&format!("{line}\r")), "{written:?}");
 	}
 
 	/// An entry's page shows a whole message, also where markers took the

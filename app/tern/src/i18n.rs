@@ -112,6 +112,18 @@ mod tests {
 				check(key);
 			}
 		}
+		// An entry's chips, and the titles Back can name on any sheet.
+		for group in [
+			"blocks.notebook.",
+			"files_carly.file_sheets.",
+			"files_carly.files_phone_acts.",
+			"git.pages.",
+			"phone.",
+		] {
+			for key in keys.iter().filter(|key| key.starts_with(group)) {
+				check(key);
+			}
+		}
 		assert!(hiding.is_empty(), "{hiding:#?}");
 	}
 }

@@ -627,6 +627,7 @@
 			text-overflow: ellipsis;
 		}
 		.at-ses {
+			-stencil-hidden-text: mark;
 			flex: none;
 			font: 400 13px/1 var(--sans);
 			color: var(--t3);
@@ -818,6 +819,7 @@
 			padding: 4px 16px 6px;
 		}
 		.at-chip {
+			-stencil-hidden-text: mark;
 			display: inline-flex;
 			align-items: center;
 			height: 24px;
@@ -844,10 +846,9 @@
 				--tc: var(--accent-ink);
 			}
 		}
-		/* a program can name the pane that titles an entry's page, and Back
-		   from Carly's page over it */
-		.at-sheet.at-entry-page .ps-title,
-		.at-sheet.at-carly-page .ps-back-t {
+		/* a program can name the pane that titles an entry's page, and the
+		   directory under it */
+		.at-sheet.at-entry-page :is(.ps-title, .ps-sub) {
 			-stencil-hidden-text: mark;
 		}
 		.at-msg {
@@ -900,9 +901,11 @@
 			user-select: text;
 		}
 		.at-code-x {
+			-stencil-hidden-text: mark-all;
 			color: var(--ok-ink);
 		}
 		.at-out {
+			-stencil-hidden-text: mark;
 			margin: 0 12px;
 			border-radius: 14px;
 			color: var(--t2);
