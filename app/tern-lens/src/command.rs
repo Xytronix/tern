@@ -226,8 +226,7 @@ pub fn program_name(line: &str) -> Option<String> {
 pub fn notice_name(line: &str) -> Option<&str> {
 	// The shell separates words at spaces and tabs only. A quoted newline
 	// may also reach us as `$\n` after shell integration stripped the quotes.
-	if line.contains("$\\")
-		|| line.contains(|c: char| c.is_whitespace() && !matches!(c, ' ' | '\t'))
+	if line.contains("$\\") || line.contains(|c: char| c.is_whitespace() && !matches!(c, ' ' | '\t'))
 	{
 		return None;
 	}
@@ -264,7 +263,15 @@ pub fn notice_name(line: &str) -> Option<&str> {
 		let name = basename(path);
 		let keyword = matches!(
 			name,
-			"env" | "for" | "while" | "until" | "if" | "case" | "select" | "function" | "repeat"
+			"env"
+				| "for"
+				| "while"
+				| "until"
+				| "if"
+				| "case"
+				| "select"
+				| "function"
+				| "repeat"
 				| "foreach"
 		);
 		if keyword
