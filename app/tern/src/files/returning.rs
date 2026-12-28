@@ -10,9 +10,10 @@ use std::{
 
 use super::{
 	client::FileEvent,
-	hub::{Access, Hub, Sink},
+	hub::{Access, Hub, Sink, WATCH_SETTLE},
 	tests::{
-		PATIENCE, Window, acks, draft, fixture, hub, hub_in, is_named, journals, rename, save, told,
+		PATIENCE, Window, acks, draft, fixture, hub, hub_in, in_conflict, is_named, journals, rename,
+		save, told,
 	},
 	wire::{Reply, Request},
 };
@@ -385,6 +386,74 @@ fn an_open_buffer_follows_a_rename_told_after_the_next() {
 	save(&mut a);
 	assert_eq!(std::fs::read_to_string(&old).unwrap(), "another\n");
 	assert_eq!(std::fs::read_to_string(&on).unwrap(), "mine base\n");
+	assert!(!new.exists());
+}
+
+/// The buffer still open, its file renamed by a window that is away and then
+/// written by another program: the text goes on at the renamed file, in
+/// conflict, whatever has the old name and wherever that was renamed next.
+#[test]
+fn an_open_buffer_follows_its_windows_rename_to_a_file_written_since() {
+	// The last: the hub took the file of the old name for a touched one.
+	let cases = [
+		(None, false, false),
+		(Some("another\n"), false, false),
+		(None, true, false),
+		(Some("base\n"), false, true),
+	];
+	for (at_old, renamed_on, seen) in cases {
+		let when = format!("old name {at_old:?}, renamed on {renamed_on}, seen {seen}");
+		let (_dir, old) = fixture("old.txt", "base\n");
+		let mut new = old.with_file_name("new.txt");
+		let hub = hub();
+		let mut a = Window::open(&hub, &old);
+		let mut other = Window::open(&hub, Path::new("note:0a1b2c"));
+		type_known(&mut a, "mine ");
+		a.files.disconnect(LOCAL);
+		rename(&mut a, &old, &new);
+		if renamed_on {
+			let on = old.with_file_name("on.txt");
+			rename(&mut other, &new, &on);
+			new = on;
+		}
+		if let Some(text) = at_old {
+			std::fs::write(&old, text).unwrap();
+		}
+		std::fs::write(&new, "base\nmore\n").unwrap();
+		if seen {
+			thread::sleep(WATCH_SETTLE * 2);
+		}
+		a.files.in_process(LOCAL, &hub);
+		a.files.save(a.doc, None, None);
+		let name = new.file_name().and_then(|name| name.to_str()).unwrap();
+		let refused = |e: &FileEvent| matches!(e, FileEvent::SaveFailed { .. });
+		let written = |e: &FileEvent| matches!(e, FileEvent::Saved { .. });
+		a.until(|w| w.heard(refused) || w.heard(written));
+		assert!(!a.heard(written), "{when}: saved without a question");
+		a.until(|w| is_named(w, name) && w.heard(in_conflict));
+		assert_eq!(a.text(), "mine base\n", "{when}");
+		assert_eq!(std::fs::read_to_string(&old).ok().as_deref(), at_old, "{when}");
+		assert_eq!(std::fs::read_to_string(&new).unwrap(), "base\nmore\n", "{when}");
+	}
+}
+
+/// The rename undone by another program before the window returned, in a file
+/// that was written while open before: the text stays with it.
+#[test]
+fn an_open_buffer_stays_when_its_windows_rename_was_undone() {
+	let (_dir, old) = fixture("old.txt", "base\n");
+	let new = old.with_file_name("new.txt");
+	let hub = hub();
+	let mut a = Window::open(&hub, &old);
+	std::fs::write(&old, "written\n").unwrap();
+	a.until(|w| w.text() == "written\n");
+	type_known(&mut a, "mine ");
+	a.files.disconnect(LOCAL);
+	rename(&mut a, &old, &new);
+	std::fs::rename(&new, &old).unwrap();
+	a.files.in_process(LOCAL, &hub);
+	save(&mut a);
+	assert_eq!(std::fs::read_to_string(&old).unwrap(), "mine written\n");
 	assert!(!new.exists());
 }
 

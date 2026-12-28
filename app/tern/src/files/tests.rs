@@ -1178,7 +1178,7 @@ fn crash(dir: &Path, hub: Arc<Hub>, windows: &mut [&mut Window]) -> PathBuf {
 }
 
 /// Whether `e` says the note is in conflict with its file.
-fn in_conflict(e: &FileEvent) -> bool {
+pub(super) fn in_conflict(e: &FileEvent) -> bool {
 	matches!(e, FileEvent::Changed { kind: DiskChange::Modified, clean: false, .. })
 }
 

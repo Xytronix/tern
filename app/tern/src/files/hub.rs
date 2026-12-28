@@ -1090,6 +1090,9 @@ struct Rename {
 	to:     PathBuf,
 	/// Their folders are canonical ([`placed`]).
 	placed: bool,
+	/// Not told, but seen as a window came back for this buffer by a path it
+	/// never had: that window put its file there ([`State::resume`]).
+	own:    Option<u64>,
 }
 
 /// A buffer a rename concerns, as a worker looks at its file ([`land`]).
@@ -1113,6 +1116,8 @@ struct Moving {
 	followed: Vec<Disk>,
 	/// [`Rename::fresh`].
 	fresh:    bool,
+	/// [`Rename::own`]: the file was put there for sure.
+	own:      bool,
 }
 
 /// What [`land`] found.
@@ -2753,7 +2758,11 @@ impl State {
 				}
 			},
 			Request::Moved { id, key, fresh, from, to } => {
-				if let Some(told) = self.renames.iter_mut().find(|r| r.key == key) {
+				if let Some(told) = self
+					.renames
+					.iter_mut()
+					.find(|r| r.own.is_none() && r.key == key)
+				{
 					// Under way: answered where its window is now.
 					(told.conn, told.id) = (conn, id);
 					return;
@@ -2780,6 +2789,7 @@ impl State {
 						from: expand_home(&from),
 						to: expand_home(&to),
 						placed: false,
+						own: None,
 					});
 					self.next_rename();
 				} else {
@@ -3421,6 +3431,30 @@ impl State {
 				self.send(conn, reply);
 			}
 		}
+		// By a path it does not have: its window may have renamed the file. Told
+		// on its own, the rename leaves a file changed since where it was.
+		if entry.note.is_none()
+			&& handle >> HUB_BITS != 0
+			&& entry.public() != path
+			&& !path.starts_with(NOTE_PREFIX)
+			&& self
+				.conns
+				.get(&conn)
+				.is_some_and(|c| c.access == Access::Edit)
+		{
+			let from = entry.path.clone();
+			self.renames.push_back(Rename {
+				conn,
+				id,
+				key: 0,
+				fresh: false,
+				from,
+				to: expand_home(path),
+				placed: false,
+				own: Some(handle),
+			});
+			self.next_rename();
+		}
 	}
 
 	/// Sequences connection `conn`'s change and relays it.
@@ -3913,7 +3947,7 @@ impl State {
 			}
 			return;
 		};
-		let (from, to, tx) = (rename.from.clone(), rename.to.clone(), self.tx.clone());
+		let (mut from, to, tx) = (rename.from.clone(), rename.to.clone(), self.tx.clone());
 		if !rename.placed {
 			self.probing = true;
 			self.pool.run(move || {
@@ -3921,7 +3955,25 @@ impl State {
 			});
 			return;
 		}
-		let fresh = rename.fresh;
+		let (fresh, own) = (rename.fresh, rename.own);
+		if let Some(handle) = own {
+			let at = self.files.get(&handle).filter(|e| {
+				e.path != to
+					&& !e.before.contains(&to)
+					&& self.renamed_path(&to, handle).as_ref() != Some(&e.path)
+			});
+			let Some(at) = at.map(|e| e.path.clone()) else {
+				// It went there with the rename as told, or on from there, or the
+				// window has yet to hear where it went.
+				self.renames.pop_front();
+				self.next_rename();
+				self.end_flushes();
+				return;
+			};
+			// Another rename may have taken it on since this one was seen.
+			from.clone_from(&at);
+			self.renames.front_mut().expect("looked up above").from = at;
+		}
 		// A comparison may settle which file the buffer is of.
 		let busy = |e: &Entry| e.saving || e.checking || e.loading.is_some() || e.attaching > 0;
 		// First what a file closed since may have saved across it.
@@ -3941,6 +3993,7 @@ impl State {
 					past: closed.past.clone(),
 					followed: Vec::new(),
 					fresh,
+					own: false,
 				})
 			})
 			.collect();
@@ -3969,6 +4022,7 @@ impl State {
 				past: entry.past.iter().copied().collect(),
 				followed: entry.followed.iter().copied().collect(),
 				fresh,
+				own: own.is_some(),
 			});
 		}
 		let open: Vec<PathBuf> = if moving
@@ -4001,7 +4055,8 @@ impl State {
 				.map(|mut m| {
 					if let Some((now, shared)) = m.now.take()
 						&& !is_any(&m.to, m.disk.iter().chain(&m.followed))
-						&& is_any(&now, m.disk.iter().chain(&m.followed))
+						&& (is_any(&now, m.disk.iter().chain(&m.followed))
+							|| m.own && disk::stat(&m.to).is_err() && disk::stat(&now).is_ok())
 					{
 						(m.to, m.shared) = (now, shared);
 					}
@@ -4035,7 +4090,7 @@ impl State {
 		gone: Vec<(u64, PathBuf, Option<PathBuf>)>,
 	) {
 		self.probing = false;
-		let Some(Rename { conn, id, key, from, to, .. }) = self.renames.pop_front() else {
+		let Some(Rename { conn, id, key, from, to, own, .. }) = self.renames.pop_front() else {
 			return;
 		};
 		tracing::debug!(id, path = %to.display(), happened, count = buffers.len(),
@@ -4097,14 +4152,16 @@ impl State {
 				},
 			}
 		}
-		self.taken.push_back((key, lost.clone()));
-		if self.taken.len() > TAKEN {
-			self.taken.pop_front();
+		if own.is_none() {
+			self.taken.push_back((key, lost.clone()));
+			if self.taken.len() > TAKEN {
+				self.taken.pop_front();
+			}
+			self.send(conn, match lost {
+				Some(error) => Reply::Failed { id, error },
+				None => Reply::Moved { id },
+			});
 		}
-		self.send(conn, match lost {
-			Some(error) => Reply::Failed { id, error },
-			None => Reply::Moved { id },
-		});
 		self.next_rename();
 		self.end_flushes();
 	}
@@ -4773,6 +4830,19 @@ fn land(moving: &Moving) -> Option<Going> {
 		let same = moving.disk.is_some_and(|disk| disk.hash == own.hash);
 		return Some(Going::Back(*own, same));
 	}
+	if moving.own && !moved {
+		// Changed since, or gone: compared there.
+		let disk = moving
+			.disk
+			.filter(|disk| here.is_some_and(|here| here.same(disk)));
+		let Some(disk) = disk else {
+			return Some(Going::Along(there));
+		};
+		// What has the old name is another file the buffer followed, or its own:
+		// the rename was undone.
+		let own = moving.followed.last().filter(|_| there.is_some())?;
+		return Some(Going::Back(*own, disk.hash == own.hash));
+	}
 	if !moving.fresh {
 		// The very file, or by now another one than what is at the old path.
 		let known = there.is_some_and(|there| there.inode != 0)
@@ -5234,6 +5304,7 @@ mod tests {
 			from:   path,
 			to:     PathBuf::from("/gone/new.txt"),
 			placed: true,
+			own:    None,
 		});
 		(state, replies)
 	}
