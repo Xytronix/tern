@@ -45,8 +45,9 @@ use super::{
 	Tern, guard,
 	reactive::{self, Change, Phase, Reaction},
 };
+#[cfg(native)]
+use crate::daemon::identity::marked_name;
 use crate::{
-	daemon::identity::marked_name,
 	limits::Limits,
 	paste::{self, Paste, Target},
 	session::{
