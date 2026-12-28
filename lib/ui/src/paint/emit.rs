@@ -2423,42 +2423,50 @@ impl<'a> Emitter<'a> {
 
 	/// Paints the overlay scrollbar thumbs of a scroll container: fully while
 	/// the pointer holds its scrollbar ([`crate::input::InputState::bar`]) or
-	/// it is told to stay ([`scrollbar::stays`]),
-	/// else for a while after its last scroll, fading out.
+	/// a thumb is told to stay ([`scrollbar::stays`]), else for a while after
+	/// its last scroll, fading out.
 	fn scrollbar(&mut self, node: NodeId, snapped: geometry::SnappedBox) {
 		let doc = self.doc;
 		let n = doc.node(node);
 		let policy = doc.host.scrollbars;
-		let alpha = if doc.input.bar() == Some(node) || scrollbar::stays(n) {
-			1.0
+		let stays = if doc.input.bar() == Some(node) {
+			[true; 2]
 		} else {
-			let last = n.input.last_scroll;
-			if last <= 0.0 {
-				return;
-			}
-			let age = self.now - last;
-			let (hold, fade) = (policy.hold_ms, policy.fade_ms);
-			let alpha = if age < hold {
-				1.0
-			} else if age < hold + fade {
-				1.0 - ((age - hold) / fade) as f32
-			} else {
-				return;
-			};
-			self.timed.scrollbar(node);
-			self.animating = true;
-			alpha
+			scrollbar::stays(n)
 		};
+		let last = n.input.last_scroll;
+		let age = self.now - last;
+		let (hold, fade) = (policy.hold_ms, policy.fade_ms);
+		// How much of a thumb that does not stay shows since the last scroll.
+		let faded = if last <= 0.0 || age >= hold + fade {
+			None
+		} else if age < hold {
+			Some(1.0)
+		} else {
+			Some(1.0 - ((age - hold) / fade) as f32)
+		};
+		if faded.is_none() && stays == [false; 2] {
+			return;
+		}
 		let color = match n.style.computed.get(Property::ScrollbarColor) {
 			Value::Colors(c) if !c.is_empty() => c[0],
 			_ => Rgba::new(0.0, 0.0, 0.0, 0.42),
-		}
-		.fade(alpha);
-		let paint = gfx::Paint::Solid(color);
+		};
 		let radii = gfx::Radii::all(policy.thumb * 0.5);
 		let g = snapped.geometry(doc, node);
-		for bar in scrollbar::bars(doc, node, &g).into_iter().flatten() {
+		let mut fading = false;
+		for (axis, bar) in scrollbar::bars(doc, node, &g).into_iter().enumerate() {
+			let shown = if stays[axis] { Some(1.0) } else { faded };
+			let (Some(bar), Some(alpha)) = (bar, shown) else {
+				continue;
+			};
+			fading |= !stays[axis];
+			let paint = gfx::Paint::Solid(color.fade(alpha));
 			self.scene.fill(bar.thumb, radii, &paint);
+		}
+		if fading {
+			self.timed.scrollbar(node);
+			self.animating = true;
 		}
 	}
 }
@@ -3806,23 +3814,24 @@ mod tests {
 	}
 
 	/// `-stencil-scrollbar-show` keeps the thumb without a scroll while more
-	/// than its length is out of sight, as long as the part in sight, and the
-	/// document at rest.
+	/// than its length is out of sight along its axis, as long as the part in
+	/// sight, and the document at rest.
 	#[test]
 	fn a_scrollbar_told_to_show_stays_while_enough_is_out_of_sight() {
 		let Ok(gpu) = gfx::Gpu::new() else {
 			eprintln!("no GPU; skipping");
 			return;
 		};
-		// The height of the thumb drawn over `tall` px of content in 100 px.
-		let drawn = |show: &str, tall: f32| {
+		// The lengths of the thumbs drawn, across and down, over `wide`×`tall`
+		// px of content in 100×100 px.
+		let drawn = |show: &str, [wide, tall]: [f32; 2]| {
 			let mut renderer = gfx::Renderer::new(&gpu);
 			let mut doc = Document::new();
 			let errors = doc.add_sheet(
 				"t.css",
 				&format!(
 					"html,body{{margin:0}}.pane{{width:100px;height:100px;overflow:auto;\
-					 scrollbar-color:#000 transparent;{show}}}.in{{height:{tall}px}}"
+					 scrollbar-color:#000 transparent;{show}}}.in{{width:{wide}px;height:{tall}px}}"
 				),
 			);
 			assert!(errors.is_empty(), "{errors:?}");
@@ -3837,16 +3846,26 @@ mod tests {
 			doc.scene(&gpu, &mut renderer);
 			assert_eq!(doc.wake, None, "it asks for no frames");
 			let image = render(&mut doc, &gpu, &mut renderer);
-			let column = (0..image.height).map(|y| image.pixels[(y * image.width + 95) as usize]);
-			column.filter(|p| p.0[0] < 128).count()
+			let dark = |x: u32, y: u32| image.pixels[(y * image.width + x) as usize].0[0] < 128;
+			let across = (0..image.width).filter(|&x| dark(x, 95)).count();
+			let down = (0..image.height).filter(|&y| dark(95, y)).count();
+			[across, down]
 		};
 		let show = "-stencil-scrollbar-show:4px";
-		assert_eq!(drawn("", 400.0), 0, "only after a scroll");
-		assert_eq!(drawn(show, 100.0), 0, "all of it fits");
-		assert_eq!(drawn(show, 104.0), 0, "a rest of 4 px");
-		let (half, quarter) = (drawn(show, 200.0), drawn(show, 400.0));
+		assert_eq!(drawn("", [100.0, 400.0]), [0, 0], "only after a scroll");
+		assert_eq!(drawn(show, [100.0, 100.0]), [0, 0], "all of it fits");
+		assert_eq!(drawn(show, [100.0, 104.0]), [0, 0], "a rest of 4 px");
+		let [_, half] = drawn(show, [100.0, 200.0]);
 		assert!((44..=50).contains(&half), "half in sight: {half}");
+		let [_, quarter] = drawn(show, [100.0, 400.0]);
 		assert!((22..=26).contains(&quarter), "a quarter in sight: {quarter}");
+		// Each axis for itself: a rest of 2 px along the other shows nothing.
+		let [across, down] = drawn(show, [400.0, 102.0]);
+		assert!(across > 0 && down == 0, "wide: {across} across, {down} down");
+		let [across, down] = drawn(show, [102.0, 400.0]);
+		assert!(across == 0 && down > 0, "tall: {across} across, {down} down");
+		let clipped = format!("overflow:hidden auto;{show}");
+		assert_eq!(drawn(&clipped, [400.0, 102.0]), [0, 0], "what is clipped does not count");
 	}
 
 	/// A painter's `request_frame_at` wakes the document then and repaints

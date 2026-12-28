@@ -76,7 +76,8 @@ pub const OWN_LAYOUT: [&str; 2] = ["omp.overlay.planReview", "omp.overlay.hook-e
 ///
 /// Its text draws the characters that hide in it as markers (`surface.css`),
 /// and its sheet wraps its title and controls on a phone (`.ph-asks`), where
-/// a panel to browse keeps its own.
+/// a panel to browse keeps its own. A hook's message (`omp.hook`) and its
+/// progress (`omp.hook.loader`) ask nothing; its prompts (`omp.hook-*`) do.
 #[must_use]
 pub fn asks(role: &str) -> bool {
 	let mut parts = role.split('.');
@@ -86,7 +87,7 @@ pub fn asks(role: &str) -> bool {
 	match (parts.next(), parts.next()) {
 		(Some("approval" | "ask" | "dialog" | "swipe"), _) | (Some("editor"), Some("ask")) => true,
 		(Some("overlay"), Some(name)) => !PANELS.contains(&name),
-		(Some(part), _) => part.starts_with("hook"),
+		(Some(part), _) => part.starts_with("hook-"),
 		(None, _) => false,
 	}
 }

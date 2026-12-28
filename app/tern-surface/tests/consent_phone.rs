@@ -2800,6 +2800,40 @@ fn a_console_keeps_its_blank_cells_where_a_question_marks_them() {
 	}
 }
 
+/// A hook's message and its progress card in the chat ask nothing: their text
+/// shows as it is, like that of an extension's message. Its prompts mark it.
+#[test]
+fn a_hooks_message_keeps_its_blank_cells_where_its_prompt_marks_them() {
+	for phone in [false, true] {
+		for (role, asks) in [
+			("omp.custom", false),
+			("omp.hook", false),
+			("omp.hook.loader", false),
+			("omp.hook-input.head", true),
+			("omp.hook-select.head", true),
+			("omp.hook-editor.head", true),
+		] {
+			let mut pane = if phone {
+				Pane::consent(390.0, 844.0)
+			} else {
+				let mut pane = Pane::new();
+				pane.main(&[]);
+				pane
+			};
+			pane.frame(json!([["add", "said", "main", null, {
+				"id": "said", "k": "card", "p": {"role": role, "head": "Hook"}, "c": [
+					{"id": "out", "k": "text", "p": {"text": "\u{2880}\u{2800}\u{28ff} build"}}
+				]
+			}]]));
+			pane.sync();
+			let out = pane.only("[data-id='out']");
+			let style = &pane.app.ui.node(out).style().computed;
+			let marks = style.keyword(Property::StencilHiddenText) == Some(css::Keyword::Mark);
+			assert_eq!(marks, asks, "{role}, phone {phone}");
+		}
+	}
+}
+
 impl Pane {
 	/// The scrollers under `root` that say they go on, by a bar or a fade.
 	fn say_more(&self, root: NodeId) -> Vec<NodeId> {

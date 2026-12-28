@@ -7,8 +7,8 @@
 //! thumb. Thumbs show after a scroll ([`ScrollbarPolicy::hold_ms`], then fade
 //! over [`ScrollbarPolicy::fade_ms`]), while the pointer is over one's
 //! [`ScrollbarPolicy::grab`] band or drags it, and for good while more than
-//! `-stencil-scrollbar-show` is out of sight. The sizes and times are the
-//! document's [`ScrollbarPolicy`] (its host config's).
+//! `-stencil-scrollbar-show` is out of sight along their axis. The sizes and
+//! times are the document's [`ScrollbarPolicy`] (its host config's).
 //!
 //! A box whose `resize` takes ([`convert::resize_axes`]) shows a resizer in
 //! the bottom-right corner of its padding box ([`Resizer`]); the thumbs
@@ -163,17 +163,20 @@ pub(super) fn bars(doc: &Document, node: NodeId, g: &BoxGeom) -> [Option<Bar>; 2
 	out
 }
 
-/// Whether the scrollbars of `n` stay shown: more than its
-/// `-stencil-scrollbar-show` is out of sight.
-pub(super) fn stays(n: &Node) -> bool {
-	n.style
-		.computed
-		.px_opt(Property::StencilScrollbarShow, 0.0)
-		.is_some_and(|least| {
-			let l = &n.layout;
-			l.scroll_height - (l.height - l.border.vertical()) > least
-				|| l.scroll_width - (l.width - l.border.horizontal()) > least
-		})
+/// Whether the scrollbars `[horizontal, vertical]` of `n` stay shown: it
+/// scrolls along their axis and more than its `-stencil-scrollbar-show` is
+/// out of sight there.
+pub(super) fn stays(n: &Node) -> [bool; 2] {
+	let style = &*n.style.computed;
+	let Some(least) = style.px_opt(Property::StencilScrollbarShow, 0.0) else {
+		return [false; 2];
+	};
+	let l = &n.layout;
+	let [sx, sy] = convert::overflow_scroll(style);
+	[
+		sx && l.scroll_width - (l.width - l.border.horizontal()) > least,
+		sy && l.scroll_height - (l.height - l.border.vertical()) > least,
+	]
 }
 
 /// The scrollbars of `node` in its border-box local coordinates (see

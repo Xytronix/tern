@@ -88,7 +88,7 @@ mod tests {
 	/// The translations in `file`, a locale file under `app`: each one's key,
 	/// language and text.
 	fn translations(file: &str) -> Vec<(String, String, String)> {
-		let path = format!("{}/../{file}", env!("CARGO_MANIFEST_DIR"));
+		let path = stencil_checkout::crate_dir!().join("..").join(file);
 		let text = std::fs::read_to_string(path).expect("a locale file");
 		let groups: toml::Table = text.parse().expect("TOML");
 		let mut found = Vec::new();
