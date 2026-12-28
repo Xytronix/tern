@@ -620,7 +620,8 @@ impl Screen {
 				// Everything after `C;` starts with `cmdline=` or
 				// `cmdline_url=`.
 				let fish = params.and_then(|p| p.strip_suffix(b";tern_fish=1"));
-				let (cmdline, expanded) = fish.or(params)
+				let (cmdline, expanded) = fish
+					.or(params)
 					.filter(|params| params.starts_with(b"cmdline"))
 					.map_or_else(
 						|| (String::new(), None),
@@ -722,9 +723,11 @@ impl Screen {
 			.set_progress(ProgressState::Unset, 0);
 		self.change_status(|records| records.progress(ProgressState::Unset, 0));
 		tracing::debug!(status = exit_status, "shell command finished");
-		self
-			.events
-			.push(Event::CommandFinished { at: self.output_at, exit_status, plain: self.shell.command_plain });
+		self.events.push(Event::CommandFinished {
+			at: self.output_at,
+			exit_status,
+			plain: self.shell.command_plain,
+		});
 	}
 
 	/// Input modes a killed program changed and never reset go back to the
@@ -1466,7 +1469,7 @@ mod tests {
 		osc(&mut screen, "\x1b]133;C;cmdline=ls\\ -la\x07");
 		assert_eq!(screen.prompt_mark(0), Prompt::Output);
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
-			at: None,
+			at:       None,
 			cmdline:  "ls -la".to_owned(),
 			cwd:      None,
 			repeated: false,
@@ -1474,7 +1477,7 @@ mod tests {
 		// Quotes are resolved too.
 		osc(&mut screen, "\x1b]133;C;cmdline=echo\\ \\\"hi\\ there\\\"\x07");
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
-			at: None,
+			at:       None,
 			cmdline:  "echo \"hi there\"".to_owned(),
 			cwd:      None,
 			repeated: false,
@@ -1484,7 +1487,7 @@ mod tests {
 		osc(&mut screen, "\x1b]133;D;42\x07");
 		assert_eq!(screen.last_exit_status(), 42);
 		assert_eq!(screen.take_events(), vec![Event::CommandFinished {
-			at: None,
+			at:          None,
 			exit_status: 42,
 			plain:       false,
 		}]);
@@ -1496,7 +1499,7 @@ mod tests {
 		// `cmdline_url=` is percent decoded.
 		osc(&mut screen, "\x1b]133;C;cmdline_url=%2Fbin%2Fsh\x07");
 		assert_eq!(screen.take_events(), vec![Event::CommandStarted {
-			at: None,
+			at:       None,
 			cmdline:  "/bin/sh".to_owned(),
 			cwd:      None,
 			repeated: false,
@@ -1505,7 +1508,7 @@ mod tests {
 		osc(&mut screen, "\x1b]133;A\x07");
 		assert_eq!(screen.last_exit_status(), 0);
 		assert_eq!(screen.take_events(), vec![Event::CommandFinished {
-			at: None,
+			at:          None,
 			exit_status: 0,
 			plain:       false,
 		}]);
@@ -1590,7 +1593,8 @@ mod tests {
 			}
 			// Recorded on fish 4.0.2 with a user conf.d fish_preexec hook
 			// running `echo hook` before Tern's vendor hook.
-			let trace = "\x1b]133;C;cmdline_url=make%20-j\x07\x1b[?2004l\x1b[>4;0m\x1b[=0u\x1b>hook\r\n\x1b]133;C;cmdline_url=make%20-j;tern_fish=1\x07";
+			let trace = "\x1b]133;C;cmdline_url=make%20-j\x07\x1b[?2004l\x1b[>4;0m\x1b[=0u\x1b>hook\\
+			             r\n\x1b]133;C;cmdline_url=make%20-j;tern_fish=1\x07";
 			assert_eq!(run(before, &[trace]), (vec![(line(), false), (line(), true)], vec![true]));
 			// Marks a program may have written: no second mark of the start.
 			for (what, first, second) in [
@@ -1614,7 +1618,11 @@ mod tests {
 	#[test]
 	fn a_command_a_restored_screen_already_ran_is_not_plain() {
 		// Saved while it runs, or while it draws a message in marks of its own.
-		for (before, after) in [("", ""), ("\x1b]133;A\x07msg", "\x1b]133;B\x07\x1b]133;C\x07"), ("\x1b]133;A\x07$ ", "\x1b]133;C;cmdline=make\x07")] {
+		for (before, after) in [
+			("", ""),
+			("\x1b]133;A\x07msg", "\x1b]133;B\x07\x1b]133;C\x07"),
+			("\x1b]133;A\x07$ ", "\x1b]133;C;cmdline=make\x07"),
+		] {
 			let mut screen = Screen::new(20, 4);
 			osc(&mut screen, "\x1b]133;A\x07$ \x1b]133;C;cmdline=run\x07");
 			osc(&mut screen, before);

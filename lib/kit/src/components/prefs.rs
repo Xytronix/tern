@@ -3956,15 +3956,15 @@ pub struct Steps {
 	/// Allow typing a value even outside stacked preferences.
 	pub editable: bool,
 	/// Smallest value.
-	pub min:  i64,
+	pub min:      i64,
 	/// Largest value.
-	pub max:  i64,
+	pub max:      i64,
 	/// Increment.
-	pub step: i64,
+	pub step:     i64,
 	/// Unit after the number.
-	pub unit: Cow<'static, str>,
+	pub unit:     Cow<'static, str>,
 	/// Shown instead of the minimum (`Off`).
-	pub zero: Option<Cow<'static, str>>,
+	pub zero:     Option<Cow<'static, str>>,
 }
 
 impl Steps {
@@ -4123,8 +4123,11 @@ pub fn stepper_input<M: PrefsModel>(
 				});
 			}
 		}
-		}
+	}
 	if steps.editable || prefs.stacked(doc) {
+		if !prefs.stacked(doc) {
+			doc.add_class(step_root, "editable");
+		}
 		doc.add_class(value, "tap");
 		doc.set_attr(value, "role", "button");
 		doc.set_attr(value, "aria-label", stencil_i18n::tr!("prefs.type_value", label = label));

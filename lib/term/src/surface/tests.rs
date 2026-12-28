@@ -843,9 +843,12 @@ fn a_screen_surface_counts_even_after_it_closed_without_listening() {
 		s.feed(&msg("o", &json!({"id":"out", "mode":mode, "listen":false})));
 		s.feed(&msg("x", &json!({"id":"out"})));
 		s.feed(b"\x1b]133;D;0\x07");
-		assert!(s.take_events().iter().any(|e| matches!(e,
-			crate::Event::CommandFinished { plain: value, .. } if *value == plain
-		)), "{mode}");
+		assert!(
+			s.take_events().iter().any(|e| matches!(e,
+				crate::Event::CommandFinished { plain: value, .. } if *value == plain
+			)),
+			"{mode}"
+		);
 	}
 }
 

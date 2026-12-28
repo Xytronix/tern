@@ -2865,7 +2865,9 @@ fn a_stall_has_no_sync_boundary_to_date_an_in_flight_finish() {
 fn queued_marks_are_timed_before_the_window_drains_them() {
 	use stencil_term::{Key, Mods};
 
-	for (key, end, told) in [(None, 29_000.0, false), (Some(10_000.0), 39_000.0, false), (None, 30_000.0, true)] {
+	for (key, end, told) in
+		[(None, 29_000.0, false), (Some(10_000.0), 39_000.0, false), (None, 30_000.0, true)]
+	{
 		let mut shell = FarShell::open();
 		shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07", 2);
 		if let Some(at) = key {

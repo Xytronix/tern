@@ -207,8 +207,10 @@ impl Session {
 							// line.
 							run.line = cmdline;
 						} else {
-							pane.commands.running =
-								Some(Running { line: cmdline, started: at.unwrap_or_else(stencil_time::clock::instant) });
+							pane.commands.running = Some(Running {
+								line:    cmdline,
+								started: at.unwrap_or_else(stencil_time::clock::instant),
+							});
 							pane.commands.run_mark =
 								Some((stencil_time::clock::now(), term.screen().command_row()));
 							pane.commands.untimed = at.is_none();

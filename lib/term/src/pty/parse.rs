@@ -147,7 +147,9 @@ impl Parsed {
 		let mut consumed = 0u64;
 		while let Some(next) = self.backlog.front_mut() {
 			match next {
-				Output::Bytes { bytes, credit, at } if self.after_token.is_empty() || !bytes.is_empty() => {
+				Output::Bytes { bytes, credit, at }
+					if self.after_token.is_empty() || !bytes.is_empty() =>
+				{
 					let continuing = !self.after_token.is_empty();
 					let mut len = chunk.min(bytes.len());
 					if continuing {
@@ -166,9 +168,11 @@ impl Parsed {
 						bytes.advance(len);
 					} else {
 						if continuing && *credit != 0 {
-							self
-								.after_token
-								.push(Output::Bytes { bytes: Bytes::new(), credit: *credit, at: None });
+							self.after_token.push(Output::Bytes {
+								bytes:  Bytes::new(),
+								credit: *credit,
+								at:     None,
+							});
 						} else {
 							consumed = consumed.saturating_add(*credit);
 						}
@@ -302,7 +306,6 @@ impl Lease {
 			after_token: Vec::new(),
 			#[cfg(native)]
 			deferred_in_flight: false,
-	
 		};
 		Self {
 			id,
@@ -350,7 +353,7 @@ impl Lease {
 	}
 
 	/// [`super::Terminal::typed_at`].
-	pub(super) fn typed_at(&self) -> Option<web_time::Instant> {
+	pub(super) const fn typed_at(&self) -> Option<web_time::Instant> {
 		self.typed_at
 	}
 
@@ -371,7 +374,7 @@ impl Lease {
 		}
 	}
 
-	pub(super) fn discard_held_input(&mut self) {
+	pub(super) const fn discard_held_input(&mut self) {
 		if let Some(pending) = &mut self.pending_input {
 			*pending = false;
 		}

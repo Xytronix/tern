@@ -400,7 +400,7 @@ enum Output {
 	Bytes {
 		bytes:  Bytes,
 		credit: u64,
-		at: Option<Instant>,
+		at:     Option<Instant>,
 	},
 	Blob(RelayedBlob),
 	Image(RelayedImage),
@@ -481,8 +481,10 @@ impl Inbox {
 		}
 		let mut queue = self.queue.lock();
 		if let Some(Output::Bytes { bytes: last, credit: owed, at: previous }) = queue.back_mut()
-			&& (*previous == at || bytes.is_empty() || (previous.is_some() == at.is_some()
-				&& memchr::memchr3(7, b'\\', 0x9c, &bytes).is_none()))
+			&& (*previous == at
+				|| bytes.is_empty()
+				|| (previous.is_some() == at.is_some()
+					&& memchr::memchr3(7, b'\\', 0x9c, &bytes).is_none()))
 			&& (bytes.is_empty() || bytes.len() <= SMALL && last.len() < 4096)
 		{
 			if !bytes.is_empty() {
@@ -1294,7 +1296,8 @@ impl Terminal {
 				if n != 0 {
 					let _span = tracing::trace_span!("pty_parse", bytes = n).entered();
 					let screen = self.state.screen_mut();
-					// The reader thread does not share the headless session's virtual clock.
+					// The reader thread does not share the headless session's
+					// virtual clock.
 					screen.output_at = if stencil_time::clock::is_virtual() {
 						Some(stencil_time::clock::instant())
 					} else {
@@ -1420,7 +1423,7 @@ impl Terminal {
 	/// or for them; what the pointer, the focus and a surface report is none.
 	/// This terminal alone knows: not what another window sent the program.
 	#[must_use]
-	pub fn typed_at(&self) -> Option<Instant> {
+	pub const fn typed_at(&self) -> Option<Instant> {
 		self.state.typed_at()
 	}
 
@@ -1431,7 +1434,7 @@ impl Terminal {
 	}
 
 	/// Discard any keys still waiting for this host.
-	pub fn discard_held_input(&mut self) {
+	pub const fn discard_held_input(&mut self) {
 		self.state.discard_held_input();
 	}
 

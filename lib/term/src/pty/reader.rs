@@ -84,7 +84,7 @@ pub(super) const QUEUE_CAP: usize = 1 << 20;
 struct Queue {
 	bytes: Vec<u8>,
 	/// Receipt of the first batch waiting for this pump.
-	at: Option<web_time::Instant>,
+	at:    Option<web_time::Instant>,
 }
 
 /// A terminal's output queue as the thread filling it and the consumer

@@ -675,7 +675,7 @@ fn the_expanded_command_line_is_recognized() {
 	assert_eq!(lenses.asked.lock()[0], ("ls -la".to_owned(), "ll".to_owned()));
 	assert!(block(&s).is_some());
 	assert!(s.take_events().contains(&Event::CommandStarted {
-		at: None,
+		at:       None,
 		cmdline:  "ll".to_owned(),
 		cwd:      None,
 		repeated: false,

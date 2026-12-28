@@ -655,16 +655,22 @@
 				height: 14px;
 			}
 		}
-		.v.tap {
-			cursor: text;
+		&.editable {
+			.v.tap {
+				cursor: text;
+			}
+			.pf-step-in {
+				width: 92px;
+				height: var(--ctl-h);
+				border: none;
+				background: var(--bg-1);
+				text-align: center;
+				font-size: 12px;
+				font-variant-numeric: tabular-nums;
+				color: var(--t1);
+			}
 		}
-		.pf-step-in {
-			width: 92px;
-			height: var(--ctl-h);
-			border: none;
-			background: var(--bg-1);
-		}
-		.v, .pf-step-in {
+		.v {
 			min-width: 92px;
 			text-align: center;
 			font-size: 12px;

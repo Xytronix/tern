@@ -136,8 +136,9 @@ pub enum ShellEvent {
 	HandleVar(HandleVar),
 	/// Shell command started (OSC 133;C).
 	CommandStarted {
-		/// When this output reached the terminal; absent on replay or without a live clock.
-		at: Option<web_time::Instant>,
+		/// When this output reached the terminal; absent on replay or without a
+		/// live clock.
+		at:       Option<web_time::Instant>,
 		/// Command line reported by the shell (may be empty).
 		cmdline:  String,
 		/// Working directory at the start marker, if reported.
@@ -148,8 +149,9 @@ pub enum ShellEvent {
 	},
 	/// Shell command finished (OSC 133;D or A).
 	CommandFinished {
-		/// When this output reached the terminal; absent on replay or without a live clock.
-		at: Option<web_time::Instant>,
+		/// When this output reached the terminal; absent on replay or without a
+		/// live clock.
+		at:          Option<web_time::Instant>,
 		/// Exit status reported by the shell.
 		exit_status: i32,
 		/// Whether the exit status indicates a user-initiated quit.
@@ -332,29 +334,56 @@ mod tests {
 	fn classifies_command_boundaries_and_shell_events() {
 		assert_eq!(
 			classify_event(Event::CommandStarted {
-				at: None,
+				at:       None,
 				cmdline:  String::from("cargo test"),
 				cwd:      None,
 				repeated: false,
 			}),
 			ShellEvent::CommandStarted {
-				at: None,
+				at:       None,
 				cmdline:  String::from("cargo test"),
 				cwd:      None,
 				repeated: false,
 			}
 		);
 		assert_eq!(
-			classify_event(Event::CommandFinished { at: None, exit_status: 0, plain: true }),
-			ShellEvent::CommandFinished { at: None, exit_status: 0, quit: true, plain: true }
+			classify_event(Event::CommandFinished {
+				at:          None,
+				exit_status: 0,
+				plain:       true,
+			}),
+			ShellEvent::CommandFinished {
+				at:          None,
+				exit_status: 0,
+				quit:        true,
+				plain:       true,
+			}
 		);
 		assert_eq!(
-			classify_event(Event::CommandFinished { at: None, exit_status: 130, plain: true }),
-			ShellEvent::CommandFinished { at: None, exit_status: 130, quit: true, plain: true }
+			classify_event(Event::CommandFinished {
+				at:          None,
+				exit_status: 130,
+				plain:       true,
+			}),
+			ShellEvent::CommandFinished {
+				at:          None,
+				exit_status: 130,
+				quit:        true,
+				plain:       true,
+			}
 		);
 		assert_eq!(
-			classify_event(Event::CommandFinished { at: None, exit_status: 143, plain: false }),
-			ShellEvent::CommandFinished { at: None, exit_status: 143, quit: false, plain: false }
+			classify_event(Event::CommandFinished {
+				at:          None,
+				exit_status: 143,
+				plain:       false,
+			}),
+			ShellEvent::CommandFinished {
+				at:          None,
+				exit_status: 143,
+				quit:        false,
+				plain:       false,
+			}
 		);
 		assert_eq!(
 			classify_event(Event::TitleChanged {

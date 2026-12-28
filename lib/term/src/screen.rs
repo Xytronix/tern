@@ -438,61 +438,61 @@ struct DeferredHistory {
 /// The terminal screen model; feed it program output with [`Screen::feed`].
 pub struct Screen {
 	/// Escape-sequence parser state (kept between feeds).
-	parser:    Parser,
+	parser:               Parser,
 	/// Columns.
-	cols:      usize,
+	cols:                 usize,
 	/// Rows.
-	rows:      usize,
+	rows:                 usize,
 	/// Logical rows; full-grid scrolling rotates the ring without shifting every
 	/// line.
-	grid:      VecDeque<Line>,
+	grid:                 VecDeque<Line>,
 	/// The cursor.
-	cursor:    Cursor,
+	cursor:               Cursor,
 	/// Terminal modes.
-	modes:     Modes,
+	modes:                Modes,
 	/// Current selection.
-	selection: SelectionState,
+	selection:            SelectionState,
 	/// Answers to queries (DA, DSR) waiting to be written to the program.
-	replies:   Vec<u8>,
+	replies:              Vec<u8>,
 	/// Clipboard read answers waiting as whole framed packets, oldest first;
 	/// kept apart from `replies` so a large paste never holds up typed input
 	/// ([`Screen::take_read_answers`]).
-	answers:   Vec<Vec<u8>>,
+	answers:              Vec<Vec<u8>>,
 	/// Settings from the embedder.
-	config:    Config,
+	config:               Config,
 	/// It follows a remote program without what only drawing it needs
 	/// ([`Screen::outline`]).
-	outlined:  bool,
+	outlined:             bool,
 	/// Live colors: the theme plus program overrides.
-	palette:   Palette,
+	palette:              Palette,
 	/// Cell size in pixels (size reports, graphics); zero until the embedder
 	/// sets it.
-	cell_px:   CellSize,
+	cell_px:              CellSize,
 	/// Things for the embedder to react to, oldest first.
-	events:    Vec<Event>,
+	events:               Vec<Event>,
 	/// Receipt of the bytes being parsed, absent for replay.
 	pub(crate) output_at: Option<web_time::Instant>,
 	/// The scrollback, the stashed main grid, line numbering and the marker.
-	scroll:    ScrollState,
+	scroll:               ScrollState,
 	/// Scroll region, tab stops, charsets, saved state, keyboard flags and
 	/// hyperlinks.
-	vt:        VtState,
+	vt:                   VtState,
 	/// Cursor shape and extra cursors.
-	look:      CursorLook,
+	look:                 CursorLook,
 	/// Window and icon titles.
-	titles:    Titles,
+	titles:               Titles,
 	/// Shell integration: prompts, commands, bars and folding.
-	shell:     ShellState,
+	shell:                ShellState,
 	/// Host-facing protocol state.
-	host:      HostState,
+	host:                 HostState,
 	/// Kitty graphics state.
-	gfx:       GraphicsState,
+	gfx:                  GraphicsState,
 	/// TSP surfaces and their traffic.
-	tsp:       SurfaceState,
+	tsp:                  SurfaceState,
 	/// See [`Screen::version`].
-	version:   u64,
+	version:              u64,
 	/// [`Screen::used_rows`] for the current version; zero before it is read.
-	used_rows: AtomicU16,
+	used_rows:            AtomicU16,
 }
 
 /// Scrollback, the stashed main grid and the line numbering and markers over

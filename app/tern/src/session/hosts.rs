@@ -467,15 +467,7 @@ impl HostLink {
 	/// A link in `state` with no daemon attached yet; `identity`: who acts
 	/// there, when known before its daemon says.
 	const fn new(state: HostState, identity: Option<Identity>) -> Self {
-		Self {
-			state,
-			incarnation: 0,
-			retry_at: None,
-			identity,
-			rtt: None,
-			held: None,
-			client: None,
-		}
+		Self { state, incarnation: 0, retry_at: None, identity, rtt: None, held: None, client: None }
 	}
 
 	/// Its daemon's client while attached.
