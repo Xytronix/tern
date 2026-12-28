@@ -23,7 +23,7 @@ use stencil_term::{
 use stencil_ui::text::{HiddenText, marked};
 use tern_surface::{
 	irc,
-	kinds::{list, tool},
+	kinds::{el, list, tool},
 	props::Props,
 	text::{self, Span},
 	tokens,
@@ -47,6 +47,10 @@ const LOCK_LINE: usize = 23;
 /// Columns sure to fit on the smaller line under it, which the time waited
 /// shares.
 const LOCK_DETAIL: usize = 20;
+
+/// Columns ([`columns`]) of the line a notification's buttons share, by the
+/// width of a Windows toast (364 px) and of GNOME's notifications (34 em).
+const BUTTON_LINE: usize = if cfg!(windows) { 45 } else { 51 };
 
 /// The first and the last character of each range past ASCII known to be no
 /// wider than two digits, and to draw something. `HeadsUp.KNOWN` on Android
@@ -120,9 +124,9 @@ fn columns(text: &str) -> Option<usize> {
 ///
 /// Beside such letters, others, digits and brackets are drawn in an order of
 /// their own: `v`, `1`, alef and `v`, alef, `1` look the same.
-fn read_one_way(labels: &[String]) -> bool {
+fn read_one_way(labels: &[impl AsRef<str>]) -> bool {
 	let rtl = |c: char| matches!(c, '\u{590}'..='\u{6ff}');
-	let mut chars = labels.iter().flat_map(|label| label.chars());
+	let mut chars = labels.iter().flat_map(|label| label.as_ref().chars());
 	!chars.clone().any(rtl)
 		|| chars.all(|c| {
 			rtl(c) && !c.is_numeric()
@@ -135,13 +139,13 @@ fn read_one_way(labels: &[String]) -> bool {
 /// [`read_one_way`]). A non-joiner between two Arabic letters, as Persian
 /// spells, draws nothing and takes no room; any other hidden character does not
 /// fit.
-fn labels_fit(labels: &[String], line: usize) -> bool {
+fn labels_fit(labels: &[impl AsRef<str>], line: usize) -> bool {
 	if !read_one_way(labels) {
 		return false;
 	}
 	let arabic = |c: Option<char>| c.is_some_and(|c| matches!(c, '\u{620}'..='\u{6d3}'));
 	let mut drawn = Vec::with_capacity(labels.len());
-	for label in labels {
+	for label in labels.iter().map(AsRef::as_ref) {
 		let mut text = String::with_capacity(label.len());
 		let mut rest = label.chars();
 		while let Some(c) = rest.next() {
@@ -159,6 +163,18 @@ fn labels_fit(labels: &[String], line: usize) -> bool {
 		drawn.push(looks);
 	}
 	true
+}
+
+/// Whether a notification's buttons `labels` are each likely to show whole on
+/// the one line Windows and Linux give them, and tell apart ([`labels_fit`]).
+///
+/// Always elsewhere: Android measures them itself, and the others list them.
+/// Counted at the systems' own text sizes, with an equal share of
+/// [`BUTTON_LINE`] for each, of which the space around a label takes three
+/// columns.
+pub fn buttons_fit(labels: &[&str]) -> bool {
+	!cfg!(any(windows, target_os = "linux"))
+		|| labels_fit(labels, (BUTTON_LINE / labels.len().max(1)).saturating_sub(3))
 }
 
 /// Whether `text` is sure to show whole on a line of `line` columns.
@@ -542,7 +558,7 @@ pub enum PromptAction {
 		cancel:     Option<Value>,
 	},
 	/// Single-choice `Kind::Questions` step (`change` picks the value, then
-	/// `submit` or `next`).
+	/// `submit` or `next` where it has them).
 	Questions {
 		/// Surface id carrying the questionnaire node.
 		surface:       String,
@@ -556,6 +572,9 @@ pub enum PromptAction {
 		answers:       Map<String, Value>,
 		/// Whether this is the final step (send `submit` instead of `next`).
 		is_last:       bool,
+		/// Whether it draws no Next or Submit (the `inline` look): a choice sends
+		/// its `change` alone.
+		inline:        bool,
 	},
 	/// `omp.overlay.planReview` with explicit approve/deny button nodes.
 	PlanReview {
@@ -777,7 +796,15 @@ impl Prompt {
 					Answer::Once | Answer::Session => Vec::new(),
 				}
 			},
-			PromptAction::Questions { surface, node_id, item_id, choice_values, answers, is_last } => {
+			PromptAction::Questions {
+				surface,
+				node_id,
+				item_id,
+				choice_values,
+				answers,
+				is_last,
+				inline,
+			} => {
 				let Answer::Option(i) = answer else {
 					return Vec::new();
 				};
@@ -791,6 +818,9 @@ impl Prompt {
 					"item": item_id,
 					"value": val,
 				});
+				if *inline {
+					return vec![change];
+				}
 				let step = if *is_last {
 					let mut merged = answers.clone();
 					merged.insert(item_id.clone(), Value::String(val.clone()));
@@ -1104,6 +1134,17 @@ fn find_tool_approval(doc: &Document, sf: &str, fallback_msg: &str) -> Option<Pr
 			} else {
 				text
 			};
+			// Its buttons add the values of a form around it, which only the view
+			// knows, as with any other button (`click_event`).
+			let action = if el::form_of(doc, node).is_some() {
+				PromptAction::DisplayOnly
+			} else {
+				PromptAction::ToolApproval {
+					surface: sf.to_owned(),
+					node: node.id().to_owned(),
+					scopes,
+				}
+			};
 			return Some(Prompt {
 				kind: AskKind::Permission,
 				text,
@@ -1117,11 +1158,7 @@ fn find_tool_approval(doc: &Document, sf: &str, fallback_msg: &str) -> Option<Pr
 					detail: stat,
 					..Request::default()
 				},
-				action: PromptAction::ToolApproval {
-					surface: sf.to_owned(),
-					node: node.id().to_owned(),
-					scopes,
-				},
+				action,
 			});
 		}
 		stack.extend(doc.children(node));
@@ -1370,6 +1407,7 @@ fn find_questions_prompt(doc: &Document, scope: &Node, sf: &str, cap: usize) -> 
 			choice_values: values,
 			answers,
 			is_last,
+			inline: props.get("variant").and_then(Value::as_str) == Some("inline"),
 		}
 	} else {
 		PromptAction::DisplayOnly
@@ -2400,6 +2438,33 @@ mod tests {
 	}
 
 	#[test]
+	fn an_approval_in_a_form_is_answered_in_tern() {
+		for (tag, answers) in [("div", true), ("form", false)] {
+			let node = json!({"id": "f", "k": "el", "p": {"tag": tag}, "c": [
+				{"id": "dry", "k": "el", "p": {"tag": "input", "type": "checkbox", "name": "dry", "checked": true}},
+				{"id": "row", "k": "col", "c": [
+					{"id": "t", "k": "tool", "p": {"title": "Bash", "target": "ls", "status": "ask", "ask": {"always": false}}}
+				]}
+			]});
+			let screen = screen_with(&node);
+			let asked = prompt(&screen, "").expect("an approval");
+			assert_eq!(asked.text, "Bash ls?");
+			assert_eq!(asked.answers_on_lock_screen(), answers, "{tag}");
+			assert_eq!(asked.is_tool_approval(), answers, "{tag}: a notification's buttons");
+			let card = prompt_all(&screen, "").expect("an approval");
+			for asked in [asked, card] {
+				for answer in [Answer::Once, Answer::Deny] {
+					assert_eq!(
+						asked.events(answer).is_empty(),
+						!answers,
+						"{tag}: its values are missing"
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
 	fn a_surface_opened_anew_under_the_same_id_asks_anew() {
 		let click = json!({"click": "click"});
 		let sheet = permission(&click, &click);
@@ -2773,6 +2838,33 @@ mod tests {
 			asked["p"]["variant"] = json!(variant);
 			asked["p"]["hint"] = json!(hint);
 			assert_eq!(on_lock_screen(&asked), shows, "{variant} {hint:?}");
+		}
+	}
+
+	#[test]
+	fn an_answer_to_an_inline_questionnaire_sends_what_its_chip_does() {
+		let change = json!({"ev": "change", "sf": "s1", "id": "q", "item": "a", "value": "y"});
+		let submit =
+			json!({"ev": "action", "sf": "s1", "id": "q", "act": "submit", "value": {"a": "y"}});
+		let next = json!({"ev": "action", "sf": "s1", "id": "q", "act": "next", "item": "a"});
+		for (variant, several, then) in [
+			("inline", false, None),
+			("inline", true, None),
+			("steps", false, Some(submit)),
+			("steps", true, Some(next)),
+		] {
+			let mut asked = questions("Keep it?", yes_no(), json!({}));
+			asked["p"]["variant"] = json!(variant);
+			if several {
+				let second = json!({"id": "b", "prompt": "Delete it?", "choices": yes_no()});
+				asked["p"]["items"]
+					.as_array_mut()
+					.expect("items")
+					.push(second);
+			}
+			let sent: Vec<Value> = std::iter::once(change.clone()).chain(then).collect();
+			assert!(on_lock_screen(&asked), "{variant} {several}");
+			assert_eq!(prompted(&asked, "").events(Answer::Option(0)), sent, "{variant} {several}");
 		}
 	}
 

@@ -58,9 +58,10 @@
 //! this process posted a notification about and has not shown since
 //! ([`own_answer`]). On a desktop too the buttons are there only for an
 //! approval the notification says whole ([`says_all`]), under a title and a
-//! session that keep to a line each, and answer only while the pane still asks
-//! the same. A press says which post it was made on ([`Offer::post`]): one on a
-//! notification that a newer one has replaced since answers neither.
+//! session that keep to a line each and with labels that fit, and answer only
+//! while the pane still asks the same. A press says which post it was made on
+//! ([`Offer::post`]): one on a notification that a newer one has replaced since
+//! answers neither.
 //!
 //! A press that answers nothing brings Tern forward, except on a phone behind
 //! other apps: a button leaves Tern there and may take its notification along,
@@ -644,14 +645,16 @@ fn repost(app: &mut Tern, pane: u64) {
 
 /// The buttons notification `n` gets for approval `asked`, when it says
 /// `body`, of which `request` is what the program waits with: only when its
-/// title and session keep to a line each, the request to two, and it says all
-/// of the approval ([`says_all`]).
+/// title and session keep to a line each, the request to two, it says all of
+/// the approval ([`says_all`]), and the buttons' labels fit
+/// ([`attention::buttons_fit`]).
 fn offer(n: &Notification, body: &str, request: &str, asked: Option<Prompt>) -> Option<Offer> {
 	let fits =
 		attention::heads_fit(&n.title, n.subtitle.as_deref()) && attention::in_two_lines(request);
 	asked
 		.filter(|asked| fits && says_all(body, asked))
 		.and_then(|prompt| Some(Offer { prompt, post: format!("{:x}", crate::random()?) }))
+		.filter(|offer| labels_fit(&offer.actions()))
 }
 
 /// Gives the pane's approval the answer of button `action` on a notification
@@ -768,7 +771,8 @@ impl Answer {
 impl Offer {
 	/// The notification's buttons for it, as [`own_answer`] reads them. The
 	/// answers that let the program go on need the device unlocked; denying and
-	/// opening Tern do not.
+	/// opening Tern do not. Open in Tern, which a click on the notification does
+	/// too, leaves where the labels do not fit beside it.
 	fn actions(&self) -> Vec<NotificationAction> {
 		let action =
 			|answer: Answer, label: std::borrow::Cow<'static, str>, unlock| NotificationAction {
@@ -786,8 +790,17 @@ impl Offer {
 			label:  tr!("phone.notices.open_in_tern").into_owned(),
 			unlock: false,
 		});
+		if !labels_fit(&out) {
+			out.pop();
+		}
 		out
 	}
+}
+
+/// Whether the labels of the buttons `actions` fit beside each other.
+fn labels_fit(actions: &[NotificationAction]) -> bool {
+	let labels: Vec<&str> = actions.iter().map(|action| &*action.label).collect();
+	attention::buttons_fit(&labels)
 }
 
 /// The approval pane `pane`'s program waits on, if it asks one
@@ -1050,12 +1063,13 @@ mod tests {
 			.into_iter()
 			.map(|a| (a.id, a.unlock))
 			.collect();
-		assert_eq!(flags, [
+		assert_eq!(flags[..3], [
 			(String::from("allow-once:7f"), true),
 			(String::from("allow-session:7f"), true),
 			(String::from("deny:7f"), false),
-			(String::from("open"), false),
 		]);
+		let open = (String::from("open"), false);
+		assert!(flags[3..].iter().all(|flag| *flag == open), "it may leave for room: {flags:?}");
 		// Beside Deny, Android's one line of buttons has 24 columns for them.
 		let labels: String = asked
 			.actions()
@@ -1066,7 +1080,53 @@ mod tests {
 		assert!(attention::fits(&labels, 24), "{labels}");
 		let plain = make(false);
 		let ids: Vec<_> = plain.actions().into_iter().map(|a| a.id).collect();
-		assert_eq!(ids, ["allow-once:7f", "deny:7f", "open"]);
+		assert_eq!(ids[..2], ["allow-once:7f", "deny:7f"]);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_notification_has_only_buttons_whose_translated_labels_fit() {
+		let offered = |language: &str, scopes: bool| {
+			let mut s = session(agents(true, false));
+			let pane = s.focus_id().expect("a pane");
+			let mut screen = Screen::with_config(80, 24, stencil_term::Config {
+				surfaces: true,
+				..stencil_term::Config::default()
+			});
+			let (confirm, ask) = if scopes {
+				("scopes", r#"{"scopes":[{"id":"once"},{"id":"session"}]}"#)
+			} else {
+				("card", r#"{"always":false}"#)
+			};
+			let add = format!(
+				r#"["add","t","s1",null,{{"id":"t","k":"tool","p":{{"title":"Bash","target":"ls","status":"ask","confirm":"{confirm}","ask":{ask}}}}}]"#
+			);
+			let open = r#"{"id":"s1","mode":"inline"}"#;
+			let frame = format!(r#"{{"sf":"s1","s":1,"ops":[{add}]}}"#);
+			for (verb, body) in [("o", open), ("f", &*frame)] {
+				screen.feed(format!("\x1b_tsp;{verb};{body}\x1b\\").as_bytes());
+			}
+			let asked = attention::prompt(&screen, "");
+			s.pane_mut(pane).expect("the pane").title = String::from("omp");
+			s.record(pane, Alert::Waiting, String::from("Bash ls?"));
+			let n = notification(&s, &s.inbox.entries()[0]).expect("its pane is there");
+			let locale = stencil_i18n::Locale::parse(language).expect("a language");
+			stencil_i18n::with_locale(locale, || {
+				let buttons =
+					offer(&n, "Bash ls?", "Bash ls?", asked).map_or_default(|offer| offer.actions());
+				(
+					buttons.len(),
+					buttons
+						.last()
+						.is_some_and(|b| b.id == NotificationAction::OPEN),
+				)
+			})
+		};
+		assert_eq!(offered("en", false), (3, true));
+		assert_eq!(offered("en", true), (3, false), "Open in Tern leaves first");
+		assert_eq!(offered("de", false), (2, false));
+		assert_eq!(offered("de", true), (0, false), "Einmal erlauben is cut beside two others");
+		assert_eq!(offered("it", false), (0, false), "Consentire una sola volta");
 	}
 
 	#[test]

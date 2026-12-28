@@ -277,7 +277,8 @@ The Lock Screen and notifications offer only Allow and Deny, or Once, Session an
 Deny. They have buttons for an approval that shows whole there and offers no other
 answer: a `card` with `ask.always = false`, a `strip`, or `scopes` listing just
 `once` and `session`. Any other is answered in Tern, as is one whose node has a
-click, a menu or another of the common `actions` (`outside` aside).
+click, a menu or another of the common `actions` (`outside` aside), or that is inside
+an `el` form.
 
 A notification says what your program's status message says (`msg` of
 [OSC 7501](https://mitchellh.com/writing/program-status-osc7501)), so it has buttons

@@ -8,6 +8,7 @@ mod json_script;
 
 mod agents;
 mod av_view;
+mod banner_marks;
 mod browser;
 mod bundle;
 mod cli;
