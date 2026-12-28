@@ -122,6 +122,22 @@ fn a_large_font_keeps_settings_inside_their_cards() {
 	check("settings-font", 640.0, 640.0, &["ready", "ui-font-size 20", "locale de"]);
 }
 
+#[test]
+fn the_desktop_command_delay_accepts_an_hour_and_bounds_typed_values() {
+	let (mut session, _dir) = booted("command-delay", 1160.0, 960.0, &["ready"]);
+	session.app().session.settings.agents.notify_long_command = true;
+	run(&mut session, "prefs agents");
+	run(&mut session, r#"prefs search "Counts as long after""#);
+	for (typed, seconds) in [("3600", 3600), ("1", 5), ("9999", 3600)] {
+		run(&mut session, "wait 600");
+		run(&mut session, r#"click "[aria-label='Type Counts as long after']""#);
+		run(&mut session, &format!("type {typed}"));
+		run(&mut session, "key Enter");
+		run(&mut session, "wait 300");
+		assert_eq!(session.app().session.settings.agents.long_command_seconds, seconds);
+	}
+}
+
 /// Padding's hint says "across, then down": its steppers stay side by side
 /// where a phone has the room, also while one's number is typed.
 #[test]

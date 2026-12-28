@@ -138,9 +138,10 @@ in their pane.
 
 **Long command finished** there (off by default) posts a system notification
 when a shell command on a desktop ends while Tern is in the background, at
-least as long after you last typed in its pane as you set (30 seconds), or
+least as long after you last typed in its pane as you set (30 seconds by default), or
 after it started if you typed nothing. So a program you quit with a key stays
 quiet, and an install tells you even if you typed a password for it first.
+Click the time to enter 5 to 3,600 seconds. The notification is silent.
 One-off agent commands such as `claude -p` count too. It names the program and
 says how it ended and how long it took, never the arguments. It needs [shell
 integration](terminal.md) and stays quiet for full-screen programs, programs
@@ -149,7 +150,9 @@ Settings › Hosts. What you type in the pane on another device does not count. 
 command says nothing when it was already running when you reopened Tern or a
 window attached to its host, when it started or ended while its host was out of
 reach, or when its screen was sent anew while it ran, as after moving its pane to
-another window. Nor does one that marks its own output the way a shell marks its
+another window. Tern times the shell marks as their output arrives. If a stalled
+connection resumes without a fresh sync, even a command that keeps running
+stays quiet: its end may have been buffered. Nor does one that marks its own output the way a shell marks its
 commands, as pi does, or the first command in a shell started from another, as
 over `ssh`: when it started is not certain.
 

@@ -633,6 +633,7 @@ fn commands(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel, s
 				i64::from(*LONG_COMMAND_RANGE.end()),
 				5,
 			)
+			.editable()
 			.unit(stencil_i18n::tr!("prefs.units.s")),
 		);
 	}

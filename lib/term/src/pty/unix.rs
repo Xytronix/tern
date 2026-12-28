@@ -101,9 +101,9 @@ impl Local {
 	}
 
 	/// Takes the output for this pump; the caller empties it after parsing.
-	pub(super) fn take_output(&mut self) -> &mut Vec<u8> {
-		self.port.out().take(&mut self.output);
-		&mut self.output
+	pub(super) fn take_output(&mut self) -> (&mut Vec<u8>, Option<web_time::Instant>) {
+		let at = self.port.out().take(&mut self.output);
+		(&mut self.output, at)
 	}
 
 	/// Stops reading, with everything read queued (see [`Port::stop`]).

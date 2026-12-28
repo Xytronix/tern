@@ -97,11 +97,6 @@ pub(super) struct Parsed {
 	/// it lands.
 	#[cfg(native)]
 	deferred_in_flight: bool,
-	/// When keys were last typed or text pasted ([`Terminal::typed_at`]). The
-	/// owner's, not the parser's: here a [`Terminal`] to move stays small.
-	///
-	/// [`Terminal::typed_at`]: super::Terminal::typed_at
-	typed_at:           Option<web_time::Instant>,
 }
 
 impl Parsed {
@@ -152,13 +147,14 @@ impl Parsed {
 		let mut consumed = 0u64;
 		while let Some(next) = self.backlog.front_mut() {
 			match next {
-				Output::Bytes { bytes, credit } if self.after_token.is_empty() || !bytes.is_empty() => {
+				Output::Bytes { bytes, credit, at } if self.after_token.is_empty() || !bytes.is_empty() => {
 					let continuing = !self.after_token.is_empty();
 					let mut len = chunk.min(bytes.len());
 					if continuing {
 						len = self.screen.continuation_len(&bytes[..len]);
 					}
 					if len != 0 {
+						self.screen.output_at = *at;
 						if defer_frames && tee.is_none() {
 							len = self.screen.feed_yielding(&bytes[..len]);
 						} else {
@@ -172,7 +168,7 @@ impl Parsed {
 						if continuing && *credit != 0 {
 							self
 								.after_token
-								.push(Output::Bytes { bytes: Bytes::new(), credit: *credit });
+								.push(Output::Bytes { bytes: Bytes::new(), credit: *credit, at: None });
 						} else {
 							consumed = consumed.saturating_add(*credit);
 						}
@@ -272,6 +268,10 @@ pub(super) struct Lease {
 	/// Shared with the background job; taken at teardown so the last
 	/// owner of a large mirror can release it off the window thread.
 	state:         Option<Arc<Mutex<Parsed>>>,
+	/// The owner's input clock stays available while a worker holds the screen.
+	typed_at:      Option<web_time::Instant>,
+	/// While disconnected, whether keys or a paste await delivery.
+	pending_input: Option<bool>,
 	/// The lock the owner holds, from its first access until its turn ends.
 	held:          OnceCell<ArcMutexGuard<RawMutex, Parsed>>,
 	/// The last summary the owner released. No lock to read it until a
@@ -302,11 +302,13 @@ impl Lease {
 			after_token: Vec::new(),
 			#[cfg(native)]
 			deferred_in_flight: false,
-			typed_at: None,
+	
 		};
 		Self {
 			id,
 			state: Some(Arc::new(Mutex::new(parsed))),
+			typed_at: None,
+			pending_input: None,
 			held: OnceCell::new(),
 			#[cfg(native)]
 			known: ScreenSummary::default(),
@@ -349,12 +351,30 @@ impl Lease {
 
 	/// [`super::Terminal::typed_at`].
 	pub(super) fn typed_at(&self) -> Option<web_time::Instant> {
-		self.get().typed_at
+		self.typed_at
 	}
 
 	/// Keys or a paste go to the program now.
 	pub(super) fn typed(&mut self) {
-		self.get_mut().typed_at = Some(stencil_time::clock::instant());
+		if let Some(pending) = &mut self.pending_input {
+			*pending = true;
+		} else {
+			self.typed_at = Some(stencil_time::clock::instant());
+		}
+	}
+
+	pub(super) fn input_disconnected(&mut self, lost: bool) {
+		if lost {
+			self.pending_input.get_or_insert(false);
+		} else if self.pending_input.take() == Some(true) {
+			self.typed();
+		}
+	}
+
+	pub(super) fn discard_held_input(&mut self) {
+		if let Some(pending) = &mut self.pending_input {
+			*pending = false;
+		}
 	}
 
 	/// Applies the host's clock sample, retaining its original timebase for
@@ -1049,6 +1069,8 @@ mod tests {
 		inbox.push_output(Bytes::from_static(close), 1);
 		assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(1));
 		term.with_screen_summary(|s| assert!(!s.live && s.chat_doc.is_none()));
+		term.state.typed();
+		assert!(term.typed_at().is_some());
 		assert!(term.state.held.get().is_none(), "observing must leave the worker its screen");
 
 		term.screen_mut().feed(open);

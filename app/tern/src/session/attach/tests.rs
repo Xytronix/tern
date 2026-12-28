@@ -2802,6 +2802,110 @@ impl FarShell {
 	}
 }
 
+#[cfg(desktop)]
+#[test]
+fn a_live_mark_after_synced_is_timed_in_the_same_pump() {
+	for live_start in [false, true] {
+		let mut shell = FarShell::open();
+		let start = b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07";
+		if !live_start {
+			shell.print(start, 2);
+			shell.session.poll();
+		}
+		shell.client.drop_link();
+		shell.session.poll();
+		stencil_time::clock::set_virtual(60_000.0);
+		shell.client.restore_link();
+		shell.list(FarShell::EPOCH);
+		shell.print(b"catching up", 3);
+		shell.synced(3, true);
+		if live_start {
+			shell.print(start, 4);
+			shell.session.poll();
+			stencil_time::clock::set_virtual(120_000.0);
+		}
+		shell.print(b"\x1b]133;D;0\x07", if live_start { 5 } else { 4 });
+		shell.session.poll();
+		assert!(shell.told(), "live start: {live_start}");
+	}
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_stall_has_no_sync_boundary_to_date_an_in_flight_finish() {
+	use crate::daemon::client::LinkState;
+
+	for buffered in [true, false] {
+		let mut shell = FarShell::open();
+		shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07", 2);
+		shell.session.poll();
+		shell.client.link_state(LinkState::Stalled);
+		shell.session.poll();
+		stencil_time::clock::set_virtual(60_000.0);
+		shell.client.link_state(LinkState::Connected);
+		if !buffered {
+			shell.session.poll();
+			assert!(shell.running());
+			stencil_time::clock::set_virtual(120_000.0);
+		}
+		shell.print(b"\x1b]133;D;0\x07", 3);
+		shell.session.poll();
+		assert!(!shell.told(), "buffered: {buffered}");
+		shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=next\x07", 4);
+		shell.session.poll();
+		stencil_time::clock::set_virtual(180_000.0);
+		shell.print(b"\x1b]133;D;0\x07", 5);
+		shell.session.poll();
+		assert!(shell.told(), "the next command has two live marks");
+	}
+}
+
+#[cfg(desktop)]
+#[test]
+fn queued_marks_are_timed_before_the_window_drains_them() {
+	use stencil_term::{Key, Mods};
+
+	for (key, end, told) in [(None, 29_000.0, false), (Some(10_000.0), 39_000.0, false), (None, 30_000.0, true)] {
+		let mut shell = FarShell::open();
+		shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07", 2);
+		if let Some(at) = key {
+			shell.session.poll();
+			stencil_time::clock::set_virtual(at);
+			shell.press(Key::Char('x'), Mods::EMPTY);
+		}
+		stencil_time::clock::set_virtual(end);
+		shell.print(b"\x1b]133;D;0\x07", 3);
+		stencil_time::clock::set_virtual(end + 2_000.0);
+		shell.session.poll();
+		assert_eq!(shell.told(), told, "key {key:?}, end {end}");
+	}
+}
+
+#[cfg(desktop)]
+#[test]
+fn dropped_keys_never_reach_the_running_command() {
+	use stencil_term::{Key, Mods};
+
+	let mut shell = FarShell::open();
+	shell.print(b"\x1b]133;A\x07$ \x1b]133;C;cmdline=make\x07", 2);
+	shell.session.poll();
+	shell.client.drop_link();
+	shell.session.poll();
+	stencil_time::clock::set_virtual(59_000.0);
+	shell.press(Key::Char('c'), Mods::CTRL);
+	assert_eq!(shell.session.held_keys(shell.id), 1);
+	shell.session.drop_held(shell.id);
+	assert_eq!(shell.session.held_keys(shell.id), 0);
+	stencil_time::clock::set_virtual(60_000.0);
+	shell.client.restore_link();
+	shell.list(FarShell::EPOCH);
+	shell.synced(2, true);
+	shell.session.poll();
+	shell.print(b"\x1b]133;D;0\x07", 3);
+	shell.session.poll();
+	assert!(shell.told());
+}
+
 /// Output that waited for a host's link to come back says that a command
 /// started or ended, not when: only one the window followed throughout is
 /// timed.

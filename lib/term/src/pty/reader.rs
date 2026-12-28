@@ -81,11 +81,17 @@ pub(super) const IDLE: Duration = Duration::from_secs(2);
 /// may be a UI or daemon loop busy elsewhere for a few milliseconds.
 pub(super) const QUEUE_CAP: usize = 1 << 20;
 
+struct Queue {
+	bytes: Vec<u8>,
+	/// Receipt of the first batch waiting for this pump.
+	at: Option<web_time::Instant>,
+}
+
 /// A terminal's output queue as the thread filling it and the consumer
 /// taking it share it.
 pub(super) struct Shared {
 	/// The bytes queued by the PTY reader.
-	queue:     Mutex<Vec<u8>>,
+	queue:     Mutex<Queue>,
 	/// Wakes the consumer.
 	wake:      Wake,
 	/// Signaled when the consumer takes the queue, or the thread must stop.
@@ -104,7 +110,7 @@ impl Shared {
 	/// A queue that runs `wake` for its consumer.
 	pub(super) const fn new(wake: Wake) -> Self {
 		Self {
-			queue: Mutex::new(Vec::new()),
+			queue: Mutex::new(Queue { bytes: Vec::new(), at: None }),
 			wake,
 			taken: Condvar::new(),
 			stopping: AtomicBool::new(false),
@@ -116,7 +122,7 @@ impl Shared {
 	/// Waits while the queue is full; false when the thread must stop.
 	fn room(&self) -> bool {
 		let mut queue = self.queue.lock();
-		while queue.len() >= QUEUE_CAP && !self.stopping.load(Ordering::Relaxed) {
+		while queue.bytes.len() >= QUEUE_CAP && !self.stopping.load(Ordering::Relaxed) {
 			self.taken.wait(&mut queue);
 		}
 		!self.stopping.load(Ordering::Relaxed)
@@ -129,14 +135,17 @@ impl Shared {
 		let _span = tracing::trace_span!("pty_read", bytes = n).entered();
 		let wake = {
 			let mut queue = self.queue.lock();
-			let empty = queue.is_empty();
+			let empty = queue.bytes.is_empty();
+			if empty {
+				queue.at = Some(web_time::Instant::now());
+			}
 			// Don't trade a tiny echo for a 64 KiB allocation that a quiet
 			// terminal then holds onto. Backlogged batches append in order.
 			if empty && n >= BATCH / 4 {
 				buf.truncate(n);
-				std::mem::swap(&mut *queue, buf);
+				std::mem::swap(&mut queue.bytes, buf);
 			} else {
-				queue.extend_from_slice(&buf[..n]);
+				queue.bytes.extend_from_slice(&buf[..n]);
 			}
 			self.gathering.store(false, Ordering::Relaxed);
 			empty
@@ -183,15 +192,16 @@ impl Shared {
 
 	/// Takes the queue into the consumer's empty `buf`, leaving its previous
 	/// allocation for the next read. A thread waiting for room goes on.
-	pub(super) fn take(&self, buf: &mut Vec<u8>) {
+	pub(super) fn take(&self, buf: &mut Vec<u8>) -> Option<web_time::Instant> {
 		debug_assert!(buf.is_empty());
 		let mut queue = self.queue.lock();
-		if !queue.is_empty() {
-			std::mem::swap(&mut *queue, buf);
+		if !queue.bytes.is_empty() {
+			std::mem::swap(&mut queue.bytes, buf);
 			if buf.len() >= QUEUE_CAP {
 				self.taken.notify_one();
 			}
 		}
+		queue.at.take()
 	}
 
 	/// What wakes the consumer.
@@ -202,13 +212,13 @@ impl Shared {
 	/// Whether the queue or the reader's current batch holds more output.
 	pub(super) fn pending(&self) -> bool {
 		let queue = self.queue.lock();
-		!queue.is_empty() || self.gathering.load(Ordering::Relaxed)
+		!queue.bytes.is_empty() || self.gathering.load(Ordering::Relaxed)
 	}
 
 	/// Bytes waiting in the local reader's queue.
 	#[cfg(all(test, unix))]
 	pub(super) fn queued(&self) -> usize {
-		self.queue.lock().len()
+		self.queue.lock().bytes.len()
 	}
 
 	/// Queues `bytes` as if the program had written them, waking the
@@ -221,8 +231,11 @@ impl Shared {
 		}
 		let wake = {
 			let mut queue = self.queue.lock();
-			let empty = queue.is_empty();
-			queue.extend_from_slice(bytes);
+			let empty = queue.bytes.is_empty();
+			if empty {
+				queue.at = Some(web_time::Instant::now());
+			}
+			queue.bytes.extend_from_slice(bytes);
 			empty
 		};
 		if wake {

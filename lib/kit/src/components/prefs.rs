@@ -3953,6 +3953,8 @@ fn switch_control<M: PrefsModel>(
 /// How a stepper shows and bounds its value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Steps {
+	/// Allow typing a value even outside stacked preferences.
+	pub editable: bool,
 	/// Smallest value.
 	pub min:  i64,
 	/// Largest value.
@@ -3968,7 +3970,14 @@ pub struct Steps {
 impl Steps {
 	/// Bounds and increment for a stepper that shows only the number.
 	pub const fn new(min: i64, max: i64, step: i64) -> Self {
-		Self { min, max, step, unit: Cow::Borrowed(""), zero: None }
+		Self { min, max, step, unit: Cow::Borrowed(""), zero: None, editable: false }
+	}
+
+	/// Open the same bounded number field on desktop as in stacked preferences.
+	#[must_use]
+	pub const fn editable(mut self) -> Self {
+		self.editable = true;
+		self
 	}
 
 	/// Appends `unit` to the number.
@@ -4114,6 +4123,8 @@ pub fn stepper_input<M: PrefsModel>(
 				});
 			}
 		}
+		}
+	if steps.editable || prefs.stacked(doc) {
 		doc.add_class(value, "tap");
 		doc.set_attr(value, "role", "button");
 		doc.set_attr(value, "aria-label", stencil_i18n::tr!("prefs.type_value", label = label));
@@ -4163,7 +4174,7 @@ fn hold(doc: &mut Document, root: NodeId, button: NodeId) {
 	tick(doc, root, button, seq, REPEAT_MS);
 }
 
-/// A tap on a stacked stepper's value (`value`, in `step_root`): it becomes a
+/// A tap on an editable stepper's value (`value`, in `step_root`): it becomes a
 /// number field (the number pad); ⏎ or leaving it sets what was typed,
 /// clamped to the bounds and snapped to a step, Esc keeps the old value.
 #[expect(clippy::too_many_arguments, reason = "carries stepper callbacks and bounds")]

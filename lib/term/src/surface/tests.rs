@@ -834,6 +834,21 @@ trait Pipe: Sized {
 
 impl<T> Pipe for T {}
 
+/// A full-pane surface need not listen for input or use the alternate screen.
+#[test]
+fn a_screen_surface_counts_even_after_it_closed_without_listening() {
+	for (mode, plain) in [("screen", false), ("flow", true)] {
+		let mut s = screen(80, 24, 100, 1 << 20);
+		s.feed(b"\x1b]133;C;cmdline=make\x07");
+		s.feed(&msg("o", &json!({"id":"out", "mode":mode, "listen":false})));
+		s.feed(&msg("x", &json!({"id":"out"})));
+		s.feed(b"\x1b]133;D;0\x07");
+		assert!(s.take_events().iter().any(|e| matches!(e,
+			crate::Event::CommandFinished { plain: value, .. } if *value == plain
+		)), "{mode}");
+	}
+}
+
 /// fish 4 marks a start twice before the program runs: a mark after the
 /// program asked for a surface is one of its own.
 #[test]
@@ -858,7 +873,7 @@ fn a_mark_after_a_hello_is_not_the_start_marked_again() {
 		s.feed(&asked);
 		s.feed(START);
 		s.feed(b"\x1b]133;D;0\x07");
-		let end = crate::Event::CommandFinished { exit_status: 0, plain };
+		let end = crate::Event::CommandFinished { at: None, exit_status: 0, plain };
 		assert!(s.take_events().contains(&end), "{what}");
 	}
 }

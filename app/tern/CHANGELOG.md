@@ -15,7 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Added
 
-- **Long command finished**: a system notification when a shell command ends long after you last typed to it and Tern is in the background, `claude -p` included. Off by default (Settings › Agents › Notifications)
+- **Long command finished**: optional background notifications when long shell commands end, off by default in Settings › Agents › Notifications.
 - **Password needed**: optional system notification when a shell command waits for a password while Tern is in the background (Settings › Agents › Notifications)
 
 ### Fixed

@@ -1265,6 +1265,9 @@ impl Screen {
 		surface.stands_in = mode == SurfaceMode::Screen && opening.inline;
 		surface.seeded = self.tsp.surfaces_restoring && message.param("seeded").is_some();
 		self.tsp.surfaces.insert(surface);
+		if mode == SurfaceMode::Screen && restored.is_none() {
+			self.shell.command_plain = false;
+		}
 		// A hibernated surface replays open, so its frames apply, and
 		// hibernates once the replay is done (`restore_surfaces`).
 		if restored.is_some() && mode == SurfaceMode::Inline && message.param("hibernated").is_some()

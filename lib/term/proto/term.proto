@@ -287,6 +287,8 @@ message Screen {
   // to go on joining: its remaining chunks reach the mirror as output. Left
   // out of every other copy.
   SurfaceChunks surface_chunks = 56;
+  // A prompt interrupted the outer command without an end mark.
+  bool command_cut = 57;
 }
 
 // A chunked TSP message as far as it came.

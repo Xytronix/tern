@@ -917,16 +917,18 @@ impl Shared {
 		.entered();
 		match reply {
 			Reply::Output { pane, bytes, seq, credit } => {
-				let inbox = {
+				let (inbox, live) = {
 					let mut panes = self.panes.lock();
 					// A daemon before the pull level counts nothing.
 					if seq != 0 {
 						panes.pull.output(pane, seq);
 					}
-					self.credited_inbox(&mut panes, pane, credit)
+					let live = (seq == 0 || panes.pull.in_sync(pane))
+						&& !self.meta.stalled.load(Ordering::Relaxed);
+					(self.credited_inbox(&mut panes, pane, credit), live)
 				};
 				if let Some(inbox) = inbox {
-					inbox.push_output(bytes, credit);
+					inbox.push_output_at(bytes, credit, live.then(stencil_time::clock::instant));
 					// Its terminal's job wakes the window once it parsed it.
 					if inbox.parses_in_background() {
 						return;

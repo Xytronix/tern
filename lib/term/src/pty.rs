@@ -400,6 +400,7 @@ enum Output {
 	Bytes {
 		bytes:  Bytes,
 		credit: u64,
+		at: Option<Instant>,
 	},
 	Blob(RelayedBlob),
 	Image(RelayedImage),
@@ -468,12 +469,20 @@ impl Inbox {
 	/// Queues a live mirror frame and its end-of-frame receipt as one item.
 	/// Coalesced tiny frames return their combined credit at the last byte.
 	pub fn push_output(&self, bytes: Bytes, credit: u64) {
+		self.push_output_at(bytes, credit, Some(stencil_time::clock::instant()));
+	}
+
+	/// Queues a mirror frame at its receipt time, or without a time when
+	/// catching up. Keep a possible OSC terminator with its own clock.
+	pub fn push_output_at(&self, bytes: Bytes, credit: u64, at: Option<Instant>) {
 		const SMALL: usize = 256;
 		if bytes.is_empty() && credit == 0 {
 			return;
 		}
 		let mut queue = self.queue.lock();
-		if let Some(Output::Bytes { bytes: last, credit: owed }) = queue.back_mut()
+		if let Some(Output::Bytes { bytes: last, credit: owed, at: previous }) = queue.back_mut()
+			&& (*previous == at || bytes.is_empty() || (previous.is_some() == at.is_some()
+				&& memchr::memchr3(7, b'\\', 0x9c, &bytes).is_none()))
 			&& (bytes.is_empty() || bytes.len() <= SMALL && last.len() < 4096)
 		{
 			if !bytes.is_empty() {
@@ -487,7 +496,7 @@ impl Inbox {
 			}
 			*owed = owed.saturating_add(credit);
 		} else {
-			queue.push_back(Output::Bytes { bytes, credit });
+			queue.push_back(Output::Bytes { bytes, credit, at });
 		}
 		drop(queue);
 		#[cfg(native)]
@@ -1280,11 +1289,18 @@ impl Terminal {
 		let mut changed = match &mut self.backend {
 			#[cfg(native)]
 			Backend::Pty(local) => {
-				let bytes = local.take_output();
+				let (bytes, at) = local.take_output();
 				let n = bytes.len();
 				if n != 0 {
 					let _span = tracing::trace_span!("pty_parse", bytes = n).entered();
-					parse::feed(self.state.screen_mut(), crate::parser::Feed::Owned(bytes), tee);
+					let screen = self.state.screen_mut();
+					// The reader thread does not share the headless session's virtual clock.
+					screen.output_at = if stencil_time::clock::is_virtual() {
+						Some(stencil_time::clock::instant())
+					} else {
+						at
+					};
+					parse::feed(screen, crate::parser::Feed::Owned(bytes), tee);
 					bytes.clear();
 					// An owned parser/tee buffer can be much larger than the
 					// queue's normal high-water mark. Don't circulate it forever.
@@ -1408,10 +1424,15 @@ impl Terminal {
 		self.state.typed_at()
 	}
 
-	/// What was typed while the link was lost goes out only now: that is when
-	/// it counts as typed ([`Self::typed_at`]).
-	pub fn held_input_sent(&mut self) {
-		self.state.typed();
+	/// While disconnected, keys wait either in the host or in the waking
+	/// link. Count only those still waiting when delivery resumes.
+	pub fn input_disconnected(&mut self, lost: bool) {
+		self.state.input_disconnected(lost);
+	}
+
+	/// Discard any keys still waiting for this host.
+	pub fn discard_held_input(&mut self) {
+		self.state.discard_held_input();
 	}
 
 	/// [`Self::write`], whoever the input is from.

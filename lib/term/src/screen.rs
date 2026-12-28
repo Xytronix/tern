@@ -470,6 +470,8 @@ pub struct Screen {
 	cell_px:   CellSize,
 	/// Things for the embedder to react to, oldest first.
 	events:    Vec<Event>,
+	/// Receipt of the bytes being parsed, absent for replay.
+	pub(crate) output_at: Option<web_time::Instant>,
 	/// The scrollback, the stashed main grid, line numbering and the marker.
 	scroll:    ScrollState,
 	/// Scroll region, tab stops, charsets, saved state, keyboard flags and
@@ -841,6 +843,7 @@ impl Screen {
 			palette: Palette::new(config.theme),
 			cell_px: CellSize::default(),
 			events: Vec::new(),
+			output_at: None,
 			scroll: ScrollState {
 				main_stash:          None,
 				history:             scrollback::Scrollback::new(),

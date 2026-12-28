@@ -1905,6 +1905,12 @@ impl Client {
 		self.shared.apply(reply);
 	}
 
+	/// Reports a transition on the same connection (window tests).
+	#[cfg(all(test, desktop))]
+	pub(crate) fn link_state(&self, state: LinkState) {
+		self.shared.push(Update::Link(state));
+	}
+
 	/// Drops the link to the daemon, which it goes on trying to reach
 	/// (window tests).
 	#[cfg(all(test, desktop))]

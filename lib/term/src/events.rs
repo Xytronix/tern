@@ -104,6 +104,8 @@ pub enum Event {
 	RemoteControl(Vec<u8>),
 	/// OSC 133;C: a command started (the shell reported the command line).
 	CommandStarted {
+		/// When this output reached the terminal; absent on replay or without a live clock.
+		at: Option<web_time::Instant>,
 		/// The command line, decoded: the
 		/// shell sends it as one `%q`-encoded (or URL-escaped) value, which
 		/// is unquoted (percent decoded) here. Empty when the shell sent
@@ -120,6 +122,8 @@ pub enum Event {
 	/// OSC 133 A or D: the previous command finished (its output started at
 	/// the last OSC 133;C).
 	CommandFinished {
+		/// When this output reached the terminal; absent on replay or without a live clock.
+		at: Option<web_time::Instant>,
 		/// The exit status reported by OSC 133 D, 0 when it sent none.
 		exit_status: i32,
 		/// The shell marked both its start and its end, and in between it

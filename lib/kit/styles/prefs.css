@@ -655,7 +655,16 @@
 				height: 14px;
 			}
 		}
-		.v {
+		.v.tap {
+			cursor: text;
+		}
+		.pf-step-in {
+			width: 92px;
+			height: var(--ctl-h);
+			border: none;
+			background: var(--bg-1);
+		}
+		.v, .pf-step-in {
 			min-width: 92px;
 			text-align: center;
 			font-size: 12px;

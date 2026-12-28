@@ -609,6 +609,7 @@ fn command_notice(
 		title: command_title(run.name.as_deref()),
 		subtitle: session,
 		body: format!("{} · {}", phrase(alert), duration(run.took)),
+		silent: true,
 		..Notification::default()
 	}
 }
@@ -886,6 +887,7 @@ mod tests {
 			id: format!("pane:{pane}"),
 			title: String::from("curl"),
 			body: String::from("Finished · 2m 05s"),
+			silent: true,
 			..Notification::default()
 		}]);
 		let failed = ran(&mut s, &feed, ("cargo%20build", "\x1b]9;4;1;40\x07", 30, 101));

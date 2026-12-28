@@ -416,10 +416,6 @@ pub struct HostLink {
 	/// ([`retry_wait`]); `None` otherwise. Once past, an attempt is under
 	/// way.
 	pub retry_at:           Option<Instant>,
-	/// Since when it is stalled or reconnecting, on
-	/// [`stencil_time::clock`]: what is typed from then on goes out once it is
-	/// back.
-	lost_at:                Option<Instant>,
 	/// Who acts there: the identity chain the daemon reported.
 	pub identity:           Option<Identity>,
 	/// A round trip standing in for its link's (automation: an in-process
@@ -475,7 +471,6 @@ impl HostLink {
 			state,
 			incarnation: 0,
 			retry_at: None,
-			lost_at: None,
 			identity,
 			rtt: None,
 			held: None,
@@ -527,7 +522,6 @@ impl HostLink {
 		self.incarnation += 1;
 		self.identity = Some(identity);
 		self.state = HostState::Connected;
-		self.lost_at = None;
 		if let Some(old) = self.client.replace(client) {
 			old.detach();
 		}
@@ -1425,25 +1419,14 @@ impl Session {
 			return false;
 		};
 		let back = link == LinkState::Connected && host.link.state != HostState::Stalled;
-		let lost = if link == LinkState::Connected {
-			host.link.lost_at.take()
-		} else {
-			host
-				.link
-				.lost_at
-				.get_or_insert_with(stencil_time::clock::instant);
-			None
-		};
 		#[cfg(desktop)]
 		self.resume_reconnecting_host(id, &link);
 		for pane in self.panes.iter_mut().filter(|p| host_of(p.id) == id) {
-			pane.commands.behind |= matches!(link, LinkState::Reconnecting { .. });
-			// Not by what the client holds: a resuming host's keys wait in the
-			// link's queue, and focus and mouse reports are held as well.
-			if let (Some(lost), Some(term)) = (lost, &mut pane.term)
-				&& term.typed_at().is_some_and(|at| at >= lost)
-			{
-				term.held_input_sent();
+			// A stall has no ordered replay boundary. Even after it answers,
+			// the finish of a command in flight may have waited in transit.
+			pane.commands.untimed |= link == LinkState::Stalled;
+			if let Some(term) = &mut pane.term {
+				term.input_disconnected(link != LinkState::Connected);
 			}
 		}
 		let host = self.host_mut(id).expect("the host remains registered");
@@ -1891,6 +1874,9 @@ impl Session {
 	pub fn drop_held(&mut self, pane: u64) {
 		if let Some(client) = self.remote_host_of(pane).and_then(|h| h.link.client()) {
 			client.drop_held(native(pane));
+			if let Some(term) = self.pane_mut(pane).and_then(|p| p.term.as_mut()) {
+				term.discard_held_input();
+			}
 			self.touch();
 		}
 	}

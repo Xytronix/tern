@@ -123,13 +123,6 @@ impl Session {
 			screen.set_clipboard_policy(clipboard_policy);
 			screen.set_allow_hyperlinks(hyperlinks);
 			let listened = term.screen().surfaces().listening();
-			// Asked first: what it missed is queued by the time it is in sync.
-			let caught_up = pane.commands.behind
-				&& self.hosts.iter().any(|h| {
-					let client = h.link.client.as_ref();
-					h.id == hosts::host_of(pane.id)
-						&& client.is_some_and(|c| c.in_sync(hosts::native(pane.id)))
-				});
 			screens |= term.pump();
 			let events = term.events();
 			let seen = focus == Some(pane.id);
@@ -193,7 +186,7 @@ impl Session {
 							.prompts
 							.observe(pane.id, &pane.dir.path, Some(state), new_prompt);
 					},
-					ShellEvent::CommandStarted { cmdline, cwd, repeated } => {
+					ShellEvent::CommandStarted { cmdline, cwd, repeated, at } => {
 						pane.commands.handles.command_started();
 						self.out.completions.push(Completing::Moved(pane.id));
 						self
@@ -215,10 +208,10 @@ impl Session {
 							run.line = cmdline;
 						} else {
 							pane.commands.running =
-								Some(Running { line: cmdline, started: stencil_time::clock::instant() });
+								Some(Running { line: cmdline, started: at.unwrap_or_else(stencil_time::clock::instant) });
 							pane.commands.run_mark =
 								Some((stencil_time::clock::now(), term.screen().command_row()));
-							pane.commands.untimed = pane.commands.behind;
+							pane.commands.untimed = at.is_none();
 						}
 						pane.surfaced = false;
 						pane.commands.reports = false;
@@ -236,7 +229,7 @@ impl Session {
 							pane.title.clear();
 						}
 					},
-					ShellEvent::CommandFinished { exit_status, plain, .. } => {
+					ShellEvent::CommandFinished { exit_status, plain, at, .. } => {
 						let _ = pane.commands.handles.command_finished();
 						self.out.completions.push(Completing::Moved(pane.id));
 						// A program that died mid-work leaves its progress up.
@@ -267,7 +260,8 @@ impl Session {
 								self.repos.refresh(&root);
 							}
 						}
-						let took = stencil_time::clock::since(run.started);
+						let ended = at.unwrap_or_else(stencil_time::clock::instant);
+						let took = ended.saturating_duration_since(run.started);
 						self
 							.plugin
 							.events
@@ -283,14 +277,14 @@ impl Session {
 							// right after a key was quit by it.
 							let alone = term
 								.typed_at()
-								.map_or(took, |at| stencil_time::clock::since(at).min(took));
+								.map_or(took, |at| ended.saturating_duration_since(at).min(took));
 							let agents = &self.settings.agents;
 							// An agent block and a surface tell of themselves. When
 							// one started or ended with its host out of reach is
 							// not known.
 							let told = (agents.notify_long_command
 								&& plain
-								&& !pane.commands.behind
+								&& at.is_some()
 								&& !pane.commands.untimed
 								&& !pane.surfaced
 								&& pane.agent.command.is_none()
@@ -494,9 +488,6 @@ impl Session {
 				pane.signals.records = records.revision();
 				let line = attention::line_hash(records);
 				changed |= std::mem::replace(&mut pane.signals.line, line) != line;
-			}
-			if caught_up && !term.backlogged() {
-				pane.commands.behind = false;
 			}
 			if streamed {
 				if pane
