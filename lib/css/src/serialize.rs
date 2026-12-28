@@ -2507,6 +2507,7 @@ mod tests {
 		all(Property::ListStyleType, &["\"-\"", "disc", "\"\\\"\"", "none"]);
 		all(Property::WillChange, &["transform, opacity", "auto"]);
 		all(Property::ScrollbarColor, &["red blue", "#0008 rgb(1 2 3 / 0.5)", "auto"]);
+		all(Property::StencilScrollbarShow, &["auto", "4px"]);
 	}
 
 	#[test]

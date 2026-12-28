@@ -646,6 +646,9 @@ properties! {
 		AccentColor => "accent-color", "auto", true, true, Paint;
 		ScrollbarWidth => "scrollbar-width", "auto", false, false, Layout;
 		ScrollbarColor => "scrollbar-color", "auto", true, false, Paint;
+		// `auto | <length>`: keeps the overlay scrollbar shown while more than
+		// that much is out of sight.
+		StencilScrollbarShow => "-stencil-scrollbar-show", "auto", false, false, Paint;
 		OverscrollBehaviorX => "overscroll-behavior-x", "auto", false, false, None;
 		OverscrollBehaviorY => "overscroll-behavior-y", "auto", false, false, None;
 		ScrollPaddingTop => "scroll-padding-top", "auto", false, false, None;
@@ -2348,6 +2351,7 @@ pub fn longhand<'i>(property: Property, input: &mut Parser<'i>) -> ResultAt<'i, 
 		P::WillChange => will_change(input),
 		P::ScrollbarWidth => kw(input, &[K::Auto, K::Thin, K::None]),
 		P::ScrollbarColor => scrollbar_color(input),
+		P::StencilScrollbarShow => length_or(input, &[K::Auto], false),
 		P::OverscrollBehaviorX | P::OverscrollBehaviorY => kw(input, &[K::Auto, K::Contain, K::None]),
 		P::TouchAction => touch_action(input),
 		P::StencilHold => hold(input),

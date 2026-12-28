@@ -2422,13 +2422,14 @@ impl<'a> Emitter<'a> {
 	}
 
 	/// Paints the overlay scrollbar thumbs of a scroll container: fully while
-	/// the pointer holds its scrollbar ([`crate::input::InputState::bar`]),
+	/// the pointer holds its scrollbar ([`crate::input::InputState::bar`]) or
+	/// it is told to stay ([`scrollbar::stays`]),
 	/// else for a while after its last scroll, fading out.
 	fn scrollbar(&mut self, node: NodeId, snapped: geometry::SnappedBox) {
 		let doc = self.doc;
 		let n = doc.node(node);
 		let policy = doc.host.scrollbars;
-		let alpha = if doc.input.bar() == Some(node) {
+		let alpha = if doc.input.bar() == Some(node) || scrollbar::stays(n) {
 			1.0
 		} else {
 			let last = n.input.last_scroll;
@@ -3802,6 +3803,50 @@ mod tests {
 		assert!(runs(doc) < all, "{what}: culling skips runs ({} of {all} left)", runs(doc));
 		same(&culled, &full, what);
 		culled
+	}
+
+	/// `-stencil-scrollbar-show` keeps the thumb without a scroll while more
+	/// than its length is out of sight, as long as the part in sight, and the
+	/// document at rest.
+	#[test]
+	fn a_scrollbar_told_to_show_stays_while_enough_is_out_of_sight() {
+		let Ok(gpu) = gfx::Gpu::new() else {
+			eprintln!("no GPU; skipping");
+			return;
+		};
+		// The height of the thumb drawn over `tall` px of content in 100 px.
+		let drawn = |show: &str, tall: f32| {
+			let mut renderer = gfx::Renderer::new(&gpu);
+			let mut doc = Document::new();
+			let errors = doc.add_sheet(
+				"t.css",
+				&format!(
+					"html,body{{margin:0}}.pane{{width:100px;height:100px;overflow:auto;\
+					 scrollbar-color:#000 transparent;{show}}}.in{{height:{tall}px}}"
+				),
+			);
+			assert!(errors.is_empty(), "{errors:?}");
+			doc.set_viewport(120.0, 120.0, 1.0);
+			let (pane, inner) = (doc.create(Tag::Div), doc.create(Tag::Div));
+			doc.add_class(pane, "pane");
+			doc.add_class(inner, "in");
+			let body = doc.body();
+			doc.append(body, pane);
+			doc.append(pane, inner);
+			doc.update(5000.0);
+			doc.scene(&gpu, &mut renderer);
+			assert_eq!(doc.wake, None, "it asks for no frames");
+			let image = render(&mut doc, &gpu, &mut renderer);
+			let column = (0..image.height).map(|y| image.pixels[(y * image.width + 95) as usize]);
+			column.filter(|p| p.0[0] < 128).count()
+		};
+		let show = "-stencil-scrollbar-show:4px";
+		assert_eq!(drawn("", 400.0), 0, "only after a scroll");
+		assert_eq!(drawn(show, 100.0), 0, "all of it fits");
+		assert_eq!(drawn(show, 104.0), 0, "a rest of 4 px");
+		let (half, quarter) = (drawn(show, 200.0), drawn(show, 400.0));
+		assert!((44..=50).contains(&half), "half in sight: {half}");
+		assert!((22..=26).contains(&quarter), "a quarter in sight: {quarter}");
 	}
 
 	/// A painter's `request_frame_at` wakes the document then and repaints

@@ -1008,7 +1008,7 @@ impl Fragmented {
 
 /// Whether a change of `property` shows only inside the border box of the
 /// element it styles: the recording around a fragment root never reads it
-/// (backgrounds, border, text, SVG and scrollbar colors).
+/// (backgrounds, border, text and SVG colors, scrollbars).
 const fn inside_only(property: Property) -> bool {
 	use Property as P;
 	matches!(
@@ -1029,6 +1029,7 @@ const fn inside_only(property: Property) -> bool {
 			| P::CaretColor
 			| P::AccentColor
 			| P::ScrollbarColor
+			| P::StencilScrollbarShow
 			| P::Fill
 			| P::FillOpacity
 			| P::Stroke

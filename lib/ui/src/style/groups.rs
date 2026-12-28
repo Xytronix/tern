@@ -203,6 +203,7 @@ const GROUPS: &[&[Property]] = {
 			P::OverflowAnchor,
 		],
 		&[
+			P::StencilScrollbarShow,
 			P::ContentVisibility,
 			P::ContainIntrinsicWidth,
 			P::ContainIntrinsicHeight,
