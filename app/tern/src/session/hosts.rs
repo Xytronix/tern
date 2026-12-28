@@ -1780,14 +1780,15 @@ impl Session {
 	}
 
 	/// Adds remote host `spec` in the first free slot, not connected yet,
-	/// called `name` when the user named it; `show`: what to show once it
-	/// attaches.
+	/// called `name` when the user named it (not blank); `show`: what to show
+	/// once it attaches.
 	fn register_host(
 		&mut self,
 		spec: HostSpec,
 		name: Option<String>,
 		show: Option<Show>,
 	) -> Result<HostId, String> {
+		let name = name.as_deref().and_then(remote::clean_name);
 		let id = (1..=HostId::MAX)
 			.find(|slot| self.host(*slot).is_none())
 			.ok_or_else(|| stencil_i18n::tr!("cli.session_hosts.too_many_hosts").into_owned())?;

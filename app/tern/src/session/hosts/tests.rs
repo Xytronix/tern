@@ -499,7 +499,7 @@ fn a_paired_computer_keeps_the_exact_name_that_was_approved() {
 	// else reads the environment here.
 	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, dir.path()) };
 	let (id, fingerprint) = sample_host();
-	for name in ["\u{2028}studio", "studio\u{a0}", "stu\u{2028}dio", "\u{3000}", "Build  Team"] {
+	for name in ["\u{2028}studio", "studio\u{a0}", "stu\u{2028}dio", "Build  Team"] {
 		let code = Link {
 			id,
 			fingerprint: fingerprint.clone(),
@@ -536,6 +536,22 @@ fn a_paired_computer_keeps_the_exact_name_that_was_approved() {
 		assert_eq!(s.host(host).expect("the host").name, name);
 		let saved: Vec<_> = remote::hosts().into_iter().map(|h| h.name).collect();
 		assert_eq!(saved, [Some(name.to_owned())], "read back");
+	}
+}
+
+/// Renaming a host to white space of any kind gives it its own name back.
+#[test]
+#[cfg(native)]
+fn a_host_renamed_to_white_space_goes_by_its_own_name() {
+	let mut s =
+		Session::new(crate::settings::Settings::default(), std::path::PathBuf::from("/tmp"), true);
+	let id = s.stage_host("me@studio").expect("a host");
+	let own = s.host(id).expect("the host").name.clone();
+	for blank in [" ", "\u{3000}", "\u{a0}\u{2028} "] {
+		s.rename_host(id, "Work");
+		s.rename_host(id, blank);
+		let host = s.host(id).expect("the host");
+		assert_eq!((host.name.as_str(), host.named), (own.as_str(), false), "{blank:?}");
 	}
 }
 

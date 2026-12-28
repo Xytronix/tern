@@ -226,4 +226,105 @@ mod tests {
 		assert_eq!(app.session.hosts().len(), hosts, "and adds nothing");
 		assert!(!open_url(&mut app, "https://example.com/pair"));
 	}
+
+	/// The pairing link of a computer called `name`.
+	fn code(name: &str) -> Link {
+		let (id, fingerprint) = sample_host();
+		Link {
+			id,
+			fingerprint,
+			name: name.to_owned(),
+			user: String::from("you"),
+			secret: URL_SAFE_NO_PAD.encode([5; SECRET_LEN]),
+			expires: None,
+			addrs: Vec::new(),
+		}
+	}
+
+	/// A name of white space alone shows as a marker in the question, on the
+	/// desktop and the phone; the paired host goes by its own name, never by
+	/// one nobody can see.
+	#[test]
+	fn a_computer_named_with_white_space_alone_is_marked_and_keeps_its_own_name() {
+		let link = code("\u{3000}");
+		for (phone, title, pair) in
+			[(false, ".mdl-alert .mdl-t", ".mdl-alert .mdl-go"), (true, ".tn-pp-t", ".tn-pp-pair")]
+		{
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			if phone {
+				Script::Phone(None).run(&mut app).expect("a phone client");
+				app.ui.set_viewport(390.0, 844.0, 1.0);
+			} else {
+				app.ui.set_viewport(1280.0, 800.0, 1.0);
+			}
+			app.system_event(&SystemEvent::OpenUrl(link.to_url()));
+			let title = app.ui.query_all(title).expect("selector")[0];
+			let title = app.ui.text_content(title);
+			assert!(title.contains("<U+3000>"), "{title:?}");
+			let pair = app.ui.query_all(pair).expect("selector")[0];
+			assert!(app.ui.click(pair), "Pair takes the click");
+			app.drain_deferred();
+			let address = link.spec().to_string();
+			let host = app.session.hosts().iter().find(|h| h.address() == address);
+			assert_eq!(host.expect("the host").name, link.spec().name());
+		}
+	}
+
+	/// However many markers a name takes, the desktop question keeps its
+	/// buttons clear and on the window, and the wheel reaches the end of its
+	/// title and its text. One with a plain name has nothing to scroll.
+	#[test]
+	fn a_question_taller_than_the_window_scrolls_above_its_buttons() {
+		use stencil_ui::{InputEvent, Modifiers, ScrollPhase, TextPos};
+
+		for (name, tall) in [("\u{200b}".repeat(64), true), (String::from("studio"), false)] {
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			app.ui.set_viewport(1280.0, 800.0, 1.0);
+			app.system_event(&SystemEvent::OpenUrl(code(&name).to_url()));
+			app.render();
+			for _ in 0..3 {
+				let now = app.ui.now + 1000.0;
+				stencil_window::update(&mut app, now);
+			}
+			let one = |app: &Tern, part: &str| {
+				let part = format!(".mdl-alert {part}");
+				app.ui.query_all(&part).expect("selector")[0]
+			};
+			let foot = app.ui.rect_now(one(&app, ".mdl-foot")).raw();
+			let card = app.ui.query_all(".mdl-alert").expect("selector")[0];
+			let card = app.ui.rect_now(card).raw();
+			assert!(card.y >= 0.0 && card.y + card.h <= 800.0, "on the window: {card:?}");
+			for button in [".mdl-cancel", ".mdl-go"] {
+				let r = app.ui.rect_now(one(&app, button)).raw();
+				assert!(r.h > 0.0 && r.y + r.h <= card.y + card.h, "{button}: {r:?} in {card:?}");
+			}
+			for (part, text) in [(".mdl-head", ".mdl-t"), (".mdl-body", ".tn-ask-detail")] {
+				let (part, text) = (one(&app, part), one(&app, text));
+				let room = app.ui.rect_now(part).raw();
+				assert!(room.y + room.h <= foot.y + 0.5, "{room:?} ends above {foot:?}");
+				let (all, seen) = (app.ui.scroll_size(part).h, app.ui.client_size(part).h);
+				assert_eq!(all > seen + 1.0, tall, "{all} in {seen}");
+				app.ui.handle_input(InputEvent::Wheel {
+					x:        room.x + room.w / 2.0,
+					y:        room.y + room.h / 2.0,
+					dx:       0.0,
+					dy:       5000.0,
+					precise:  true,
+					phase:    ScrollPhase::Began,
+					momentum: ScrollPhase::None,
+					mods:     Modifiers::default(),
+				});
+				let now = app.ui.now + 1000.0;
+				stencil_window::update(&mut app, now);
+				let text = app.ui.children(text)[0];
+				let len = app.ui.text_content(text).len();
+				let ends = (TextPos::new(&app.ui, text, len - 1), TextPos::new(&app.ui, text, len));
+				let last = app.ui.char_rects(ends.0, ends.1)[0].2;
+				assert!(
+					last.y >= room.y && last.y + last.h <= room.y + room.h + 1.0,
+					"the end {last:?} shows in {room:?}"
+				);
+			}
+		}
+	}
 }

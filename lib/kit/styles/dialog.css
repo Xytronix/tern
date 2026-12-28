@@ -211,6 +211,11 @@
 			flex-direction: column;
 			gap: 14px;
 			padding: 0 8px;
+			/* title and copy each scroll when the card is out of room, so the buttons stay in it */
+			flex-shrink: 1;
+			min-height: 0;
+			overflow-y: auto;
+			scrollbar-width: thin;
 		}
 		.mdl-ic {
 			width: 40px;
@@ -243,15 +248,15 @@
 		}
 		.mdl-body {
 			gap: 6px;
-			padding: 6px 8px 0;
-			overflow: visible;
+			/* the 4 below take a checkbox's focus ring, which scrolling would clip */
+			padding: 6px 8px 4px;
 		}
 		.mdl-foot {
 			flex-direction: row;
 			flex-wrap: wrap-reverse;
 			align-items: stretch;
 			gap: 6px 8px;
-			padding: 20px 0 0;
+			padding: 16px 0 0;
 			border-top: none;
 			&.stack {
 				flex-direction: column-reverse;

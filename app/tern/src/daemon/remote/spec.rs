@@ -585,13 +585,14 @@ fn write_picked(path: &Path, all: &[PickedWindow]) -> io::Result<()> {
 	std::fs::rename(&tmp, path)
 }
 
-/// A display name as stored: on one line, without plain spaces around it,
-/// `None` when nothing is left. Whatever else hides in it stays, for a
-/// question about the host to mark (`marked_name`).
+/// A display name as stored: on one line, without plain spaces around it.
+///
+/// `None` when only white space of any kind is left. Whatever else hides in
+/// it stays, for a question about the host to mark (`marked_name`).
 pub fn clean_name(name: &str) -> Option<String> {
 	let breaks = |c: char| c.is_control() && c.is_whitespace();
 	let name = name.trim_matches(|c| c == ' ' || breaks(c));
-	(!name.is_empty()).then(|| name.replace(breaks, " "))
+	(!name.trim().is_empty()).then(|| name.replace(breaks, " "))
 }
 
 /// The hosts in the hosts file at `path`: a spec per line, optionally
@@ -908,6 +909,8 @@ mod tests {
 			("Work\r", Some("Work")),
 			("\u{2028}Work\u{3000}", Some("\u{2028}Work\u{3000}")),
 			(" \t\n", None),
+			("\u{3000}", None),
+			(" \u{2028}\u{a0}\n", None),
 			("", None),
 		] {
 			assert_eq!(clean_name(name).as_deref(), stored, "{name:?}");

@@ -511,7 +511,7 @@
 			}
 			.mdl-body {
 				gap: 4px;
-				padding: 6px 8px 0;
+				padding: 6px 8px 4px;
 			}
 			.tn-ask-msg {
 				margin: 0;
@@ -529,7 +529,7 @@
 				flex-direction: row;
 				flex-wrap: wrap-reverse;
 				gap: 12px 8px;
-				padding: 18px 0 0;
+				padding: 14px 0 0;
 				.btn {
 					flex: 1 1 calc(50% - 4px);
 					min-width: max-content;

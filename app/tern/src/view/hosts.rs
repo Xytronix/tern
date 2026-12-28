@@ -997,7 +997,7 @@ pub fn disconnect(app: &mut Tern, id: HostId) {
 	app.session.disconnect_host(id);
 	stencil_kit::toast(
 		&mut app.ui,
-		&tr!("stage.hosts.disconnected_from", name = AsRef::<str>::as_ref(&name)),
+		&tr!("stage.hosts.disconnected_from", name = &*marked_name(&name)),
 		&tr!("stage.hosts.its_sessions_keep_running_there"),
 	);
 	app.render();
@@ -1171,7 +1171,7 @@ pub(crate) fn forget_now(app: &mut Tern, spec: &crate::daemon::remote::HostSpec,
 				stencil_kit::toast_level(
 					&mut app.ui,
 					stencil_kit::ToastLevel::Error,
-					&tr!("stage.hosts.could_not_forget", name = AsRef::<str>::as_ref(&name)),
+					&tr!("stage.hosts.could_not_forget", name = &*marked_name(name)),
 					&error.to_string(),
 				);
 				return;
@@ -1184,7 +1184,7 @@ pub(crate) fn forget_now(app: &mut Tern, spec: &crate::daemon::remote::HostSpec,
 	let (spec, name) = (spec.clone(), name.to_owned());
 	super::phone_sheet::undo_toast(
 		app,
-		&tr!("stage.hosts.forgot", name = AsRef::<str>::as_ref(&name),),
+		&tr!("stage.hosts.forgot", name = &*marked_name(&name)),
 		move |app| {
 			if let Some(known) = known_hosts(app) {
 				for (authority, fingerprint) in &pins {

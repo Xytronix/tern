@@ -71,6 +71,7 @@ versions (`src/changelog.rs`).
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
 - A computer's name or account could hide or reorder characters when you pair it, trust its key or forget it; they now show as markers
+- A long question could run under its buttons and off the window; it now scrolls above them
 
 #### Browser blocks
 

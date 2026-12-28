@@ -54,6 +54,7 @@ type SegmentedBar = Segmented<()>;
 
 use super::Tern;
 use crate::{
+	daemon::identity::one_line,
 	filetree::{self, RootKey},
 	session::{file::FileRef, hosts},
 	view::{phone, phone_nav::Crumb, tabbar},
@@ -715,7 +716,7 @@ pub fn drawer_meta(app: &Tern) -> Option<String> {
 		.root()
 		.filter(|r| r.key.host == host && dir.starts_with(&r.key.path));
 	let path = root.map_or(dir.as_path(), |r| r.key.path.as_path());
-	let name = app.session.host(host).map_or_default(|h| h.name.clone());
+	let name = app.session.host(host).map_or_default(|h| one_line(&h.name));
 	let mut text = if name.is_empty() {
 		tilde(path)
 	} else {

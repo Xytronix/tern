@@ -25,7 +25,7 @@ use super::{
 	touch::{self, Haptic},
 };
 use crate::{
-	daemon::identity::one_line,
+	daemon::identity::{marked_name, one_line},
 	session::hosts::{HostId, HostKind, HostState},
 };
 
@@ -125,7 +125,7 @@ pub fn mount(app: &mut Tern) {
 fn render(ui: &mut Document, root: NodeId, list: &Listing) {
 	let here = list.hosts.iter().find(|h| h.current).map_or_else(
 		|| tr!("phone.hosts.this_host").into_owned(),
-		|h| tr!("phone.hosts.on_host", host = &h.name),
+		|h| tr!("phone.hosts.on_host", host = &*one_line(&h.name)),
 	);
 	#[cfg(native)]
 	let (saved, shared) = (!list.saved.is_empty(), !list.shared.is_empty());
@@ -687,7 +687,7 @@ fn disconnect(app: &mut Tern, id: HostId) {
 	app.session.detach_host(id);
 	stencil_kit::toast(
 		&mut app.ui,
-		&tr!("phone.hosts.disconnected_from", name = &name),
+		&tr!("phone.hosts.disconnected_from", name = &*marked_name(&name)),
 		&tr!("phone.hosts.its_sessions_keep_running_there_settings_hosts_can"),
 	);
 	app.render();

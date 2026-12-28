@@ -110,7 +110,10 @@ use super::{
 	tabbar::{self, TabRow},
 	touch::{self, Haptic},
 };
-use crate::session::{Pane, hosts::HostState, place::Place};
+use crate::{
+	daemon::identity::one_line,
+	session::{Pane, hosts::HostState, place::Place},
+};
 
 pub(super) const PHONE: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone.css");
 pub(super) const AGENT: stencil_ui::Sheet = stencil_ui::sheet!("../../styles/phone-agent.css");
@@ -958,9 +961,9 @@ fn present_hello(app: &mut Tern, win: NodeId) {
 	);
 	if let Some(host) = waiting {
 		let said = if matches!(host.link.state, HostState::Failed(_)) {
-			tr!("phone.shell.cannot_reach", name = &host.name)
+			tr!("phone.shell.cannot_reach", name = &*one_line(&host.name))
 		} else {
-			tr!("phone.shell.connecting_to", name = &host.name)
+			tr!("phone.shell.connecting_to", name = &*one_line(&host.name))
 		};
 		ui.set_text(slot(ui, "tn-hello-w"), &said);
 	}
@@ -1238,7 +1241,7 @@ fn sheet(app: &Tern) -> Sheet {
 	}
 	Sheet {
 		who: who(app),
-		host: host.map_or_default(|h| h.name.clone()),
+		host: host.map_or_default(|h| one_line(&h.name).into_owned()),
 		user: host
 			.and_then(|h| h.link.identity.as_ref())
 			.map(|i| format!("@{}", i.acting().user)),

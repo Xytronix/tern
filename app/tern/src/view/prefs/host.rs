@@ -1065,7 +1065,7 @@ fn forget(app: &mut Tern, id: HostId) {
 	let name = item.name;
 	phone_sheet::undo_toast(
 		app,
-		&stencil_i18n::tr!("prefs.host.forgot_name", name = stencil_i18n::Arg::display(&(name))),
+		&tr!("prefs.host.forgot_name", name = &*marked_name(&name)),
 		move |app| {
 			#[cfg(native)]
 			if let Some(known) = known(app) {
@@ -1212,6 +1212,50 @@ mod tests {
 			assert_eq!(broken, "<U+2028>stu<U+2029>dio");
 			assert_eq!(plain, tall, "one line tall");
 		}
+	}
+
+	/// So it is in the phone's drawer, on its host card and Files row, in the
+	/// Hosts page's heading and in what a disconnect says.
+	#[test]
+	fn a_line_separator_in_a_name_keeps_the_drawer_one_line() {
+		let drawn = |name: &str| {
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			app.ui.set_viewport(390.0, 844.0, 3.0);
+			crate::view::phone::Script::Phone(None)
+				.run(&mut app)
+				.expect("the phone shell");
+			let id = app.session.stage_host("me@studio").expect("host");
+			app.session.rename_host(id, name);
+			app.session.new_space_on(id, None);
+			let folder = crate::filetree::RootKey { host: id, path: PathBuf::from("/srv/app") };
+			crate::filetree::pin(&mut app.session, Some(folder));
+			app.render();
+			crate::view::phone::open(&mut app);
+			app.render();
+			app.ui.update(app.ui.now + 1000.0);
+			let row = |app: &mut Tern, selector: &str| {
+				let el = app.ui.query_all(selector).expect("selector")[0];
+				(app.ui.text_content(el), app.ui.rect(el).raw().h)
+			};
+			let rows = ["#tn-dw-host", "#tn-dw-files", "#tn-dw-card"].map(|part| row(&mut app, part));
+			crate::view::phone_hosts::open(&mut app);
+			app.render();
+			let page = app.ui.text_content(app.ui.body());
+			hostview::disconnect(&mut app, id);
+			let toast = app.ui.text_content(app.ui.body());
+			(rows, page, toast)
+		};
+		let (plain, ..) = drawn("studio");
+		let (broken, page, toast) = drawn("stu\u{2028}dio\u{2028}x");
+		let marked = "stu<U+2028>dio<U+2028>x";
+		assert_eq!(broken[0].0, marked);
+		assert!(broken[1].0.starts_with(&format!("{marked}:")), "{:?}", broken[1].0);
+		for (plain, broken) in plain.iter().zip(&broken) {
+			assert!(plain.1 > 0.0, "{plain:?} is drawn");
+			assert_eq!(plain.1, broken.1, "{broken:?} is as tall as {plain:?}");
+		}
+		assert!(page.contains(&*tr!("phone.hosts.on_host", host = marked)), "{page}");
+		assert!(toast.contains(&*tr!("stage.hosts.disconnected_from", name = marked)), "{toast}");
 	}
 
 	/// A host's page with a name and address that have no place to break

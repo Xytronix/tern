@@ -36,6 +36,7 @@ use super::{Tern, services::Capability};
 use crate::{
 	daemon::{
 		client::Client,
+		remote,
 		wire::{ClientKind, PaneInfo, Show},
 	},
 	session::{
@@ -80,7 +81,8 @@ impl Link {
 				"v" => version = Some(value.into_owned()),
 				"pane" => pane = value.parse::<u64>().ok().filter(|&p| hosts::native(p) == p),
 				"session" => session = crate::daemon::session_file(&value).map(str::to_owned),
-				"host" => host = Some(value.trim().to_owned()).filter(|h| !h.is_empty()),
+				// As the host's own name is kept, which `open` looks for.
+				"host" => host = remote::clean_name(&value),
 				_ => {},
 			}
 		}
@@ -615,6 +617,22 @@ mod tests {
 			Link::parse("tern://omp?v=1&pane=7&session=relative.jsonl").map(|l| l.session),
 			Some(None)
 		);
+	}
+
+	/// The link to a chat on a host names it as the window does, white space
+	/// at its ends included.
+	#[test]
+	fn a_link_names_its_host_exactly() {
+		use crate::{session::Session, settings::Settings};
+		let mut session = Session::new(Settings::default(), PathBuf::from("/tmp"), true);
+		let id = session.stage_host("me@studio").expect("a host");
+		for name in ["studio\u{a0}", "\u{2028}studio", "\u{3000}stu dio\u{3000}", " studio "] {
+			session.rename_host(id, name);
+			let host = session.host(id).map(|h| h.name.clone());
+			let link = Link { pane: 7, session: None, host };
+			assert_eq!(Link::parse(&link.to_url()), Some(link), "{name:?}");
+		}
+		assert_eq!(Link::parse("tern://omp?v=1&pane=7&host=+").map(|l| l.host), Some(None));
 	}
 
 	/// Only a file that really lies in an agent directory's sessions folder
