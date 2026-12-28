@@ -552,11 +552,16 @@ message Reply {
     Error error = 2;
   }
   // The changes since the version `Request.Resume` named came: the window
-  // is in sync at `version`. Or the text of `Request.Recover` was taken.
+  // is in sync at `version`. Or the text of `Request.Recover` was taken:
+  // `version` is the first one known to have it.
   message Resumed {
     uint64 id = 1;
     uint64 handle = 2;
     uint64 version = 3;
+    // The version last saved, and the file as written; `disk` unset when not
+    // known, and for a note. From level 104.
+    uint64 saved = 4;
+    Disk disk = 5;
   }
   // The buffers follow what `Request.Moved` `id` renamed.
   message Moved {

@@ -2203,6 +2203,44 @@ fn back_asks_about_text_typed_after_its_own_was_dropped() {
 	assert!(asks_to_leave(&phone));
 }
 
+/// This window's edits written, by its own save or another window's, while the
+/// other one typed on: what is left unsaved is not this window's, so Back asks
+/// and auto-save leaves it.
+#[test]
+fn back_asks_about_text_typed_while_its_own_was_saved() {
+	for own_save in [true, false] {
+		let auto = crate::settings::AutoSave::AfterDelay(1000);
+		let (_dir, file, [(mut desk, edited), (mut phone, page)]) = phone_page(auto);
+		type_before(&mut phone, page, "mine ");
+		let doc = phone.files.doc_of_block(page).map(|d| d.id).expect("bound");
+		saves::edited_for_auto_save(&mut phone, doc, true);
+		acknowledged(&mut phone);
+		until(&mut desk, "the phone's edit", |app| {
+			shows(app, edited).as_deref() == Some("mine theirs alpha\n")
+		});
+		let on_disk = || std::fs::read_to_string(&file.path).expect("the file");
+		// The hub hears of the next change while it writes the one before.
+		if own_save {
+			save_now(&mut phone, page);
+		} else {
+			save_now(&mut desk, edited);
+		}
+		type_before(&mut desk, edited, "again ");
+		until(&mut phone, "the save and the new text", |app| {
+			on_disk() == "mine theirs alpha\n"
+				&& shows(app, page).as_deref() == Some("again mine theirs alpha\n")
+				&& app
+					.files
+					.doc(doc)
+					.is_some_and(|d| d.saved.is_some() || d.disk.is_some_and(|disk| disk.size == 18))
+		});
+		assert!(!auto_save_pending(&phone), "own save {own_save}: it saves by itself");
+		phone_pop(&mut phone, page, 1);
+		assert!(asks_to_leave(&phone), "own save {own_save}");
+		assert_eq!(on_disk(), "mine theirs alpha\n");
+	}
+}
+
 /// Whether file block `block` left.
 fn app_left(app: &Tern, block: u64) -> bool {
 	app.session.pane(block).and_then(Pane::file).is_none()

@@ -19,22 +19,22 @@ use super::{
 use crate::session::{file::FileRef, hosts::LOCAL};
 
 /// How long a test waits for the hub.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 
 /// A window: its files link and the replica of one document.
 pub(super) struct Window {
 	/// The link.
-	pub(super) files: Files,
+	pub(super) files:  Files,
 	/// The document.
-	pub(super) doc:   u64,
+	pub(super) doc:    u64,
 	/// The replica.
-	rope:             Rope,
+	rope:              Rope,
 	/// Its text is complete.
-	loaded:           bool,
+	pub(super) loaded: bool,
 	/// Everything heard, in order.
-	pub(super) heard: Vec<FileEvent>,
+	pub(super) heard:  Vec<FileEvent>,
 	/// Unsaved text to put back over a file read again.
-	mine:             Option<Rope>,
+	mine:              Option<Rope>,
 }
 
 impl Window {
@@ -50,7 +50,7 @@ impl Window {
 	}
 
 	/// Applies what arrived to the replica.
-	fn drive(&mut self) {
+	pub(super) fn drive(&mut self) {
 		let events: Vec<FileEvent> = self.files.poll().collect();
 		for event in events {
 			match &event {
@@ -59,6 +59,7 @@ impl Window {
 					self.rope.append(text.clone());
 				},
 				FileEvent::Reopened { doc, dirty, .. } => {
+					self.loaded = false;
 					self.files.keep(*doc, self.rope.snapshot());
 					if *dirty && !self.files.keeps(*doc) {
 						self.mine = Some(self.rope.snapshot());
@@ -71,15 +72,14 @@ impl Window {
 						changes.apply(&mut self.rope);
 						self.files.edit(*doc, &changes);
 					}
-					self.files.settled(*doc, true);
-				},
-				FileEvent::Returned { doc, .. } => {
-					self.files.settled(*doc, true);
 				},
 				FileEvent::Edited { changes, ack: false, .. } => changes.apply(&mut self.rope),
 				_ => {},
 			}
 			self.heard.push(event);
+		}
+		if self.loaded {
+			self.files.settled(self.doc, true);
 		}
 	}
 
@@ -104,12 +104,12 @@ impl Window {
 	}
 
 	/// The replica's text.
-	fn text(&self) -> String {
+	pub(super) fn text(&self) -> String {
 		self.rope.chunks().collect()
 	}
 
 	/// Whether it heard an event `matches` accepts.
-	fn heard(&self, matches: impl Fn(&FileEvent) -> bool) -> bool {
+	pub(super) fn heard(&self, matches: impl Fn(&FileEvent) -> bool) -> bool {
 		self.heard.iter().any(matches)
 	}
 }
@@ -248,7 +248,7 @@ fn a_dirty_buffer_reports_the_outside_change_instead_of_following_it() {
 }
 
 /// How many acknowledgements of its own changes `window` heard.
-fn acks(window: &Window) -> usize {
+pub(super) fn acks(window: &Window) -> usize {
 	window
 		.heard
 		.iter()
@@ -315,313 +315,8 @@ fn a_window_that_was_away_catches_up_and_resends_what_it_typed() {
 	assert!(!a.heard(|e| matches!(e, FileEvent::Reopened { .. })));
 }
 
-/// Types `text` in front in `w`, and waits for the hub to have it.
-fn type_known(w: &mut Window, text: &str) {
-	let before = acks(w);
-	w.type_at(0, text);
-	w.until(|w| acks(w) > before);
-}
-
-/// Leaves the file in `w` with Don't Save.
-fn dont_save(w: &mut Window) {
-	w.files.discard(w.doc);
-	w.files.close(w.doc);
-}
-
-/// The texts `w` was left with, to open as notes.
-fn drafts(w: &Window) -> Vec<String> {
-	w.heard
-		.iter()
-		.filter_map(|e| match e {
-			FileEvent::Draft { text, .. } => Some(text.to_string()),
-			_ => None,
-		})
-		.collect()
-}
-
-/// `base` with "mine " typed in window A, which then lost its link, and
-/// dropped by Don't Save in the other window.
-fn dropped_while_away() -> (tempfile::TempDir, PathBuf, Arc<Hub>, Window) {
-	let (dir, path) = fixture("d.txt", "base\n");
-	let hub = hub();
-	let (mut a, mut b) = (Window::open(&hub, &path), Window::open(&hub, &path));
-	type_known(&mut a, "mine ");
-	b.until(|w| w.text() == "mine base\n");
-	a.files.disconnect(LOCAL);
-	dont_save(&mut b);
-	(dir, path, hub, a)
-}
-
-/// Don't Save in one window while another is away: the one away brings its
-/// text back, into a buffer without unsaved text of its own.
-#[test]
-fn dont_save_spares_a_window_that_was_away() {
-	let (_dir, path, hub, mut a) = dropped_while_away();
-	let mut c = Window::open(&hub, &path);
-	assert_eq!(c.text(), "base\n");
-	a.files.in_process(LOCAL, &hub);
-	a.until(|w| w.heard(|e| matches!(e, FileEvent::Returned { held: true, .. })));
-	assert_eq!(a.text(), "mine base\n");
-	c.until(|w| w.text() == "mine base\n");
-	assert!(a.files.dirty(a.doc) && drafts(&a).is_empty());
-}
-
-/// A window that quit holds no text: Don't Save in the last one drops it.
-#[test]
-fn dont_save_after_a_window_quit_drops_the_text() {
-	let (_dir, path, hub, a) = dropped_while_away();
-	drop(a);
-	assert_eq!(Window::open(&hub, &path).text(), "base\n");
-}
-
-/// Text typed since by someone else is never replaced by what a window that
-/// was away brings back: that opens as one note, however often it returns.
-#[test]
-fn a_returning_text_never_replaces_unsaved_text_of_others() {
-	let (_dir, path, hub, mut a) = dropped_while_away();
-	let mut c = Window::open(&hub, &path);
-	type_known(&mut c, "theirs ");
-	a.files.in_process(LOCAL, &hub);
-	assert_eq!(draft(&mut a), "mine base\n");
-	a.files.disconnect(LOCAL);
-	a.files.in_process(LOCAL, &hub);
-	type_known(&mut c, "more ");
-	a.until(|w| w.text() == "more theirs base\n");
-	assert_eq!(c.text(), "more theirs base\n");
-	assert_eq!(drafts(&a), ["mine base\n"]);
-}
-
-/// Someone types after the window asked for the file again and before its
-/// text is back: that is seen as the text is weighed.
-#[test]
-fn text_typed_as_another_returns_is_kept() {
-	let (_dir, path, hub, mut a) = dropped_while_away();
-	let mut c = Window::open(&hub, &path);
-	a.files.in_process(LOCAL, &hub);
-	// Asked for, not heard: the text goes back once the window hears.
-	thread::sleep(Duration::from_millis(50));
-	type_known(&mut c, "theirs ");
-	assert_eq!(draft(&mut a), "mine base\n");
-	c.drive();
-	assert_eq!(c.text(), "theirs base\n");
-}
-
-/// The answer to a text given back is lost, and someone types: asked again,
-/// the hub knows it has that text, and no note opens.
-#[test]
-fn a_text_given_back_twice_is_taken_once() {
-	let (_dir, path, hub, mut a) = dropped_while_away();
-	let mut c = Window::open(&hub, &path);
-	a.files.in_process(LOCAL, &hub);
-	a.until(|w| {
-		let loads = w
-			.heard
-			.iter()
-			.filter(|e| matches!(e, FileEvent::Loaded { .. }));
-		loads.count() == 2
-	});
-	c.until(|w| w.text() == "mine base\n");
-	a.files.disconnect(LOCAL);
-	type_known(&mut c, "theirs ");
-	a.files.in_process(LOCAL, &hub);
-	a.until(|w| w.heard(|e| matches!(e, FileEvent::Returned { .. })));
-	assert_eq!(a.text(), "theirs mine base\n");
-	assert!(drafts(&a).is_empty());
-}
-
-/// A window alone on its file types on while away: that goes in, and is no
-/// one's to weigh.
-#[test]
-fn text_typed_alone_while_away_goes_in() {
-	let (_dir, path) = fixture("e.txt", "base\n");
-	let hub = hub();
-	let mut a = Window::open(&hub, &path);
-	type_known(&mut a, "one ");
-	a.files.disconnect(LOCAL);
-	a.type_at(0, "two ");
-	a.files.in_process(LOCAL, &hub);
-	a.until(|w| acks(w) == 2);
-	assert_eq!(Window::open(&hub, &path).text(), "two one base\n");
-	assert!(drafts(&a).is_empty());
-}
-
-/// The hub is replaced between Don't Save and the return: the newer text of
-/// the window that was away still comes back.
-#[test]
-fn text_comes_back_to_a_replaced_hub() {
-	let (_dir, path, old, mut a) = dropped_while_away();
-	a.type_at(0, "newer ");
-	drop(old);
-	let hub = hub();
-	a.files.in_process(LOCAL, &hub);
-	a.until(|w| w.text() == "newer mine base\n" && acks(w) == 2);
-	assert_eq!(Window::open(&hub, &path).text(), "newer mine base\n");
-	assert!(drafts(&a).is_empty());
-}
-
-/// A window of a build from before saves had numbers: its saves are answered,
-/// and its revert drops the text for everyone, as it always did.
-#[test]
-fn a_window_of_an_older_build_is_served_as_before() {
-	let (_dir, path) = fixture("f.txt", "base\n");
-	let hub = hub();
-	let mut a = Window::open(&hub, &path);
-	let (tx, heard) = flume::unbounded();
-	let sink = Sink::Values(Arc::new(move |r| {
-		let _ = tx.send(r);
-	}));
-	let conn = hub.attach(Access::Edit, sink);
-	let next = |want: fn(&Reply) -> bool| {
-		loop {
-			let reply = heard.recv_timeout(PATIENCE).expect("an answer");
-			if want(&reply) {
-				return reply;
-			}
-		}
-	};
-	hub.request(conn, Request::Open { id: 1, path: path_of(&path), create: false });
-	let Reply::Meta { handle, .. } = next(|r| matches!(r, Reply::Meta { .. })) else {
-		unreachable!();
-	};
-	next(|r| matches!(r, Reply::Chunk { last: true, .. }));
-	type_known(&mut a, "one ");
-	hub.request(conn, Request::Save {
-		handle,
-		version: 0,
-		to: None,
-		over: None,
-		create_dirs: false,
-		save: 0,
-	});
-	next(|r| matches!(r, Reply::Saved { save: 0, .. }));
-	assert_eq!(std::fs::read_to_string(&path).unwrap(), "one base\n");
-	type_known(&mut a, "two ");
-	hub.request(conn, Request::Revert { handle, leaving: false });
-	a.until(|w| w.text() == "one base\n");
-}
-
-/// The file was renamed, and another came to its old name, before the window
-/// with the dropped text returned: the text goes to the renamed file.
-#[test]
-fn a_returning_text_follows_a_rename_past_a_file_of_the_old_name() {
-	for shown in [true, false] {
-		let (_dir, old, hub, mut a) = dropped_while_away();
-		let new = old.with_file_name("new.txt");
-		let mut c = Window::open(&hub, &old);
-		rename(&mut c, &old, &new);
-		c.until(|w| is_named(w, "new.txt"));
-		if !shown {
-			c.files.close(c.doc);
-		}
-		std::fs::write(&old, "base\n").unwrap();
-		a.files.in_process(LOCAL, &hub);
-		a.until(|w| w.heard(|e| matches!(e, FileEvent::Returned { held: true, .. })));
-		save(&mut a);
-		assert_eq!(std::fs::read_to_string(&old).unwrap(), "base\n", "shown {shown}");
-		assert_eq!(std::fs::read_to_string(&new).unwrap(), "mine base\n", "shown {shown}");
-	}
-}
-
-/// Renamed with the link down, and the hub replaced before it is back: the
-/// text goes on at the new path, from the journal or from the window.
-#[test]
-fn text_renamed_while_away_finds_its_path_at_a_replaced_hub() {
-	for journaled in [false, true] {
-		let (dir, old) = fixture("old.txt", "base\n");
-		let new = old.with_file_name("new.txt");
-		let start = || if journaled { hub_in(dir.path()) } else { hub() };
-		let first = start();
-		let mut a = Window::open(&first, &old);
-		type_known(&mut a, "mine ");
-		a.files.disconnect(LOCAL);
-		rename(&mut a, &old, &new);
-		drop(first);
-		a.loaded = false;
-		a.files.in_process(LOCAL, &start());
-		a.until(|w| w.loaded && w.text() == "mine base\n");
-		save(&mut a);
-		assert!(!old.exists(), "journaled {journaled}: the old name came back");
-		assert_eq!(std::fs::read_to_string(&new).unwrap(), "mine base\n");
-	}
-}
-
-/// The hub took the rename and the link went before its answer: the window
-/// that made it still learns where the file is.
-#[test]
-fn a_rename_whose_answer_was_lost_is_followed() {
-	let (_dir, old) = fixture("old.txt", "base\n");
-	let new = old.with_file_name("new.txt");
-	let hub = hub();
-	let (mut a, mut b) = (Window::open(&hub, &old), Window::open(&hub, &old));
-	type_known(&mut a, "mine ");
-	rename(&mut a, &old, &new);
-	b.until(|w| is_named(w, "new.txt"));
-	a.files.disconnect(LOCAL);
-	a.files.in_process(LOCAL, &hub);
-	// The hub answers in order: the rename and the return before this.
-	type_known(&mut a, "more ");
-	assert!(is_named(&a, "new.txt"), "{:?}", told(&a));
-	save(&mut a);
-	assert!(!old.exists());
-	assert_eq!(std::fs::read_to_string(&new).unwrap(), "more mine base\n");
-}
-
-/// Text reverted with the link down does not come back with the window, as
-/// text or as a note, and what someone else typed since stays.
-#[test]
-fn text_reverted_while_away_stays_dropped() {
-	let (_dir, path, hub, mut a) = dropped_while_away();
-	let mut c = Window::open(&hub, &path);
-	type_known(&mut c, "theirs ");
-	a.files.revert(a.doc);
-	a.loaded = false;
-	a.files.in_process(LOCAL, &hub);
-	a.until(|w| w.loaded);
-	// The hub heard all the window had to say by the time it answers this.
-	type_known(&mut a, "more ");
-	c.until(|w| w.text().starts_with("more "));
-	assert_eq!((a.text(), c.text()), ("more theirs base\n".into(), "more theirs base\n".into()));
-	assert!(drafts(&a).is_empty());
-}
-
-/// Don't Save with the link down, a rename, and a hub that has the text from
-/// its journal: the text is gone all the same.
-#[test]
-fn text_discarded_while_away_is_not_restored_from_a_journal() {
-	for renames in [false, true] {
-		let (dir, old) = fixture("old.txt", "base\n");
-		let new = old.with_file_name("new.txt");
-		let first = hub_in(dir.path());
-		let mut a = Window::open(&first, &old);
-		type_known(&mut a, "mine ");
-		a.files.disconnect(LOCAL);
-		dont_save(&mut a);
-		if renames {
-			rename(&mut a, &old, &new);
-		}
-		drop(first);
-		assert_eq!(journals(dir.path()), 1);
-		let second = hub_in(dir.path());
-		a.files.in_process(LOCAL, &second);
-		let start = Instant::now();
-		while journals(dir.path()) > 0 {
-			// No block shows the file any more: only the link goes on.
-			a.files.poll().for_each(drop);
-			assert!(start.elapsed() < PATIENCE, "renames {renames}: the text is still kept");
-			thread::sleep(Duration::from_millis(2));
-		}
-		let path = if renames { &new } else { &old };
-		assert_eq!(Window::open(&second, path).text(), "base\n", "renames {renames}");
-	}
-}
-
-/// `path` as a request says it.
-fn path_of(path: &Path) -> String {
-	path.to_string_lossy().into_owned()
-}
-
 /// The path `w` was last told its file has.
-fn told(w: &Window) -> Option<&Path> {
+pub(super) fn told(w: &Window) -> Option<&Path> {
 	w.heard.iter().rev().find_map(|e| match e {
 		FileEvent::Moved { to, .. } => Some(Path::new(to)),
 		_ => None,
@@ -629,18 +324,18 @@ fn told(w: &Window) -> Option<&Path> {
 }
 
 /// Whether `w` was told its file is named `name` now.
-fn is_named(w: &Window, name: &str) -> bool {
+pub(super) fn is_named(w: &Window, name: &str) -> bool {
 	told(w).is_some_and(|path| path.file_name() == Some(name.as_ref()))
 }
 
 /// Renames `from` to `to` on disk and has `w`, the window that did it, say so.
-fn rename(w: &mut Window, from: &Path, to: &Path) {
+pub(super) fn rename(w: &mut Window, from: &Path, to: &Path) {
 	std::fs::rename(from, to).expect("rename");
 	w.files.moved(&FileRef::local(from), &FileRef::local(to));
 }
 
 /// Saves `w`'s text and waits for it.
-fn save(w: &mut Window) {
+pub(super) fn save(w: &mut Window) {
 	w.heard.clear();
 	w.files.save(w.doc, None, None);
 	w.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. })));
@@ -1404,7 +1099,7 @@ fn a_file_that_turns_out_not_to_be_utf8_loads_again_as_windows_1252() {
 }
 
 /// A hub keeping journals (and so notes) under `dir`.
-fn hub_in(dir: &Path) -> Arc<Hub> {
+pub(super) fn hub_in(dir: &Path) -> Arc<Hub> {
 	Arc::new(Hub::start(Some(dir.join("buffers"))).expect("hub"))
 }
 
@@ -1524,7 +1219,7 @@ fn a_replaced_hub_gets_an_unsaved_note_back_from_its_windows() {
 }
 
 /// The text `w`'s hub left to it, once it did.
-fn draft(w: &mut Window) -> String {
+pub(super) fn draft(w: &mut Window) -> String {
 	let is_draft = |e: &FileEvent| matches!(e, FileEvent::Draft { .. });
 	w.until(|w| w.heard(is_draft));
 	let text = w.heard.iter().find_map(|e| match e {
@@ -1535,7 +1230,7 @@ fn draft(w: &mut Window) -> String {
 }
 
 /// The journals under `dir`.
-fn journals(dir: &Path) -> usize {
+pub(super) fn journals(dir: &Path) -> usize {
 	std::fs::read_dir(dir.join("buffers")).map_or(0, |entries| {
 		entries
 			.filter_map(Result::ok)

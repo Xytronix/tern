@@ -306,6 +306,7 @@ mod tests {
 			id:      resumed.expect("the document resumes"),
 			handle:  0,
 			version: 0,
+			saved:   None,
 		}));
 		poll(&mut app);
 		ask_save(&mut app, doc, None, None, false, None);

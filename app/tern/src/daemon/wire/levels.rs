@@ -341,9 +341,10 @@ pub const THUMBNAIL_LEVEL: u32 = 79;
 
 /// First level whose file hub says which save it answers.
 ///
-/// It also reads [`crate::files::wire::Request::Revert`]'s `leaving` and
-/// weighs any file's text a window gives back
-/// ([`crate::files::wire::Request::Recover`]).
+/// It also reads [`crate::files::wire::Request::Revert`]'s `leaving`, weighs
+/// any file's text a window gives back
+/// ([`crate::files::wire::Request::Recover`]) and tells a returning window
+/// what was last saved ([`crate::files::wire::Reply::Resumed`]).
 pub const SAVE_ANSWERS_LEVEL: u32 = 104;
 
 /// First level whose catalogs carry named UI entries and whose daemons

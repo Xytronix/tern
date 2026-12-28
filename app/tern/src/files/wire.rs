@@ -730,8 +730,12 @@ pub enum Reply {
 		id:      u64,
 		/// The file.
 		handle:  u64,
-		/// The buffer's version.
+		/// The buffer's version; the first one known to have the text for one
+		/// taken.
 		version: u64,
+		/// The version last saved and the file as written (`None`: not known, or
+		/// a note).
+		saved:   Option<(u64, Disk)>,
 	},
 	/// The buffers follow what [`Request::Moved`] `id` renamed.
 	Moved {
@@ -1128,9 +1132,13 @@ impl From<&Reply> for pb::Reply {
 			Reply::Failed { id, error } => {
 				Kind::Failed(w::Failed { id: *id, error: Some(error.into()) })
 			},
-			Reply::Resumed { id, handle, version } => {
-				Kind::Resumed(w::Resumed { id: *id, handle: *handle, version: *version })
-			},
+			Reply::Resumed { id, handle, version, saved } => Kind::Resumed(w::Resumed {
+				id:      *id,
+				handle:  *handle,
+				version: *version,
+				saved:   saved.map_or(0, |(version, _)| version),
+				disk:    saved.map(|(_, disk)| disk.into()),
+			}),
 			Reply::Moved { id } => Kind::Moved(w::Moved { id: *id }),
 			Reply::Git { handle, bases, staged } => {
 				let (staged, why) = match staged {
@@ -1276,7 +1284,12 @@ impl TryFrom<pb::Reply> for Reply {
 				id:    m.id,
 				error: Error::try_from(m.error.ok_or(DecodeError::Malformed)?)?,
 			},
-			Kind::Resumed(m) => Self::Resumed { id: m.id, handle: m.handle, version: m.version },
+			Kind::Resumed(m) => Self::Resumed {
+				id:      m.id,
+				handle:  m.handle,
+				version: m.version,
+				saved:   m.disk.map(|disk| (m.saved, disk.into())),
+			},
 			Kind::Moved(m) => Self::Moved { id: m.id },
 			Kind::Git(m) => Self::Git {
 				handle: m.handle,
@@ -2011,7 +2024,8 @@ mod tests {
 			Reply::Refused { handle: 22, reason: String::from("view only") },
 			Reply::Failed { id: 23, error: Error::Binary(24) },
 			Reply::Failed { id: 23, error: Error::TooLarge(25) },
-			Reply::Resumed { id: 26, handle: 27, version: 28 },
+			Reply::Resumed { id: 26, handle: 27, version: 28, saved: None },
+			Reply::Resumed { id: 26, handle: 27, version: 28, saved: Some((0, disk)) },
 			Reply::Git { handle: 29, bases: None, staged: None },
 			Reply::Moved { id: 32 },
 			Reply::Git {

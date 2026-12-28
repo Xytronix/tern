@@ -909,8 +909,8 @@ enum Msg {
 		result: Result<(PathBuf, bool), Error>,
 		/// The note it is (its id), for a `note:` path.
 		note:   Option<String>,
-		/// The handle a window had of it, which it asks for by its path now.
-		was:    Option<u64>,
+		/// What a window had of it, which it asks for by its path now.
+		was:    Option<Was>,
 	},
 	/// The first rename waiting names these paths, their folders canonical.
 	Placed {
@@ -925,6 +925,9 @@ enum Msg {
 		happened: bool,
 		/// The buffers it concerns.
 		buffers:  Vec<Landed>,
+		/// The ones let go of, where it was told late: where it put the file of
+		/// each, and where that is now when known.
+		gone:     Vec<(u64, PathBuf, Option<PathBuf>)>,
 	},
 	/// Write what is not on disk yet, then say so.
 	Flush(Sender<Result<(), String>>),
@@ -1099,6 +1102,9 @@ struct Moving {
 	to:       PathBuf,
 	/// Another buffer has that path.
 	shared:   bool,
+	/// Told late: where later renames took what was there, and whether another
+	/// buffer has that path.
+	now:      Option<(PathBuf, bool)>,
 	/// The disk the buffer last matched.
 	disk:     Option<Disk>,
 	/// The ones its own saves replaced.
@@ -1220,6 +1226,99 @@ struct Closed {
 	past: Vec<Disk>,
 }
 
+/// What is known of a buffer's file, kept once the buffer is let go of.
+#[derive(Clone)]
+struct Known {
+	/// The buffer.
+	handle:   u64,
+	/// Where the file is now.
+	path:     PathBuf,
+	/// [`Entry::before`].
+	before:   Vec<PathBuf>,
+	/// The disk the buffer last matched.
+	disk:     Option<Disk>,
+	/// [`Entry::followed`].
+	followed: VecDeque<Disk>,
+}
+
+impl Known {
+	/// Whether what is at `path` is the very file.
+	fn is_at(&self, path: &Path) -> bool {
+		is_any(path, self.disk.iter().chain(&self.followed))
+	}
+
+	/// Its file is at `path` now.
+	fn go(&mut self, path: PathBuf) {
+		let from = std::mem::replace(&mut self.path, path);
+		had(&mut self.before, from);
+	}
+
+	/// Where a rename to `to` told late put the file, which later renames may
+	/// have taken on to `now`. `None` when that is not known. One changed since
+	/// is no more than what left its path: `from_here`, the path renamed is the
+	/// one it has, and that is vacant, or another file's while the rename
+	/// `happened` for sure.
+	fn renamed(
+		&self,
+		to: PathBuf,
+		now: Option<PathBuf>,
+		from_here: bool,
+		happened: bool,
+	) -> Option<PathBuf> {
+		let there = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+		if self.is_at(&to) {
+			return Some(to);
+		}
+		if now.as_ref().is_some_and(|now| self.is_at(now)) {
+			return now;
+		}
+		if !from_here || self.is_at(&self.path) || !happened && there(&self.path) {
+			return None;
+		}
+		if there(&to) {
+			return Some(to);
+		}
+		now.filter(|now| there(now))
+			.or_else(|| happened.then_some(to))
+	}
+
+	/// Where the file is for a window that renamed it to `to` itself, which
+	/// later renames may have taken on to `now`: what has the old name is
+	/// another file, unless the rename was undone.
+	fn renamed_by_its_window(&self, to: PathBuf, now: Option<PathBuf>) -> PathBuf {
+		if self.is_at(&to) {
+			return to;
+		}
+		if let Some(now) = now
+			&& (self.is_at(&now) || disk::stat(&to).is_err() && disk::stat(&now).is_ok())
+		{
+			return now;
+		}
+		// A buffer that followed another file there says nothing of its own.
+		if self.followed.is_empty() && self.is_at(&self.path) {
+			return self.path.clone();
+		}
+		to
+	}
+}
+
+/// Whether what is at `path` is the file one of `disks` was taken of,
+/// unchanged since.
+fn is_any<'a>(path: &Path, disks: impl IntoIterator<Item = &'a Disk>) -> bool {
+	disk::stat(path).is_ok_and(|stat| disks.into_iter().any(|disk| stat.same(disk)))
+}
+
+/// Adds `path` to the paths a buffer had `before`.
+fn had(before: &mut Vec<PathBuf>, path: PathBuf) {
+	if !before.contains(&path) {
+		before.push(path);
+	}
+}
+
+/// The handle a returning window had of a file, and the path it asks for it
+/// by.
+type Was = (u64, PathBuf);
+
 /// A text a window gives back ([`Request::Recover`]).
 struct Given {
 	/// The connection.
@@ -1250,6 +1349,8 @@ struct Settled {
 	version: u64,
 	/// The version of this buffer that is that very revision.
 	at:      Option<u64>,
+	/// The first version of this buffer known to have the text.
+	holds:   u64,
 }
 
 impl Settled {
@@ -1291,6 +1392,9 @@ impl SaveRequest {
 struct Entry {
 	/// Its canonical path.
 	path:        PathBuf,
+	/// The paths it had before. A window that returns for it by one it never
+	/// had renamed the file itself.
+	before:      Vec<PathBuf>,
 	/// It is a note: its id (windows know it as `note:<id>`).
 	note:        Option<String>,
 	/// When a note's own save is due.
@@ -1389,6 +1493,7 @@ impl Entry {
 		let server = Server::new(rope.len());
 		Self {
 			path,
+			before: Vec::new(),
 			note: None,
 			save_at: None,
 			settled: Vec::new(),
@@ -1469,6 +1574,17 @@ impl Entry {
 		}
 	}
 
+	/// What is known of its file.
+	fn known(&self, handle: u64) -> Known {
+		Known {
+			handle,
+			path: self.path.clone(),
+			before: self.before.clone(),
+			disk: self.disk,
+			followed: self.followed.clone(),
+		}
+	}
+
 	/// It matches `disk` from now on, which another program left there.
 	fn follows(&mut self, disk: Disk) {
 		if let Some(before) = self.disk.replace(disk)
@@ -1480,6 +1596,12 @@ impl Entry {
 			}
 			self.saved_since = false;
 		}
+	}
+
+	/// The version last saved and the file then, for a window that missed it.
+	/// One of a note is told of on its own.
+	fn saved(&self) -> Option<(u64, Disk)> {
+		self.clean.zip(self.disk).filter(|_| self.note.is_none())
 	}
 
 	/// The path its journal goes by.
@@ -1680,12 +1802,12 @@ struct State {
 	/// A worker looks at the first of them.
 	probing:        bool,
 	/// Opens resolved meanwhile ([`Msg::Resolved`]).
-	waiting:        Vec<(u64, u64, Result<(PathBuf, bool), Error>, Option<u64>)>,
+	waiting:        Vec<(u64, u64, Result<(PathBuf, bool), Error>, Option<Was>)>,
 	/// The last [`RENAMES`] renames taken, oldest first, and the handle the
 	/// next buffer got then.
 	renamed:        VecDeque<(PathBuf, PathBuf, u64)>,
-	/// The last [`GONE`] buffers let go of, and where the file of each is now.
-	gone:           VecDeque<(u64, PathBuf)>,
+	/// The last [`GONE`] buffers let go of.
+	gone:           VecDeque<Known>,
 	/// Daemon-side language server manager (default disabled).
 	lsp:            super::lsp::HubLsp,
 }
@@ -1978,7 +2100,7 @@ impl State {
 				}
 				self.next_rename();
 			},
-			Msg::Landed { happened, buffers } => self.landed(happened, buffers),
+			Msg::Landed { happened, buffers, gone } => self.landed(happened, buffers, gone),
 			Msg::Reconcile(keep) => self.reconcile(keep),
 			Msg::Flush(done) => {
 				// What a running save writes would land over what is written
@@ -2269,7 +2391,7 @@ impl State {
 					.is_none_or(|c| c.access != Access::Edit)
 				{
 					// A viewer has no text of its own to keep.
-					sink.send(Reply::Resumed { id, handle, version });
+					sink.send(Reply::Resumed { id, handle, version, saved: None });
 					return;
 				}
 				self.take_back(handle, Given { conn, id, base, was, replica, version, pending, text });
@@ -2846,6 +2968,7 @@ impl State {
 			if let Err(error) = &result {
 				tracing::warn!(id, path = %path.display(), error = %error, "cannot resolve file to open");
 			}
+			let was = was.map(|was| (was, path));
 			let _ = tx.send(Msg::Resolved { conn, id, result, note: None, was });
 		});
 	}
@@ -2865,7 +2988,7 @@ impl State {
 		id: u64,
 		result: Result<(PathBuf, bool), Error>,
 		note: Option<String>,
-		was: Option<u64>,
+		was: Option<Was>,
 	) {
 		let Some(access) = self.conns.get(&conn).map(|c| c.access) else {
 			return;
@@ -2878,20 +3001,30 @@ impl State {
 		}
 		// The file of the buffer its window had, whatever has the name it had
 		// then by now.
-		let known = was.and_then(|was| {
-			let open = self.files.get(&was).map(|e| &e.path);
-			open.or_else(|| self.gone.iter().find(|(h, _)| *h == was).map(|(_, at)| at))
+		let known = was.as_ref().and_then(|&(was, _)| {
+			let open = self.files.get(&was).map(|e| e.known(was));
+			open.or_else(|| self.gone.iter().find(|k| k.handle == was).cloned())
 		});
-		if let Some(known) = known {
-			if !matches!(&result, Ok((path, _)) if path == known) {
-				let (tx, known) = (self.tx.clone(), known.clone());
+		if let (Some(known), Some((was, asked))) = (known, &was) {
+			if !matches!(&result, Ok((path, _)) if *path == known.path) {
+				// A path the buffer never had is where its window put the file.
+				let own = (*asked != known.path && !known.before.contains(asked)).then(|| {
+					let path = result.map_or_else(|_| asked.clone(), |(path, _)| path);
+					let now = self.renamed_path(&path, *was);
+					(path, now)
+				});
+				let tx = self.tx.clone();
 				self.pool.run(move || {
-					let result = resolve(&known, true).map_err(Error::from);
+					let path = match own {
+						Some((path, now)) => known.renamed_by_its_window(path, now),
+						None => known.path,
+					};
+					let result = resolve(&path, true).map_err(Error::from);
 					let _ = tx.send(Msg::Resolved { conn, id, result, note: None, was: None });
 				});
 				return;
 			}
-		} else if let Some(was) = was
+		} else if let Some((was, _)) = was
 			&& let Ok((path, _)) = &result
 			&& let Some(now) = self.renamed_path(path, was)
 		{
@@ -3267,7 +3400,12 @@ impl State {
 		{
 			self.send(conn, Reply::Saved { handle, version, disk, save: 0 });
 		}
-		self.send(conn, Reply::Resumed { id, handle, version: entry.version() });
+		self.send(conn, Reply::Resumed {
+			id,
+			handle,
+			version: entry.version(),
+			saved: entry.saved(),
+		});
 		if let Some(outside) = entry.seen {
 			self.send(conn, outside.reply(handle, entry.version()));
 		}
@@ -3373,15 +3511,25 @@ impl State {
 			edited = Some(Reply::Edited { handle, version, origin, seq: 0, changes });
 		}
 		let version = entry.version();
-		let again = entry.settled.iter().any(|s| s.is(&given));
+		let before = entry.settled.iter().find(|s| s.is(&given)).map(|s| s.holds);
+		let again = before.is_some();
+		let is_it = entry.rope == given.text;
+		// One that is not the text here comes from this very buffer.
+		let holds = match before {
+			Some(holds) => holds,
+			None if is_it || entry.note.is_some() => version,
+			None => given.version,
+		};
+		let saved = entry.saved();
 		if entry.settled.len() == SETTLED {
 			entry.settled.remove(0);
 		}
 		entry.settled.push(Settled {
-			was:     given.was,
+			was: given.was,
 			replica: given.replica,
 			version: given.version,
-			at:      (!given.pending && entry.rope == given.text).then_some(version),
+			at: (!given.pending && is_it).then_some(version),
+			holds,
 		});
 		// Its file is not the one the text grew from any more: the window that
 		// gave it back resolves that, asked again if it missed the answer.
@@ -3400,7 +3548,7 @@ impl State {
 		if let Some(outside) = outside {
 			self.send(given.conn, outside.reply(handle, version));
 		}
-		self.send(given.conn, Reply::Resumed { id: given.id, handle, version });
+		self.send(given.conn, Reply::Resumed { id: given.id, handle, version: holds, saved });
 	}
 
 	/// Schedules the save of a note that changed, or the journal of
@@ -3564,6 +3712,7 @@ impl State {
 				let moved = to.filter(|to| *to != entry.path);
 				if let Some(to) = moved {
 					let from = std::mem::replace(&mut entry.path, to.clone());
+					had(&mut entry.before, from.clone());
 					let note = entry.note.take().is_some();
 					if note {
 						entry.save_at = None;
@@ -3787,6 +3936,7 @@ impl State {
 					to: below(&closed.path, &from, &to)?,
 					from: closed.path.clone(),
 					shared: false,
+					now: None,
 					disk: Some(closed.disk),
 					past: closed.past.clone(),
 					followed: Vec::new(),
@@ -3798,12 +3948,14 @@ impl State {
 			let Some(to) = below(&entry.path, &from, &to).filter(|_| entry.note.is_none()) else {
 				continue;
 			};
-			let other = self
-				.paths
-				.get(&to)
-				.filter(|&&h| h != handle)
-				.and_then(|h| self.files.get(h));
-			if busy(entry) || other.is_some_and(busy) {
+			let other = |path: &Path| {
+				let other = self.paths.get(path).filter(|&&h| h != handle);
+				other.and_then(|h| self.files.get(h))
+			};
+			let now = (!fresh).then(|| self.renamed_path(&to, handle)).flatten();
+			let on = now.as_deref().and_then(other);
+			let there = other(&to);
+			if busy(entry) || there.is_some_and(busy) || on.is_some_and(busy) {
 				// Gone on with once that is done.
 				return;
 			}
@@ -3811,23 +3963,48 @@ impl State {
 				handle,
 				from: entry.path.clone(),
 				to,
-				shared: other.is_some(),
+				shared: there.is_some(),
+				now: now.map(|path| (path, on.is_some())),
 				disk: entry.disk,
 				past: entry.past.iter().copied().collect(),
 				followed: entry.followed.iter().copied().collect(),
 				fresh,
 			});
 		}
-		let open: Vec<PathBuf> = if moving.iter().any(|m| m.shared) {
+		let open: Vec<PathBuf> = if moving
+			.iter()
+			.any(|m| m.shared || matches!(m.now, Some((_, true))))
+		{
 			self.paths.keys().cloned().collect()
 		} else {
 			Vec::new()
 		};
+		// Told late, something else may have the old name by now, or have had it
+		// and been renamed since.
+		let gone: Vec<(Known, PathBuf, Option<PathBuf>, bool)> = self
+			.gone
+			.iter()
+			.filter(|_| !fresh)
+			.filter_map(|known| {
+				let here = below(&known.path, &from, &to);
+				let from_here = here.is_some();
+				let had = || known.before.iter().find_map(|path| below(path, &from, &to));
+				let to = here.or_else(had)?;
+				let now = self.renamed_path(&to, known.handle);
+				Some((known.clone(), to, now, from_here))
+			})
+			.collect();
 		self.probing = true;
 		self.pool.run(move || {
 			let buffers: Vec<Landed> = moving
 				.into_iter()
-				.map(|m| {
+				.map(|mut m| {
+					if let Some((now, shared)) = m.now.take()
+						&& !is_any(&m.to, m.disk.iter().chain(&m.followed))
+						&& is_any(&now, m.disk.iter().chain(&m.followed))
+					{
+						(m.to, m.shared) = (now, shared);
+					}
 					let going = land(&m);
 					let aside = m.shared.then(|| free_beside(&m.to, &open));
 					Landed { handle: m.handle, to: m.to, aside, going }
@@ -3837,13 +4014,26 @@ impl State {
 			let happened = buffers.iter().any(|b| b.going.is_some())
 				|| there(&to) && !there(&from)
 				|| one_file(&from, &to);
-			let _ = tx.send(Msg::Landed { happened, buffers });
+			let gone = gone
+				.into_iter()
+				.map(|(known, to, now, from_here)| {
+					let at = known.renamed(to.clone(), now, from_here, happened);
+					(known.handle, to, at)
+				})
+				.collect();
+			let _ = tx.send(Msg::Landed { happened, buffers, gone });
 		});
 	}
 
 	/// The first rename waiting was looked at: its buffers and the files
-	/// followed without one go to their new paths, and its window is told.
-	fn landed(&mut self, happened: bool, buffers: Vec<Landed>) {
+	/// followed without one go to their new paths, as do the ones let go of,
+	/// `gone` where it was told late, and its window is told.
+	fn landed(
+		&mut self,
+		happened: bool,
+		buffers: Vec<Landed>,
+		gone: Vec<(u64, PathBuf, Option<PathBuf>)>,
+	) {
 		self.probing = false;
 		let Some(Rename { conn, id, key, from, to, .. }) = self.renames.pop_front() else {
 			return;
@@ -3864,11 +4054,25 @@ impl State {
 				self.unwatch(&old);
 				self.tell_stat(key.0, key.1, &new);
 			}
-			for (_, path) in &mut self.gone {
-				if let Some(now) = below(path, &from, &to) {
-					*path = now;
-				}
+		}
+		for known in &mut self.gone {
+			match gone.iter().find(|(handle, ..)| *handle == known.handle) {
+				Some((_, put, Some(now))) => {
+					// Its window asks for it by the path it put it at.
+					had(&mut known.before, put.clone());
+					known.go(now.clone());
+				},
+				// Only its window knows, whatever the buffer had that path for.
+				Some((_, put, None)) => known.before.retain(|path| path != put),
+				None if happened => {
+					if let Some(now) = below(&known.path, &from, &to) {
+						known.go(now);
+					}
+				},
+				None => {},
 			}
+		}
+		if happened {
 			self.renamed.push_back((from, to, self.next_handle));
 			if self.renamed.len() > RENAMES {
 				self.renamed.pop_front();
@@ -3886,7 +4090,11 @@ impl State {
 					lost = Some(Error::Io(format!("{}{why}", to.display())));
 				},
 				Some(going) => self.go(handle, to, aside, going),
-				None => {},
+				None => {
+					if let Some(entry) = self.files.get_mut(&handle) {
+						entry.before.retain(|path| *path != to);
+					}
+				},
 			}
 		}
 		self.taken.push_back((key, lost.clone()));
@@ -3925,8 +4133,8 @@ impl State {
 				self.files.get_mut(&handle).expect("looked up above").path = from;
 				self.say_saves(handle, true);
 				self.give_way(handle);
-				if let Some((_, at)) = self.gone.back_mut().filter(|(h, _)| *h == handle) {
-					*at = to;
+				if let Some(gone) = self.gone.back_mut().filter(|k| k.handle == handle) {
+					gone.go(to);
 				}
 				return;
 			}
@@ -3997,6 +4205,7 @@ impl State {
 			return;
 		};
 		let from = std::mem::replace(&mut entry.path, to.clone());
+		had(&mut entry.before, from.clone());
 		entry.settling = None;
 		if entry.seen == Some(Outside::Deleted) {
 			entry.seen = None;
@@ -4382,7 +4591,13 @@ impl State {
 				if self.gone.len() == GONE {
 					self.gone.pop_front();
 				}
-				self.gone.push_back((handle, entry.path));
+				self.gone.push_back(Known {
+					handle,
+					path: entry.path,
+					before: entry.before,
+					disk: entry.disk,
+					followed: entry.followed,
+				});
 			}
 		}
 	}
@@ -5046,7 +5261,7 @@ mod tests {
 			let (mut state, replies) = renaming();
 			let end = format!("{going:?}");
 			let to = PathBuf::from("/gone/new.txt");
-			state.landed(true, vec![Landed { handle: 42, to, aside: None, going }]);
+			state.landed(true, vec![Landed { handle: 42, to, aside: None, going }], Vec::new());
 			let answers: Vec<bool> = replies
 				.try_iter()
 				.filter_map(|reply| match reply {
@@ -5305,7 +5520,11 @@ mod tests {
 		for going in [Going::Back(at(1), false), Going::Apart(None, SaveFailure::Changed(at(1)))] {
 			let (mut state, _replies) = renaming();
 			let to = PathBuf::from("/gone/new.txt");
-			state.landed(true, vec![Landed { handle: 42, to, aside: None, going: Some(going) }]);
+			state.landed(
+				true,
+				vec![Landed { handle: 42, to, aside: None, going: Some(going) }],
+				Vec::new(),
+			);
 			let entry = &state.files[&42];
 			assert_eq!((entry.disk, &entry.followed), (None, &VecDeque::from([at(1)])));
 		}
@@ -5318,7 +5537,7 @@ mod tests {
 		let (mut state, replies) = renaming();
 		let to = PathBuf::from("/gone/new.txt");
 		let going = Some(Going::Apart(None, SaveFailure::Error(Error::NotFound)));
-		state.landed(true, vec![Landed { handle: 0, to, aside: None, going }]);
+		state.landed(true, vec![Landed { handle: 0, to, aside: None, going }], Vec::new());
 		state.request(1, Request::Moved {
 			id:    10,
 			key:   5,

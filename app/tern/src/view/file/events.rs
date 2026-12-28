@@ -90,6 +90,20 @@ fn answered(d: &mut Doc, saves: &[u64]) -> Vec<Saver> {
 	savers
 }
 
+/// Has document `doc` stay this window's to write only while its unsaved text
+/// has changes made here ([`client::Files::edits`]); whether it is and no
+/// auto-save of it is due.
+fn keep_edited(app: &mut Tern, doc: u64) -> bool {
+	let edits = app.files.client.edits(doc);
+	app.files.doc_mut(doc).is_some_and(|d| {
+		d.edited &= edits;
+		if !d.edited {
+			d.auto_at = None;
+		}
+		d.edited && d.auto_at.is_none()
+	})
+}
+
 /// Applies one file service event; whether the blocks need a render.
 pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 	let waker = app.files.waker.clone();
@@ -139,6 +153,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				text.meta.size = size;
 			}
 			if !first {
+				keep_edited(app, doc);
 				let dirty = app.files.client.dirty(doc);
 				mark_dirty(app, doc, dirty);
 			}
@@ -164,12 +179,12 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				d.auto_at = None;
 			}
 			let ready = d.load == Load::Ready;
-			let later = d.edited && d.auto_at.is_none();
 			let dirty = app.files.client.dirty(doc);
 			mark_dirty(app, doc, dirty);
 			if ready {
 				settle(app, doc, now);
 			}
+			let later = keep_edited(app, doc);
 			if later && let AutoSave::AfterDelay(ms) = app.session.settings.files.auto_save {
 				auto_save_later(app, doc, ms);
 			}
@@ -245,6 +260,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				reopened(app, doc, mine, now);
 			}
 			settle(app, doc, now);
+			keep_edited(app, doc);
 			wiki::loaded(app, doc);
 			true
 		},
@@ -445,14 +461,14 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			d.new_file = false;
 			d.bar = Bar::None;
 			d.restored = false;
-			// Typed while it saved: that text is still this window's to write.
-			d.edited &= !clean;
-			let later = d.edited && d.auto_at.is_none();
 			let leaving: Vec<Leaving> = d
 				.leaving
 				.extract_if(.., |l| saves.contains(&l.save))
 				.collect();
 			mark_dirty(app, doc, !clean);
+			// Typed here while it saved: that text is still this window's to
+			// write, what another window typed is not.
+			let later = keep_edited(app, doc);
 			// Each asks or saves again over text typed since its save.
 			for Leaving { block, leave, .. } in leaving {
 				match leave {

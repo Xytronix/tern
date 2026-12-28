@@ -29,6 +29,8 @@ mod journal;
 #[cfg(native)]
 pub(crate) mod lsp;
 #[cfg(all(test, native))]
+mod returning;
+#[cfg(all(test, native))]
 pub(crate) mod tests;
 pub mod wire;
 

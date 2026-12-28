@@ -22,6 +22,7 @@ versions (`src/changelog.rs`).
 - Save As on a host running an older Tern could report the wrong result
 - Unsaved text could be saved under a file's old name when the file was renamed while you were disconnected
 - Changes you discarded while disconnected could come back once you reconnected
+- Auto-save could write unsaved text typed only in another window if it was typed while yours was being saved
 
 #### iOS & Android
 
