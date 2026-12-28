@@ -2620,7 +2620,8 @@ fn handshake_marks_native_only_when_opted_in_and_gates_session_env_on_level() {
 			})
 			.expect("spawn peer");
 		let (client, _welcome) =
-			Client::handshake(ours, kind, "", Attach::Restore, HANDSHAKE, native).expect("handshake");
+			Client::handshake(ours, kind, "", Attach::Restore, HANDSHAKE, native, false)
+				.expect("handshake");
 		client.detach();
 		handle.join().expect("peer thread")
 	};

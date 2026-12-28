@@ -74,6 +74,8 @@
 		--modal-filter: glass(var(--glass-frost), var(--glass-tint));
 		/* the light dim is ink, not page: page over a page-colored window dimmed nothing */
 		--modal-dim: light-dark(rgb(from var(--t1) r g b/8%), rgb(0 0 0/30%));
+		/* the demo tour's: dark enough that the lit control stands out */
+		--tour-dim: light-dark(rgb(0 0 0/36%), rgb(0 0 0/62%));
 		--modal-dim-filter: none;
 		/* the edge of what floats is light inside, dark outside: glass lights its rim itself, solid
 	   raised surfaces take `-stencil-rim: var(--rim)` (white, strongest at the top, faint down the

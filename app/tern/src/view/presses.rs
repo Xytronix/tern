@@ -34,7 +34,8 @@ pub struct Presses {
 
 /// A press: its pointer, and the link's stretch of every remote pane and
 /// host at the time.
-struct Press {
+#[derive(Clone)]
+pub(super) struct Press {
 	pointer: u32,
 	links:   Vec<(u64, Option<u64>)>,
 	hosts:   Vec<(HostId, Option<u64>)>,
@@ -45,6 +46,25 @@ impl Presses {
 	pub(super) fn settled(&mut self) {
 		self.released = None;
 	}
+}
+
+/// The press whose release is being acted on, for what the release asks for
+/// only later, after an animation ([`as_released`]).
+pub(super) fn released(app: &Tern) -> Option<Press> {
+	app.input.presses.released.clone()
+}
+
+/// Runs `act`, put off since the release of `press`, as a part of that
+/// release.
+pub(super) fn as_released<R>(
+	app: &mut Tern,
+	press: Option<Press>,
+	act: impl FnOnce(&mut Tern) -> R,
+) -> R {
+	let other = std::mem::replace(&mut app.input.presses.released, press);
+	let done = act(app);
+	app.input.presses.released = other;
+	done
 }
 
 /// Watches the window's presses, ahead of whatever handles them.
@@ -121,6 +141,20 @@ pub(super) fn reach_host(app: &Tern, host: HostId) -> bool {
 			.map(|(_, epoch)| *epoch)
 	});
 	now.is_some() && pressed.is_none_or(|epoch| epoch == now)
+}
+
+/// Restarts pane `id`'s ended program for the user, or connects its host
+/// again when this window has no connection to it ([`Session::retry`]).
+///
+/// The program may have been restarted elsewhere while the link was lost, so a
+/// restart, unlike the reconnect, needs its host in reach ([`reach_host`]);
+/// false when it was not.
+pub(super) fn retry(app: &mut Tern, id: u64) -> bool {
+	let retries = app.session.retry_reconnects(id) || reach_host(app, hosts::host_of(id));
+	if retries {
+		app.session.retry(id);
+	}
+	retries
 }
 
 /// Why a control that [`reach`] or [`reach_host`] refused did nothing, where

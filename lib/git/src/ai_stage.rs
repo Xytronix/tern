@@ -25,14 +25,14 @@
 //! [`Job::StageUnits`]: crate::worker::Job::StageUnits
 
 use std::fmt::Write as _;
-#[cfg(desktop)]
+#[cfg(native)]
 use std::{io::Read as _, path::Path};
 
 use serde_json::{Value, json};
 use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
 
-#[cfg(desktop)]
+#[cfg(native)]
 use crate::{Repo, lines};
 use crate::{
 	ai::{self, Ai, Gateway},
@@ -218,7 +218,7 @@ pub fn units(
 	(out, paths)
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// The head of an untracked file as text (`…` marks a longer file);
 /// `None` when it is binary (a NUL) or unreadable.
 pub fn read_head(path: &Path) -> Option<String> {
@@ -244,7 +244,7 @@ pub fn read_head(path: &Path) -> Option<String> {
 	})
 }
 
-#[cfg(desktop)]
+#[cfg(native)]
 /// The units of `repo`'s unstaged changes to the `tracked` paths (their
 /// hunks) and the `untracked` files (their heads) ([`Job::StageUnits`]).
 ///

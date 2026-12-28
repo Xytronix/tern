@@ -930,10 +930,12 @@ const fn front(_app: &Tern, _id: u64) -> Option<Front> {
 // ----------------------------------------------------------------- exited
 
 /// Restarts pane `id`'s ended program (Restart shell, Retry, Reconnect in
-/// the exited bar): a success haptic.
+/// the exited bar): a success haptic. Not across a lost link
+/// ([`presses::retry`]).
 pub fn restart(app: &mut Tern, id: u64) {
-	app.session.retry(id);
-	touch::haptic(app, Haptic::Success);
+	if presses::retry(app, id) {
+		touch::haptic(app, Haptic::Success);
+	}
 	app.render();
 }
 

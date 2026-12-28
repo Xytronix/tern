@@ -99,17 +99,17 @@ pub mod work;
 /// An open selection (a table's picks, a calendar's range, a form's answers)
 /// stays the user's.
 pub fn undo(st: &mut State, doc: &stencil_term::Document, node: &Node, event: &Value) -> bool {
-	if event.get("ev").and_then(Value::as_str) != Some("change") {
-		return false;
-	}
-	match node.kind() {
-		Kind::El => el::undo(st, doc, node, event),
-		Kind::Switch => switch::undo(st, node, event),
-		Kind::Message => message::undo(st, node, event),
-		Kind::Carousel => carousel::undo(st, node),
-		Kind::Pager => pager::undo(st, node),
-		Kind::Prefs => prefs::undo(st, node, event),
-		Kind::Slider => slider::undo(st, node),
+	match (event.get("ev").and_then(Value::as_str), node.kind()) {
+		(Some("change"), Kind::El) => el::undo(st, doc, node, event),
+		(Some("change"), Kind::Switch) => switch::undo(st, node, event),
+		(Some("change"), Kind::Message) => message::undo(st, node, event),
+		(Some("change"), Kind::Carousel) => carousel::undo(st, node),
+		(Some("change"), Kind::Pager) => pager::undo(st, node),
+		(Some("change"), Kind::Prefs) => prefs::undo(st, node, event),
+		(Some("change" | "input"), Kind::Slider) => slider::undo(st, node),
+		// A check or radio row picked.
+		(Some("action"), Kind::Menu) => menu::undo(st, node, event),
+		(Some("action"), Kind::Menubar) => menubar::undo(st, node, event),
 		_ => false,
 	}
 }

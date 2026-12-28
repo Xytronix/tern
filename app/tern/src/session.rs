@@ -40,6 +40,7 @@
 #[cfg(native)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
+	borrow::Cow,
 	cell::RefCell,
 	collections::{HashMap, VecDeque},
 	num::NonZeroU32,
@@ -75,7 +76,7 @@ use crate::{
 	profile, program,
 	settings::{
 		AgentPlacement, BlockKind, CrossSessionClick, DEFAULT_FONT, Headings, Layout, MarkdownColors,
-		PaneHeaders, Permission, Settings, SplitDir, TabDir, TabOrientation, ThemePref,
+		PaneHeaders, Permission, Settings, SplitDir, TabDir, TabOrientation, ThemePref, WindowChrome,
 	},
 	view::services::{Capability, CapabilityBus},
 };
@@ -159,9 +160,9 @@ pub struct Session {
 	/// Last measured tab area in logical pixels, for automatic placement;
 	/// square until the view first lays out.
 	pub(crate) stage_size: stencil_math::Size,
-	/// Whether the window shows the Files pane ([`Self::files_open`]).
-	files_open:            bool,
-	/// That came with the window's opening, for the view to show at once
+	/// Chrome kept by this window, independently of new-window defaults.
+	window_chrome:         WindowChrome,
+	/// The restored Files layout should appear without a slide
 	/// ([`Self::take_files_landing`]).
 	files_landing:         bool,
 	/// Preferences.
@@ -712,7 +713,7 @@ impl Session {
 			},
 			panes: Vec::new(),
 			stage_size: stencil_math::Size::new(1.0, 1.0),
-			files_open: settings.file_tree.open,
+			window_chrome: settings.window_chrome(),
 			files_landing: false,
 			settings,
 			themes,
@@ -1289,6 +1290,31 @@ impl Session {
 			.is_some_and(|p| p.shows_omp() && Self::reads_here(p))
 	}
 
+	/// Whether the current session runs on the demo computer, which the web
+	/// client doesn't offer.
+	pub fn on_demo(&self) -> bool {
+		cfg_select! {
+			native => self
+				.host_spec(self.current_host())
+				.is_some_and(|spec| spec.is_demo()),
+			_ => false,
+		}
+	}
+
+	/// The home directory directories on `host` are named from: the user's
+	/// own, on the demo computer its user's.
+	fn home_on(&self, host: hosts::HostId) -> Cow<'_, Path> {
+		#[cfg(unix)]
+		if self.host_spec(host).is_some_and(|spec| spec.is_demo())
+			&& let Some(home) = crate::daemon::demo::home()
+		{
+			return Cow::Owned(home);
+		}
+		#[cfg(not(unix))]
+		let _ = host;
+		Cow::Borrowed(&self.user_home)
+	}
+
 	/// How the window names pane `pane`'s directory ([`place::Place`]): by
 	/// its linked worktree's project once its checkout is read. A Carly
 	/// block is nowhere: she works across the window.
@@ -1299,7 +1325,7 @@ impl Session {
 		place::Cached::get(
 			&mut pane.place.borrow_mut(),
 			&pane.dir.path,
-			&self.user_home,
+			&self.home_on(hosts::host_of(pane.id)),
 			self.checkout(pane),
 		)
 	}
@@ -2812,17 +2838,21 @@ impl Session {
 	/// program ([`Self::restart`]), which there would only say again that
 	/// the host is not connected.
 	pub fn retry(&mut self, id: u64) {
-		// The web client has no other hosts to reconnect to.
 		#[cfg(native)]
-		{
+		if self.retry_reconnects(id) {
 			let host = hosts::host_of(id);
-			if host != hosts::LOCAL && self.host(host).is_some_and(|h| !h.link.attached()) {
-				tracing::debug!(id, host, "pane retry reconnects its host");
-				self.retry_host(host);
-				return;
-			}
+			tracing::debug!(id, host, "pane retry reconnects its host");
+			self.retry_host(host);
+			return;
 		}
 		self.restart(id);
+	}
+
+	/// Whether [`Self::retry`] of pane `id` connects its host again rather than
+	/// restart its program. Never in the web client, which has no other hosts.
+	pub fn retry_reconnects(&self, id: u64) -> bool {
+		let host = hosts::host_of(id);
+		cfg!(native) && host != hosts::LOCAL && self.host(host).is_some_and(|h| !h.link.attached())
 	}
 
 	/// Pastes `text` into the focused pane (bracketed when its program asked).
@@ -4401,44 +4431,51 @@ impl Session {
 		self.save_settings();
 	}
 
-	/// Whether the window shows the Files pane: its own choice, which its
-	/// saved structure keeps. A window without one starts as
-	/// [`FileTreeSettings::open`](crate::settings::FileTreeSettings::open)
-	/// says.
-	pub const fn files_open(&self) -> bool {
-		self.files_open
+	/// Returns this window's chrome, which its saved structure keeps.
+	pub const fn window_chrome(&self) -> &WindowChrome {
+		&self.window_chrome
 	}
 
-	/// Shows or hides this window's Files pane, leaving the other windows'
-	/// alone.
-	pub fn set_files_open(&mut self, open: bool) {
-		if self.files_open != open {
-			self.files_open = open;
+	/// Changes this window's chrome, leaving the other windows' alone.
+	pub fn set_window_chrome(&mut self, mut chrome: WindowChrome) {
+		chrome.clamp();
+		if self.window_chrome != chrome {
+			self.window_chrome = chrome;
 			self.files_landing = false;
 			self.touch();
 		}
 	}
 
-	/// [`Self::set_files_open`] as part of the window's opening (its saved
-	/// structure came, maybe after the first frame): nobody toggled the pane,
-	/// so it doesn't slide.
-	pub fn land_files_open(&mut self, open: bool) {
-		if self.files_open != open {
-			self.set_files_open(open);
-			self.files_landing = true;
+	/// Restores this window's chrome without sliding the Files pane.
+	pub fn land_window_chrome(&mut self, mut chrome: WindowChrome) {
+		chrome.clamp();
+		if self.window_chrome != chrome {
+			if self.window_chrome.files != chrome.files {
+				self.files_landing = true;
+			}
+			if let Some(tab) = chrome.files_tab {
+				self.files.tab = tab;
+			}
+			self.window_chrome = chrome;
+			self.touch();
 		}
 	}
 
-	/// Whether [`Self::land_files_open`] changed the pane since the view last
-	/// asked.
+	/// Whether [`Self::land_window_chrome`] changed the Files layout since the
+	/// view last asked.
 	pub const fn take_files_landing(&mut self) -> bool {
 		std::mem::replace(&mut self.files_landing, false)
 	}
 
-	/// Puts the widget bar away, or shows it again, and saves it.
-	pub fn set_widgets_hidden(&mut self, hidden: bool) {
-		self.settings.widgets_hidden = hidden;
-		self.save_settings();
+	/// Applies only explicitly changed chrome preferences to this window.
+	pub fn apply_settings_chrome(&mut self, old: &WindowChrome, new: &WindowChrome) {
+		if old == new {
+			return;
+		}
+		let mut chrome = self.window_chrome.clone();
+		if chrome.apply_diff(old, new) {
+			self.set_window_chrome(chrome);
+		}
 	}
 
 	/// Puts `widgets` in the widget bar, in order, and saves it.
@@ -4527,7 +4564,10 @@ impl Session {
 	/// pipeline.
 	pub fn apply_settings(&mut self, mut settings: Settings) {
 		settings.clamp();
+		let old_chrome = self.settings.window_chrome();
+		let new_chrome = settings.window_chrome();
 		self.settings = settings;
+		self.apply_settings_chrome(&old_chrome, &new_chrome);
 		self.save_settings();
 		let stencil_term::SurfaceEnv { dark, reduce_motion, .. } = self.looks.surfaces;
 		self.set_surface_view(dark, reduce_motion);
@@ -4911,6 +4951,12 @@ impl Session {
 
 /// `path` with the home directory abbreviated to `~`.
 pub fn display_path(path: &Path) -> String {
+	#[cfg(unix)]
+	if let Some(home) = crate::daemon::demo::home()
+		&& path.starts_with(&home)
+	{
+		return tilde(path, &home);
+	}
 	tilde(path, &home_dir())
 }
 

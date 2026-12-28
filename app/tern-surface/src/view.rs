@@ -1510,6 +1510,8 @@ pub struct Mounted {
 	pub el:                 NodeId,
 	/// Where container kinds put their children (default: `el`).
 	pub slot:               Option<NodeId>,
+	/// The birth of this node, even if it is only a folded stub.
+	born:                   EpochId,
 	/// The `version` drawn.
 	pub version:            Option<EpochId>,
 	/// The `subtree` stamp drawn.
@@ -1703,6 +1705,8 @@ pub struct State {
 	pub nodes:             Nodes,
 	/// Queued output.
 	pub out:               Vec<Output>,
+	/// How many batches of it the host took ([`View::take`]).
+	pub(crate) taken:      u64,
 	/// DOM changed outside a sync (local toggles); the next sync reports it.
 	pub dirty:             bool,
 	/// Nodes whose fit must run next sync (local changes).

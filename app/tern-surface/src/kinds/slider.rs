@@ -134,13 +134,14 @@ fn send_input(st: &mut State, id: &str, moved: Option<[f64; 2]>) {
 	let Some(vals) = moved.filter(|_| live.inputs) else {
 		return;
 	};
+	live.slider.told(st.taken);
 	let value = event_value(live.slider.is_range(), vals);
 	st.event(json!({ "ev": "input", "id": id, "value": value }));
 	st.dirty = true;
 }
 
-/// The program never heard of `node`'s last drag: the slider goes back to where
-/// it began ([`super::undo`]).
+/// The program never heard of `node`'s last move: the slider goes back to the
+/// value it heard last ([`super::undo`]).
 pub fn undo(st: &mut State, node: &Node) -> bool {
 	let Some(m) = st.nodes.get_mut(node.id()) else {
 		return false;
@@ -186,6 +187,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 				let Some(vals) = slider.release(ui, root) else {
 					return;
 				};
+				slider.told(st.taken);
 				let value = event_value(slider.is_range(), vals);
 				st.event(json!({ "ev": "change", "id": up, "value": value }));
 				st.dirty = true;

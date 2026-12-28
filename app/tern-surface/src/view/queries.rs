@@ -210,7 +210,11 @@ impl View {
 
 	/// Everything queued since the last call, oldest first.
 	pub fn take(&mut self) -> Vec<Output> {
-		std::mem::take(&mut self.st.borrow_mut().out)
+		let mut st = self.st.borrow_mut();
+		if !st.out.is_empty() {
+			st.taken += 1;
+		}
+		std::mem::take(&mut st.out)
 	}
 
 	/// The host kept the last gesture from the program (its link was lost since
@@ -563,6 +567,11 @@ impl View {
 	pub fn page_open(&self) -> bool {
 		let st = self.st.borrow();
 		st.chrome.page.is_some() || st.chrome.work_review.is_some()
+	}
+
+	/// Whether [`Self::close_page`] has something to close.
+	pub fn closes_page(&self) -> bool {
+		self.page_open() || self.st.borrow().chrome.hold.is_some()
 	}
 
 	/// Closes the hold menu, else the full-screen page; whether one closed.

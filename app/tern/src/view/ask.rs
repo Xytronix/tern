@@ -1149,7 +1149,7 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			};
 			super::procs::confirmed(app, host, targets, signal);
 		},
-		Ask::Limit { tab, limits } if button == 0 => app.session.limit_tab(tab, limits),
+		Ask::Limit { tab, limits } if button == 0 => super::guard::apply_limits(app, tab, limits),
 		Ask::QuitTern if button == 0 => super::windows::quit::confirmed(app),
 		Ask::ClearWebData(profile) if button == 0 => app.ui.clear_web_data(&profile),
 		Ask::DeleteProfile(name) if button == 0 => super::webdata::delete_profile(app, &name),

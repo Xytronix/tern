@@ -231,8 +231,16 @@ pub fn limit(app: &mut Tern, tab: u64, limits: Limits) {
 	if !running.is_empty() && asks(app.session.settings.confirm_close, running.len()) {
 		super::ask::limit(app, tab, limits, &running);
 	} else {
-		app.session.limit_tab(tab, limits);
+		apply_limits(app, tab, limits);
 		app.render();
+	}
+}
+
+/// Holds tab `tab` to `limits`, which restarts its programs: not across a lost
+/// link ([`super::presses::reach_host`]).
+pub(super) fn apply_limits(app: &mut Tern, tab: u64, limits: Limits) {
+	if super::presses::reach_host(app, crate::session::hosts::host_of(tab)) {
+		app.session.limit_tab(tab, limits);
 	}
 }
 

@@ -144,6 +144,9 @@ struct El {
 	reported: Option<EpochId>,
 	/// The control, when the element is one.
 	control:  Option<Drawn>,
+	/// The radio of its group this one took over from when last picked, by
+	/// node id.
+	was:      Option<String>,
 }
 
 /// The `tag` prop (`div` when absent).
@@ -669,25 +672,25 @@ fn click_label(st: &mut State, ui: &mut UiDoc, label: NodeId, ev: &mut Event) {
 }
 
 /// The program never heard of control `node`'s flip: a checkbox flips back, a
-/// radio group reads as the document says ([`super::undo`]).
+/// radio gives way to the one it took over from ([`super::undo`]).
 pub fn undo(st: &mut State, doc: &Document, node: &Node, event: &Value) -> bool {
 	let (Some(c), Some(on)) = (control(node), event.get("checked").and_then(Value::as_bool)) else {
 		return false;
 	};
-	if c.check != Check::Radio {
-		st.local.checks.insert(c.key.into_owned(), !on);
-		return true;
-	}
-	for peer in group(doc, node, &c) {
-		if let Some(pc) = control(peer) {
-			st.local.checks.remove(&pc.key);
-		}
+	let was = st
+		.nodes
+		.get_mut(node.id())
+		.and_then(|m| m.state::<El>().was.take());
+	if let Some(peer) = was.and_then(|id| doc.get(&id))
+		&& let Some(pc) = control(peer)
+	{
+		st.local.checks.insert(pc.key.into_owned(), true);
 		if let Some(m) = st.nodes.get_mut(peer.id()) {
 			m.version = None;
 		}
 		st.redraw(peer.id());
 	}
-	st.local.checks.remove(&c.key);
+	st.local.checks.insert(c.key.into_owned(), !on);
 	true
 }
 
@@ -700,16 +703,30 @@ pub fn changed(cx: &mut Cx<'_>, node: &Node) {
 	let doc = cx.doc();
 	let on = cx.st.local.checks.get(&c.key).copied().unwrap_or(c.checked);
 	if on {
+		let mut was = None;
 		for peer in group(doc, node, &c) {
 			let Some(pc) = control(peer) else {
 				continue;
 			};
+			if cx
+				.st
+				.local
+				.checks
+				.get(&pc.key)
+				.copied()
+				.unwrap_or(pc.checked)
+			{
+				was = Some(peer.id().to_owned());
+			}
 			cx.st.local.checks.insert(pc.key.into_owned(), false);
 			if let Some(m) = cx.st.nodes.get(peer.id())
 				&& cx.ui.contains(m.el)
 			{
 				draw_checked(cx.ui, m.el, false);
 			}
+		}
+		if let Some(m) = cx.st.nodes.get_mut(node.id()) {
+			m.state::<El>().was = was;
 		}
 	}
 	let mut ev = json!({ "ev": "change", "id": node.id(), "value": c.value, "checked": on });

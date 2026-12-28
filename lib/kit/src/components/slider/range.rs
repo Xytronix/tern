@@ -232,6 +232,8 @@ struct Drag {
 	thumb: usize,
 	/// The value when the press came.
 	from:  [f64; 2],
+	/// The owner stopped hearing of it ([`RangeSlider::undo`]).
+	lost:  bool,
 }
 
 /// A slider's kind state.
@@ -251,8 +253,12 @@ pub struct RangeSlider {
 	prop:      Option<[f64; 2]>,
 	/// The value the user set, until the program's value changes.
 	local:     Option<[f64; 2]>,
-	/// [`Self::local`] before the last drag.
-	before:    Option<[f64; 2]>,
+	/// [`Self::local`] as the owner was last told ([`Self::told`]).
+	told:      Option<[f64; 2]>,
+	/// [`Self::told`] before [`Self::batch`]: what the owner heard for sure.
+	heard:     Option<[f64; 2]>,
+	/// The batch the owner was last told in.
+	batch:     u64,
 	/// The drag under way.
 	drag:      Option<Drag>,
 }
@@ -457,7 +463,8 @@ impl RangeSlider {
 		let first = self.prop.is_none();
 		if self.prop != Some(prop) || self.spec.range != spec.range {
 			self.local = None;
-			self.before = None;
+			self.told = None;
+			self.heard = None;
 		}
 		self.prop = Some(prop);
 		if let Some(local) = &mut self.local {
@@ -521,9 +528,9 @@ impl RangeSlider {
 		} else {
 			0
 		};
-		self.drag = Some(Drag { thumb, from: vals });
+		self.drag = Some(Drag { thumb, from: vals, lost: false });
 		let next = moved(self.spec.range, vals, thumb, v);
-		self.before = self.local.replace(next);
+		self.local = Some(next);
 		if let Some(dom) = self.dom {
 			ui.set_pointer_capture(dom.track);
 		}
@@ -551,18 +558,40 @@ impl RangeSlider {
 		Some(next)
 	}
 
-	/// Ends a drag and returns its changed value, if any.
+	/// Ends a drag and returns its changed value, if any. One the owner stopped
+	/// hearing of ([`Self::undo`]) goes back to what it heard.
 	pub fn release(&mut self, ui: &mut Document, root: NodeId) -> Option<[f64; 2]> {
 		let drag = self.drag.take()?;
 		ui.remove_class(root, "drag");
+		if drag.lost {
+			self.local = self.heard;
+		}
 		draw(ui, self);
+		if drag.lost {
+			return None;
+		}
 		let vals = self.shown();
 		(vals != drag.from).then_some(vals)
 	}
 
-	/// Takes the last drag back; the next [`Self::sync`] draws it.
+	/// Tells the owner the value shown, in its batch `batch`: a batch reaches it
+	/// whole or, taken back with [`Self::undo`], not at all.
+	pub const fn told(&mut self, batch: u64) {
+		if self.batch != batch {
+			self.heard = self.told;
+			self.batch = batch;
+		}
+		self.told = self.local;
+	}
+
+	/// The owner never heard the last batch: back to the value it heard before,
+	/// which the next [`Self::sync`] draws, or the end of a drag under way.
 	pub const fn undo(&mut self) {
-		self.local = self.before;
+		self.told = self.heard;
+		match &mut self.drag {
+			Some(drag) => drag.lost = true,
+			None => self.local = self.heard,
+		}
 	}
 
 	/// Whether this slider currently has two thumbs.

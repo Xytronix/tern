@@ -1630,6 +1630,18 @@ fn host_items(app: &Tern) -> Vec<Item> {
 			keys:   Command::AddRemoteHost.keys(),
 			danger: false,
 		});
+		if Command::TryDemo.available(app) {
+			out.push(Item {
+				action: Action::Run(Command::TryDemo),
+				group:  "Add".into(),
+				icon:   Command::TryDemo.icon().any(),
+				label:  Command::TryDemo.label().into_owned(),
+				sub:    stencil_i18n::tr!("core.palette.a_pretend_computer_inside_the_app")
+					.into_owned(),
+				keys:   Command::TryDemo.keys(),
+				danger: false,
+			});
+		}
 		if Command::ConnectMobile.available(app) {
 			out.push(Item {
 				action: Action::Run(Command::ConnectMobile),

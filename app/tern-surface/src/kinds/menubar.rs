@@ -93,6 +93,8 @@ struct Local {
 	checks: HashMap<String, HashMap<String, bool>>,
 	/// Radio groups' picked row, by menu id then group.
 	radios: HashMap<String, HashMap<String, String>>,
+	/// What [`Self::radios`] had for the group last picked in.
+	was:    Option<String>,
 	/// Every row's `checked` prop, depth first: a change drops the flips.
 	marks:  Vec<Option<bool>>,
 	/// The drawn titles, in order.
@@ -306,6 +308,45 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 	}
 }
 
+/// The program never heard of the check or radio row picked in a menu of
+/// `node`: a check flips back, a radio group shows the row picked before
+/// ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
+	let (Some(act), Some(on), Some(menu), Some(m)) = (
+		event.get("act").and_then(Value::as_str),
+		event.get("checked").and_then(Value::as_bool),
+		event.get("item").and_then(Value::as_str),
+		st.nodes.get_mut(node.id()),
+	) else {
+		return false;
+	};
+	let mut groups = HashMap::default();
+	for mb in parse_menus(Props(node.props())) {
+		if mb.id == menu {
+			radio_groups(&mb.items, &mut groups);
+		}
+	}
+	let mut local = m.state::<Bar>().local.borrow_mut();
+	let was = local.was.take();
+	// A choice the program's own change replaced meanwhile stays gone.
+	match groups.remove(act) {
+		Some(group) => {
+			if let Some(radios) = local.radios.get_mut(menu)
+				&& radios.remove(&group).is_some()
+				&& let Some(was) = was
+			{
+				radios.insert(group, was);
+			}
+		},
+		None => {
+			if let Some(flip) = local.checks.get_mut(menu).and_then(|c| c.get_mut(act)) {
+				*flip = !on;
+			}
+		},
+	}
+	true
+}
+
 /// Takes the props into `local` before a redraw: a changed `open` wins
 /// over the pointer, a changed `checked` drops its flips, which apply to
 /// `bar`'s rows.
@@ -412,7 +453,8 @@ fn draw_menu(
 			let mut l = pl.borrow_mut();
 			match groups.get(act) {
 				Some(group) => {
-					l.radios
+					l.was = l
+						.radios
 						.entry(mid.clone())
 						.or_default()
 						.insert(group.clone(), act.to_owned());

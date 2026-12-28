@@ -34,7 +34,7 @@ use tern_icons::Icon;
 use super::{
 	Tern,
 	edge_panel::Drag,
-	menus,
+	menus, presses,
 	touch::{self, Haptic},
 };
 use crate::session::Body;
@@ -117,6 +117,17 @@ pub fn pop(app: &mut Tern, pane: u64, levels: usize) {
 		},
 	};
 	pop(app, pane, levels);
+}
+
+/// Whether [`pop`] would go up in the focused pane: a program is not asked to
+/// across a lost link ([`super::surface::phone_pops`]).
+fn pops(app: &mut Tern) -> bool {
+	let Some(pane) = app.session.focus_id() else {
+		return false;
+	};
+	let program = !super::files::phone::covers(app, pane)
+		&& matches!(app.session.pane(pane).map(|p| &p.body), Some(Body::Program));
+	!program || super::surface::phone_pops(app, pane)
 }
 
 /// The levels above where the focused pane is (the one the phone shows).
@@ -264,12 +275,13 @@ pub fn edge_move(app: &mut Tern, ev: &Event) -> bool {
 }
 
 /// The finger let go: past halfway or flung right, the page leaves and its
-/// parent arrives; else it springs back. False without an edge pop.
+/// parent arrives; else, or when it cannot go there ([`pops`]), it springs
+/// back. False without an edge pop.
 pub fn edge_up(app: &mut Tern) -> bool {
 	let Some(drag) = app.phone_ui.bar.nav.drag.take() else {
 		return false;
 	};
-	if drag.settles_open(FLING) {
+	if drag.settles_open(FLING) && pops(app) {
 		leave(app, drag.width);
 	} else {
 		settle(app);
@@ -308,9 +320,11 @@ pub fn cancel(app: &mut Tern) {
 }
 
 /// The popped page slides off the right edge (`width` px), then the
-/// focused pane goes up a level and the parent arrives.
+/// focused pane goes up a level and the parent arrives: still what the finger
+/// that let go asked for ([`presses::as_released`]).
 fn leave(app: &mut Tern, width: f32) {
 	let pane = app.session.focus_id();
+	let press = presses::released(app);
 	let panel = app.regions.panel;
 	let ui = &mut app.ui;
 	ui.remove_class(panel, "ph-popping");
@@ -325,7 +339,9 @@ fn leave(app: &mut Tern, width: f32) {
 			{
 				return;
 			}
-			if app.session.focus_id() != pane || !go(app, 1) {
+			let went = app.session.focus_id() == pane
+				&& presses::as_released(app, press, |app| pops(app) && go(app, 1));
+			if !went {
 				cancel(app);
 			}
 		});

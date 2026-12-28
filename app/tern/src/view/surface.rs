@@ -1984,6 +1984,11 @@ impl Views {
 		self.mounted.iter().any(|m| m.view.page_open())
 	}
 
+	/// Whether [`Self::close_page`] has something to close.
+	fn closes_page(&self) -> bool {
+		self.mounted.iter().any(|m| m.view.closes_page())
+	}
+
 	/// Closes the hold menu or page one of the pane's views shows; whether
 	/// one closed.
 	pub fn close_page(&mut self, ui: &mut Document) -> bool {
@@ -3068,6 +3073,13 @@ pub fn phone_crumbs(app: &Tern, pane: u64) -> Vec<super::phone_nav::Crumb> {
 		crumbs.push(super::phone_nav::Crumb { label: tr!("stage.surface.chat").into_owned() });
 	}
 	crumbs
+}
+
+/// Whether [`phone_pop`] would go up in pane `pane`: closing a page of the
+/// chat's own always does, asking its program not across a lost link
+/// ([`presses::reach`]).
+pub fn phone_pops(app: &mut Tern, pane: u64) -> bool {
+	app.stage.surfaces(pane).is_some_and(Views::closes_page) || presses::reach(app, pane).is_some()
 }
 
 /// Goes up `levels` of pane `pane`'s [`phone_crumbs`] ([`View::pop`]):

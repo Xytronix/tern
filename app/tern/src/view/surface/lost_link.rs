@@ -358,6 +358,42 @@ fn a_tap_that_presses_keys_is_dropped_with_the_link() {
 	}
 }
 
+/// A page pulled off from the left edge goes back only once it slid out: what
+/// the program is asked then is still the finger's, also when the link is lost
+/// as it slides. The page stays where it was.
+#[test]
+fn an_edge_swipe_back_is_dropped_with_the_link() {
+	let recording = include_str!("../../../goldens/fixtures/omp-rewind.jsonl");
+	let fork = super::messages(recording, None, Some(&"s:2#4".parse().expect("a frame")))
+		.expect("a recording");
+	let mut screen = crate::view::stage::tests::surface_screen();
+	for (_, bytes) in fork {
+		screen.feed(&bytes);
+	}
+	let mut chat = Chat::showing(true, screen);
+	let gestures = STALE.map(|(before, during)| (before, during, 0));
+	for (before, during, after) in gestures.into_iter().chain([(0, 0, 2), (0, 0, 0)]) {
+		(0..before).for_each(|_| chat.turn());
+		let at = chat.at("#tn-ph-edge");
+		chat.down(at);
+		chat.drag(at + Vec2::new(40.0, 0.0));
+		(0..during).for_each(|_| chat.turn());
+		chat.drag(at + Vec2::new(320.0, 0.0));
+		chat.up(at + Vec2::new(320.0, 0.0));
+		(0..after).for_each(|_| chat.turn());
+		if (before + during) % 2 == 1 {
+			chat.turn();
+		}
+		(0..10).for_each(|_| chat.frame());
+		let live = before + during + after == 0;
+		let want: &[u8] = if live { b"\x1b" } else { b"" };
+		assert_eq!(chat.said().0, want, "{before}, {during}, {after}");
+		let panel = chat.app.regions.panel;
+		let left = chat.app.ui.rect_now(panel).raw().x;
+		assert!(left.abs() < 1.0, "the page is back at {left}: {before}, {during}, {after}");
+	}
+}
+
 /// The phone's agent pill, in the top bar, opens no hub of what the program
 /// shows after a loss.
 #[test]
@@ -451,30 +487,93 @@ fn a_local_shell_can_still_clear_and_restart() {
 	let pane = chat.app.session.focus_id().expect("a local shell");
 	Command::Clear.run(&mut chat.app);
 	Command::Restart.run(&mut chat.app);
-	let sent = asked.lock();
-	assert!(sent.contains(&Request::Clear { pane }));
-	assert!(
-		sent
-			.iter()
-			.any(|r| matches!(r, Request::RestartPane { .. }))
-	);
+	assert!(asked.lock().contains(&Request::Clear { pane }));
+	assert_eq!(restarts(&asked), 1);
+	crate::view::term_run::restart(&mut chat.app, pane);
+	assert_eq!(restarts(&asked), 1, "its ended bar's Restart shell");
+}
+
+/// How often a host was asked to restart a pane since the last call.
+fn restarts(asked: &Sent) -> usize {
+	std::mem::take(&mut *asked.lock())
+		.iter()
+		.filter(|r| matches!(r, Request::RestartPane { .. }))
+		.count()
 }
 
 /// Restart ends no program that runs there only after a loss.
 #[test]
 fn restart_is_dropped_with_the_link() {
 	let (mut chat, _, asked) = Chat::on_host();
-	let restarts = || {
-		let asked = std::mem::take(&mut *asked.lock());
-		let restart = |r: &&Request| matches!(r, Request::RestartPane { .. });
-		asked.iter().filter(restart).count()
+	chat.turn();
+	Command::Restart.run(&mut chat.app);
+	chat.turn();
+	assert_eq!(restarts(&asked), 0, "while it is lost");
+	Command::Restart.run(&mut chat.app);
+	assert_eq!(restarts(&asked), 1, "the link is up");
+}
+
+/// Nor do Restart on an ended pane's card, Return on it, Restart shell on the
+/// phone or a tab's new limits: another window may have started a program there
+/// meanwhile.
+#[test]
+fn an_ended_pane_is_not_restarted_across_a_loss() {
+	let (mut chat, _, asked) = Chat::on_host();
+	let pane = chat.app.session.focus_id().expect("the host's pane");
+	let tab = chat.app.session.tab_of(pane).expect("its tab");
+	let tab = chat.app.session.tabs[tab].id;
+	// As its exit leaves it: what it showed stays, with no program.
+	let end = |chat: &mut Chat| {
+		let p = chat.app.session.pane_mut(pane).expect("the pane");
+		if let Some(term) = p.term.take() {
+			p.ended = Some(term);
+		}
+		p.exited = Some(1);
+		(0..5).for_each(|_| chat.frame());
+		restarts(&asked);
 	};
-	chat.turn();
-	Command::Restart.run(&mut chat.app);
-	chat.turn();
-	assert_eq!(restarts(), 0, "while it is lost");
-	Command::Restart.run(&mut chat.app);
-	assert_eq!(restarts(), 1, "the link is up");
+	let enter = |chat: &mut Chat| {
+		chat.input(InputEvent::KeyDown {
+			key:      stencil_ui::Key::Enter,
+			mods:     Modifiers::default(),
+			repeat:   false,
+			physical: Default::default(),
+		});
+	};
+	let bar = |chat: &mut Chat| crate::view::term_run::restart(&mut chat.app, pane);
+	let mut mib = 1024;
+	let mut limit = |chat: &mut Chat| {
+		mib += 1024;
+		let memory_mib = std::num::NonZeroU32::new(mib);
+		let limits = crate::limits::Limits { memory_mib, cpus: None };
+		crate::view::guard::limit(&mut chat.app, tab, limits);
+	};
+	let button = ".tn-card .btn:not(.quiet)";
+	type Route<'a> = (&'a str, &'a mut dyn FnMut(&mut Chat));
+	let routes: [Route<'_>; 3] =
+		[("Return", &mut { enter }), ("the phone's bar", &mut { bar }), ("limits", &mut limit)];
+
+	let mut lost = Vec::new();
+	for (before, during) in STALE {
+		end(&mut chat);
+		chat.click(button, before, during);
+		lost.push(("the card", restarts(&asked)));
+	}
+	end(&mut chat);
+	chat.click(button, 0, 0);
+	let mut live = vec![("the card", restarts(&asked))];
+	for (route, act) in routes {
+		end(&mut chat);
+		chat.turn();
+		act(&mut chat);
+		chat.turn();
+		lost.push((route, restarts(&asked)));
+		end(&mut chat);
+		act(&mut chat);
+		live.push((route, restarts(&asked)));
+	}
+	assert!(lost.iter().all(|(_, n)| *n == 0), "across a loss: {lost:?}");
+	assert!(live.iter().all(|(_, n)| *n == 1), "the link is up: {live:?}");
 }
 
 /// A drag of a slider that asks for each step stops telling its program once
@@ -645,6 +744,167 @@ fn stop_is_dropped_with_the_link_and_typing_is_not() {
 	crate::view::extrakeys::press_key(&mut chat.app, stencil_ui::Key::Char('a'));
 	deliver(&mut chat.app);
 	assert_eq!(chat.said().0, b"a", "typed while it is lost");
+}
+
+/// What the elements matching `selector` say of being checked.
+fn checked(chat: &Chat, selector: &str) -> Vec<bool> {
+	let ui = &chat.app.ui;
+	let nodes = ui.query_all(selector).expect("a selector");
+	nodes
+		.into_iter()
+		.map(|n| {
+			let on = ui.attr(n, "aria-checked");
+			on.and_then(|v| v.text()).as_deref() == Some("true")
+		})
+		.collect()
+}
+
+/// The events named `ev` the program was sent since the last call.
+fn told(chat: &Chat, ev: &str) -> Vec<Value> {
+	let mut events: Vec<Value> = chat
+		.sent
+		.drain()
+		.filter(|bytes| bytes.starts_with(b"\x1b_tsp;"))
+		.flat_map(|bytes| captured_events(&bytes))
+		.collect();
+	events.retain(|event| event["ev"] == ev);
+	events
+}
+
+/// A radio picked across a loss gives way to the one the program heard was
+/// picked before it, though the document still names another, and the form says
+/// so.
+#[test]
+fn a_dropped_radio_gives_way_to_the_pick_heard_before() {
+	let radio = |value: &str, on: bool| {
+		json!({"id": value, "k": "el", "p": {
+			"tag": "input", "type": "radio", "name": "size", "value": value, "checked": on,
+		}})
+	};
+	let ops = json!([["add", "form", "main", null, {"id": "form", "k": "el", "p": {"tag": "form"},
+	"c": [radio("s", true), radio("m", false), radio("l", false),
+		{"id": "go", "k": "button", "p": {"text": "Create", "actions": {"click": "create"}}},
+	]}]]);
+	let mut chat = Chat::new(false, &ops);
+	let click = |chat: &mut Chat, id: &str, before, during| {
+		chat.click(&format!("[data-id='{id}']"), before, during);
+		chat.frame();
+		checked(chat, "[data-id='form'] [role='radio']")
+	};
+	for (before, during) in STALE {
+		assert_eq!(click(&mut chat, "m", before, during), [true, false, false], "none heard");
+	}
+	assert_eq!(click(&mut chat, "l", 0, 0), [false, false, true]);
+	for (before, during) in STALE {
+		for id in ["m", "s"] {
+			let now = click(&mut chat, id, before, during);
+			assert_eq!(now, [false, false, true], "{id}: {before}, {during}");
+		}
+	}
+	let at = chat.at("[data-id='go']");
+	chat.down(at);
+	chat.up(at);
+	assert_eq!(told(&chat, "action")[0]["values"], json!({"size": "l"}));
+}
+
+/// A check or radio row picked in a menu across a loss shows what the program
+/// last heard again, and the next pick asks for the change anew.
+#[test]
+fn a_dropped_menu_check_is_taken_back() {
+	let rows = json!([
+		{"id": "follow", "label": "Follow output", "checked": false},
+		{"id": "s", "label": "Small", "radio": "size", "checked": true},
+		{"id": "m", "label": "Medium", "radio": "size"},
+		{"id": "l", "label": "Large", "radio": "size"},
+	]);
+	let menu = json!({"id": "it", "k": "menu", "p": {"text": "View", "items": &rows}});
+	let bar = json!({"id": "it", "k": "menubar", "p": {
+		"menus": [{"id": "view", "label": "View", "items": &rows}],
+	}});
+	for (node, title) in [(menu, ".sf-menu-trigger"), (bar, ".sf-mb-title")] {
+		let mut chat = Chat::new(false, &json!([["add", "it", "main", null, node]]));
+		let pick = |chat: &mut Chat, act: &str, before, during| {
+			chat.click(title, 0, 0);
+			(0..3).for_each(|_| chat.frame());
+			(0..before).for_each(|_| chat.turn());
+			let at = chat.at(&format!("[data-id='it'] [data-act='{act}']"));
+			chat.down(at);
+			(0..during).for_each(|_| chat.turn());
+			chat.up(at);
+			if (before + during) % 2 == 1 {
+				chat.turn();
+			}
+			(0..3).for_each(|_| chat.frame());
+			let sent: Vec<bool> = told(chat, "action")
+				.iter()
+				.map(|event| event["checked"].as_bool().expect("its new state"))
+				.collect();
+			(sent, checked(chat, "[data-id='it'] .sf-menu-item"))
+		};
+		let was = vec![false, true, false, false];
+		for (before, during) in STALE {
+			for act in ["follow", "m"] {
+				let got = pick(&mut chat, act, before, during);
+				assert_eq!(got, (vec![], was.clone()), "{title} {act}: {before}, {during}");
+			}
+		}
+		assert_eq!(pick(&mut chat, "follow", 0, 0), (vec![true], vec![true, true, false, false]));
+		let heard = vec![true, false, false, true];
+		assert_eq!(pick(&mut chat, "l", 0, 0), (vec![true], heard.clone()));
+		for (before, during) in STALE {
+			for act in ["follow", "m"] {
+				let got = pick(&mut chat, act, before, during);
+				assert_eq!(got, (vec![], heard.clone()), "{title} {act}: {before}, {during}");
+			}
+		}
+	}
+}
+
+/// A slider dragged across a loss keeps the steps its program heard before it,
+/// and the value of an earlier drag.
+#[test]
+fn a_dropped_drag_goes_back_to_the_step_heard_last() {
+	let ops = json!([["add", "vol", "main", null, {"id": "vol", "k": "slider", "p": {
+		"min": 0, "max": 100, "value": 0, "input": true, "label": "Volume",
+	}}]]);
+	let now = |chat: &Chat| {
+		let ui = &chat.app.ui;
+		let thumb = ui
+			.query_all("[data-id='vol'] .lo[role='slider']")
+			.expect("a selector")[0];
+		let value = ui.attr(thumb, "aria-valuenow").expect("its value");
+		value
+			.text()
+			.expect("a text")
+			.parse::<f64>()
+			.expect("a number")
+	};
+	let mut chat = Chat::new(false, &ops);
+	let at = chat.at("[data-id='vol'] .sf-slider-track");
+	for moved in [false, true] {
+		chat.down(at);
+		chat.frame();
+		chat.drag(at + Vec2::new(-60.0, 0.0));
+		chat.frame();
+		let heard = told(&chat, "input");
+		let heard = heard.last().expect("its steps")["value"].as_f64();
+		chat.turn();
+		chat.turn();
+		if moved {
+			chat.drag(at + Vec2::new(60.0, 0.0));
+			chat.frame();
+		}
+		chat.up(at + Vec2::new(60.0, 0.0));
+		chat.frame();
+		assert_eq!(told(&chat, "change"), [json!(null); 0]);
+		assert_eq!(Some(now(&chat)), heard, "moved after the loss: {moved}");
+	}
+	let kept = now(&chat);
+	for (before, during) in STALE {
+		chat.click("[data-id='vol'] .sf-slider-track", before, during);
+		chat.frame();
+		assert_eq!(now(&chat), kept, "{before}, {during}");
+	}
 }
 
 /// A control shows what the program knows again once its change was dropped, so

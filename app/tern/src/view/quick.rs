@@ -56,7 +56,10 @@ use stencil_ui::ui;
 use tern_icons::Icon;
 
 use super::{Tern, commands::Command, keymap};
-use crate::{layout::Node, settings::QuickStyle};
+use crate::{
+	layout::Node,
+	settings::{FilesLayout, QuickStyle, WindowChrome},
+};
 
 /// The control protocol's `target` name of the quick terminal's window.
 pub const TARGET: &str = "quick";
@@ -186,7 +189,11 @@ pub fn options() -> WindowOptions {
 /// Makes window `app` the quick terminal: its state, Summon's foot and
 /// earlier pill, and a Files pane of its own, hidden.
 pub fn mount(app: &mut Tern) {
-	app.session.land_files_open(false);
+	let chrome = app.session.window_chrome().clone();
+	app.session.land_window_chrome(WindowChrome {
+		files: FilesLayout { open: false, ..chrome.files },
+		..chrome
+	});
 	let ui = &mut app.ui;
 	let root = ui.root();
 	ui.attach_component_sheets(root, "tn-quick", &[QUICK]);

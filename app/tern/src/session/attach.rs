@@ -630,10 +630,9 @@ pub struct Structure {
 	/// restores to, then maximizes it.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) window_zoomed: bool,
-	/// Whether the window showed the Files pane (local structure only;
-	/// `None`: an older build's, the settings say).
+	/// Saved window chrome (local only); absent chrome uses settings defaults.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) files_open:    Option<bool>,
+	pub(crate) chrome:        Option<crate::settings::WindowChrome>,
 	/// The keys of the other windows whose sessions the daemon keeps but no
 	/// window shows (the first window's welcome only; windows never
 	/// publish it): the first window opens them.
@@ -1689,15 +1688,15 @@ impl Session {
 			None if reattach => Adopt::Update,
 			None => Adopt::Join,
 		};
-		if let Some(structure) = saved {
+		if let Some(mut structure) = saved {
 			if host == LOCAL && !rejoin {
 				self.attached.geometry.opens_at(
 					structure.window,
 					structure.window_at,
 					structure.window_zoomed,
 				);
-				if let Some(open) = structure.files_open {
-					self.land_files_open(open);
+				if let Some(chrome) = structure.chrome.take() {
+					self.land_window_chrome(chrome);
 				}
 			}
 			self.adopt(host, structure, mode);
@@ -2201,7 +2200,7 @@ impl Session {
 				.then(|| self.attached.geometry.kept_at())
 				.flatten(),
 			window_zoomed: host == LOCAL && self.attached.geometry.kept_zoomed(),
-			files_open: (host == LOCAL).then_some(self.files_open),
+			chrome: (host == LOCAL).then(|| self.window_chrome.clone()),
 			windows: Vec::new(),
 		}
 	}
@@ -3114,7 +3113,10 @@ impl Session {
 						serde_json::from_str::<Structure>(&json).inspect_err(|error| {
 							tracing::warn!(host, error = %error, "cannot decode daemon layout");
 						})
-						&& !structure.spaces.is_empty()
+						// Take a host's empty layout if another host still
+						// has a session the window can show.
+						&& (!structure.spaces.is_empty()
+							|| self.spaces.iter().any(|space| host_of(space.id) != host))
 					{
 						let reveal = structure.reveal;
 						self.note_changed_tabs(host, &structure);
@@ -3151,8 +3153,7 @@ impl Session {
 							}
 						}
 					} else if let Some(h) = self.host_mut(host) {
-						// Not taken (it has no session): this window's next
-						// edit goes over it.
+						// Keep the revision for the window's next edit.
 						h.ids.sync.took(revision, json);
 					}
 				},
@@ -3953,6 +3954,9 @@ impl Session {
 	/// Counts the tabs of host `host` that another client's structure `s`
 	/// adds or changes, for the tab bar to flash.
 	fn note_changed_tabs(&mut self, host: HostId, s: &Structure) {
+		if s.tabs.is_empty() {
+			return;
+		}
 		let mine = self.structure(host);
 		for tab in &s.tabs {
 			let same = mine.tabs.iter().find(|t| t.id == tab.id).is_some_and(|t| {

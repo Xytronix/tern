@@ -2041,13 +2041,14 @@ fn git_escape(app: &mut Tern) -> bool {
 	super::git::refdrag::cancel(app) || git::escape(app)
 }
 
-/// ↵ on a pane whose shell exited or failed to start: restarts it.
+/// ↵ on a pane whose shell exited or failed to start: restarts it, unless its
+/// host's link is lost ([`super::presses::retry`]).
 fn restart_ended(app: &mut Tern) -> bool {
 	let Some(pane) = app.session.focused().filter(|p| !p.alive()) else {
 		return false;
 	};
 	let id = pane.id;
-	app.session.retry(id);
+	super::presses::retry(app, id);
 	app.render();
 	true
 }

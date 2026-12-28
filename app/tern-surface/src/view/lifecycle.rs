@@ -28,6 +28,7 @@ impl View {
 			scope,
 			nodes: Nodes::default(),
 			out: Vec::new(),
+			taken: 0,
 			dirty: false,
 			refit: Vec::new(),
 			line: 17.0,

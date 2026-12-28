@@ -321,6 +321,8 @@ struct Local {
 	checks: HashMap<String, bool>,
 	/// Radio groups' picked row, by group.
 	radios: HashMap<String, String>,
+	/// What [`Self::radios`] had for the group last picked in.
+	was:    Option<String>,
 }
 
 /// A drawn `menu` node.
@@ -501,7 +503,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 			if let Some(on) = checked {
 				match groups.get(act) {
 					Some(group) => {
-						l.radios.insert(group.clone(), act.to_owned());
+						l.was = l.radios.insert(group.clone(), act.to_owned());
 					},
 					None => {
 						l.checks.insert(act.to_owned(), on);
@@ -542,6 +544,38 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	});
 	m.state::<Menu>().pop = Some(pop);
 	show(cx.ui, root, Some(pop), trigger, is_open, cx.st.host.listens);
+}
+
+/// The program never heard of the check or radio row picked in `node`: a check
+/// flips back, a radio group shows the row picked before ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
+	let (Some(act), Some(on), Some(m)) = (
+		event.get("act").and_then(Value::as_str),
+		event.get("checked").and_then(Value::as_bool),
+		st.nodes.get_mut(node.id()),
+	) else {
+		return false;
+	};
+	let mut groups = HashMap::default();
+	radio_groups(&items(Props(node.props()).arr("items")), &mut groups);
+	let mut local = m.state::<Menu>().local.borrow_mut();
+	let was = local.was.take();
+	// A choice the program's own change replaced meanwhile stays gone.
+	match groups.remove(act) {
+		Some(group) => {
+			if local.radios.remove(&group).is_some()
+				&& let Some(was) = was
+			{
+				local.radios.insert(group, was);
+			}
+		},
+		None => {
+			if let Some(flip) = local.checks.get_mut(act) {
+				*flip = !on;
+			}
+		},
+	}
+	true
 }
 
 /// Every radio row's group, by id.
