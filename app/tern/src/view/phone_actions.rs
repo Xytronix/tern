@@ -5,7 +5,7 @@
 //! that is named otherwise, and its directory, left-aligned out to Done),
 //! it starts with a search field (the palette, for when you know the name but
 //! not the place) and four quick tiles: Files and Git at the pane's folder,
-//! Find, and the pane's Note, and a fifth over an omp that can show what its
+//! Find, and the pane's Note, and a fifth while an omp there can show what its
 //! session changed. Then **This pane**: Watch in corner (picture in
 //! picture), Park pane (with an Undo toast), Move to… (a page: another tab or
 //! another session), Restart shell (red, asking first while a program runs), a
@@ -31,7 +31,8 @@ use super::{
 	deck::{self, Deck},
 	guard, menus, palette, park,
 	phone_sheet::{self, Detent, Parts, Row, Spec, Tile},
-	tabbar, term_actions,
+	reactive::{self, Change, Phase, Reaction},
+	session_changes, tabbar, term_actions,
 	touch::{self, Haptic},
 };
 use crate::{limits::Limits, session::TabColor};
@@ -136,10 +137,8 @@ fn quick_tiles(app: &mut Tern, page: NodeId) {
 	);
 	let has_pane = s.focus_id().is_some();
 	let git_ok = Command::NewGitBlock.available(app);
-	let changes = Command::SessionChanges.available(app);
 	let ui = &mut app.ui;
 	let tiles = phone_sheet::tiles(ui, page);
-	ui.toggle_class(tiles, "by-three", changes);
 	Tile::new(tr!("phone.actions.files"), Icon::Files)
 		.meta(folder)
 		.key("files")
@@ -163,12 +162,66 @@ fn quick_tiles(app: &mut Tern, page: NodeId) {
 		.disabled(!has_pane)
 		.on_click(|doc| crate::view::defer(doc, |app| run(app, Command::PaneNote)))
 		.mount(ui, tiles);
-	if changes {
+	sync_changes(app, tiles);
+	reactive::install::<ChangesTile>(&mut app.ui, tiles, ());
+}
+
+/// Keeps the Changes tile in the open sheet's `.ps-tiles` while the chat can
+/// show what its session changed.
+struct ChangesTile;
+
+impl Reaction for ChangesTile {
+	type Props = ();
+
+	const PHASE: Phase = Phase::Details;
+	const SCREENS: bool = true;
+
+	fn react(app: &mut Tern, tiles: NodeId, (): &(), _: Change) {
+		// The tiles don't move under a finger (its release renders again) nor
+		// as the sheet leaves.
+		if phone_sheet::is_open(app) && app.ui.input().pressed().is_none() {
+			sync_changes(app, tiles);
+		}
+	}
+}
+
+/// Adds the Changes tile to `tiles`, or takes it away; with it they stand
+/// three in a row.
+fn sync_changes(app: &mut Tern, tiles: NodeId) {
+	let offered = Command::SessionChanges.available(app);
+	let ui = &mut app.ui;
+	if ui.has_class(tiles, "by-three") == offered {
+		return;
+	}
+	ui.toggle_class(tiles, "by-three", offered);
+	if offered {
 		Tile::new(tr!("git.mod.changes"), Icon::Diff)
 			.meta(tr!("phone.actions.this_session_2"))
 			.key("session-changes")
-			.on_click(|doc| crate::view::defer(doc, |app| run(app, Command::SessionChanges)))
+			.on_click(|doc| crate::view::defer(doc, open_changes))
 			.mount(ui, tiles);
+		return;
+	}
+	let tile = ui
+		.query_all_in(tiles, "[data-key='session-changes']")
+		.expect("Changes tile selector")[0];
+	// The keys stay in the sheet.
+	if ui.focused() == Some(tile)
+		&& let Some(sheet) = ui.closest(tiles, ".ps-sheet")
+	{
+		ui.focus(sheet);
+	}
+	ui.remove(tile);
+}
+
+/// The Changes tile's press. One that comes too late leaves the sheet open,
+/// low enough for the toast to show: none covers a sheet at Large.
+fn open_changes(app: &mut Tern) {
+	if Command::SessionChanges.available(app) {
+		run(app, Command::SessionChanges);
+	} else {
+		phone_sheet::set_detent(app, Detent::Medium);
+		session_changes::refuse(app);
 	}
 }
 

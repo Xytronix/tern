@@ -17,8 +17,10 @@ use stencil_ui::{Document, Event, NodeId, ui};
 use super::{
 	Tern,
 	commands::Command,
+	keymap,
 	reactive::{self, Change, Phase, Reaction},
 	stage,
+	touch::{self, Haptic},
 	workplane::ring::discover::first,
 };
 
@@ -37,21 +39,21 @@ impl Reaction for Offer {
 		let enabled = offered && available(app);
 		let bar = super::tabbar::bar(app);
 		let strip = super::tabbar::strip(app);
-		app.ui
-			.memo::<Self, _>(bar, (offered, enabled, stencil_i18n::revision()), |doc, bar| {
-				doc.toggle_class(strip, "changes-offered", offered);
-				let title = Command::SessionChanges.title();
-				let label = Command::SessionChanges.label();
-				for button in doc
-					.query_all_in(bar, ".tn-changes-t")
-					.expect("Session changes button selector")
-				{
-					doc.toggle_class(button, "offered", offered);
-					ui!(patch doc, button =>
-						<button title={&*title} aria-label={&*label} disabled={!enabled}/>
-					);
-				}
-			});
+		let shows = (offered, enabled, stencil_i18n::revision(), keymap::revision());
+		app.ui.memo::<Self, _>(bar, shows, |doc, bar| {
+			doc.toggle_class(strip, "changes-offered", offered);
+			let title = Command::SessionChanges.title();
+			let label = Command::SessionChanges.label();
+			for button in doc
+				.query_all_in(bar, ".tn-changes-t")
+				.expect("Session changes button selector")
+			{
+				doc.toggle_class(button, "offered", offered);
+				ui!(patch doc, button =>
+					<button title={&*title} aria-label={&*label} disabled={!enabled}/>
+				);
+			}
+		});
 	}
 }
 
@@ -89,12 +91,13 @@ fn offered(app: &Tern) -> bool {
 	})
 }
 
-/// The event that opens the focused chat's view; `None` where omp offers none
+/// Where the focused chat hears that its view should open: the pane, the
+/// chat's surface and the composer's node. `None` where omp offers no view
 /// or could not hear it now (something covers the chat, it handed the pane to
 /// another program, its link is lost), or while input typed as it slept,
 /// started or had lost its link still waits for its composer: the view would
 /// take the keys first.
-fn event(app: &Tern) -> Option<(u64, Value)> {
+fn target(app: &Tern) -> Option<(u64, &str, &str)> {
 	let id = app.session.focus_id()?;
 	let pane = app.session.pane(id)?;
 	// A sign-in the chat shows meanwhile lifts the terminal's own deferral,
@@ -117,20 +120,22 @@ fn event(app: &Tern) -> Option<(u64, Value)> {
 		.surfaces()
 		.live()
 		.filter(|s| s.listens() && s.state() == SurfaceState::Live && !term.input_held())?;
-	let node = composer(surface)?;
-	Some((id, json!({"ev": "action", "sf": surface.id(), "id": node, "act": "changes.open"})))
+	Some((id, surface.id(), composer(surface)?))
 }
 
 /// Whether the focused pane's chat can show what its session changed.
 pub(super) fn available(app: &Tern) -> bool {
-	event(app).is_some()
+	target(app).is_some()
 }
 
-/// Opens the view in the focused chat and gives it the keyboard.
+/// Opens the view in the focused chat and gives it the keyboard, or says that
+/// it can't.
 pub(super) fn open(app: &mut Tern) {
-	let Some((pane, event)) = event(app) else {
+	let Some((pane, surface, node)) = target(app) else {
+		refuse(app);
 		return;
 	};
+	let event = json!({"ev": "action", "sf": surface, "id": node, "act": "changes.open"});
 	if let Some((term, views)) = app
 		.session
 		.pane_mut(pane)
@@ -140,6 +145,16 @@ pub(super) fn open(app: &mut Tern) {
 		views.send_event(term, event);
 	}
 	stage::focus_grid(app);
+}
+
+/// Says that the view can't open now: what was pressed showed before the chat
+/// stopped offering it.
+pub(super) fn refuse(app: &mut Tern) {
+	touch::haptic(app, Haptic::Warning);
+	let name = Command::SessionChanges.label();
+	let text = stencil_i18n::tr!("widgets.draw.not_available", name = name.as_ref());
+	// A warning shows even while an Undo toast is up.
+	stencil_kit::toast_level(&mut app.ui, stencil_kit::ToastLevel::Warning, &text, "");
 }
 
 #[cfg(all(test, native))]
@@ -153,6 +168,7 @@ mod tests {
 	use serde_json::{Value, json};
 	use stencil_ui::{
 		EditCommand, InputEvent, Key, KeyPress, Modifiers, NodeId, Pointer, PointerButton,
+		PointerType,
 		css::{Length, Property, Value as Css},
 		gfx::Vec2,
 	};
@@ -160,11 +176,11 @@ mod tests {
 	use super::available;
 	use crate::{
 		session::Session,
-		settings::{Layout, Settings},
+		settings::{Binding, Layout, Settings},
 		view::{
 			Tern,
 			commands::Command,
-			composer, files, phone, phone_actions, phone_sheet, stage,
+			composer, files, keymap, palette, phone, phone_actions, phone_search, phone_sheet, stage,
 			stage::tests::{Asleep, asleep},
 			surface::omp_chat,
 		},
@@ -924,5 +940,239 @@ mod tests {
 				is_open_action(&far.acts());
 			}
 		}
+	}
+
+	/// omp redraws its composer with `props`: new screen contents, and
+	/// nothing the session counts as a change.
+	fn stream(app: &mut Tern, pane: u64, props: &Value) {
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		term.screen_mut().feed(&set(props));
+		app.wakes.screens_stale = true;
+		app.render_stale_screens();
+		app.stage.reclaim_terms(&mut app.session);
+	}
+
+	fn on_phone(props: &Value) -> (Tern, u64, Far) {
+		let (mut app, pane, far) = chat(props);
+		app.ui.set_viewport(390.0, 844.0, 3.0);
+		phone::Script::Phone(None)
+			.run(&mut app)
+			.expect("the phone shell");
+		settle(&mut app);
+		(app, pane, far)
+	}
+
+	const TILE: &str = ".ps-tile[data-key='session-changes']";
+
+	/// How many Changes tiles the open sheet has, and its tiles in a row.
+	fn tiles(app: &mut Tern) -> (usize, usize) {
+		assert!(phone_sheet::is_open(app));
+		let now = app.ui.now + 1000.0;
+		stencil_window::update(app, now);
+		app.stage.reclaim_terms(&mut app.session);
+		let grid = app.ui.query_all(".ps-actions .ps-tiles").unwrap()[0];
+		let children = app.ui.children(grid).to_vec();
+		let mut lefts: Vec<_> = children
+			.into_iter()
+			.map(|n| app.ui.rect(n).raw().x.to_bits())
+			.collect();
+		lefts.sort_unstable();
+		lefts.dedup();
+		(app.ui.query_all(TILE).unwrap().len(), lefts.len())
+	}
+
+	#[test]
+	fn an_open_palette_follows_the_flag_and_nothing_else_omp_streams() {
+		let row = String::from("Session changes");
+		let (mut app, pane, _) = chat(&json!({"changes": true}));
+		palette::open(&mut app);
+		palette::set_query(&mut app, "session changes");
+		let name = |app: &mut Tern, name: &str| app.session.spaces[0].name = name.into();
+		name(&mut app, "Session changes one");
+		app.render();
+		app.stage.reclaim_terms(&mut app.session);
+		let has = |app: &Tern, label: &str| palette::listed(app).0.iter().any(|l| l == label);
+		assert!(has(&app, &row) && has(&app, "Session changes one"));
+
+		// The name tells whether the rows were listed anew.
+		name(&mut app, "Session changes two");
+		stream(&mut app, pane, &json!({"changes": true, "tone": "pending"}));
+		assert!(has(&app, "Session changes one"), "a streamed frame lists nothing");
+
+		stream(&mut app, pane, &json!({"changes": null}));
+		assert!(!has(&app, &row) && has(&app, "Session changes two"));
+		name(&mut app, "Session changes three");
+		stream(&mut app, pane, &json!({"changes": null, "tone": null}));
+		assert!(has(&app, "Session changes two"), "nor without the flag");
+
+		stream(&mut app, pane, &json!({"changes": true}));
+		assert!(has(&app, &row));
+		assert!(palette::is_open(&app));
+		assert_eq!(palette::query(&app), "session changes");
+	}
+
+	#[test]
+	fn the_palettes_highlight_stays_on_its_row_as_session_changes_comes_and_goes() {
+		let row = Some(String::from("Session changes"));
+		let (mut app, pane, _) = chat(&json!({"changes": true}));
+		palette::open_commands(&mut app);
+		palette::set_query(&mut app, "session");
+		let list = app.palette.handle.unwrap().list(&app.ui).unwrap();
+		let at = |app: &Tern, label: &Option<String>| {
+			palette::listed(app)
+				.0
+				.iter()
+				.position(|l| Some(l) == label.as_ref())
+		};
+		let select = |app: &mut Tern, n| {
+			assert!(list.select_source(&mut app.ui, n, stencil_kit::ListboxReveal::None));
+		};
+		let gone = at(&app, &row).unwrap();
+		let count = palette::listed(&app).0.len();
+		let other = (gone + 1) % count;
+		select(&mut app, other);
+		let kept = palette::listed(&app).1;
+		stream(&mut app, pane, &json!({"changes": null}));
+		assert_eq!(palette::listed(&app).1, kept);
+		stream(&mut app, pane, &json!({"changes": true}));
+		assert_eq!(palette::listed(&app).1, kept);
+
+		// Its own highlight goes to a row that is still there.
+		let gone = at(&app, &row).unwrap();
+		select(&mut app, gone);
+		stream(&mut app, pane, &json!({"changes": null}));
+		let (rows, selected) = palette::listed(&app);
+		assert_eq!(selected.as_ref(), rows.get(gone).or_else(|| rows.last()));
+		assert!(selected.is_some());
+
+		// The one row there is takes it.
+		palette::set_query(&mut app, "session changes");
+		stream(&mut app, pane, &json!({"changes": true}));
+		assert!(palette::listed(&app).1.is_some());
+	}
+
+	#[test]
+	fn an_open_palette_drops_the_row_of_a_chat_that_sleeps_or_loses_its_link() {
+		let row = String::from("Session changes");
+		for sleeps in [true, false] {
+			let (mut app, pane, far) = chat(&json!({"changes": true}));
+			palette::open(&mut app);
+			palette::set_query(&mut app, "session changes");
+			assert!(palette::listed(&app).0.contains(&row));
+			if sleeps {
+				let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+				assert!(term.screen_mut().hibernate_live_surfaces());
+			} else {
+				far.lost.store(true, Ordering::Relaxed);
+			}
+			settle(&mut app);
+			assert!(!palette::listed(&app).0.contains(&row), "asleep: {sleeps}");
+			if !sleeps {
+				far.lost.store(false, Ordering::Relaxed);
+				settle(&mut app);
+				assert!(palette::listed(&app).0.contains(&row));
+			}
+		}
+	}
+
+	#[test]
+	fn the_open_sheets_tile_and_columns_follow_the_chat() {
+		let (mut app, pane, far) = on_phone(&json!({"changes": true}));
+		phone_actions::open(&mut app);
+		assert_eq!(tiles(&mut app), (1, 3));
+		stream(&mut app, pane, &json!({"changes": null}));
+		assert_eq!(tiles(&mut app), (0, 4));
+		stream(&mut app, pane, &json!({"changes": true}));
+		assert_eq!(tiles(&mut app), (1, 3));
+
+		far.lost.store(true, Ordering::Relaxed);
+		app.render();
+		assert_eq!(tiles(&mut app), (0, 4));
+		far.lost.store(false, Ordering::Relaxed);
+		app.render();
+		assert_eq!(tiles(&mut app), (1, 3));
+
+		// The keys stay in the sheet as the tile that has them goes.
+		let tile = app.ui.query_all(TILE).unwrap()[0];
+		app.ui.focus(tile);
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		assert!(term.screen_mut().hibernate_live_surfaces());
+		app.render();
+		assert_eq!(tiles(&mut app), (0, 4));
+		let focused = app.ui.focused().expect("the sheet has the keys");
+		assert!(app.ui.has_class(focused, "ps-sheet"));
+	}
+
+	#[test]
+	fn a_tile_pressed_as_the_flag_goes_keeps_the_sheet_and_says_so() {
+		for detent in [phone_sheet::Detent::Medium, phone_sheet::Detent::Large] {
+			let (mut app, pane, far) = on_phone(&json!({"changes": true}));
+			phone_actions::open(&mut app);
+			phone_sheet::set_detent(&mut app, detent);
+			assert_eq!(tiles(&mut app), (1, 3));
+			let tile = app.ui.query_all(TILE).unwrap()[0];
+			let at = app.ui.rect(tile).raw().center();
+			far.take();
+			let finger = Pointer { kind: PointerType::Touch, id: 1, primary: true, ..Pointer::MOUSE };
+			let (x, y, pointer, mods) = (at.x, at.y, finger, Modifiers::default());
+			let button = PointerButton::Primary;
+			app.ui
+				.handle_input(InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+			app.drain_deferred();
+			stream(&mut app, pane, &json!({"changes": null}));
+			assert_eq!(app.ui.query_all(TILE).unwrap(), [tile], "it stays under the finger");
+			app.ui
+				.handle_input(InputEvent::PointerUp { x, y, button, pointer, mods });
+			app.drain_deferred();
+			assert_eq!(far.acts(), [] as [Value; 0]);
+			// The sheet comes down, then the toast finds its room.
+			for _ in 0..3 {
+				assert_eq!(tiles(&mut app), (0, 4));
+			}
+			let toast = app.ui.query_all(".toast").unwrap()[0];
+			assert_eq!(app.ui.text_content(toast).trim(), "Session changes: not available");
+			assert!(!app.ui.has_class(toast, "held"), "{detent:?}: the toast shows");
+		}
+	}
+
+	#[test]
+	fn the_phones_search_follows_the_flag_while_it_lists() {
+		let (mut app, pane, _) = on_phone(&json!({"changes": true}));
+		phone_search::open(&mut app);
+		let field = app.ui.query_all(".dw-qi").unwrap()[0];
+		app.ui.set_input_value(field, "session changes");
+		app.render();
+		app.stage.reclaim_terms(&mut app.session);
+		let listed = |app: &Tern| {
+			let hits = app.ui.query_all(".dw-hit .dw-tt").unwrap();
+			hits
+				.into_iter()
+				.any(|n| app.ui.text_content(n) == "Session changes")
+		};
+		assert!(listed(&app));
+		stream(&mut app, pane, &json!({"changes": null}));
+		assert!(!listed(&app));
+		stream(&mut app, pane, &json!({"changes": true}));
+		assert!(listed(&app));
+	}
+
+	#[test]
+	fn the_buttons_tooltip_follows_its_shortcut() {
+		let (mut app, ..) = chat(&json!({"changes": true}));
+		let button = app.ui.query_all(".tn-changes-t").unwrap()[0];
+		let title = |app: &Tern| {
+			let title = app.ui.attr(button, "title").and_then(|title| title.text());
+			title.map(String::from)
+		};
+		assert_eq!(title(&app).as_deref(), Some("Session changes"));
+		let mut settings = Settings::default();
+		settings
+			.keybinds
+			.insert("f9".into(), Binding::One("session_changes".into()));
+		assert!(keymap::apply(&settings, app.plugins.keys()).is_empty());
+		app.render();
+		let bound = title(&app);
+		let _ = keymap::apply(&Settings::default(), app.plugins.keys());
+		assert_eq!(bound.as_deref(), Some("Session changes  F9"));
 	}
 }

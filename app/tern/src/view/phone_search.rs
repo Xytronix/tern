@@ -34,9 +34,9 @@ pub struct Search {
 	input: NodeId,
 	/// The scope chosen.
 	scope: Pick,
-	/// What the results show: query, scope, the session's version and how
-	/// many files the walk found.
-	shown: Option<(String, Pick, u64, usize)>,
+	/// What the results show: query, scope, the session's version, how many
+	/// files the walk found and whether Session changes can open.
+	shown: Option<(String, Pick, u64, usize, bool)>,
 	/// The rows listed, in order.
 	rows:  Vec<Hit>,
 }
@@ -220,7 +220,8 @@ pub const fn is_open(app: &Tern) -> bool {
 	app.phone_ui.bar.search.on
 }
 
-/// Lists again when the session changed or the walk found more files.
+/// Lists again when the session changed, the walk found more files or
+/// Session changes came or went.
 pub fn sync(app: &mut Tern) {
 	if app.phone_ui.bar.search.on {
 		list(app);
@@ -234,11 +235,13 @@ fn list(app: &mut Tern) {
 	let pick = s.scope;
 	let version = app.session.version;
 	let files = palette::files_found(app);
-	if let Some((text, scope, session, count)) = &s.shown
+	let changes = Command::SessionChanges.available(app);
+	if let Some((text, scope, session, count, offered)) = &s.shown
 		&& text == query
 		&& *scope == pick
 		&& *session == version
 		&& *count == files
+		&& *offered == changes
 	{
 		return;
 	}
@@ -267,7 +270,7 @@ fn list(app: &mut Tern) {
 	let parent = super::phone::drawer_parts(app).results;
 	let s = &mut app.phone_ui.bar.search;
 	s.rows = rows;
-	s.shown = Some((query, pick, version, files));
+	s.shown = Some((query, pick, version, files, changes));
 	results(&mut app.ui, parent, s);
 }
 

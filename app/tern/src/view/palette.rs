@@ -91,7 +91,7 @@ use super::{
 	Tern,
 	commands::Command,
 	file::{FileRef, Open, Where},
-	reactive::{self, Change, Phase, Reaction},
+	reactive::{self, Change, Input, Phase, Reaction},
 	search::{Landed, Light},
 	services::Capability,
 };
@@ -401,6 +401,9 @@ pub struct Palette {
 	sync_query:        Rc<Cell<bool>>,
 	/// A re-list a press held back ([`refresh`]).
 	stale:             bool,
+	/// Whether Session changes could open as the rows were listed
+	/// ([`ChangesRow`]).
+	changes:           bool,
 	/// What it lists.
 	scope:             Scope,
 	/// Where ⌫ on an empty query goes from the Commands scope: the scope
@@ -478,10 +481,33 @@ impl Reaction for Palette {
 	}
 }
 
+/// Re-lists the open palette as Session changes comes or goes. omp says so
+/// with its screen alone, which [`Palette`] does not follow: a program that
+/// streams would re-list it on every frame.
+struct ChangesRow;
+
+impl Reaction for ChangesRow {
+	type Props = ();
+
+	const INPUTS: &'static [Input] = &[];
+	const PHASE: Phase = Phase::Overlays;
+	const SCREENS: bool = true;
+
+	fn react(app: &mut Tern, _: NodeId, _: &(), _: Change) {
+		if is_open(app)
+			&& matches!(app.palette.scope, Scope::All | Scope::Commands)
+			&& app.palette.changes != Command::SessionChanges.available(app)
+		{
+			refresh(app);
+		}
+	}
+}
+
 pub(in crate::view) fn install(app: &mut Tern) {
 	app.palette.landed = Landed::new(app.ui.work_wake());
 	let root = app.palette.controller().root;
 	reactive::install::<Palette>(&mut app.ui, root, ());
+	reactive::install::<ChangesRow>(&mut app.ui, root, ());
 	app.subscribe(root, &[Capability::Palette, Capability::Browse], poll);
 }
 
@@ -777,6 +803,7 @@ fn sync_key_state(app: &mut Tern) {
 /// [`PaletteHandle::open`] / [`PaletteHandle::set_query`].
 fn prepare_source(app: &mut Tern, query: &str) {
 	let hits = ranked(app, query.trim());
+	app.palette.changes = Command::SessionChanges.available(app);
 	// Running with nothing to list says why, rather than that a query missed.
 	if app.palette.scope == Scope::Running {
 		let idle = hits.is_empty() && query.trim().is_empty();
@@ -1303,6 +1330,22 @@ pub fn close(app: &mut Tern) {
 	if let Some(handle) = app.palette.handle {
 		handle.close(&mut app.ui);
 	}
+}
+
+/// The labels of the rows listed, and the highlighted one's.
+#[cfg(test)]
+pub(super) fn listed(app: &Tern) -> (Vec<String>, Option<String>) {
+	let labels: Vec<String> = app
+		.palette
+		.rows
+		.borrow()
+		.iter()
+		.map(|row| row.label.clone())
+		.collect();
+	let list = app.palette.controller().list(&app.ui);
+	let at = list.and_then(|list| list.selected_source(&app.ui));
+	let selected = at.map(|at| labels[at].clone());
+	(labels, selected)
 }
 
 /// Whether the palette shows.
