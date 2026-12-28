@@ -606,7 +606,7 @@ pub enum Update {
 	/// [`Client::shared_hosts`].
 	SharedHosts(Vec<wire::SharedHost>),
 	/// The daemon's plugin catalog (JSON) after a reload of `plugin` (empty:
-	/// all of them).
+	/// all of them), or as a reconnected link's welcome gave it (all).
 	Plugins {
 		/// The catalog.
 		catalog: String,
@@ -889,7 +889,7 @@ impl Client {
 		let mut wait = handshake;
 		loop {
 			let stream = transport::connect(socket)?;
-			match Self::handshake(stream, ClientKind::Window, window, attach, wait, true) {
+			match Self::handshake(stream, ClientKind::Window, window, attach, wait, true, false) {
 				Err(error)
 					if error.get_ref().is_some_and(|e| e.is::<Stale>()) && Instant::now() < deadline =>
 				{
@@ -1312,7 +1312,8 @@ impl Client {
 			native = true
 		)
 		.entered();
-		Self::handshake(transport::connect(socket)?, kind, window, Attach::Restore, HANDSHAKE, true)
+		let stream = transport::connect(socket)?;
+		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, true, false)
 	}
 
 	/// [`Client::connect_as`] over `stream`, already connected to the
@@ -1327,12 +1328,27 @@ impl Client {
 		kind: ClientKind,
 		window: &str,
 	) -> io::Result<(Self, Welcome)> {
-		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, false)
+		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, false, false)
+	}
+
+	/// A window's client over `stream`, connected to a daemon inside this
+	/// process; `every` as [`crate::daemon::remote::Options::every`].
+	///
+	/// # Errors
+	/// As [`Client::connect_as`], once connected.
+	#[cfg(unix)]
+	pub(in crate::daemon) fn in_process(
+		stream: Stream,
+		window: &str,
+		every: bool,
+	) -> io::Result<(Self, Welcome)> {
+		Self::handshake(stream, ClientKind::Window, window, Attach::Restore, HANDSHAKE, false, every)
 	}
 
 	/// [`Client::over`], taking the key as `attach` says, giving the daemon
 	/// `wait` to welcome it, and marking the connection as `native` only when
-	/// opted in by a direct native window or local CLI entry point.
+	/// opted in by a direct native window or local CLI entry point; `every`
+	/// asks for every window's sessions at once.
 	#[cfg(native)]
 	fn handshake(
 		mut stream: Stream,
@@ -1341,6 +1357,7 @@ impl Client {
 		attach: Attach,
 		wait: Duration,
 		native: bool,
+		every: bool,
 	) -> io::Result<(Self, Welcome)> {
 		// Asked now: macOS no longer says once a refusing daemon hangs up.
 		let peer = transport::peer_pid(&stream).ok();
@@ -1356,7 +1373,7 @@ impl Client {
 				kind,
 				window: window.to_owned(),
 				fresh: attach == Attach::Fresh,
-				every: false,
+				every,
 				native,
 			}
 			.frame()?,
@@ -1400,7 +1417,9 @@ impl Client {
 				stencil_i18n::tr!("daemon.client.did_say_hello",).into_owned(),
 			));
 		};
-		let shared = Arc::new(Shared::new(Socket::open(stream.try_clone()?, SEND_BUDGET)?));
+		let mut shared = Shared::new(Socket::open(stream.try_clone()?, SEND_BUDGET)?);
+		shared.every = every;
+		let shared = Arc::new(shared);
 		shared.welcomed(conn, version, room);
 		#[cfg(target_os = "macos")]
 		if let Some(pid) = peer {

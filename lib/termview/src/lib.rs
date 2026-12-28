@@ -1776,7 +1776,7 @@ impl Grid {
 				<div ref={&mut fx_top} class="tv-fx top" aria-hidden="true"/>
 				<div ref={&mut cover} class="tv-cover"/>
 				<div ref={&mut layer} class="tv-layer"/>
-				<div ref={&mut bar} class="tv-bar" aria-hidden="true">
+				<div ref={&mut bar} class="kit-bar tv-bar" aria-hidden="true">
 					<div ref={&mut grip} class="tv-grip">
 						<div class="tv-knob"/>
 						<div class="tv-bubble"><b ref={&mut grip_title}/><span ref={&mut grip_sub}/></div>
@@ -1815,6 +1815,7 @@ impl Grid {
 		doc.on_event(bar, EventKind::PointerDown, move |doc, ev| bar_down(doc, root, ev));
 		doc.on_event(bar, EventKind::PointerMove, move |doc, ev| bar_move(doc, root, ev));
 		doc.on_event(bar, EventKind::PointerUp, move |doc, ev| bar_up(doc, root, ev));
+		stencil_kit::Scrollbar::register_edge(doc, bar, move |doc, ev| bar_down(doc, root, ev));
 		// The host's text system selecting in the text the app reports for
 		// the field ([`TermPolicy::select_text`]).
 		doc.on_event(input, EventKind::BeforeInput, move |doc, ev| {

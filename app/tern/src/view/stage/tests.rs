@@ -2777,7 +2777,6 @@ fn a_full_screen_terminal_fits_the_visible_width_while_files_slides() {
 	let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
 	app.session.set_wake(stencil_thread::Wake::Noop);
 	app.ui.set_viewport(1280.0, 800.0, 1.0);
-	app.tree.own = Some(false);
 	app.session.split(crate::layout::Axis::Row);
 	let id = app.session.focus_id().unwrap();
 	install_full_screen_terminal(&mut app, id);

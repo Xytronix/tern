@@ -14,6 +14,8 @@
 //! reach them.
 
 use stencil_color::Rgb8;
+#[cfg(native)]
+use stencil_thread::Wake;
 
 use super::{
 	Screen,
@@ -104,11 +106,49 @@ impl Screen {
 		self.scroll.pushed
 	}
 
-	/// Waits on the scrollback packers, including evicted pages, in isolated
-	/// benchmarks.
+	/// Collects any finished background scrollback pack jobs without blocking,
+	/// freeing uncollected `Done` buffers once streaming pauses. Jobs still
+	/// running wake `wake` when they are over, to be collected by another call.
+	pub(crate) fn poll_history(&mut self, #[cfg(native)] wake: &Wake) {
+		self.scroll.history.poll_ready(
+			#[cfg(native)]
+			wake,
+		);
+	}
+
+	/// Whether the scrollback has nothing left for [`Screen::poll_history`].
+	#[cfg(all(test, unix))]
+	pub(crate) const fn history_collected(&self) -> bool {
+		self.scroll.history.is_collected()
+	}
+
+	/// Waits on the scrollback packers, including evicted pages, and collects
+	/// pending page results in isolated benchmarks.
 	#[cfg(feature = "bench")]
-	pub(crate) fn settle_history(&self) {
+	pub(crate) fn settle_history(&mut self) {
 		super::packer::settle();
+		self.scroll.history.drain_pending();
+	}
+
+	#[cfg(feature = "bench")]
+	pub(crate) fn mem_stats(&self) -> crate::bench::MemStats {
+		let grid_bytes: usize = self
+			.grid
+			.iter()
+			.map(|l| size_of::<Line>() + l.heap_bytes())
+			.sum();
+		let scrollback = self.scroll.history.mem_stats();
+		let links = self.vt.links.mem_stats();
+		crate::bench::MemStats {
+			screen_size: size_of::<Self>(),
+			line_size: size_of::<Line>(),
+			cell_size: size_of::<crate::cell::Cell>(),
+			grid_bytes,
+			history_bytes: self.history_bytes(),
+			lines_pushed: self.lines_pushed(),
+			scrollback,
+			links,
+		}
 	}
 
 	/// How many lines the viewport is scrolled back into history (0 = live).
