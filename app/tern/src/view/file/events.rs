@@ -617,7 +617,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			};
 			d.read_only = Some(reason.clone());
 			if let Some(text) = &d.text {
-				text.borrow_mut().meta.read_only = Some(reason.clone());
+				text.borrow_mut().meta.read_only = Some(reason);
 			}
 			true
 		},

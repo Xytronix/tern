@@ -5189,7 +5189,8 @@ mod tests {
 	fn a_text_given_back_replaces_no_one_elses() {
 		// Edits by window, what the window had seen of them, whether it comes
 		// from that very buffer, and what the buffer then holds.
-		let cases: [(&str, &[u64], u64, u64, bool, &str); 7] = [
+		type Case = (&'static str, &'static [u64], u64, u64, bool, &'static str);
+		let cases: [Case; 7] = [
 			("alone", &[1], 1, HANDLE, true, "new"),
 			("alone, an answer lost", &[1, 1], 1, HANDLE, true, "new"),
 			("another typed since", &[1, 2], 1, HANDLE, false, "x x base"),
