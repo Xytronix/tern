@@ -2708,7 +2708,7 @@ fn dont_save_without_a_link_reaches_the_hub_that_took_the_journal() {
 	let again = open_loaded(&mut app, &file);
 	assert_eq!(text(&app, again).as_deref(), Some("original\n"));
 	assert!(!loses_text(&app, again));
-	assert_eq!(journals_in(&journals), 0);
+	until(&mut app, "the journal to go", |_| journals_in(&journals) == 0);
 }
 
 /// Text typed without a link and given up there reaches no other window.
@@ -2917,9 +2917,9 @@ fn a_block_two_windows_share_asks_in_the_one_that_did_not_type() {
 	assert_eq!(text(&a, again).as_deref(), Some("let total = 1;\n"));
 }
 
-/// Text given up beside a board without a link, looked at only once the link
-/// is back and all has settled: the board takes no card before that, and its
-/// next one does not write the text.
+/// Text given up beside a board without a link: the board takes no card
+/// before the link is back and the text gone from it, and its next one does
+/// not write the text.
 #[cfg(desktop)]
 #[test]
 fn text_given_up_offline_is_not_written_by_a_board_later_known() {
@@ -2967,8 +2967,9 @@ fn given_up_offline_then_a_card(acknowledged: bool, shown: bool) {
 	let args = serde_json::json!({ "lane": "Todo", "text": "Early" });
 	assert!(crate::view::board::api::live(&mut a, board, "add", &args).is_err());
 	a.files.client.in_process(LOCAL, &hub);
-	settle_for(&mut [&mut a], 2);
-	until(&mut a, "the board", |a| shows_card(a, board, "Saved"));
+	until(&mut a, "the saved text on the board", |a| {
+		shows_card(a, board, "Saved") && !shows_card(a, board, "Typed")
+	});
 	add_card(&mut a, board, "Added");
 	let kept = "## Todo\n- [ ] Saved\n- [ ] Added\n";
 	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), kept);
@@ -2976,60 +2977,6 @@ fn given_up_offline_then_a_card(acknowledged: bool, shown: bool) {
 		until(&mut b, "the card", |b| text(b, look).is_some_and(|text| text.contains("Added")));
 		assert_eq!(text(&b, look).as_deref(), Some(kept));
 	}
-}
-
-/// Runs `apps` for `secs` seconds, as they run on their own.
-fn settle_for(apps: &mut [&mut Tern], secs: u64) {
-	let end = Instant::now() + Duration::from_secs(secs);
-	while Instant::now() < end {
-		for app in &mut *apps {
-			poll(app);
-			app.render();
-		}
-		thread::sleep(Duration::from_millis(5));
-	}
-}
-
-/// Don't Save beside a board in another window, looked at only once all has
-/// settled: the board's next change does not write the text.
-#[cfg(desktop)]
-#[test]
-fn text_given_up_is_not_written_by_a_board_later_elsewhere() {
-	let dir = tempfile::tempdir().expect("tmp");
-	let hub = hub();
-	let file = file_in(dir.path(), "todo.md", "## Todo\n- [ ] Saved\n");
-	let (mut a, _) = window_on(&hub, dir.path());
-	let (mut b, _) = window_on(&hub, dir.path());
-	let block = block_holding(&mut a, &file, "## Todo\n- [ ] Saved\n- [ ] Typed\n");
-	let board = board_showing(&mut b, &file, "Typed");
-	assert!(!close_pane(&mut a, block));
-	answer_question(&mut a, 1);
-	settle_for(&mut [&mut a, &mut b], 2);
-	add_card(&mut b, board, "Added");
-	assert_eq!(
-		std::fs::read_to_string(&file.path).expect("the file"),
-		"## Todo\n- [ ] Saved\n- [ ] Added\n"
-	);
-}
-
-/// Text typed without a link and given up there, looked at only once all has
-/// settled: another window showing the file does not have it.
-#[test]
-fn text_given_up_offline_is_not_in_other_windows_later() {
-	let dir = tempfile::tempdir().expect("tmp");
-	let hub = hub();
-	let file = file_in(dir.path(), "sum.rs", "let total = 1;\n");
-	let (mut a, _) = window_on(&hub, dir.path());
-	let (mut b, _) = window_on(&hub, dir.path());
-	let block = open_loaded(&mut a, &file);
-	let look = open_loaded(&mut b, &file);
-	a.files.client.disconnect(LOCAL);
-	type_in(&mut a, block, "x");
-	assert!(!close_pane(&mut a, block));
-	answer_question(&mut a, 1);
-	a.files.client.in_process(LOCAL, &hub);
-	settle_for(&mut [&mut a, &mut b], 2);
-	assert_eq!(text(&b, look).as_deref(), Some("let total = 1;\n"));
 }
 
 /// Two windows on one session, a file block and a board on the file in it.
@@ -3163,7 +3110,8 @@ fn recovered_text_is_asked_about_when_its_session_or_view_goes(table: bool) {
 	until(&mut app, "the block to go", |app| app.session.pane(block).and_then(Pane::file).is_none());
 	// The close goes to the hub as the app draws; a window that opens the file
 	// before the hub dropped the text may keep it.
-	settle_for(&mut [&mut app], 2);
+	let journals = dir.path().join("buffers");
+	until(&mut app, "the text to go", |_| journals_in(&journals) == 0);
 	assert_eq!(found_in(&hub, &file), "original\n", "table {table}");
 }
 

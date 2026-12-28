@@ -22,9 +22,7 @@ versions (`src/changelog.rs`).
 - Unsaved text put back after losing the connection could be saved over a newer version of the file without asking
 - Save As on a host running an older Tern could report the wrong result
 - Unsaved text could be saved under a file's old name when the file was renamed while you were disconnected
-- Changes you discarded while disconnected could come back once you reconnected
-- A file you saved, closed and reopened while disconnected could stop saving once you reconnected
-- A file opened in one window just as another closed it could stop updating two minutes later
+- Changes you discarded while disconnected could come back once you reconnected, and the file, opened again before that, could stop saving
 - Auto-save could write unsaved text typed only in another window if it was typed while yours was being saved
 
 #### iOS & Android

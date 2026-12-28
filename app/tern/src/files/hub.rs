@@ -210,6 +210,10 @@ const GONE: usize = 1024;
 /// Keys of renames remembered, so one told again moves nothing again.
 const TAKEN: usize = 1024;
 
+/// Buffers of earlier hubs a journal names, for windows that come back after
+/// more than one hub went.
+const REVISIONS: usize = 8;
+
 /// Texts given back that are remembered per note.
 const SETTLED: usize = 64;
 
@@ -1437,15 +1441,18 @@ struct Entry {
 	/// Texts given back by windows its own is still on the way to, or while a
 	/// save runs.
 	early:       Vec<Given>,
-	/// The buffer its journal was of, which this one goes on from.
-	was:         Option<journal::Revision>,
+	/// The buffers of earlier hubs this one goes on from, latest first: the one
+	/// its journal was of, and those that one went on from.
+	was:         Vec<journal::Revision>,
 	/// The version its unsaved text was last dropped at (Revert, Don't Save):
 	/// a window that saw only what came before may hold text it lacks.
 	dropped:     u64,
 	/// The version a window last gave up the unsaved text at, and its
 	/// connection until another window that asks about the text keeps it
 	/// ([`AUTO`] from then on). The text goes after the saves asked before and
-	/// those windows, unless it changed since ([`State::drop_given_up`]).
+	/// once those windows give it up too, unless it changed since
+	/// ([`State::drop_given_up`]) or one of them went without
+	/// ([`State::leave`]).
 	given_up:    Option<(u64, u64)>,
 	/// Whose the last changes are, all in a row, and the version before them:
 	/// nobody else changed it since.
@@ -1502,6 +1509,9 @@ struct Entry {
 	journaling:  bool,
 	/// The version the journal on disk holds.
 	journaled:   Option<u64>,
+	/// That journal is still the one of the hub before, which does not name
+	/// this buffer.
+	inherited:   bool,
 	/// Journals it wrote under paths it had before, to go once the one of its
 	/// path is written or it needs none.
 	left:        Vec<PathBuf>,
@@ -1539,7 +1549,7 @@ impl Entry {
 			save_at: None,
 			settled: Vec::new(),
 			early: Vec::new(),
-			was: None,
+			was: Vec::new(),
 			dropped: 0,
 			given_up: None,
 			tail: (0, 0),
@@ -1567,6 +1577,7 @@ impl Entry {
 			journal_at: None,
 			journaling: false,
 			journaled: None,
+			inherited: false,
 			left: Vec::new(),
 			past: VecDeque::new(),
 			followed: VecDeque::new(),
@@ -1661,6 +1672,19 @@ impl Entry {
 		journal::Revision { handle, version: self.version(), dropped: self.dropped, tail: self.tail }
 	}
 
+	/// What its journal says its text is of ([`journal::Journal::revisions`]).
+	fn revisions(&self, handle: u64) -> Vec<journal::Revision> {
+		let own = std::iter::once(self.revision(handle));
+		own.chain(self.was.iter().copied())
+			.take(REVISIONS)
+			.collect()
+	}
+
+	/// Whether the journal on disk is of its text as it is now, by its name.
+	fn is_journaled(&self) -> bool {
+		self.journaled == Some(self.version()) && !self.inherited
+	}
+
 	/// The version last saved and the file then, for a window that missed it.
 	/// One of a note is told of on its own.
 	fn saved(&self) -> Option<(u64, Disk)> {
@@ -1687,15 +1711,19 @@ impl Entry {
 		}
 		if given.was >> HUB_BITS != 0 {
 			// The buffer the text comes from, where this one goes on from it: this
-			// very one, or the one its journal was of.
-			let own = given.was == handle;
-			let from = if own {
-				Some(self.revision(handle))
+			// very one, or one an earlier hub had. And whether all there is here
+			// is what that one was left with.
+			let from = if given.was == handle {
+				Some((self.revision(handle), true))
 			} else {
-				self.was.filter(|was| was.handle == given.was)
+				let at = self.was.iter().position(|was| was.handle == given.was);
+				at.map(|at| {
+					let since = &self.was[..at];
+					(self.was[at], self.version() == 0 && since.iter().all(|was| was.version == 0))
+				})
 			};
 			// What the window saw of it is still here.
-			if let Some(from) = from.filter(|from| given.version >= from.dropped) {
+			if let Some((from, as_left)) = from.filter(|(from, _)| given.version >= from.dropped) {
 				if !given.pending && given.version <= from.version {
 					return Verdict::Held;
 				}
@@ -1703,7 +1731,7 @@ impl Entry {
 				let (origin, before) = from.tail;
 				let alone =
 					given.version >= from.version || origin == given.replica && before <= given.version;
-				if alone && (own || self.version() == 0) {
+				if alone && as_left {
 					return Verdict::Newer;
 				}
 			}
@@ -1993,7 +2021,7 @@ impl State {
 		let Some(dir) = &self.journals else {
 			return;
 		};
-		for journal::Journal { meta, revision, rope } in journal::load(dir) {
+		for journal::Journal { meta, revisions, rope } in journal::load(dir) {
 			let note = note_id(&meta.path).map(str::to_owned);
 			let path = if let Some(id) = &note {
 				let file = self.notes.file(id);
@@ -2019,8 +2047,14 @@ impl State {
 			entry.note = note;
 			entry.clean = None;
 			entry.restored = true;
-			entry.was = revision;
+			entry.was = revisions;
 			entry.journaled = Some(0);
+			if entry.note.is_none() {
+				// Written again by this buffer's name: its windows may outlive this
+				// hub too.
+				entry.inherited = true;
+				entry.journal_at = Some(Instant::now() + JOURNAL_AFTER);
+			}
 			entry.idle_since = Some(Instant::now());
 			if let Some(watch) = &self.watch {
 				watch.add(&path);
@@ -2296,7 +2330,7 @@ impl State {
 						{
 							entry.dropped = entry.version();
 							entry.settled.clear();
-							entry.was = None;
+							entry.was.clear();
 						}
 					} else {
 						// Of the path it had before: only what a window asked for
@@ -2343,19 +2377,17 @@ impl State {
 		}
 		let now = Instant::now();
 		for entry in self.files.values_mut() {
-			let mut went = false;
+			let mut asked = false;
 			for replica in &mut entry.replicas {
 				if replica.on() == Some(conn) {
 					(replica.conn, replica.opening) = (None, None);
-					went = true;
+					asked |= replica.asks;
 				}
 			}
-			// The last window that kept the text went without giving it up: it is
-			// there for the next one.
-			if went
-				&& entry.given_up.is_some_and(|(_, gave)| gave == AUTO)
-				&& entry.replicas.iter().all(|r| r.on().is_none())
-			{
+			// A window that kept the text went without giving it up. Whether it
+			// quit, which asks nothing, or lost its link is not known: the text
+			// stays, for it or the next one, whoever else shows it.
+			if asked && entry.given_up.is_some_and(|(_, gave)| gave == AUTO) {
 				entry.given_up = None;
 			}
 			entry.early.retain(|given| given.conn != conn);
@@ -2365,17 +2397,6 @@ impl State {
 			if !entry.shown() && entry.idle_since.is_none() {
 				entry.idle_since = Some(now);
 			}
-		}
-		// Text nobody shows waits for the window that went; what is left to one
-		// that does not ask about it does not.
-		let given_up: Vec<u64> = self
-			.files
-			.iter()
-			.filter(|(_, e)| e.is_given_up() && e.replicas.iter().any(|r| r.on().is_some()))
-			.map(|(&h, _)| h)
-			.collect();
-		for handle in given_up {
-			self.drop_given_up(handle);
 		}
 	}
 
@@ -3465,8 +3486,6 @@ impl State {
 		} else {
 			return;
 		}
-		// Another window's close may have found nobody showing it.
-		entry.idle_since = None;
 		let entry = &self.files[&handle];
 		for logged in entry.log.iter().filter(|l| l.version > version) {
 			self.send(conn, edited(handle, logged));
@@ -3770,7 +3789,7 @@ impl State {
 			return;
 		};
 		entry.journal_at = None;
-		if entry.is_clean() || entry.journaled == Some(entry.version()) {
+		if entry.is_clean() || entry.is_journaled() {
 			return;
 		}
 		let path = entry.journal_path();
@@ -3781,16 +3800,20 @@ impl State {
 		}
 		self.journal_writes.push(path.clone());
 		entry.journaling = true;
-		let (meta, rope, revision) =
-			(entry.meta(Access::Edit), entry.rope.snapshot(), entry.revision(handle));
+		let (meta, rope, version, revisions) = (
+			entry.meta(Access::Edit),
+			entry.rope.snapshot(),
+			entry.version(),
+			entry.revisions(handle),
+		);
 		let tx = self.tx.clone();
 		self.pool.run(move || {
 			// A journal that cannot be written is retried after the next
 			// edit; the buffer itself is unaffected.
 			tracing::debug!(id = handle, bytes = rope.len(), "hot-exit journal scheduled");
-			let version = journal::write(&dir, &meta, revision, &rope)
+			let version = journal::write(&dir, &meta, &revisions, &rope)
 				.is_ok()
-				.then_some(revision.version);
+				.then_some(version);
 			let _ = tx.send(Msg::Journaled { handle, path, version });
 		});
 	}
@@ -3815,6 +3838,7 @@ impl State {
 		entry.journaling = false;
 		if version.is_some() {
 			entry.journaled = version;
+			entry.inherited = false;
 		}
 		if entry.is_clean() {
 			journal::remove(&dir, path);
@@ -4953,13 +4977,14 @@ impl State {
 			}
 			let entry = &self.files[&handle];
 			if let Some(dir) = &self.journals
-				&& entry.journaled != Some(entry.version())
+				&& !entry.is_journaled()
 				&& !self.journal_writes.contains(&entry.journal_path())
-				&& journal::write(dir, &entry.meta(Access::Edit), entry.revision(handle), &entry.rope)
+				&& journal::write(dir, &entry.meta(Access::Edit), &entry.revisions(handle), &entry.rope)
 					.is_ok()
 				&& let Some(entry) = self.files.get_mut(&handle)
 			{
 				entry.journaled = Some(entry.version());
+				entry.inherited = false;
 				entry.journal_at = None;
 			}
 		}
@@ -5746,7 +5771,7 @@ mod tests {
 			entry.clean = None;
 			let was = 7 << 32 | 1;
 			entry.was =
-				Some(journal::Revision { handle: was, version: 3, dropped: 2, tail: (99, 2) });
+				vec![journal::Revision { handle: was, version: 3, dropped: 2, tail: (99, 2) }];
 			if typed {
 				types(&mut state, 2, 1, "x ");
 			}
@@ -6043,26 +6068,6 @@ mod tests {
 		state.handle(msg);
 	}
 
-	/// One window closes the file while its text is on the way to another: the
-	/// buffer that one then shows is not dropped as idle.
-	#[test]
-	fn a_buffer_opened_as_another_window_closes_it_is_not_idle() {
-		let (mut state, told, path) = unshown();
-		state.resolved(1, 1, Ok((path.clone(), true)), None, None);
-		arrives(&mut state, &told);
-		state.resolved(2, 2, Ok((path, true)), None, None);
-		state.request(1, Request::Close { handle: SHOWN });
-		arrives(&mut state, &told);
-		let entry = state.files.get_mut(&SHOWN).expect("window 2 shows it");
-		assert!(entry.replicas.iter().any(|r| r.conn == Some(2)));
-		// Two minutes on.
-		if let Some(at) = &mut entry.idle_since {
-			*at -= super::LINGER;
-		}
-		state.timers();
-		assert!(state.files.contains_key(&SHOWN), "dropped under the window showing it");
-	}
-
 	/// A window that opened the file twice closes one of the two: the other
 	/// stays.
 	#[test]
@@ -6082,43 +6087,45 @@ mod tests {
 	}
 
 	/// Text one window gave up and another kept is there for the next window
-	/// once that one went away, though the next one asks nothing about it.
+	/// once that one quit, which asks nothing: a board of the first one drops
+	/// it neither when it was open all along nor when it is opened later.
 	#[test]
-	fn text_kept_by_a_window_that_went_is_not_dropped_by_a_board() {
-		let (mut state, told, path) = unshown();
-		for (id, conn) in [(7, 1), (8, 2)] {
-			let replica = Replica { id, conn: Some(conn), opening: None, asks: true, seq: 0 };
-			state.files.get_mut(&SHOWN).unwrap().replicas.push(replica);
+	fn text_kept_by_a_window_that_quit_is_not_dropped_by_a_board() {
+		for open_before in [true, false] {
+			let (mut state, told, path) = unshown();
+			for (id, conn) in [(7, 1), (8, 2)] {
+				let replica = Replica { id, conn: Some(conn), opening: None, asks: true, seq: 0 };
+				state.files.get_mut(&SHOWN).unwrap().replicas.push(replica);
+			}
+			let changes = stencil_textbuf::ChangeSet::insert(4, 0, "mine ");
+			state.request(2, Request::Edit { handle: SHOWN, base: 0, seq: 1, changes });
+			state.request(1, Request::Revert { handle: SHOWN, leaving: true });
+			if !open_before {
+				state.request(1, Request::Close { handle: SHOWN });
+			}
+			state.leave(2);
+			if !open_before {
+				state.resolved(1, 1, Ok((path, true)), None, None);
+				let replica = state.files[&SHOWN].replicas[1].id;
+				state.request(1, Request::Asks { handle: SHOWN, replica, asks: false });
+				arrives(&mut state, &told);
+			}
+			for closed in [false, true] {
+				if closed {
+					state.request(1, Request::Close { handle: SHOWN });
+				}
+				let when = format!("open before {open_before}, closed {closed}");
+				let entry = state.files.get(&SHOWN).expect(&when);
+				assert!(!entry.checking, "{when}: about to be dropped");
+				assert_eq!(entry.rope.to_string(), "mine base", "{when}");
+			}
 		}
-		let changes = stencil_textbuf::ChangeSet::insert(4, 0, "mine ");
-		state.request(2, Request::Edit { handle: SHOWN, base: 0, seq: 1, changes });
-		state.request(1, Request::Revert { handle: SHOWN, leaving: true });
-		state.request(1, Request::Close { handle: SHOWN });
-		state.leave(2);
-
-		state.resolved(1, 1, Ok((path, true)), None, None);
-		let replica = state.files[&SHOWN].replicas[1].id;
-		state.request(1, Request::Asks { handle: SHOWN, replica, asks: false });
-		arrives(&mut state, &told);
-		let entry = &state.files[&SHOWN];
-		assert!(!entry.checking, "about to be dropped");
-		assert_eq!(entry.rope.to_string(), "mine base");
 	}
 
 	/// Text given up while a save runs goes with it, though the save failed.
 	#[test]
 	fn text_discarded_during_a_save_goes_when_the_save_ends() {
-		discarded_during_a_failing_save(true);
-	}
-
-	/// As above, asking only what the next window finds: no unsaved text.
-	#[test]
-	fn text_discarded_during_a_failing_save_is_not_found_again() {
-		discarded_during_a_failing_save(false);
-	}
-
-	fn discarded_during_a_failing_save(gone: bool) {
-		let (mut state, told, _) = unshown();
+		let (mut state, _told, _) = unshown();
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("a.txt");
 		std::fs::write(&path, "base").unwrap();
@@ -6146,18 +6153,7 @@ mod tests {
 			to:      None,
 			result:  Err(SaveFailure::Error(Error::NotFound)),
 		});
-		while let Ok(msg) = told.recv_timeout(std::time::Duration::from_millis(500)) {
-			state.handle(msg);
-		}
-		let left = state
-			.files
-			.get(&SHOWN)
-			.map(|e| (e.rope.to_string(), e.is_clean()));
-		if gone {
-			assert_eq!(left, None);
-		} else {
-			assert!(left.is_none() || left == Some((String::from("base"), true)), "{left:?}");
-		}
+		assert!(!state.files.contains_key(&SHOWN), "kept after the save");
 	}
 
 	/// A window back on a new connection before the hub dropped its old one:

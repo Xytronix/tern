@@ -8,6 +8,8 @@ use std::{
 	time::{Duration, Instant},
 };
 
+use stencil_textbuf::Rope;
+
 use super::{
 	client::FileEvent,
 	hub::{Access, Hub, Sink, WATCH_SETTLE},
@@ -17,7 +19,7 @@ use super::{
 	},
 	wire::{Reply, Request, SaveFailure},
 };
-use crate::session::hosts::LOCAL;
+use crate::session::{file::FileRef, hosts::LOCAL};
 
 /// Types `text` in front in `w`, and waits for the hub to have it.
 fn type_known(w: &mut Window, text: &str) {
@@ -191,6 +193,38 @@ fn text_comes_back_to_a_replaced_hub() {
 	}
 }
 
+/// The hub is replaced twice, nobody typing in between: what the window typed
+/// after that still goes in, and another that was away all along has nothing
+/// of its own to give back.
+#[test]
+fn text_comes_back_to_a_hub_replaced_twice() {
+	let (dir, path) = fixture("d.txt", "base\n");
+	let mut hub = hub_in(dir.path());
+	let (mut a, mut b) = (Window::open(&hub, &path), Window::open(&hub, &path));
+	type_known(&mut a, "mine ");
+	b.until(|w| w.text() == "mine base\n");
+	b.files.disconnect(LOCAL);
+	let returned = |e: &FileEvent| matches!(e, FileEvent::Returned { held: true, .. });
+	for typed in ["", "more "] {
+		a.files.disconnect(LOCAL);
+		drop(hub);
+		if !typed.is_empty() {
+			a.type_at(0, typed);
+		}
+		hub = hub_in(dir.path());
+		a.heard.clear();
+		a.files.in_process(LOCAL, &hub);
+		a.until(|w| w.heard(|e| returned(e) || matches!(e, FileEvent::Draft { .. })));
+		assert_eq!(drafts(&a), [""; 0]);
+	}
+	b.files.in_process(LOCAL, &hub);
+	b.until(|w| w.heard(|e| returned(e) || matches!(e, FileEvent::Draft { .. })));
+	assert_eq!(drafts(&b), [""; 0]);
+	for w in [&mut a, &mut b] {
+		w.until(|w| w.text() == "more mine base\n");
+	}
+}
+
 /// The file was saved with other text before the window with the dropped text
 /// returned: that goes in, in conflict in every window, and no save writes over
 /// the file unless told to.
@@ -349,6 +383,46 @@ fn text_reverted_while_away_stays_dropped() {
 	c.until(|w| w.text().starts_with("more "));
 	assert_eq!((a.text(), c.text()), ("more theirs base\n".into(), "more theirs base\n".into()));
 	assert!(drafts(&a).is_empty());
+}
+
+/// A window whose text was given up without a link, and the file opened in it
+/// again before it hears from the hub that the old document is back.
+fn opened_again_after_a_discard() -> (tempfile::TempDir, PathBuf, Window) {
+	let (dir, path) = fixture("a.txt", "text\n");
+	let hub = hub();
+	let mut w = Window::open(&hub, &path);
+	type_known(&mut w, "unsaved ");
+	w.files.disconnect(LOCAL);
+	dont_save(&mut w);
+	w.files.in_process(LOCAL, &hub);
+	w.doc = w.files.open(&FileRef::local(&path), true);
+	(w.rope, w.loaded) = (Rope::new(), false);
+	w.heard.clear();
+	// A slow link: the hub is done with all it was sent before the window
+	// hears of any of it.
+	thread::sleep(Duration::from_millis(300));
+	(dir, path, w)
+}
+
+/// Text given up without a link: the document opened again before that is
+/// settled stays open at the hub.
+#[test]
+fn a_file_opened_again_outlives_the_text_given_up_before() {
+	let (_dir, path, mut w) = opened_again_after_a_discard();
+	w.until(|w| w.loaded);
+	w.type_at(0, "typed ");
+	save(&mut w);
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed text\n");
+}
+
+/// As above, typing once the text given up is gone from the new one.
+#[test]
+fn a_file_opened_again_loses_the_text_given_up_before_it_is_typed_in() {
+	let (_dir, path, mut w) = opened_again_after_a_discard();
+	w.until(|w| w.loaded && w.text() == "text\n");
+	w.type_at(0, "typed ");
+	save(&mut w);
+	assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed text\n");
 }
 
 /// Don't Save with the link down, a rename, and a hub that has the text from

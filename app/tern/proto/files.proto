@@ -54,8 +54,9 @@ message Meta {
   bool restored = 10;
   // The file on disk; unset for a new file not saved yet (or removed).
   Disk disk = 11;
-  // Only in a hot-exit journal: what its text is of.
-  Revision revision = 12;
+  // Only in a hot-exit journal: what its text is of, then the buffers of
+  // earlier hubs that one went on from, latest first.
+  repeated Revision revisions = 12;
 }
 
 // A version of a hub's buffer, by which a window's text of that buffer is

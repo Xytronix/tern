@@ -1442,7 +1442,7 @@ impl From<&Meta> for pb::Meta {
 			clean:         meta.clean,
 			restored:      meta.restored,
 			disk:          meta.disk.map(pb::Disk::from),
-			revision:      None,
+			revisions:     Vec::new(),
 		}
 	}
 }

@@ -1900,9 +1900,8 @@ impl Files {
 	/// The window leaves `doc` without saving: its unsaved changes go, unless
 	/// another window shows them and asks about them itself
 	/// ([`Files::set_asks`]). What the hub does not have yet stays here, unless
-	/// a save asked before needs it. An older hub cannot tell and is asked
-	/// nothing ([`Files::pump`]): it drops the text once the last window closes
-	/// the file.
+	/// a save asked before needs it. An older hub cannot tell who shows the
+	/// text: it drops it for every window, as for [`Files::revert`].
 	pub fn discard(&mut self, doc: u64) {
 		self.forsake(doc);
 		if let Some(d) = self.docs.get_mut(&doc) {
@@ -1916,8 +1915,7 @@ impl Files {
 	/// and what goes in before that goes with it.
 	pub fn leaving(&self, doc: u64) -> Option<String> {
 		let d = self.docs.get(&doc)?;
-		let link = self.links.get(&d.host);
-		(d.leaves() && link.is_none_or(Link::answers_saves)).then(|| link_down().to_string())
+		d.leaves().then(|| link_down().to_string())
 	}
 
 	/// The user drops file `doc`'s unsaved text: what waits to go back to its
@@ -2083,9 +2081,6 @@ impl Files {
 			})
 			.count();
 		for held in d.held.drain(..due) {
-			if one && matches!(held, Held::Revert { leaving: true }) {
-				continue;
-			}
 			closed |= matches!(held, Held::Close);
 			if matches!(held, Held::Revert { leaving: true }) {
 				d.told = Some(false);
@@ -3451,10 +3446,55 @@ mod save_tests {
 		assert_eq!(answers(&hub.saved(0)), [(true, vec![])]);
 		assert!(!hub.files.give_up(hub.doc, lost));
 		assert_eq!(answers(&hub.files.poll().collect::<Vec<_>>()), [(false, vec![lost])]);
-		// Such a daemon would drop every window's text: it is not asked to.
-		hub.asked();
-		hub.files.discard(hub.doc);
-		assert!(hub.asked().is_empty());
+	}
+
+	/// An older daemon keeps the copy of a window that quit, and with it the
+	/// text: Don't Save still drops it for good.
+	#[test]
+	fn dont_save_drops_text_an_older_daemon_keeps_for_a_window_that_quit() {
+		let (_dir, path) = fixture("a.txt", "base\n");
+		let hub = hub();
+		let mut quit = Window::open(&hub, &path);
+		quit.type_at(0, "mine ");
+		quit.until(|w| w.heard(|e| matches!(e, FileEvent::Edited { ack: true, .. })));
+		drop(quit);
+
+		// The updated window. A hub that reads no `leaving` is an older one.
+		let (client, sent) = recording(SAVE_ANSWERS_LEVEL - 1, None);
+		let (tx, replies) = flume::unbounded();
+		let sink = Sink::Values(Arc::new(move |reply| {
+			let _ = tx.send(reply);
+		}));
+		let conn = hub.attach(Access::Edit, sink);
+		let mut files = Files::new();
+		files.connect(LOCAL, &client);
+		let doc = files.open(&FileRef::local(&path), true);
+		let ask = || {
+			let asked = std::mem::take(&mut *sent.lock());
+			for request in asked {
+				if let crate::daemon::wire::Request::File(request) = request {
+					hub.request(conn, match request {
+						Request::Revert { handle, .. } => Request::Revert { handle, leaving: false },
+						request => request,
+					});
+				}
+			}
+		};
+		loop {
+			ask();
+			let reply = replies
+				.recv_timeout(std::time::Duration::from_secs(10))
+				.expect("the text");
+			client.hear(crate::daemon::wire::Reply::File(reply));
+			if files.poll().any(|e| matches!(e, FileEvent::Loaded { .. })) {
+				break;
+			}
+		}
+		assert!(files.dirty(doc), "the unsaved text of the window that quit");
+		files.discard(doc);
+		files.close(doc);
+		ask();
+		Window::open(&hub, &path).until(|w| w.text() == "base\n");
 	}
 
 	/// A save held without a link and sent to a daemon that answers each save is

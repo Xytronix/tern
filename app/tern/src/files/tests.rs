@@ -28,7 +28,7 @@ pub(super) struct Window {
 	/// The document.
 	pub(super) doc:    u64,
 	/// The replica.
-	rope:              Rope,
+	pub(super) rope:   Rope,
 	/// Its text is complete.
 	pub(super) loaded: bool,
 	/// Everything heard, in order.
@@ -668,56 +668,6 @@ fn a_rename_while_reconnecting_is_told_once_back() {
 	save(&mut a);
 	assert_eq!(std::fs::read_to_string(&new).unwrap(), "offline text\n");
 	assert!(!old.exists());
-}
-
-/// Text given up without a link, and the file opened again before the window
-/// hears from the hub that the old document is back: the new one stays open
-/// there.
-#[test]
-fn a_file_opened_again_outlives_the_text_given_up_before() {
-	let (_dir, path) = fixture("a.txt", "text\n");
-	let hub = hub();
-	let mut w = Window::open(&hub, &path);
-	w.type_at(0, "unsaved ");
-	w.until(|w| w.heard(|e| matches!(e, FileEvent::Edited { ack: true, .. })));
-	w.files.disconnect(LOCAL);
-	w.files.discard(w.doc);
-	w.files.close(w.doc);
-	w.files.in_process(LOCAL, &hub);
-	w.doc = w.files.open(&FileRef::local(&path), true);
-	(w.rope, w.loaded) = (Rope::new(), false);
-	w.heard.clear();
-	// A slow link: the hub is done with all it was sent before the window
-	// hears of any of it.
-	thread::sleep(Duration::from_millis(300));
-	w.until(|w| w.loaded);
-	w.type_at(0, "typed ");
-	save(&mut w);
-	assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed text\n");
-}
-
-/// As above, typing once the text given up is gone from the new one.
-#[test]
-fn a_file_opened_again_loses_the_text_given_up_before_it_is_typed_in() {
-	let (_dir, path) = fixture("a.txt", "text\n");
-	let hub = hub();
-	let mut w = Window::open(&hub, &path);
-	w.type_at(0, "unsaved ");
-	w.until(|w| w.heard(|e| matches!(e, FileEvent::Edited { ack: true, .. })));
-	w.files.disconnect(LOCAL);
-	w.files.discard(w.doc);
-	w.files.close(w.doc);
-	w.files.in_process(LOCAL, &hub);
-	w.doc = w.files.open(&FileRef::local(&path), true);
-	(w.rope, w.loaded) = (Rope::new(), false);
-	w.heard.clear();
-	// A slow link: the hub is done with all it was sent before the window
-	// hears of any of it.
-	thread::sleep(Duration::from_millis(300));
-	w.until(|w| w.loaded && w.text() == "text\n");
-	w.type_at(0, "typed ");
-	save(&mut w);
-	assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed text\n");
 }
 
 #[test]
