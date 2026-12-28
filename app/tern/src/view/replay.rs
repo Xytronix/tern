@@ -132,7 +132,6 @@ pub fn start(app: &mut Tern, dir: &Path) -> Result<(), String> {
 				screen: Bytes::from(screen),
 				instance: 0,
 				restart_id: 0,
-				program: 0,
 			});
 			let bytes = Bytes::from(history);
 			client.replay(Reply::History {

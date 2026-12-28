@@ -241,10 +241,6 @@ impl<T: Link + 'static> From<T> for Box<dyn Link> {
 pub trait DeferredInput: Send {
 	/// Queues raw user input in arrival order.
 	fn write(&mut self, bytes: &[u8]);
-	/// Queues input an input method composed ([`Terminal::composed`]).
-	fn write_composed(&mut self, bytes: &[u8]) {
-		self.write(bytes);
-	}
 	/// Queues a paste including all original clipboard flavors.
 	fn paste(&mut self, text: &str, flavors: Vec<(String, Vec<u8>)>);
 }
@@ -254,12 +250,6 @@ pub trait DeferredInput: Send {
 pub trait Link: Send {
 	/// Sends input to the program.
 	fn write(&mut self, bytes: &[u8]);
-	/// Sends input an input method composed for the program this mirror shows
-	/// ([`Terminal::composed`]). A far end that can tell gives it to no program
-	/// that took that one's place.
-	fn write_composed(&mut self, bytes: &[u8]) {
-		self.write(bytes);
-	}
 	/// Resizes the program's pseudoterminal to `cols`×`rows` cells covering
 	/// `width`×`height` pixels.
 	fn resize(&mut self, cols: u16, rows: u16, width: u16, height: u16);
@@ -787,8 +777,6 @@ pub struct Terminal {
 	held:            Option<Vec<Held>>,
 	/// A host transferring earlier work to a newly resumed program.
 	deferred:        Option<Box<dyn DeferredInput>>,
-	/// What is written now was composed ([`Terminal::composed`]).
-	composed:        bool,
 	/// Its program started with Tern's shell integration
 	/// ([`Terminal::integrated`]).
 	integrated:      bool,
@@ -796,8 +784,8 @@ pub struct Terminal {
 
 /// Input held back for a shell's first prompt ([`Terminal::expect_prompt`]).
 enum Held {
-	/// Typed bytes, and whether they were composed ([`Terminal::composed`]).
-	Keys(Vec<u8>, bool),
+	/// Typed bytes.
+	Keys(Vec<u8>),
 	/// A paste ([`Terminal::paste`]): its text and the clipboard's other
 	/// flavors.
 	Paste(String, Vec<(String, Vec<u8>)>),
@@ -984,7 +972,6 @@ impl Terminal {
 			asking: None,
 			held: None,
 			deferred: None,
-			composed: false,
 			integrated,
 		})
 	}
@@ -1035,7 +1022,6 @@ impl Terminal {
 			asking: None,
 			held: None,
 			deferred: None,
-			composed: false,
 			integrated: false,
 		})
 	}
@@ -1066,7 +1052,6 @@ impl Terminal {
 			asking:              None,
 			held:                None,
 			deferred:            None,
-			composed:            false,
 			integrated:          false,
 		}
 	}
@@ -1107,10 +1092,8 @@ impl Terminal {
 			return true;
 		}
 		match held.last_mut() {
-			Some(Held::Keys(keys, composed)) if *composed == self.composed => {
-				keys.extend_from_slice(bytes);
-			},
-			_ => held.push(Held::Keys(bytes.to_vec(), self.composed)),
+			Some(Held::Keys(keys)) => keys.extend_from_slice(bytes),
+			_ => held.push(Held::Keys(bytes.to_vec())),
 		}
 		let screen = self.state.screen_mut();
 		screen.ahead_type(bytes);
@@ -1127,8 +1110,7 @@ impl Terminal {
 		}
 		for input in self.held.take().unwrap_or_default() {
 			match input {
-				Held::Keys(bytes, true) => self.composed(|term| term.send(&bytes)),
-				Held::Keys(bytes, false) => self.send(&bytes),
+				Held::Keys(bytes) => self.send(&bytes),
 				Held::Paste(text, flavors) => self.paste(&text, flavors),
 			}
 		}
@@ -1379,16 +1361,6 @@ impl Terminal {
 		self.deferred = input;
 	}
 
-	/// Runs `write`, whose input an input method composed for the program shown
-	/// here: it reaches no program that took that one's place
-	/// ([`Link::write_composed`]).
-	pub fn composed<R>(&mut self, write: impl FnOnce(&mut Self) -> R) -> R {
-		self.composed = true;
-		let out = write(self);
-		self.composed = false;
-		out
-	}
-
 	/// Writes raw input and returns the viewport to the live screen. Writes to
 	/// an exited program are dropped, and so are host TSP events for a
 	/// surface the program has closed since the writer saw it
@@ -1398,11 +1370,7 @@ impl Terminal {
 	pub fn write(&mut self, bytes: &[u8]) {
 		self.state.screen_mut().scroll_display(i32::MIN);
 		if let Some(input) = &mut self.deferred {
-			if self.composed {
-				input.write_composed(bytes);
-			} else {
-				input.write(bytes);
-			}
+			input.write(bytes);
 			return;
 		}
 		#[cfg(unix)]
@@ -2179,7 +2147,6 @@ impl Terminal {
 		match &mut self.backend {
 			#[cfg(native)]
 			Backend::Pty(local) => local.send(bytes),
-			Backend::Remote { link, .. } if self.composed => link.write_composed(bytes),
 			Backend::Remote { link, .. } => link.write(bytes),
 		}
 	}

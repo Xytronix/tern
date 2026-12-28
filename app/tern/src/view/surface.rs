@@ -76,10 +76,7 @@
 //! document clock ([`Plays`], [`pump`]), whichever pane has focus by then,
 //! so a recorded turn streams in while the script moves elsewhere.
 
-use std::{
-	cell::Cell, cmp::Ordering, collections::VecDeque, fmt, path::PathBuf, rc::Rc, str::FromStr,
-	sync::Arc,
-};
+use std::{cell::Cell, collections::VecDeque, fmt, path::PathBuf, rc::Rc, str::FromStr, sync::Arc};
 
 use serde_json::{Value, json};
 #[cfg(native)]
@@ -209,127 +206,70 @@ pub struct Views {
 	in_sight:      bool,
 }
 
-/// What a grid's field types into as of the last [`Views::sync`]: an editor
-/// of a surface, or the program at its cells (`None`). State of the grid's
-/// root: a surface that closes takes its view along, while a composition
-/// goes on in the grid's field.
-struct Typing(Option<Field>);
+/// What a grid's field types into as of the last [`Views::sync`]. State of
+/// the grid's root: a surface that closes takes its view along, while a
+/// composition goes on in the grid's field.
+struct Typing {
+	/// The text field with the program's focus; `None`: the program at the
+	/// cells.
+	field:  Option<Field>,
+	/// The field's chat sleeps, or woke and has not focused one yet.
+	asleep: bool,
+}
 
-/// A surface's field with the program's focus ([`Typing`]).
+/// A surface's text field ([`Typing`]).
 struct Field {
-	key:      SurfaceId,
-	/// The surface's wire id.
+	/// The surface's wire id, which it keeps through a wake.
 	sf:       String,
-	/// The surface slept: its program, once awake, has it back under the same
-	/// wire id but a later handle.
-	asleep:   bool,
 	/// The field's node id.
 	id:       String,
-	/// It is the chat's prompt composer, which may come back under another node
-	/// id after a wake.
+	/// It is the chat's prompt composer, which may come back under another
+	/// node id after a wake.
 	composer: bool,
-}
-
-/// What became of the field a composition is in ([`Typing::now`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FieldNow {
-	/// It has the keys.
-	Here,
-	/// Its chat woke, and no field of it has the focus yet.
-	Waits,
-	/// Something else has them.
-	Gone,
-}
-
-impl Field {
-	/// Whether `surface` is the one typed into. The wire id alone does not say
-	/// so: the pane's next program may open the same one (omp's first is
-	/// always `s:1`). A pane that wakes goes on counting handles where it
-	/// slept, while a program restarted there counts from 1 again.
-	fn is_in(&self, surface: &stencil_term::Surface) -> bool {
-		self.sf == surface.id()
-			&& match surface.key().cmp(&self.key) {
-				Ordering::Less => false,
-				Ordering::Equal => !self.asleep || surface.is_hibernated(),
-				Ordering::Greater => self.asleep,
-			}
-	}
 }
 
 impl Typing {
 	/// What `surfaces` give the keys to now.
 	fn of(surfaces: &stencil_term::Surfaces) -> Self {
-		Self(editing_id(surfaces).and_then(|key| {
-			let surface = surfaces.get(key)?;
+		let field = editing(surfaces).and_then(|surface| {
 			let id = focused_field(surface)?;
 			Some(Field {
-				key,
-				sf: surface.id().to_owned(),
-				asleep: surface.is_hibernated(),
-				id: id.to_owned(),
+				sf:       surface.id().to_owned(),
+				id:       id.to_owned(),
 				composer: is_composer(surface, id),
 			})
-		}))
-	}
-
-	/// Takes the field and its surface as `surfaces` have them, awake again
-	/// say, once the surface has the field back.
-	fn follow(&mut self, surfaces: &stencil_term::Surfaces) {
-		if let Some(field) = &mut self.0
-			&& let Some(surface) = editing_id(surfaces).and_then(|key| surfaces.get(key))
-			&& let Some(id) = surface.doc().focus()
-		{
-			field.key = surface.key();
-			field.asleep = surface.is_hibernated();
-			if field.id != id {
-				id.clone_into(&mut field.id);
-			}
-		}
+		});
+		Self { field, asleep: asleep(surfaces) }
 	}
 
 	/// Whether `surfaces` still give the keys to it.
-	fn now(&self, surfaces: &stencil_term::Surfaces) -> FieldNow {
-		let surface = editing_id(surfaces).and_then(|key| surfaces.get(key));
-		let here = match (&self.0, surface) {
-			(None, surface) => surface.and_then(focused_field).is_none(),
-			(Some(field), Some(surface)) if field.is_in(surface) => {
-				let woke = field.key != surface.key();
-				match surface.doc().focus() {
-					// Its composer may have another id by now, and a question that
-					// one's.
-					Some(id) if woke && field.composer => is_composer(surface, id),
-					Some(id) => id == field.id,
-					// A chat wakes over several frames, its focus maybe last.
-					None if woke => return FieldNow::Waits,
-					None => false,
-				}
-			},
-			_ => false,
+	fn holds(&self, surfaces: &stencil_term::Surfaces) -> bool {
+		let surface = editing(surfaces);
+		let Some(field) = &self.field else {
+			return surface.and_then(focused_field).is_none();
 		};
-		if here { FieldNow::Here } else { FieldNow::Gone }
+		surface
+			.filter(|surface| surface.id() == field.sf)
+			.is_some_and(|surface| match focused_field(surface) {
+				Some(id) => {
+					is_composer(surface, id) == field.composer && (field.composer || id == field.id)
+				},
+				// A chat wakes over several frames, its focus maybe last.
+				None => self.asleep,
+			})
+	}
+
+	/// Notes that the chat of the field `surfaces` still give the keys to fell
+	/// asleep, or is awake with its focus back.
+	fn follow(&mut self, surfaces: &stencil_term::Surfaces) {
+		self.asleep =
+			asleep(surfaces) || self.asleep && editing(surfaces).and_then(focused_field).is_none();
 	}
 }
 
-/// Whether field `id` of `surface` is in the chat's prompt composer.
-fn is_composer(surface: &stencil_term::Surface, id: &str) -> bool {
-	let doc = surface.doc();
-	doc.get(id)
-		.and_then(|field| {
-			std::iter::successors(Some(field), |node| node.parent().and_then(|id| doc.get(id)))
-				.find(|node| part::composer(node) == Some("composer"))
-		})
-		.is_some_and(part::takes_prompts)
-}
-
-/// The program a grid shows, as of the last sync of its pane: state of the
-/// grid's root.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Program {
-	/// How often it was replaced ([`crate::session::Pane::replaced`]).
-	pub replaced:   u64,
-	/// A restart this window asked for is under way
-	/// ([`crate::session::Pane::restarting`]).
-	pub restarting: bool,
+/// The surface that takes the keys ([`editing_id`]).
+fn editing(surfaces: &stencil_term::Surfaces) -> Option<&stencil_term::Surface> {
+	surfaces.get(editing_id(surfaces)?)
 }
 
 /// The text field of `surface` with the program's focus.
@@ -340,13 +280,22 @@ fn focused_field(surface: &stencil_term::Surface) -> Option<&str> {
 	matches!(doc.get(id)?.kind(), Kind::Editor | Kind::Input | Kind::Otp).then_some(id)
 }
 
+/// Whether field `id` of `surface` is in the chat's prompt composer, not in a
+/// question that stands in its place.
+fn is_composer(surface: &stencil_term::Surface, id: &str) -> bool {
+	let doc = surface.doc();
+	std::iter::successors(doc.get(id), |node| node.parent().and_then(|id| doc.get(id)))
+		.find(|node| part::composer(node) == Some("composer"))
+		.is_some_and(part::takes_prompts)
+}
+
 /// The document's capture listener for `Input`, which drops a composition
-/// committed after the program moved the keys from what it was typed into, or
-/// while a restart may have replaced the program already.
+/// committed after the program moved the keys from what it was typed into.
 ///
 /// The views may not have drawn the move yet ([`Views::sync`] drops one still
-/// under way there). One for the composer of a chat that woke waits until that
-/// has the focus. Text typed at once passes.
+/// under way there). Text typed at once passes. Text composed at the cells
+/// still goes to the terminals the tab broadcasts to, whose programs moved
+/// nothing: their line must not go on without it.
 pub fn commit_event(doc: &mut Document, ev: &mut stencil_ui::Event) {
 	let input = ev.target;
 	if doc.input().committing() != Some(input) {
@@ -356,43 +305,19 @@ pub fn commit_event(doc: &mut Document, ev: &mut stencil_ui::Event) {
 		return;
 	};
 	let root = grid.root();
-	let place = grid.with(doc, |_, doc, term| {
-		if doc
-			.state::<Program>(root)
-			.is_some_and(|program| program.restarting)
-		{
-			return FieldNow::Gone;
-		}
-		let Some((term, typing)) = term.zip(doc.state::<Typing>(root)) else {
-			return FieldNow::Here;
-		};
-		let place = typing.now(term.screen().surfaces());
-		if place != FieldNow::Waits {
-			return place;
-		}
-		// Only a composer takes what waited.
-		if typing.0.as_ref().is_none_or(|field| !field.composer) {
-			return FieldNow::Gone;
-		}
-		// Its input waits for the composer already.
-		if term.deferring_input() {
-			return FieldNow::Here;
-		}
-		let queue = crate::session::WakeQueue::default();
-		let text = doc.input_value(input).as_bytes().to_vec();
-		queue.push(crate::session::WakeInput::Composed(text));
-		term.defer_input(Some(Box::new(queue.clone())));
-		super::hold_composed(doc, root, queue);
-		FieldNow::Waits
+	let left = grid.with(doc, |_, doc, term| {
+		let typing = doc.state::<Typing>(root)?;
+		(!typing.holds(term?.screen().surfaces())).then_some(typing.field.is_none())
 	});
-	match place {
-		Some(FieldNow::Gone) => {
-			doc.set_input_value(input, "");
-			doc.drop_composition(input);
-		},
-		Some(FieldNow::Waits) => doc.set_input_value(input, ""),
-		Some(FieldNow::Here) | None => {},
+	let Some(Some(at_cells)) = left else {
+		return;
+	};
+	if at_cells {
+		let text = doc.input_value(input).to_owned();
+		super::broadcast_dropped(doc, root, text);
 	}
+	doc.set_input_value(input, "");
+	doc.drop_composition(input);
 }
 
 /// Whether a pane has the keys ([`PaneCx::focused`]).
@@ -1520,7 +1445,7 @@ impl Views {
 		// not commit into the field that has them now.
 		let (root, input) = (grid.root(), grid.input());
 		match ui.state_mut::<Typing>(root) {
-			Some(typing) if typing.now(surfaces) != FieldNow::Gone => typing.follow(surfaces),
+			Some(typing) if typing.holds(surfaces) => typing.follow(surfaces),
 			typing => {
 				let moved = typing.is_some();
 				ui.set_state(root, Typing::of(surfaces));
@@ -1974,9 +1899,8 @@ impl Views {
 		if sleeping {
 			events.clear();
 		}
-		// What a field kept may be composed text, and is for the program shown.
 		if !typed.is_empty() {
-			term.composed(|term| term.write(typed.as_bytes()));
+			term.write(typed.as_bytes());
 		}
 		if escape {
 			let _ = term.press(stencil_term::Key::Escape, stencil_term::Mods::EMPTY);
@@ -1985,19 +1909,11 @@ impl Views {
 			let _ = term.press(key, stencil_term::Mods::EMPTY);
 		}
 		if !events.is_empty() {
-			let send = |term: &mut Terminal| {
-				term.respond(|s| {
-					for event in &events {
-						s.surface_event(event);
-					}
-				});
-			};
-			// So is a draft edited while the link was lost.
-			if events.iter().any(|event| event["ev"] == "edit") {
-				term.composed(send);
-			} else {
-				send(term);
-			}
+			term.respond(|s| {
+				for event in &events {
+					s.surface_event(event);
+				}
+			});
 			for event in events {
 				self.hear(event);
 			}
@@ -2844,31 +2760,6 @@ pub(super) fn plan(
 }
 
 impl Views {
-	/// The pane shows `program`. In place of another, a composition for that
-	/// one, in its surface or at the cells, ends, though the new one may open a
-	/// surface of the same handle and id.
-	pub(super) fn shows(ui: &mut Document, grid: &mut Grid, program: Program) {
-		let root = grid.root();
-		let shown = ui.state::<Program>(root).copied();
-		if shown == Some(program) {
-			return;
-		}
-		ui.set_state(root, program);
-		if shown.is_some_and(|shown| shown.replaced != program.replaced) {
-			grid.program_replaced();
-			ui.take_state::<Typing>(root);
-			ui.drop_composition(grid.input());
-		}
-	}
-
-	/// The pane's program slept and may have woken, the same one: its chat may
-	/// be back under a later handle, though no screen showed it asleep.
-	pub fn woke(ui: &mut Document, grid: &Grid) {
-		if let Some(Typing(Some(field))) = ui.state_mut::<Typing>(grid.root()) {
-			field.asleep = true;
-		}
-	}
-
 	/// Height needed by the controls open over this pane.
 	pub(super) fn float_height(&self, ui: &Document) -> Option<f32> {
 		self

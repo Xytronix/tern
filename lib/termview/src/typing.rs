@@ -208,19 +208,6 @@ impl Grid {
 		!self.typing.held.is_empty()
 	}
 
-	/// Another program took the place of the one the held typing was for: text
-	/// composed for that one must not reach this one, nor may the rest go on
-	/// with a hole in it.
-	pub fn program_replaced(&mut self) {
-		let held = &mut self.typing.held;
-		if held
-			.iter()
-			.any(|h| matches!(h, Held::Text { composed: true, .. }))
-		{
-			held.clear();
-		}
-	}
-
 	/// The held typing drawn at the cursor: the text typed since the last
 	/// held Return, ⌫ erasing as it goes (other keys draw nothing).
 	pub(crate) fn held_line(&self) -> String {
@@ -232,7 +219,7 @@ impl Grid {
 		let mut line = String::new();
 		for h in held.range(start..) {
 			match h {
-				Held::Text { text, .. } => line.push_str(text),
+				Held::Text(text) => line.push_str(text),
 				Held::Key { key: TermKey::Backspace, .. } => {
 					let last = xutf::graphemes_str(&line).next_back().map_or(0, str::len);
 					line.truncate(line.len() - last);
@@ -248,12 +235,7 @@ impl Grid {
 #[derive(Clone, Debug)]
 pub enum Held {
 	/// Text typed or committed by an input method.
-	Text {
-		/// The text.
-		text:     String,
-		/// An input method composed it ([`Terminal::composed`]).
-		composed: bool,
-	},
+	Text(String),
 	/// A key, encoded for the program as it reads keys once released.
 	Key {
 		/// The key.
@@ -269,7 +251,7 @@ impl Held {
 	/// What it is to the host as it goes ([`TermPolicy::sending`]).
 	const fn sending(&self) -> Sending<'_> {
 		match self {
-			Self::Text { text, .. } => Sending::Text(text.as_str()),
+			Self::Text(text) => Sending::Text(text.as_str()),
 			Self::Key { key, mods, base } => Sending::Key(*key, *mods, *base),
 		}
 	}
@@ -286,9 +268,8 @@ fn signals(key: TermKey, mods: Mods) -> bool {
 /// goes: holds it while the grid holds anything (so it never overtakes what
 /// waits) or the host holds it ([`TermPolicy::holds`]); Ctrl+C over held
 /// typing discards it. A paste and the other keys that signal go on, after
-/// what was held ([`release_held`]). `composed`: an input method composed it.
-/// True when it does not go on now.
-fn hold(doc: &mut Document, root: NodeId, input: Sending<'_>, composed: bool) -> bool {
+/// what was held ([`release_held`]). True when it does not go on now.
+fn hold(doc: &mut Document, root: NodeId, input: Sending<'_>) -> bool {
 	let holding = doc.state::<GridNode>(root).is_some_and(|n| n.grid.holds());
 	match input {
 		Sending::Key(TermKey::Char('c'), Mods::CTRL, _) if holding => {
@@ -321,8 +302,8 @@ fn hold(doc: &mut Document, root: NodeId, input: Sending<'_>, composed: bool) ->
 	let held = &mut node.grid.typing.held;
 	match input {
 		Sending::Text(text) => match held.back_mut() {
-			Some(Held::Text { text: line, composed: was }) if *was == composed => line.push_str(text),
-			_ => held.push_back(Held::Text { text: text.to_owned(), composed }),
+			Some(Held::Text(line)) => line.push_str(text),
+			_ => held.push_back(Held::Text(text.to_owned())),
 		},
 		Sending::Key(key, mods, base) => held.push_back(Held::Key { key, mods, base }),
 		Sending::Paste(_) => {},
@@ -356,8 +337,8 @@ fn send_held(doc: &mut Document, root: NodeId, held: &Held) -> bool {
 			return;
 		};
 		match held {
-			Held::Text { text, composed } => {
-				grid.send_typed(ui, term, false, |term| write_text(term, text, *composed));
+			Held::Text(text) => {
+				grid.send_typed(ui, term, false, |term| term.write(text.as_bytes()));
 			},
 			&Held::Key { key, mods, base } => {
 				let sending = key == TermKey::Enter && mods == Mods::EMPTY;
@@ -520,7 +501,7 @@ pub fn keydown(doc: &mut Document, root: NodeId, ev: &mut Event) {
 fn perform(doc: &mut Document, root: NodeId, pressed: &KeyPress, press: Press) -> bool {
 	if let Press::Send(key, mods) = press {
 		let sending = Sending::Key(key, mods, pressed.us_char());
-		if hold(doc, root, sending, false) {
+		if hold(doc, root, sending) {
 			show_held(doc, root);
 			return true;
 		}
@@ -600,7 +581,6 @@ pub fn input(doc: &mut Document, root: NodeId, ev: &Event) {
 		return;
 	}
 	doc.set_input_value(ev.target, "");
-	let composed = doc.input().committing() == Some(ev.target);
 	let sending = if commits_as_paste(&text) {
 		Sending::Paste(&text)
 	} else {
@@ -608,7 +588,7 @@ pub fn input(doc: &mut Document, root: NodeId, ev: &Event) {
 	};
 	// Before the host's own editing: text typed while something is held
 	// waits behind it.
-	if hold(doc, root, sending, composed) {
+	if hold(doc, root, sending) {
 		show_held(doc, root);
 		return;
 	}
@@ -639,7 +619,7 @@ pub fn input(doc: &mut Document, root: NodeId, ev: &Event) {
 					grid.draw(ui, term);
 				}
 			} else {
-				grid.send_typed(ui, term, false, |term| write_text(term, &text, composed));
+				grid.send_typed(ui, term, false, |term| term.write(text.as_bytes()));
 				grid.draw(ui, term);
 			}
 		}
@@ -652,15 +632,6 @@ pub fn input(doc: &mut Document, root: NodeId, ev: &Event) {
 		doc.emit(root, TermAction::Paste(text));
 	}
 	doc.emit(root, TermAction::Typed);
-}
-
-/// Writes `text`, `composed` by an input method or typed, to the program.
-fn write_text(term: &mut Terminal, text: &str, composed: bool) {
-	if composed {
-		term.composed(|term| term.write(text.as_bytes()));
-	} else {
-		term.write(text.as_bytes());
-	}
 }
 
 /// What a key sent to the program means to the echo predictor.

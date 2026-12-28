@@ -354,11 +354,6 @@ pub(in crate::view) fn asleep() -> Asleep {
 }
 
 fn asleep_with_surface(id: &str) -> Asleep {
-	asleep_on(Client::replaying(wire::VERSION), id)
-}
-
-/// [`asleep_with_surface`], `client` its daemon's.
-fn asleep_on(client: Client, id: &str) -> Asleep {
 	let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
 	let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
 	app.session.set_wake(stencil_thread::Wake::Noop);
@@ -373,6 +368,7 @@ fn asleep_on(client: Client, id: &str) -> Asleep {
 		plugins:  None,
 		window:   Some(String::new()),
 	};
+	let client = Client::replaying(wire::VERSION);
 	app.session.attach(client.clone(), welcome);
 	while app.session.tabs.len() < 2 {
 		app.session.new_tab();
@@ -610,7 +606,6 @@ impl PhoneHost {
 			screen: bytes::Bytes::from(editing_chat(60).save_live()),
 			instance: 1,
 			restart_id: 0,
-			program: 0,
 		});
 		self.client.hear(wire::Reply::Synced {
 			pane,
@@ -1244,7 +1239,6 @@ fn woke(app: &mut Tern, client: &Client, id: u64) {
 		screen:     live.save().into(),
 		instance:   1,
 		restart_id: 0,
-		program:    0,
 	});
 	app.session.poll();
 	app.render();
@@ -1550,7 +1544,6 @@ fn resend(
 		wake_error,
 		instance: 1,
 		history_lines: 0,
-		program: 1,
 	});
 	app.session.poll();
 }
@@ -1607,7 +1600,6 @@ pub(in crate::view) fn confirm_restart(app: &mut Tern, client: &Client, id: u64)
 		screen: stencil_term::Screen::new(80, 24).save().into(),
 		instance: 1,
 		restart_id,
-		program: 0,
 	});
 	app.session.poll();
 }
@@ -3333,19 +3325,6 @@ impl Composing {
 		this
 	}
 
-	/// A pane this window started in its daemon instead, its program showing
-	/// the chat; no screen of the daemon's came for it yet.
-	fn started() -> (Self, Client) {
-		let Asleep { mut app, other: pane, client, .. } = asleep();
-		app.session.select_tab(1);
-		app.render();
-		let input = app.stage.grid(&app.ui, pane).unwrap().input();
-		let mut this = Self { app, pane, input, now: 50.0 };
-		this.feed(&chat_surface(1));
-		this.app.ui.focus(input);
-		(this, client)
-	}
-
 	/// A sleeping pane's composer instead, and what waking it needs.
 	fn asleep() -> (Self, stencil_term::FrozenSurfaceArchive, Client) {
 		let Asleep { app, pane, archive, client, .. } = asleep();
@@ -3364,27 +3343,8 @@ impl Composing {
 		(surface.key(), surface.id().to_owned())
 	}
 
-	/// The daemon sends the pane's live `screen`, of lifecycle `instance`. It
-	/// is too old to number the pane's programs.
-	fn snapshot(
-		&mut self,
-		client: &Client,
-		screen: &stencil_term::Screen,
-		instance: u64,
-		restart_id: u64,
-	) {
-		self.snapshot_of(client, screen, instance, restart_id, 0);
-	}
-
-	/// [`Self::snapshot`], the pane's `program` numbered.
-	fn snapshot_of(
-		&mut self,
-		client: &Client,
-		screen: &stencil_term::Screen,
-		instance: u64,
-		restart_id: u64,
-		program: u64,
-	) {
+	/// The daemon sends the pane's live `screen`, of lifecycle `instance`.
+	fn snapshot(&mut self, client: &Client, screen: &stencil_term::Screen, instance: u64) {
 		client.replay(wire::Reply::Snapshot {
 			pane: crate::session::hosts::native(self.pane),
 			cols: 80,
@@ -3393,8 +3353,7 @@ impl Composing {
 			keep_open: false,
 			screen: screen.save().into(),
 			instance,
-			restart_id,
-			program,
+			restart_id: 0,
 		});
 		self.app.stage.reclaim_terms(&mut self.app.session);
 		self.app.session.poll();
@@ -3527,18 +3486,26 @@ fn cells() -> stencil_term::Screen {
 }
 
 /// Text composed at the cells ends there when the program opens a surface
-/// with a focused editor, though the grid's field keeps the keyboard.
+/// with a focused editor, though the grid's field keeps the keyboard. So it
+/// does where a chat slept before.
 #[test]
 fn a_composition_at_the_cells_ends_when_an_editor_opens() {
-	let mut t = Composing::new();
-	let _rx = t.wake(cells());
-	t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
-	t.frame();
-	let preedit = t.app.ui.node(t.input).input().preedit();
-	assert_eq!(preedit.map(|p| p.text.as_str()), Some("かな"), "the cells keep it");
-	t.app.ui.drain_host_requests(&mut Vec::new());
-	t.feed(&chat_surface(1));
-	t.assert_dropped();
+	for mut t in [Composing::new(), Composing::asleep().0] {
+		let _rx = t.wake(cells());
+		t.app.ui.focus(t.input);
+		t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
+		t.frame();
+		let preedit = t.app.ui.node(t.input).input().preedit();
+		assert_eq!(preedit.map(|p| p.text.as_str()), Some("かな"), "the cells keep it");
+		t.app.ui.drain_host_requests(&mut Vec::new());
+		t.feed(&chat_surface(1));
+		t.assert_dropped();
+	}
+}
+
+/// What the pane's program received since the last call.
+fn received(rx: &flume::Receiver<Vec<u8>>) -> String {
+	String::from_utf8(rx.drain().flatten().collect()).unwrap()
 }
 
 /// How a host commits a composition ([`Composing::input`]).
@@ -3581,9 +3548,6 @@ fn a_commit_before_the_next_frame_never_reaches_another_field() {
 					t.app.render();
 				}
 				t.input(InputEvent::Text("かな".into()));
-				let received = |rx: &flume::Receiver<Vec<u8>>| {
-					String::from_utf8(rx.drain().flatten().collect()).unwrap()
-				};
 				let got = received(&rx);
 				assert_eq!(got.matches("かな").count(), usize::from(!moves), "{how:?}: {got:?}");
 				if moves {
@@ -3728,294 +3692,60 @@ fn a_composition_outlasts_its_pane_waking() {
 	}
 }
 
-/// A pane that wakes with another surface over its chat, or with another
-/// field focused, ends the composition.
-#[test]
-fn a_composition_ends_when_its_pane_wakes_in_another_field() {
-	let composer = r#"{"composerPart":"composer"}"#;
-	for (from, to) in [("\"s1\"", "\"s2\""), (composer, "{}")] {
-		let (mut t, ..) = Composing::asleep();
-		t.compose("かな");
-		let mut screen = waking_screen();
-		let chat = String::from_utf8(chat_surface(1)).unwrap();
-		assert!(chat.contains(from));
-		screen.feed(chat.replace(from, to).replace("\"ed\"", "\"q\"").as_bytes());
-		t.wake(screen);
-		t.assert_dropped();
-	}
-}
-
-/// A restart, this window's or another's, puts another chat in the pane,
-/// though its surface has the handle and the wire id of the one before.
-#[test]
-fn a_composition_ends_when_its_pane_restarts() {
-	for here in [true, false] {
-		let (mut t, _, client) = Composing::asleep();
-		t.compose("かな");
-		let before = t.surface();
-		if here {
-			t.app.session.restart(t.pane);
-		}
-		let asked = t.app.session.pane(t.pane).unwrap().restart_id;
-		assert_eq!(asked.is_some(), here);
-		t.snapshot(&client, &chat_screen(1), 1, asked.unwrap_or(7));
-		assert_eq!(t.surface(), before);
-		t.assert_dropped();
-	}
-}
-
-/// So does one typed at the cells of a program without a surface.
-#[test]
-fn a_composition_at_the_cells_ends_when_its_pane_restarts() {
-	for here in [true, false] {
-		let (mut t, _, client) = Composing::asleep();
-		let blank = stencil_term::Screen::with_config(80, 24, stencil_term::Config::default());
-		t.snapshot(&client, &blank, 1, 0);
-		t.app.ui.focus(t.input);
-		t.app
-			.ui
-			.handle_input(InputEvent::Preedit { text: "かな".into(), cursor: None });
-		t.frame();
-		let preedit = t.app.ui.node(t.input).input().preedit();
-		assert_eq!(preedit.map(|p| p.text.as_str()), Some("かな"));
-		t.app.ui.drain_host_requests(&mut Vec::new());
-
-		if here {
-			t.app.session.restart(t.pane);
-		}
-		let asked = t.app.session.pane(t.pane).unwrap().restart_id;
-		assert_eq!(asked.is_some(), here);
-		t.snapshot(&client, &blank, 2, asked.unwrap_or(7));
-		t.assert_dropped();
-	}
-}
-
-/// When the text was composed at the cells, as the link to the pane's daemon
-/// went.
-#[derive(Clone, Copy, Debug)]
-enum Link {
-	/// Before it dropped; it came back by itself, the pane's screen kept.
-	Dropped,
-	/// Before it was lost, the pane's terminal with it.
-	Lost,
-	/// Between losing it and the next screen.
-	Down,
-}
-
-/// So does one typed there when the pane's daemon went and the next one, whose
-/// instances count from 1 again, sends the screen of the program it started
-/// instead, or the same one restarted it meanwhile. The same program's screen
-/// leaves the composition be.
-#[test]
-fn a_composition_at_the_cells_ends_when_its_program_went_with_its_daemon() {
-	for link in [Link::Lost, Link::Down, Link::Dropped] {
-		for (run, instance, keeps) in [(8, 1, false), (7, 2, false), (7, 1, true)] {
-			let (mut t, _, client) = Composing::asleep();
-			let panes: Vec<u64> = (t.app.session.panes.iter())
-				.map(|p| crate::session::hosts::native(p.id))
-				.collect();
-			client.replay(wire::Reply::Panes { epoch: 7, panes: panes.clone() });
-			t.snapshot(&client, &cells(), 1, 0);
-			t.app.ui.focus(t.input);
-			if matches!(link, Link::Lost | Link::Down) {
-				if matches!(link, Link::Lost) {
-					t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
-					t.frame();
-				}
-				t.app.stage.reclaim_terms(&mut t.app.session);
-				t.app.session.lose_terminals();
-				t.frame();
-			}
-			if matches!(link, Link::Down | Link::Dropped) {
-				t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
-				t.frame();
-			}
-			t.app.ui.drain_host_requests(&mut Vec::new());
-			client.replay(wire::Reply::Panes { epoch: run, panes });
-			t.snapshot(&client, &cells(), instance, 0);
-			if keeps {
-				let preedit = t.app.ui.node(t.input).input().preedit();
-				let preedit = preedit.map(|p| p.text.as_str());
-				assert_eq!(preedit, Some("かな"), "{link:?}, the same program");
-			} else {
-				t.assert_dropped();
-			}
-		}
-	}
-}
-
-/// A program this window started before its daemon said which run it is
-/// belongs to that run: its own screen leaves the composition be, and the
-/// next run's ends it.
-#[test]
-fn a_composition_outlasts_only_the_run_its_program_started_in() {
-	for (run, keeps) in [(7, true), (8, false)] {
-		let (mut t, client) = Composing::started();
-		let panes: Vec<u64> = (t.app.session.panes.iter())
-			.map(|p| crate::session::hosts::native(p.id))
-			.collect();
-		client.replay(wire::Reply::Panes { epoch: 7, panes: panes.clone() });
-		t.app.stage.reclaim_terms(&mut t.app.session);
-		t.app.session.poll();
-		t.compose("かな");
-		client.replay(wire::Reply::Panes { epoch: run, panes });
-		t.snapshot(&client, &chat_screen(1), 1, 0);
-		if keeps {
-			t.assert_composing("かな");
-		} else {
-			t.assert_dropped();
-		}
-	}
-}
-
-/// One in a sleeping pane's composer goes on when the link is lost and the
-/// pane is awake by the time it is back, its chat under a new handle.
+/// One in a chat's composer goes on when the link is lost and the pane woke by
+/// the time it is back, its chat under a new handle, whether the window saw
+/// it asleep or not.
 #[test]
 fn a_composition_outlasts_its_pane_waking_while_the_link_was_lost() {
-	let (mut t, _, client) = Composing::asleep();
-	t.compose("かな");
-	let (frozen, id) = t.surface();
-	t.app.session.lose_terminals();
-	t.frame();
-	let mut screen = waking_screen();
-	screen.feed(&chat_surface(1));
-	t.snapshot(&client, &screen, 2, 0);
-	let (live, live_id) = t.surface();
-	assert_ne!(live, frozen);
-	assert_eq!(live_id, id);
-	t.assert_composing("かな");
-}
-
-/// A window whose link was down as another restarted the pane gets the new
-/// program's screen without word of the restart, its chat under the handle
-/// and the wire id of the one before. The same program's screen, sent again,
-/// leaves the composition be.
-#[test]
-fn a_composition_ends_when_its_pane_restarted_while_the_link_was_down() {
-	for (started_here, restarted) in [(false, false), (false, true), (true, false), (true, true)] {
-		let (mut t, client) = if started_here {
-			Composing::started()
-		} else {
-			let (mut t, _, client) = Composing::asleep();
-			t.snapshot(&client, &chat_screen(1), 1, 0);
-			(t, client)
-		};
-		t.compose("かな");
-		let before = t.surface();
-		t.snapshot(&client, &chat_screen(1), 1 + u64::from(restarted), 0);
-		assert_eq!(t.surface(), before);
-		if restarted {
-			t.assert_dropped();
-		} else {
-			t.assert_composing("かな");
-		}
-	}
-}
-
-/// So does one in a pane that slept as the link went down: only its surface's
-/// handle, counted from 1 again, tells the restart from a wake.
-#[test]
-fn a_composition_ends_when_its_sleeping_pane_restarted_while_the_link_was_down() {
-	let (mut t, _, client) = Composing::asleep();
-	t.compose("かな");
-	let before = t.surface();
-	t.snapshot(&client, &chat_screen(1), 1, 0);
-	assert_eq!(t.surface(), before);
-	t.assert_dropped();
-}
-
-/// A pane that falls asleep keeps the composition in its composer, unless it
-/// was restarted before it slept while the link was down.
-#[test]
-fn a_composition_outlasts_its_pane_falling_asleep_but_no_restart_before() {
-	for (instance, restarted) in [(2, false), (3, true)] {
+	for seen_asleep in [true, false] {
 		let (mut t, _, client) = Composing::asleep();
-		let pane = t.app.session.pane(t.pane).unwrap();
-		let frozen = pane.hibernate_meta.as_ref().unwrap();
-		let asleep = wire::Reply::Hibernated {
-			pane: crate::session::hosts::native(t.pane),
-			snapshot: frozen.snapshot,
-			title: frozen.title.clone(),
-			cwd: frozen.cwd.clone(),
-			cols: frozen.cols,
-			rows: frozen.rows,
-			omp_session_file: None,
-			keep_awake: false,
-			header: frozen.header.clone(),
-			tail_screen: frozen.tail_screen.clone(),
-			tail_chunks: 1,
-			loaded_chunks: frozen.loaded.clone(),
-			wake_error: None,
-			instance,
-			history_lines: 0,
-			program: 0,
-		};
-		t.snapshot(&client, &chat_screen(10), 1, 0);
+		if !seen_asleep {
+			t.snapshot(&client, &chat_screen(1), 1);
+		}
 		t.compose("かな");
-		let before = t.surface();
-		client.replay(asleep);
-		t.app.session.poll();
+		let (before, id) = t.surface();
+		t.app.session.lose_terminals();
 		t.frame();
-		assert!(t.app.session.pane(t.pane).unwrap().hibernated);
-		assert_eq!(t.surface(), before);
-		if restarted {
-			t.assert_dropped();
-		} else {
-			t.assert_composing("かな");
-		}
+		let mut screen = waking_screen();
+		screen.feed(&chat_surface(1));
+		t.snapshot(&client, &screen, 3);
+		let (live, live_id) = t.surface();
+		assert_ne!(live, before);
+		assert_eq!(live_id, id);
+		t.assert_composing("かな");
 	}
 }
 
-/// What the pane's program received since the last call.
-fn received(rx: &flume::Receiver<Vec<u8>>) -> String {
-	String::from_utf8(rx.drain().flatten().collect()).unwrap()
-}
-
-/// This window restarts an awake pane, whose old screen shows until the new
-/// program's comes: the daemon may have replaced the program already, so a
-/// commit made meanwhile goes to neither. One made after the restart failed
-/// goes to the program that stayed.
+/// A pane that falls asleep keeps the composition in its composer.
 #[test]
-fn a_commit_after_this_windows_restart_reaches_no_program() {
-	for how in [Commit::Ended, Commit::Drawn, Commit::Text] {
-		for fails in [false, true] {
-			let (mut t, _, client) = Composing::asleep();
-			let rx = t.wake(chat_screen(1));
-			t.compose("かな");
-			received(&rx);
-			t.app.session.restart(t.pane);
-			let asked = t.app.session.pane(t.pane).unwrap().restart_id.unwrap();
-			t.frame();
-			t.assert_composing("かな");
-			if fails {
-				client.replay(wire::Reply::Failed {
-					pane:       crate::session::hosts::native(t.pane),
-					error:      String::from("no such program"),
-					terminal:   false,
-					restart_id: asked,
-				});
-				t.app.stage.reclaim_terms(&mut t.app.session);
-				t.app.session.poll();
-				t.frame();
-				t.assert_composing("かな");
-			}
-			if !matches!(how, Commit::Text) {
-				t.input(InputEvent::Preedit { text: String::new(), cursor: None });
-			}
-			if matches!(how, Commit::Drawn) {
-				t.app.render();
-			}
-			t.input(InputEvent::Text("かな".into()));
-			t.frame();
-			let got = received(&rx);
-			assert_eq!(got.matches("かな").count(), usize::from(fails), "{how:?}: {got:?}");
-			if !fails {
-				t.assert_dropped();
-				t.snapshot_of(&client, &chat_screen(1), 2, asked, 2);
-				assert!(!received(&rx).contains("かな"), "{how:?}: nor later");
-			}
-		}
-	}
+fn a_composition_outlasts_its_pane_falling_asleep() {
+	let (mut t, _, client) = Composing::asleep();
+	let frozen = t.app.session.pane(t.pane).unwrap();
+	let frozen = frozen.hibernate_meta.as_ref().unwrap();
+	let asleep = wire::Reply::Hibernated {
+		pane: crate::session::hosts::native(t.pane),
+		snapshot: frozen.snapshot,
+		title: frozen.title.clone(),
+		cwd: frozen.cwd.clone(),
+		cols: frozen.cols,
+		rows: frozen.rows,
+		omp_session_file: None,
+		keep_awake: false,
+		header: frozen.header.clone(),
+		tail_screen: frozen.tail_screen.clone(),
+		tail_chunks: 1,
+		loaded_chunks: frozen.loaded.clone(),
+		wake_error: None,
+		instance: 2,
+		history_lines: 0,
+	};
+	t.snapshot(&client, &chat_screen(10), 1);
+	t.compose("かな");
+	client.replay(asleep);
+	t.app.session.poll();
+	t.frame();
+	assert!(t.app.session.pane(t.pane).unwrap().hibernated);
+	t.assert_composing("かな");
 }
 
 /// The program that resumes a chat may name its composer anew: the
@@ -4036,62 +3766,9 @@ fn a_composition_outlasts_a_wake_with_a_new_composer_id() {
 	assert_eq!(got.matches("かな").count(), 1, "{got:?}");
 }
 
-/// The dock [`chat_surface`] draws, its composer named `ed2`, in frame `s`.
-fn woken_dock(s: u32) -> Vec<u8> {
-	let dock = serde_json::json!({"id": "dock", "k": "col", "c": [
-		{"id": "composer", "k": "col", "p": {"composerPart": "composer"}, "c": [
-			{"id": "ed2", "k": "editor", "p": {"text": ""}},
-		]},
-	]});
-	surface_frame("s1", s, &serde_json::json!([["add", "dock", "s1", null, dock]]))
-}
-
-/// A sleeping pane's composition, and the pane awake with its composer drawn
-/// but nothing focused yet.
-fn woken_without_focus() -> (Composing, flume::Receiver<Vec<u8>>) {
-	let (mut t, ..) = Composing::asleep();
-	t.compose("かな");
-	let mut screen = waking_screen();
-	screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\",\"chat\":true}\x1b\\");
-	screen.feed(&woken_dock(1));
-	let rx = t.wake(screen);
-	let preedit = t.app.ui.node(t.input).input().preedit();
-	assert_eq!(preedit.map(|p| p.text.as_str()), Some("かな"), "kept until something has the focus");
-	received(&rx);
-	(t, rx)
-}
-
-/// A chat that wakes may draw its dock before it focuses the composer. The
-/// composition waits for that, and so does its commit, with what is typed
-/// after it.
-#[test]
-fn a_composition_waits_for_the_woken_composers_focus() {
-	let focus = serde_json::json!([["focus", "ed2"]]);
-	let (mut t, rx) = woken_without_focus();
-	t.ops("s1", 2, &focus);
-	t.assert_composing("かな");
-	t.input(InputEvent::Text("かな".into()));
-	t.frame();
-	assert_eq!(received(&rx).matches("かな").count(), 1);
-
-	let (mut t, rx) = woken_without_focus();
-	t.input(InputEvent::Text("かな".into()));
-	t.input(InputEvent::Text("x".into()));
-	t.frame();
-	let got = received(&rx);
-	assert!(!got.contains("かな") && !got.contains('x'), "{got:?}");
-	t.ops("s1", 2, &focus);
-	t.app.stage.reclaim_terms(&mut t.app.session);
-	t.app.session.poll();
-	t.frame();
-	let got = received(&rx);
-	assert_eq!(got.matches("かな").count(), 1, "{got:?}");
-	assert!(got.find("かな") < got.rfind('x'), "in the order typed: {got:?}");
-}
-
 /// A question that has the focus once the chat is awake is not what the text
-/// was composed for, though it stands where the composer did or comes after
-/// a frame without a focus.
+/// was composed for, though it stands where the composer did, under its node
+/// id or another.
 #[test]
 fn a_composition_ends_when_a_question_has_the_focus_after_a_wake() {
 	for id in ["\"ed\"", "\"ed2\""] {
@@ -4106,60 +3783,5 @@ fn a_composition_ends_when_a_question_has_the_focus_after_a_wake() {
 		let rx = t.wake(screen);
 		t.assert_dropped();
 		assert!(!received(&rx).contains("かな"));
-	}
-
-	let (mut t, rx) = woken_without_focus();
-	t.feed(&question());
-	t.assert_dropped();
-	assert!(!received(&rx).contains("かな"));
-}
-
-/// A pane that slept and woke while the link was down runs the same program,
-/// which its number says: the composition goes on. A restart meanwhile ends
-/// it, though the lifecycle instance is the same.
-#[test]
-fn a_composition_outlasts_a_sleep_and_wake_while_the_link_was_down() {
-	for program in [1, 2] {
-		let (mut t, _, client) = Composing::asleep();
-		t.snapshot_of(&client, &chat_screen(1), 1, 0, 1);
-		t.compose("かな");
-		let (before, id) = t.surface();
-		let mut screen = waking_screen();
-		screen.feed(&chat_surface(1));
-		t.snapshot_of(&client, &screen, 3, 0, program);
-		let (after, after_id) = t.surface();
-		assert!(after > before && after_id == id);
-		if program == 1 {
-			t.assert_composing("かな");
-		} else {
-			t.assert_dropped();
-		}
-	}
-}
-
-/// A sleeping pane's next daemon may send the archive the window rebuilt it
-/// from: what is composed there afterwards is for that daemon's program.
-#[test]
-fn a_commit_asleep_names_the_program_of_the_daemon_that_answered_last() {
-	let (client, sent) = crate::daemon::client::recording(wire::VERSION, None);
-	let Asleep { mut app, pane, client, archive, .. } = asleep_on(client, "s1");
-	let native = crate::session::hosts::native(pane);
-	for run in [7, 8] {
-		client.replay(wire::Reply::Panes { epoch: run, panes: vec![native] });
-		app.stage.reclaim_terms(&mut app.session);
-		let p = app.session.pane_mut(pane).unwrap();
-		p.hibernate_meta.as_mut().unwrap().rebuilt = true;
-		let snapshot = held(&app, pane).snapshot;
-		resend(&mut app, &client, pane, &archive, snapshot, None);
-		let term = app.session.pane_mut(pane).unwrap().term.as_mut();
-		sent.lock().clear();
-		term.unwrap().composed(|term| term.write("かな".as_bytes()));
-		let named: Vec<_> = (sent.lock().iter())
-			.filter_map(|request| match request {
-				wire::Request::Composed { run, program, .. } => Some((*run, *program)),
-				_ => None,
-			})
-			.collect();
-		assert_eq!(named, [(run, 1)]);
 	}
 }

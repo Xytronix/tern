@@ -800,12 +800,6 @@ impl PaneView {
 		// The phone's touch controls over the cells (term_blocks.rs).
 		grid.set_touch(ui, style.touch);
 		grid.set_font(ui, style.font);
-		let program =
-			super::surface::Program { replaced: pane.replaced, restarting: pane.restarting() };
-		super::surface::Views::shows(ui, grid, program);
-		if std::mem::take(&mut pane.woke) {
-			super::surface::Views::woke(ui, grid);
-		}
 		// An exited program's transcript draws once more, its surfaces closed.
 		if let Some(term) = pane.term.as_mut().or(pane.ended.as_mut()) {
 			super::surface::sync(ui, grid, &mut self.surfaces, term, me, cx);

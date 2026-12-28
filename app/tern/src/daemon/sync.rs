@@ -194,7 +194,6 @@ mod tests {
 			screen: Bytes::new(),
 			instance: 0,
 			restart_id: 0,
-			program: 0,
 		}
 	}
 

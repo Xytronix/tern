@@ -73,7 +73,7 @@ versions (`src/changelog.rs`).
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
 - In the web client, screen readers could still find a sheet page's buttons after you went back from it
-- Text still being composed (Japanese, Chinese, Korean) moved into a question an agent opened, a composer opened over the terminal, the main chat when a subagent's closed, or a restarted pane
+- Text still being composed (Japanese, Chinese, Korean) moved into a question an agent opened, a composer opened over the terminal, or the main chat when a subagent's closed
 
 #### Browser blocks
 

@@ -313,7 +313,7 @@ impl Daemon {
 			let inbox = Inbox::new();
 			let term = Terminal::remote(screen, link, &inbox);
 			tracing::debug!(id = spawn.pane, kind = %launch.kind, "plugin block started");
-			let (instance, program_no, seq, sent) = self.numbered(spawn.pane);
+			let (instance, seq, sent) = self.numbered(spawn.pane);
 			self.panes.insert(spawn.pane, Pane {
 				term,
 				open: true,
@@ -350,7 +350,6 @@ impl Daemon {
 				sleep: super::Sleep::Awake,
 				keep_awake: false,
 				instance,
-				program_no,
 				last_cpu: None,
 				session_env: None,
 			});

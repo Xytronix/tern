@@ -500,7 +500,6 @@ mod tests {
 			screen:     Bytes::from(screen.save()),
 			instance:   0,
 			restart_id: 0,
-			program:    0,
 		});
 		main_client.hear(Reply::Synced {
 			pane:       native,

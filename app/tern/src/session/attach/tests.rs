@@ -1,14 +1,6 @@
 use super::*;
 use crate::session::hosts::HostState;
 
-impl Session {
-	/// This machine's daemon went away with the terminals it fed, and no
-	/// worker redials the user's own ([`Session::lose_host`] starts one).
-	pub(crate) fn lose_terminals(&mut self) {
-		self.drop_terminals(LOCAL, "Disconnected");
-	}
-}
-
 #[test]
 fn reattach_keeps_the_program_behind_a_conversation_title() {
 	use stencil_term::{Inbox, Screen, Terminal};
@@ -72,8 +64,7 @@ fn restart_is_one_replacement_even_if_the_mirror_missed_the_wake() {
 fn sleeping_paste_keeps_image_only_clipboard_data() {
 	use stencil_term::Link;
 	let (client, sent) = crate::daemon::client::recording(crate::daemon::wire::VERSION, None);
-	let mut link =
-		Asleep { pane: 17, client, input: Default::default(), showing: Showing::default() };
+	let mut link = Asleep { pane: 17, client, input: Default::default() };
 	link.paste("", vec![("image/png".into(), vec![7, 8, 9])]);
 	assert!(matches!(sent.lock().as_slice(),
 		[crate::daemon::wire::Request::Paste { pane: 17, text, flavors }]
@@ -1984,7 +1975,6 @@ fn attach_keeps_scrollback_that_arrives_before_a_snapshot_installs() {
 		screen:     saved_screen.clone(),
 		instance:   1,
 		restart_id: 0,
-		program:    0,
 	});
 	client.hear(Reply::History {
 		pane:       pane_id,
@@ -2035,7 +2025,6 @@ fn attach_keeps_scrollback_that_arrives_before_a_snapshot_installs() {
 		term:       Terminal::remote(restored, Played, &Inbox::new()),
 		instance:   1,
 		restart_id: 0,
-		showing:    Showing::default(),
 	};
 	let pane = session
 		.panes
@@ -2083,7 +2072,6 @@ fn attach_keeps_scrollback_that_arrives_before_a_snapshot_installs() {
 		),
 		instance:   2,
 		restart_id: 0,
-		showing:    Showing::default(),
 	};
 	let pane = session
 		.panes
@@ -2201,7 +2189,6 @@ pub(in crate::session) mod failures {
 				screen: Bytes::from(screen.save()),
 				instance,
 				restart_id: 0,
-				program: 0,
 			});
 			// Its screen may be read on a worker. One the window never takes
 			// shows in what the test asserts next.

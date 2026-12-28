@@ -993,7 +993,6 @@ fn build_hibernated_reply(
 	keep_awake: bool,
 	wake_error: Option<String>,
 	instance: u64,
-	program: u64,
 ) -> Reply {
 	Reply::Hibernated {
 		pane,
@@ -1011,7 +1010,6 @@ fn build_hibernated_reply(
 		wake_error,
 		instance,
 		history_lines: meta.history_lines,
-		program,
 	}
 }
 
@@ -1073,7 +1071,6 @@ impl Pane {
 			self.keep_awake,
 			h.wake_error.clone(),
 			self.instance,
-			self.program_no,
 		))
 	}
 
@@ -1089,7 +1086,6 @@ impl Pane {
 			screen: h.frozen.tail_screen.clone(),
 			instance: self.instance,
 			restart_id: 0,
-			program: self.program_no,
 		})
 	}
 
@@ -1605,15 +1601,8 @@ impl Daemon {
 			return Err("its shell cannot resume this job in place".into());
 		}
 		let frozen = tail(&freezing.screen, freezing.archive.as_ref(), self.cold_config());
-		let preview = build_hibernated_reply(
-			pane,
-			&meta,
-			&frozen,
-			p.keep_awake,
-			None,
-			p.instance + 1,
-			p.program_no,
-		);
+		let preview =
+			build_hibernated_reply(pane, &meta, &frozen, p.keep_awake, None, p.instance + 1);
 		if shared_frame(&preview, wire::MAX_FRAME + size_of::<u32>()).is_none() {
 			return Err("its cold checkpoint exceeds the daemon frame limit".into());
 		}
@@ -1829,10 +1818,7 @@ impl Daemon {
 		let now = Instant::now();
 		p.wrote_at = now;
 		p.last_input_at = now;
-		// The original job goes on as the instance windows know it as: they
-		// take another one for a program that replaced it.
-		p.instance += u64::from(!original);
-		p.program_no += u64::from(!original);
+		p.instance += 1;
 		p.seq += 1;
 		p.sent.invalidate(p.seq);
 		p.last_cpu = None;
@@ -2859,7 +2845,7 @@ impl Daemon {
 		};
 		drop(screen);
 		let frozen = tail(&freezing.screen, freezing.archive.as_ref(), self.cold_config());
-		let preview = build_hibernated_reply(saved.pane, &meta, &frozen, false, None, 1, 1);
+		let preview = build_hibernated_reply(saved.pane, &meta, &frozen, false, None, 1);
 		if shared_frame(&preview, wire::MAX_FRAME + size_of::<u32>()).is_none() {
 			return false;
 		}
@@ -2931,7 +2917,6 @@ impl Daemon {
 			sleep:         Sleep::Hibernated(Box::new(h)),
 			keep_awake:    saved.keep_awake,
 			instance:      1,
-			program_no:    1,
 			last_cpu:      None,
 			session_env:   None,
 		});

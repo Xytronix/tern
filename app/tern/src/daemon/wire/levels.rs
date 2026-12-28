@@ -227,17 +227,13 @@ use super::*;
 /// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
 /// 103: a live screen carries the chunked message its program is in the
 /// middle of ([`SURFACE_CHUNKS_LEVEL`]).
-/// 104: text an input method composed names the program it was composed for,
-/// and a daemon drops it once another took the pane ([`Request::Composed`],
-/// [`Reply::Snapshot`]'s and [`Reply::Hibernated`]'s `program`). An older
-/// daemon skips the name and takes the text as any input.
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 104;
+pub const VERSION: u32 = 103;
 
 /// The first level whose daemons send a live screen with the chunked surface
 /// message it half received.

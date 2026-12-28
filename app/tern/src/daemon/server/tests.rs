@@ -5168,7 +5168,6 @@ pub(super) fn fed_pane(daemon: &mut Daemon, pane: u64, window: &str) {
 		sleep: Sleep::Awake,
 		keep_awake: false,
 		instance: 1,
-		program_no: 1,
 		last_cpu: None,
 		session_env: None,
 	});
@@ -5727,59 +5726,6 @@ fn applied(daemon: &mut Daemon, rx: &Frames, id: u64) -> Vec<Reply> {
 		}
 	}
 	replies
-}
-
-/// A window away while another restarted a pane takes the new program's
-/// screen, however much that program wrote since: its output never replays
-/// onto the screen of the one before.
-#[cfg(unix)]
-#[test]
-fn a_mirror_of_the_program_before_a_restart_takes_a_fresh_screen() {
-	let (_wakeup, notes) = channel().expect("channel");
-	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
-	fed_pane(&mut daemon, 7, "");
-	let away = hello_at(&mut daemon, 1, wire::VERSION);
-	let epoch = daemon.epoch;
-	written(&mut daemon, 7, b"old");
-	synced(&mut daemon, &away, 1, 7, epoch, None);
-	let have = daemon.panes[&7].seq;
-	daemon.note(Note::Gone(1));
-
-	let _here = hello_at(&mut daemon, 2, wire::VERSION);
-	daemon.request(2, Request::RestartPane {
-		id:    9,
-		spawn: Spawn {
-			pane:      7,
-			cwd:       String::from("/"),
-			program:   String::from("/bin/cat"),
-			args:      Vec::new(),
-			cols:      20,
-			rows:      4,
-			theme:     None,
-			keep_open: false,
-			prompt:    None,
-			plugin:    None,
-			limits:    None,
-			reopens:   None,
-		},
-	});
-	// The test writes the new program's output.
-	let inbox = Inbox::new();
-	let pane = daemon.panes.get_mut(&7).expect("the pane restarted");
-	pane.term = Terminal::remote(stencil_term::Screen::new(20, 4), Quiet, &inbox);
-	pane.inbox = Some(inbox);
-	for _ in 0..=have {
-		written(&mut daemon, 7, b"new");
-	}
-
-	let back = hello_at(&mut daemon, 3, wire::VERSION);
-	let replies = synced(&mut daemon, &back, 3, 7, epoch, Some(have));
-	assert!(
-		replies
-			.iter()
-			.any(|r| matches!(r, Reply::Snapshot { pane: 7, instance: 2, .. })),
-		"{replies:?}"
-	);
 }
 
 /// The replies on pane `pane`'s stream among `replies`.
@@ -7875,7 +7821,6 @@ mod hibernation {
 		let (recipe, job, _) = daemon.sleep_candidate(7, false).unwrap();
 		daemon.put_to_sleep(7, false, recipe, job).unwrap();
 		let path = daemon.panes[&7].sleep.snapshot_path().unwrap().to_owned();
-		let before = daemon.panes[&7].instance;
 		for bytes in ["first", " second\r"] {
 			daemon
 				.request(1, Request::Input { pane: 7, bytes: Bytes::from_static(bytes.as_bytes()) });
@@ -7892,8 +7837,7 @@ mod hibernation {
 		assert!(
 			replies
 				.iter()
-				.any(|r| matches!(r, Reply::Snapshot { pane: 7, instance, .. } if *instance == before)),
-			"the same program goes on: {replies:?}"
+				.any(|r| matches!(r, Reply::Snapshot { pane: 7, .. }))
 		);
 		run_until(&mut daemon, &wakeup, &[], |_, _| {
 			std::fs::read(dir.path().join("received")).is_ok_and(|text| text == b"first second\n")
@@ -8268,84 +8212,6 @@ mod hibernation {
 		daemon.request(1, Request::Kill { pane: 7 });
 		daemon.request(1, Request::Spawn(cat));
 		assert_eq!(numbered(&heard(&window)), Some(3));
-	}
-
-	/// Pane 7's screen and scrollback as text.
-	fn said(daemon: &Daemon) -> String {
-		daemon.panes[&7].term.screen().capture(
-			stencil_term::CaptureFormat::Text,
-			stencil_term::Capture { scrollback: true, surfaces: false },
-		)
-	}
-
-	/// The program the latest screen of pane 7 among `replies` shows.
-	fn program_of(replies: &[Reply]) -> Option<u64> {
-		replies.iter().rev().find_map(|r| match r {
-			Reply::Snapshot { pane: 7, program, .. } | Reply::Hibernated { pane: 7, program, .. } => {
-				Some(*program)
-			},
-			_ => None,
-		})
-	}
-
-	#[test]
-	fn a_commit_for_a_replaced_program_is_dropped() {
-		let dir = tempfile::tempdir().unwrap();
-		let (wakeup, notes) = channel().unwrap();
-		let mut daemon = Daemon::new(&dir.path().join("daemon.sock"), Store::new(None), notes);
-		let run = daemon.epoch;
-		let window = hello_at(&mut daemon, 1, wire::VERSION);
-		let other = hello_at(&mut daemon, 2, wire::VERSION);
-		let cat = shell(dir.path(), &["-c", "exec /bin/cat"]);
-		daemon.request(1, Request::Spawn(cat.clone()));
-		let shown = program_of(&heard(&other)).expect("the other window's screen");
-		// The other window restarts it; the text sets off before this one hears.
-		daemon.request(2, Request::RestartPane { id: 9, spawn: cat });
-		let composed = |text: &str, run, program| Request::Composed {
-			pane: 7,
-			bytes: Bytes::from(format!("{text}\n")),
-			run,
-			program,
-		};
-		daemon.request(1, composed("かな", run, shown));
-		let now = program_of(&heard(&window)).expect("the new program's screen");
-		assert_ne!(now, shown);
-		daemon.request(1, composed("another run", run + 1, now));
-		daemon.request(1, composed("it", run, now));
-		run_until(&mut daemon, &wakeup, &[], |daemon, _| said(daemon).contains("it"));
-		let said = said(&daemon);
-		assert!(!said.contains("かな") && !said.contains("another run"), "{said:?}");
-	}
-
-	#[test]
-	fn a_commit_after_a_sleep_and_wake_arrives() {
-		let dir = tempfile::tempdir().unwrap();
-		let command = format!("exec {CHAT_PROGRAM}");
-		let (wakeup, mut daemon, window, _session) = sleepy_daemon(dir.path(), &command);
-		let run = daemon.epoch;
-		let program = daemon.panes[&7].program_no;
-		daemon.request(1, Request::Hibernate { id: 1, pane: 7 });
-		settle_sleep(&mut daemon, &wakeup);
-		assert!(daemon.panes[&7].is_hibernated());
-		assert_eq!(program_of(&heard(&window)), Some(program), "asleep");
-		for text in ["wakes", "awake"] {
-			daemon.request(1, Request::Composed {
-				pane: 7,
-				bytes: Bytes::from(format!("{text}\r")),
-				run,
-				program,
-			});
-			let deadline = Instant::now() + Duration::from_secs(20);
-			// What the resumed program read so far.
-			let read = || std::fs::read_to_string(dir.path().join("delivered")).unwrap_or_default();
-			while !(daemon.panes[&7].sleep.is_awake() && read().contains(text)) {
-				assert!(Instant::now() < deadline, "{text}: {:?}", said(&daemon));
-				if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
-					daemon.note(note);
-				}
-				daemon.poll_sleepers();
-			}
-		}
 	}
 
 	#[test]

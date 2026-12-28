@@ -79,20 +79,6 @@ pub enum Request {
 		/// Bytes to write.
 		bytes: Bytes,
 	},
-	/// Input for pane `pane`'s program that an input method composed, dropped
-	/// once another program took that one's place. On the wire it is an
-	/// [`Request::Input`] that names the program, so an older daemon takes it
-	/// as one.
-	Composed {
-		/// The pane.
-		pane:    u64,
-		/// Bytes to write.
-		bytes:   Bytes,
-		/// The daemon run it was composed in ([`Reply::Panes`]'s `epoch`).
-		run:     u64,
-		/// The program it was composed for ([`Reply::Snapshot`]'s `program`).
-		program: u64,
-	},
 	/// Resize pane `pane`'s pseudoterminal.
 	Resize {
 		/// The pane.

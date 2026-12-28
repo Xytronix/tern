@@ -107,7 +107,6 @@ pub use profile_session::ProfileSession;
 pub use screen_session::ScreenSession;
 use screen_session::Shown;
 pub(super) use shared::Shared;
-pub use shared::Showing;
 use shared::{Delivery, Offer, PaneLink, Pending};
 pub(super) use socket::*;
 pub use sqlite_session::SqliteSession;
@@ -486,8 +485,6 @@ pub struct TakenTerminal {
 	pub instance:   u64,
 	/// Correlation id from [`wire::Reply::Snapshot`] (0 if not a restart).
 	pub restart_id: u64,
-	/// The program it shows.
-	pub showing:    Showing,
 }
 
 /// News from the daemon the session applies on the UI thread.
@@ -543,12 +540,6 @@ pub enum Update {
 	Resync {
 		/// The pane.
 		pane: u64,
-	},
-	/// The daemon listed its panes on a new connection: panes started over it
-	/// before that run in its run `run` ([`wire::Reply::Panes`]'s `epoch`).
-	Listed {
-		/// The daemon's run.
-		run: u64,
 	},
 	/// A network link's state changed.
 	Link(LinkState),
@@ -731,8 +722,6 @@ pub enum Update {
 		instance:         u64,
 		/// Scrollback history lines available on disk.
 		history_lines:    u64,
-		/// Its program's number ([`wire::Reply::Snapshot`]'s `program`).
-		program:          u64,
 	},
 	/// Sleeping pane `pane` started waking ([`wire::Reply::Waking`]); its
 	/// live screen follows once its program is back.
@@ -1617,7 +1606,7 @@ impl Client {
 	/// Opens the mirror before sending the start or restart request.
 	fn spawn_terminal(&self, spawn: Spawn, config: Config, restart: bool) -> Terminal {
 		let pane = spawn.pane;
-		let (inbox, run) = {
+		let inbox = {
 			let mut panes = self.shared.panes.lock();
 			self.shared.discard_inbox(&mut panes, pane);
 			if restart {
@@ -1625,18 +1614,15 @@ impl Client {
 				panes.checkpoint.take_if(|(of, ..)| *of == pane);
 			}
 			let inbox = self.shared.pane_inbox(&mut panes, pane);
-			let run = panes.pull.run();
 			let state = panes.map.entry(pane).or_default();
 			state.pending = None;
-			state.screen_run = run;
-			state.started_run = run;
 			state.child_pid = None;
 			state.inbox = Some(inbox.clone());
 			state.cold_inbox = None;
 			state.told = Some((spawn.cols, spawn.rows));
 			state.strayed = false;
 			panes.pull.spawned(pane);
-			(inbox, run)
+			inbox
 		};
 		// The daemon's screen takes the config shown now; its values follow.
 		let (surfaces, prompt) = {
@@ -1655,10 +1641,7 @@ impl Client {
 			screen.set_prompt_config(prompt);
 		}
 		self.shared.send(&Request::Spawn(spawn));
-		// The first program of its id. A later one's screen says so.
-		let link =
-			PaneLink { pane, shared: Arc::clone(&self.shared), showing: Showing { run, program: 1 } };
-		Terminal::remote(screen, link, &inbox)
+		Terminal::remote(screen, PaneLink { pane, shared: Arc::clone(&self.shared) }, &inbox)
 	}
 
 	/// Pane `pane`'s terminal, from the screen the daemon sent (at the
@@ -1714,7 +1697,6 @@ impl Client {
 			inbox,
 			instance,
 			restart_id,
-			showing,
 			#[cfg(native)]
 			restoring,
 		} = pending;
@@ -1740,9 +1722,9 @@ impl Client {
 		if let Some(news) = news {
 			news.apply(&mut screen);
 		}
-		let link = PaneLink { pane, shared: Arc::clone(&self.shared), showing };
-		let term = Terminal::remote(screen, link, &inbox);
-		Some(TakenTerminal { term, instance, restart_id, showing })
+		let term =
+			Terminal::remote(screen, PaneLink { pane, shared: Arc::clone(&self.shared) }, &inbox);
+		Some(TakenTerminal { term, instance, restart_id })
 	}
 
 	/// Replaying a checkpoint can rebuild a large surface tree and read
@@ -1849,14 +1831,6 @@ impl Client {
 	/// [`Client::take_terminal`].
 	pub fn screen_waits(&self, pane: u64) -> bool {
 		self.shared.panes.lock().waits(pane)
-	}
-
-	/// The daemon run pane `pane`'s latest screen came from, or that it was
-	/// started in ([`wire::Reply::Panes`]'s `epoch`): lifecycle instances
-	/// count within one. `None` from a daemon that names none, or before it
-	/// did ([`Update::Listed`]).
-	pub(crate) fn screen_run(&self, pane: u64) -> Option<u64> {
-		self.shared.panes.lock().map.get(&pane)?.screen_run
 	}
 
 	/// Whether taking this pending screen can make progress. In particular
@@ -2096,13 +2070,16 @@ impl Client {
 	/// Sends input to a sleeping pane (waking it on the daemon), or holds it
 	/// while input is held across a disconnect.
 	pub fn asleep_input(&self, pane: u64, bytes: &[u8]) {
-		self.shared.input(pane, bytes);
-	}
-
-	/// [`Self::asleep_input`] for text an input method composed for the
-	/// program the pane is `showing`: none that took its place gets it.
-	pub(crate) fn asleep_composed(&self, pane: u64, bytes: &[u8], showing: Showing) {
-		self.shared.composed(pane, bytes, showing);
+		{
+			let mut session = self.shared.session.lock();
+			if session.held.on {
+				session.held.keep(pane, bytes);
+				return;
+			}
+		}
+		self
+			.shared
+			.send(&Request::Input { pane, bytes: Bytes::copy_from_slice(bytes) });
 	}
 
 	/// Sends a paste to a sleeping pane (waking it on the daemon), or holds
@@ -2112,7 +2089,7 @@ impl Client {
 			let mut session = self.shared.session.lock();
 			if session.held.on {
 				if !text.is_empty() {
-					session.held.keep(pane, text.as_bytes(), None);
+					session.held.keep(pane, text.as_bytes());
 				}
 				return;
 			}
@@ -3248,10 +3225,10 @@ impl Client {
 			}
 			std::mem::take(&mut session.held.panes)
 		};
-		for held in out {
+		for (pane, bytes, _) in out {
 			self
 				.shared
-				.send_input(held.pane, Bytes::from(held.bytes), held.of);
+				.send(&Request::Input { pane, bytes: Bytes::from(bytes) });
 		}
 	}
 
@@ -3264,9 +3241,8 @@ impl Client {
 			.held
 			.panes
 			.iter()
-			.filter(|held| held.pane == pane)
-			.map(|held| held.keys)
-			.sum()
+			.find(|(p, ..)| *p == pane)
+			.map_or(0, |(.., keys)| *keys)
 	}
 
 	/// Forgets what was held for pane `pane`'s program: it never goes out.
@@ -3277,7 +3253,7 @@ impl Client {
 			.lock()
 			.held
 			.panes
-			.retain(|held| held.pane != pane);
+			.retain(|(p, ..)| *p != pane);
 	}
 
 	/// Has a network link whose app just came back to the front (an

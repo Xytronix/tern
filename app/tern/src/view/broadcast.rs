@@ -267,6 +267,35 @@ mod tests {
 		assert_eq!(w.sent(w.b), "", "turned off, the focused terminal types alone");
 	}
 
+	/// Text composed at the focused terminal's cells is dropped there when its
+	/// program opens an editor first. The other terminals' lines still get it.
+	#[test]
+	fn a_composition_an_editor_cut_off_still_reaches_the_broadcast_terminals() {
+		let mut w = Window::new();
+		w.run(
+			w.a,
+			stencil_term::Screen::with_config(80, 24, stencil_term::Config {
+				surfaces: true,
+				..stencil_term::Config::default()
+			}),
+		);
+		w.app.render();
+		Command::BroadcastInput.run(&mut w.app);
+		w.deliver(InputEvent::Text(String::from("rm ")));
+		w.deliver(InputEvent::Preedit { text: String::from("かな"), cursor: None });
+		w.app.render();
+		w.sent(w.a);
+		let term = w.app.session.pane_mut(w.a).expect("a").term.as_mut();
+		let screen = term.expect("its program").screen_mut();
+		screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"screen\"}\x1b\\");
+		screen.feed(
+			b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"ed\",\"s1\",null,{\"id\":\"ed\",\"k\":\"editor\",\"p\":{\"text\":\"\"}}],[\"focus\",\"ed\"]]}\x1b\\",
+		);
+		w.deliver(InputEvent::Text(String::from("かな")));
+		assert!(!w.sent(w.a).contains("かな"), "not for the editor");
+		assert_eq!(w.sent(w.b), "rm かな");
+	}
+
 	#[test]
 	fn a_broadcast_paste_asks_once_for_the_terminal_it_would_endanger() {
 		let mut w = Window::new();

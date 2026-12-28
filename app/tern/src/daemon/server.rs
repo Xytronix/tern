@@ -469,10 +469,9 @@ struct Daemon {
 	/// [`Spawn::reopens`] to start again ([`Daemon::keep_closed`]).
 	closed:       VecDeque<PaneState>,
 	/// Where the panes dropped in this run stood, by id: their last
-	/// [`Pane::instance`], [`Pane::program_no`] and [`Pane::seq`], which a
-	/// program started again under that id goes on from
-	/// ([`Daemon::numbered`]).
-	retired:      HashMap<u64, (u64, u64, u64)>,
+	/// [`Pane::instance`] and [`Pane::seq`], which a program started again
+	/// under that id goes on from ([`Daemon::numbered`]).
+	retired:      HashMap<u64, (u64, u64)>,
 	/// Last advertised hibernation capabilities and pin states.
 	sleep_states: HashMap<u64, (bool, bool)>,
 	/// Connections by id.
@@ -2493,7 +2492,7 @@ impl Daemon {
 			id = from,
 			kind = request_kind(&request),
 			bytes = match &request {
-				Request::Input { bytes, .. } | Request::Composed { bytes, .. } => bytes.len(),
+				Request::Input { bytes, .. } => bytes.len(),
 				Request::Layout(json)
 				| Request::SwapLayout { json, .. }
 				| Request::Browser { json, .. }
@@ -2590,20 +2589,6 @@ impl Daemon {
 			Request::RestartPane { id, spawn } => {
 				self.spend(from);
 				self.spawn(from, &spawn, true, id);
-			},
-			// Text composed for a program is that one's alone, asleep or awake:
-			// the window may not have heard yet that another took its place.
-			Request::Composed { pane, bytes, run, program } => {
-				if run == self.epoch
-					&& self
-						.panes
-						.get(&pane)
-						.is_some_and(|p| p.program_no == program)
-				{
-					self.request(from, Request::Input { pane, bytes });
-				} else {
-					tracing::debug!(from, pane, "dropped text composed for a replaced program");
-				}
 			},
 			Request::Input { pane, .. }
 			| Request::Key { pane, .. }
@@ -3583,7 +3568,6 @@ impl Daemon {
 				screen: Bytes::from(bytes),
 				instance: p.instance,
 				restart_id: 0,
-				program: p.program_no,
 			};
 			let mut whole = Vec::new();
 			for &(pane, p) in &shown {
@@ -3829,7 +3813,6 @@ impl Daemon {
 			screen: Bytes::from(screen.save()),
 			instance: p.instance,
 			restart_id,
-			program: p.program_no,
 		};
 		let child_pid = p.live_child_pid();
 		let seq = p.seq;
@@ -4017,7 +4000,6 @@ impl Daemon {
 				screen: screen_bytes,
 				instance: p.instance,
 				restart_id: 0,
-				program: p.program_no,
 			};
 			let Some(frame) = shared_frame(&snapshot, wire::MAX_FRAME + size_of::<u32>()) else {
 				tracing::warn!(from, pane, "terminal checkpoint exceeds the daemon frame limit");
@@ -4285,7 +4267,7 @@ impl Daemon {
 		if self.panes.contains_key(&spawn.pane) {
 			self.drop_pane(spawn.pane);
 		}
-		let (instance, program_no, seq, sent) = self.numbered(spawn.pane);
+		let (instance, seq, sent) = self.numbered(spawn.pane);
 		let now = Instant::now();
 		self.panes.insert(spawn.pane, Pane {
 			term,
@@ -4323,7 +4305,6 @@ impl Daemon {
 			sleep: Sleep::Awake,
 			keep_awake: false,
 			instance,
-			program_no,
 			last_cpu: None,
 			session_env: local_session_env.map(<[_]>::to_vec),
 		});
@@ -4498,7 +4479,6 @@ const fn request_kind(request: &Request) -> &'static str {
 		Request::Spawn(_) => "spawn",
 		Request::RestartPane { .. } => "restart_pane",
 		Request::Input { .. } => "input",
-		Request::Composed { .. } => "composed",
 		Request::Resize { .. } => "resize",
 		Request::Kill { .. } => "kill",
 		Request::Clear { .. } => "clear",

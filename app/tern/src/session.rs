@@ -1792,7 +1792,6 @@ impl Session {
 				}
 				term.expect_prompt();
 			}
-			pane.started(daemon.screen_run(hosts::native(id)));
 			pane.term = Some(term);
 			pane.ended = None;
 			pane.error = None;
@@ -1801,10 +1800,7 @@ impl Session {
 			return;
 		}
 		#[cfg(native)]
-		{
-			pane.started(None);
-			self.spawn_here(id, &program, &args, &cwd, limits);
-		}
+		self.spawn_here(id, &program, &args, &cwd, limits);
 	}
 
 	/// The bar a shell starting in `cwd` on host `host` is expected to bring
