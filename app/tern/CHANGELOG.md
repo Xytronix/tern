@@ -82,6 +82,7 @@ versions (`src/changelog.rs`).
 
 - A program's title and message in the phone's Needs You list could hide or reorder characters; they now show as markers such as `<U+200B>`
 - Open in Tern on a phone's notification did not open Tern
+- VoiceOver left out the detail shown under a question on the Lock Screen and in the expanded Dynamic Island
 
 #### Linux
 

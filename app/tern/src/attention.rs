@@ -16,7 +16,7 @@ use std::{borrow::Cow, ops::ControlFlow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stencil_term::{
-	Notification, Screen,
+	Notification, Screen, SurfaceId,
 	status::{Record, Records, State, invisible},
 	surface::{Document, Kind, Node},
 };
@@ -27,6 +27,7 @@ use tern_surface::{
 	props::Props,
 	text::{self, Span},
 	tokens,
+	view::click_event,
 };
 
 use crate::{
@@ -458,7 +459,8 @@ impl Approval {
 	#[must_use]
 	pub fn event(&self, answer: Answer) -> Value {
 		let (act, value) = match (answer, self.scopes) {
-			(Answer::Deny, _) => ("deny", None),
+			(Answer::Deny, true) => ("deny", Some("once")),
+			(Answer::Deny, false) => ("deny", None),
 			(Answer::Once | Answer::Option(_), true) => ("allow", Some("once")),
 			(Answer::Session, true) => ("allow", Some("session")),
 			(Answer::Once | Answer::Session | Answer::Option(_), false) => ("allow", None),
@@ -515,29 +517,29 @@ pub enum PromptAction {
 	/// row (clicking one picks it).
 	PermissionOverlay {
 		/// Surface id carrying the permission overlay.
-		surface:      String,
-		/// Node ids of its option buttons, trailing first (the default answer
-		/// first; up to [`MAX_OPTIONS`] from [`prompt`]).
-		option_ids:   Vec<String>,
-		/// Node id of the default (accent) button, an allow.
-		allow_btn_id: Option<String>,
-		/// Node id of the button Esc picks (`deny`), a reject.
-		deny_btn_id:  Option<String>,
+		surface: String,
+		/// What its option buttons send when clicked, trailing first (the
+		/// default answer first; up to [`MAX_OPTIONS`] from [`prompt`]).
+		options: Vec<Value>,
+		/// What the default (accent) button sends, an allow.
+		allow:   Option<Value>,
+		/// What the button Esc picks (`deny`) sends, a reject.
+		deny:    Option<Value>,
 	},
 	/// Single-choice `omp.overlay.ask` (`select` picks a radio row, then
 	/// clicking submit finishes the sheet).
 	AskOverlay {
 		/// Surface id carrying the ask overlay.
-		surface:       String,
+		surface:    String,
 		/// Node id of the `omp.ask.options` list.
-		list_id:       String,
+		list_id:    String,
 		/// Node ids of its selectable option rows (up to [`MAX_OPTIONS`] from
 		/// [`prompt`]).
-		option_ids:    Vec<String>,
-		/// Node id of the submit action button.
-		submit_btn_id: String,
-		/// Optional node id of the cancel/decline action button.
-		cancel_btn_id: Option<String>,
+		option_ids: Vec<String>,
+		/// What the submit action button sends when clicked.
+		submit:     Value,
+		/// What the cancel/decline action button sends, if there is one.
+		cancel:     Option<Value>,
 	},
 	/// Single-choice `Kind::Questions` step (`change` picks the value, then
 	/// `submit` or `next`).
@@ -558,12 +560,29 @@ pub enum PromptAction {
 	/// `omp.overlay.planReview` with explicit approve/deny button nodes.
 	PlanReview {
 		/// Surface id carrying the plan review overlay.
-		surface:        String,
-		/// Optional node id of the approve action button.
-		approve_btn_id: Option<String>,
-		/// Optional node id of the deny/reject action button.
-		deny_btn_id:    Option<String>,
+		surface: String,
+		/// What the approve action button sends when clicked, if there is one.
+		approve: Option<Value>,
+		/// What the deny/reject action button sends, if there is one.
+		deny:    Option<Value>,
 	},
+}
+
+/// What a program asked, in the words it sent.
+///
+/// Two requests may read the same once shown: hidden characters become markers
+/// ([`marked`]) that a program can also spell out, and long texts are cut. So a
+/// [`Prompt`] has this beside what it shows, and equal prompts are one request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+	/// The surface it was asked on: a later one may have the same id.
+	surface:  Option<SurfaceId>,
+	/// The question; an approval's title and target first.
+	question: Vec<String>,
+	/// What stands under it.
+	detail:   Option<String>,
+	/// The answers' labels.
+	options:  Vec<String>,
 }
 
 /// A structured prompt a program waits on (tool approval, permission sheet,
@@ -589,6 +608,8 @@ pub struct Prompt {
 	/// answer agrees to, as it was sent: nothing cut or left out, no further
 	/// answer, and no command, diff or plan beside them.
 	pub whole:   bool,
+	/// What was asked, as it was sent.
+	pub request: Request,
 	/// How to deliver an answer into the program's TSP surface.
 	pub action:  PromptAction,
 }
@@ -597,8 +618,9 @@ impl Prompt {
 	/// Whether `other` asks the same: the answers it recorded and what it
 	/// says beside the question may differ.
 	pub fn asks_same(&self, other: &Self) -> bool {
-		self.text == other.text
-			&& self.options == other.options
+		self.request.surface == other.request.surface
+			&& self.request.question == other.request.question
+			&& self.request.options == other.request.options
 			&& match (&self.action, &other.action) {
 				(
 					PromptAction::Questions { surface, node_id, item_id, .. },
@@ -718,7 +740,9 @@ impl Prompt {
 			PromptAction::DisplayOnly => Vec::new(),
 			PromptAction::ToolApproval { surface, node, scopes } => {
 				let (act, value) = match (answer, *scopes) {
-					(Answer::Deny, _) => ("deny", None),
+					// Every button sends the scope picked, at first the first.
+					(Answer::Deny, true) => ("deny", Some("once")),
+					(Answer::Deny, false) => ("deny", None),
 					(Answer::Once, true) => ("allow", Some("once")),
 					(Answer::Session, true) => ("allow", Some("session")),
 					(Answer::Once | Answer::Session, false) => ("allow", None),
@@ -730,37 +754,28 @@ impl Prompt {
 				}
 				vec![ev]
 			},
-			PromptAction::PermissionOverlay { surface, option_ids, allow_btn_id, deny_btn_id } => {
+			PromptAction::PermissionOverlay { surface, options, allow, deny } => {
 				let button = match answer {
-					Answer::Option(i) => option_ids.get(usize::from(i)),
-					Answer::Once | Answer::Session => allow_btn_id.as_ref(),
-					Answer::Deny => deny_btn_id.as_ref(),
+					Answer::Option(i) => options.get(usize::from(i)),
+					Answer::Once | Answer::Session => allow.as_ref(),
+					Answer::Deny => deny.as_ref(),
 				};
-				button
-					.map(|btn| vec![json!({ "ev": "action", "sf": surface, "id": btn, "act": "click" })])
-					.unwrap_or_default()
+				press(surface, button)
 			},
-			PromptAction::AskOverlay {
-				surface,
-				list_id,
-				option_ids,
-				submit_btn_id,
-				cancel_btn_id,
-			} => match answer {
-				Answer::Option(i) => option_ids
-					.get(usize::from(i))
-					.map(|item| {
-						vec![
-							json!({ "ev": "select", "sf": surface, "id": list_id, "item": item }),
-							json!({ "ev": "action", "sf": surface, "id": submit_btn_id, "act": "click" }),
-						]
-					})
-					.unwrap_or_default(),
-				Answer::Deny => cancel_btn_id
-					.as_ref()
-					.map(|btn| vec![json!({ "ev": "action", "sf": surface, "id": btn, "act": "click" })])
-					.unwrap_or_default(),
-				Answer::Once | Answer::Session => Vec::new(),
+			PromptAction::AskOverlay { surface, list_id, option_ids, submit, cancel } => {
+				match answer {
+					Answer::Option(i) => option_ids
+						.get(usize::from(i))
+						.map(|item| {
+							let mut events =
+								vec![json!({ "ev": "select", "sf": surface, "id": list_id, "item": item })];
+							events.extend(press(surface, Some(submit)));
+							events
+						})
+						.unwrap_or_default(),
+					Answer::Deny => press(surface, cancel.as_ref()),
+					Answer::Once | Answer::Session => Vec::new(),
+				}
 			},
 			PromptAction::Questions { surface, node_id, item_id, choice_values, answers, is_last } => {
 				let Answer::Option(i) = answer else {
@@ -797,19 +812,26 @@ impl Prompt {
 				};
 				vec![change, step]
 			},
-			PromptAction::PlanReview { surface, approve_btn_id, deny_btn_id } => match answer {
-				Answer::Once | Answer::Session => approve_btn_id
-					.as_ref()
-					.map(|btn| vec![json!({ "ev": "action", "sf": surface, "id": btn, "act": "click" })])
-					.unwrap_or_default(),
-				Answer::Deny => deny_btn_id
-					.as_ref()
-					.map(|btn| vec![json!({ "ev": "action", "sf": surface, "id": btn, "act": "click" })])
-					.unwrap_or_default(),
+			PromptAction::PlanReview { surface, approve, deny } => match answer {
+				Answer::Once | Answer::Session => press(surface, approve.as_ref()),
+				Answer::Deny => press(surface, deny.as_ref()),
 				Answer::Option(_) => Vec::new(),
 			},
 		}
 	}
+}
+
+/// The event that presses `button` ([`click_event`]) on surface `surface`; none
+/// without a button.
+fn press(surface: &str, button: Option<&Value>) -> Vec<Value> {
+	button
+		.map(|click| {
+			let mut event = click.clone();
+			event["sf"] = json!(surface);
+			event
+		})
+		.into_iter()
+		.collect()
 }
 
 /// The structured prompt the program of `screen` waits on, if any: a tool
@@ -841,7 +863,14 @@ pub fn prompt_all(screen: &Screen, fallback_msg: &str) -> Option<Prompt> {
 /// [`prompt`] offering at most `cap` options, what it shows marking the
 /// characters that hide ([`marked`]); answers go by id.
 fn read_prompt(screen: &Screen, fallback_msg: &str, cap: usize) -> Option<Prompt> {
-	let mut prompt = find_prompt(screen, fallback_msg, cap)?;
+	let surface = screen.surfaces().live()?;
+	let mut prompt = find_prompt(surface.id(), surface.doc(), fallback_msg, cap)?;
+	prompt.request.surface = Some(surface.key());
+	// Its program would never read an answer.
+	if !surface.listens() {
+		prompt.whole = false;
+		prompt.action = PromptAction::DisplayOnly;
+	}
 	// A surface shows the question and its detail without icons.
 	prompt.whole &= [Some(&prompt.text), prompt.detail.as_ref()]
 		.into_iter()
@@ -859,12 +888,8 @@ fn read_prompt(screen: &Screen, fallback_msg: &str, cap: usize) -> Option<Prompt
 	Some(prompt)
 }
 
-/// The first question `screen`'s live surface asks.
-fn find_prompt(screen: &Screen, fallback_msg: &str, cap: usize) -> Option<Prompt> {
-	let surface = screen.surfaces().live()?;
-	let doc = surface.doc();
-	let sf = surface.id();
-
+/// The first question surface `sf` asks in its document `doc`.
+fn find_prompt(sf: &str, doc: &Document, fallback_msg: &str, cap: usize) -> Option<Prompt> {
 	// 1. Classic tool approval (`status: "ask"`).
 	if let Some(p) = find_tool_approval(doc, sf, fallback_msg) {
 		return Some(p);
@@ -1041,6 +1066,8 @@ fn find_tool_approval(doc: &Document, sf: &str, fallback_msg: &str) -> Option<Pr
 				&& ask("text").is_none_or(|asked| asked.is_empty() || asked == text)
 				&& ask("allow").is_none_or(|label| label == "Allow")
 				&& ask("deny").is_none_or(|label| label == "Deny")
+				// Its own buttons send the scope the program picked.
+				&& ask("scope").is_none_or(|scope| scopes && scope == "once")
 				&& !offers_more(node)
 				&& p
 					.str("command")
@@ -1052,10 +1079,14 @@ fn find_tool_approval(doc: &Document, sf: &str, fallback_msg: &str) -> Option<Pr
 			// The first line stat shows under the question, any other fact
 			// nowhere.
 			let mut detail = None;
+			let mut stat = None;
 			for fact in p.arr("meta") {
 				let fact = read_text(Some(fact));
 				match fact.as_deref().and_then(edit_stat) {
-					Some((a, r)) if detail.is_none() => detail = Some(format!("+{a} −{r}")),
+					Some((a, r)) if detail.is_none() => {
+						detail = Some(format!("+{a} −{r}"));
+						stat.clone_from(&fact);
+					},
 					_ => whole &= fact.is_some_and(|fact| fact.trim().is_empty()),
 				}
 			}
@@ -1081,6 +1112,11 @@ fn find_tool_approval(doc: &Document, sf: &str, fallback_msg: &str) -> Option<Pr
 				options: Vec::new(),
 				scopes,
 				whole,
+				request: Request {
+					question: vec![title, target, raw],
+					detail: stat,
+					..Request::default()
+				},
 				action: PromptAction::ToolApproval {
 					surface: sf.to_owned(),
 					node: node.id().to_owned(),
@@ -1093,10 +1129,10 @@ fn find_tool_approval(doc: &Document, sf: &str, fallback_msg: &str) -> Option<Pr
 	None
 }
 
-/// What sheet `overlay` asks, summarized, and whether that is its question
-/// whole, as Tern draws it. `fallback` stands in where the sheet has none that
-/// reads, which is never whole.
-fn sheet_question(doc: &Document, overlay: &Node, fallback: &str) -> (String, bool) {
+/// What sheet `overlay` asks, summarized, whether that is its question whole,
+/// as Tern draws it, and the question as it was sent. `fallback` stands in
+/// where the sheet has none that reads, which is never whole.
+fn sheet_question(doc: &Document, overlay: &Node, fallback: &str) -> (String, bool, String) {
 	let node = find_node(doc, overlay, &|n| role(n) == "omp.ask.question");
 	let own = node
 		.and_then(|n| only_text(doc, n, &[]))
@@ -1104,12 +1140,13 @@ fn sheet_question(doc: &Document, overlay: &Node, fallback: &str) -> (String, bo
 	if let Some(own) = own {
 		let text = summarize_question(&own, 96);
 		let whole = text == own;
-		return (text, whole);
+		return (text, whole, own);
 	}
 	let said = node
 		.map(|n| node_text(doc, n))
-		.filter(|text| !text.is_empty());
-	(summarize_question(said.as_deref().unwrap_or(fallback), 96), false)
+		.filter(|text| !text.is_empty())
+		.unwrap_or_else(|| fallback.to_owned());
+	(summarize_question(&said, 96), false, said)
 }
 
 fn find_overlay_prompt(
@@ -1122,36 +1159,41 @@ fn find_overlay_prompt(
 	// Permission overlay (`omp.overlay.permission`).
 	if let Some(overlay) = find_node(doc, scope, &|n| role(n).starts_with("omp.overlay.permission"))
 	{
-		let (text, mut whole) = sheet_question(doc, overlay, fallback_msg);
+		let (text, mut whole, question) = sheet_question(doc, overlay, fallback_msg);
 		whole &= shows_only(doc, overlay, &["omp.ask.question", "omp.actions"]);
 		let short = short_question(AskKind::Permission.as_str(), &text);
 		// Trailing first: the default answer leads, the rarest drop past the cap.
 		let buttons: Vec<&Node> = action_buttons(doc, overlay).collect();
 		whole &= buttons.len() <= cap;
 		let mut labels = Vec::new();
-		let mut option_ids = Vec::new();
+		let mut sent = Vec::new();
+		let mut options = Vec::new();
 		for button in buttons.iter().rev().take(cap) {
 			let said = node_text(doc, button);
 			let label = summarize_question(&said, 28);
-			whole &= !label.is_empty() && button_label(doc, button).as_ref() == Some(&label);
-			if !label.is_empty() {
+			let click = click_event(doc, button);
+			whole &= !label.is_empty()
+				&& click.is_some()
+				&& button_label(doc, button).as_ref() == Some(&label);
+			if let Some(click) = click
+				&& !label.is_empty()
+			{
 				labels.push(label);
-				option_ids.push(button.id().to_owned());
+				sent.push(said);
+				options.push(click);
 			}
 		}
-		let allow_btn_id = buttons
-			.iter()
-			.find(|b| b.props().get("tone").and_then(Value::as_str) == Some("accent"))
-			.map(|b| b.id().to_owned());
-		let deny_btn_id = find_action_button(doc, overlay, &["deny"]);
-		let action = if option_ids.is_empty() {
+		let action = if options.is_empty() {
 			PromptAction::DisplayOnly
 		} else {
 			PromptAction::PermissionOverlay {
 				surface: sf.to_owned(),
-				option_ids,
-				allow_btn_id,
-				deny_btn_id,
+				options,
+				allow: buttons
+					.iter()
+					.find(|b| b.props().get("tone").and_then(Value::as_str) == Some("accent"))
+					.and_then(|b| click_event(doc, b)),
+				deny: find_action_button(doc, overlay, &["deny"]).and_then(|b| click_event(doc, b)),
 			}
 		};
 		return Some(Prompt {
@@ -1162,36 +1204,38 @@ fn find_overlay_prompt(
 			options: labels,
 			scopes: false,
 			whole,
+			request: Request { question: vec![question], options: sent, ..Request::default() },
 			action,
 		});
 	}
 
 	// Ask overlay (`omp.overlay.ask`).
 	if let Some(overlay) = find_node(doc, scope, &|n| role(n).starts_with("omp.overlay.ask")) {
-		let (text, mut whole) = sheet_question(doc, overlay, fallback_msg);
+		let (text, mut whole, question) = sheet_question(doc, overlay, fallback_msg);
 		let short = short_question(AskKind::Question.as_str(), &text);
 		// Only expose direct single-tap buttons when the sheet is a single radio
 		// option list (no typed inputs, no multi-select checkboxes, only 1 list).
 		let has_input = find_node(doc, overlay, &|n| role(n) == "omp.ask.input").is_some();
 		let has_check = find_node(doc, overlay, &|n| role(n) == "omp.ask.check").is_some();
 		let list_count = count_nodes(doc, overlay, &|n| role(n) == "omp.ask.options");
-		let submit_btn_id = find_action_button(doc, overlay, &["submit", "choose", "confirm"]);
-		let cancel_btn_id = find_action_button(doc, overlay, &["cancel", "decline", "skip"]);
+		let submit = find_action_button(doc, overlay, &["submit", "choose", "confirm"]);
+		let cancel = find_action_button(doc, overlay, &["cancel", "decline", "skip"]);
 		// Choosing an answer presses its submit button; no other shows there.
 		whole &= shows_only(doc, overlay, &["omp.ask.question", "omp.ask.options", "omp.actions"])
-			&& offers_only(doc, overlay, &[&submit_btn_id]);
+			&& offers_only(doc, overlay, &[submit]);
 		let list = if !has_input && !has_check && list_count == 1 {
 			extract_option_list(doc, overlay, cap)
 		} else {
 			OptionList::default()
 		};
-		let action = match (list.id, submit_btn_id) {
-			(Some(list_id), Some(submit_btn_id)) if !list.ids.is_empty() => PromptAction::AskOverlay {
+		let submit = submit.and_then(|b| click_event(doc, b));
+		let action = match (list.id, submit) {
+			(Some(list_id), Some(submit)) if !list.ids.is_empty() => PromptAction::AskOverlay {
 				surface: sf.to_owned(),
 				list_id,
 				option_ids: list.ids,
-				submit_btn_id,
-				cancel_btn_id,
+				submit,
+				cancel: cancel.and_then(|b| click_event(doc, b)),
 			},
 			_ => PromptAction::DisplayOnly,
 		};
@@ -1201,6 +1245,12 @@ fn find_overlay_prompt(
 			short,
 			detail: list.detail,
 			whole: whole && list.whole,
+			request: Request {
+				question: vec![question],
+				detail: list.sent_detail,
+				options: list.sent,
+				..Request::default()
+			},
 			options: list.labels,
 			scopes: false,
 			action,
@@ -1215,15 +1265,17 @@ fn find_overlay_prompt(
 		} else {
 			fallback_msg
 		};
-		let (text, mut whole) = sheet_question(doc, overlay, fallback);
-		let approve_btn_id = find_action_button(doc, overlay, &["approve", "submit", "accept"]);
-		let deny_btn_id = find_action_button(doc, overlay, &["deny", "reject", "cancel"]);
+		let (text, mut whole, question) = sheet_question(doc, overlay, fallback);
+		let approve = find_action_button(doc, overlay, &["approve", "submit", "accept"]);
+		let deny = find_action_button(doc, overlay, &["deny", "reject", "cancel"]);
 		// Deny answers there, which a Cancel in its place is not.
 		let denies = find_action_button(doc, overlay, &["deny", "reject"]);
 		whole &= shows_only(doc, overlay, &["omp.ask.question", "omp.actions"])
-			&& offers_only(doc, overlay, &[&approve_btn_id, &denies]);
-		let action = if approve_btn_id.is_some() || deny_btn_id.is_some() {
-			PromptAction::PlanReview { surface: sf.to_owned(), approve_btn_id, deny_btn_id }
+			&& offers_only(doc, overlay, &[approve, denies]);
+		let approve = approve.and_then(|b| click_event(doc, b));
+		let deny = deny.and_then(|b| click_event(doc, b));
+		let action = if approve.is_some() || deny.is_some() {
+			PromptAction::PlanReview { surface: sf.to_owned(), approve, deny }
 		} else {
 			PromptAction::DisplayOnly
 		};
@@ -1235,6 +1287,7 @@ fn find_overlay_prompt(
 			options: Vec::new(),
 			scopes: false,
 			whole,
+			request: Request { question: vec![question], ..Request::default() },
 			action,
 		});
 	}
@@ -1276,6 +1329,7 @@ fn find_questions_prompt(doc: &Document, scope: &Node, sf: &str, cap: usize) -> 
 	whole &= detail.as_deref().unwrap_or("") == description.trim();
 	let multi = item.get("multi").and_then(Value::as_bool).unwrap_or(false);
 	let mut labels = Vec::new();
+	let mut sent = Vec::new();
 	let mut values = Vec::new();
 	if !multi && let Some(choices) = item.get("choices").and_then(Value::as_array) {
 		// Its own answer (`other`) is one more, typed in Tern.
@@ -1293,6 +1347,7 @@ fn find_questions_prompt(doc: &Document, scope: &Node, sf: &str, cap: usize) -> 
 						.as_object()
 						.is_some_and(|c| says_only(c, &["value", "label"]));
 				labels.push(label);
+				sent.push(lbl.to_owned());
 				values.push(val.to_owned());
 			} else {
 				whole = false;
@@ -1325,6 +1380,12 @@ fn find_questions_prompt(doc: &Document, scope: &Node, sf: &str, cap: usize) -> 
 		short,
 		detail,
 		whole,
+		request: Request {
+			question: vec![prompt_raw.to_owned()],
+			detail: Some(description.to_owned()),
+			options: sent,
+			..Request::default()
+		},
 		options: labels,
 		scopes: false,
 		action,
@@ -1487,15 +1548,17 @@ fn button_label(doc: &Document, button: &Node) -> Option<String> {
 	(more.is_empty() || keys.contains(&more)).then_some(label)
 }
 
-/// Whether the action row of `overlay` has each of the buttons `answers` (ids)
-/// and no other, and none says more than what it does.
-fn offers_only(doc: &Document, overlay: &Node, answers: &[&Option<String>]) -> bool {
+/// Whether the action row of `overlay` has each of the buttons `answers` and no
+/// other, and each can be pressed from outside and says no more than what it
+/// does.
+fn offers_only(doc: &Document, overlay: &Node, answers: &[Option<&Node>]) -> bool {
 	answers.iter().all(|answer| answer.is_some())
 		&& action_buttons(doc, overlay).all(|button| {
 			says_its_key(doc, button)
+				&& click_event(doc, button).is_some()
 				&& answers
 					.iter()
-					.any(|answer| answer.as_deref() == Some(button.id()))
+					.any(|answer| answer.is_some_and(|answer| answer.id() == button.id()))
 		})
 }
 
@@ -1551,15 +1614,18 @@ fn shows_only(doc: &Document, node: &Node, parts: &[&str]) -> bool {
 #[derive(Default)]
 struct OptionList {
 	/// Its node's id.
-	id:     Option<String>,
+	id:          Option<String>,
 	/// The options' labels.
-	labels: Vec<String>,
+	labels:      Vec<String>,
 	/// The options' row ids.
-	ids:    Vec<String>,
+	ids:         Vec<String>,
 	/// The first detail among them.
-	detail: Option<String>,
+	detail:      Option<String>,
+	/// The options' texts and that detail, as they were sent.
+	sent:        Vec<String>,
+	sent_detail: Option<String>,
 	/// Whether the labels say all its rows do.
-	whole:  bool,
+	whole:       bool,
 }
 
 /// `overlay`'s radio list, up to `cap` options, the free-text row left out.
@@ -1585,13 +1651,17 @@ fn extract_option_list(doc: &Document, overlay: &Node, cap: usize) -> OptionList
 		out.whole &=
 			child.kind() == Kind::Item && only_text(doc, child, &[]).as_ref() == Some(&label);
 		if out.detail.is_none() {
-			out.detail = child
+			out.sent_detail = child
 				.prop("detail")
-				.map(|detail| text::plain(&Span::parse(detail.get("t").unwrap_or(detail))))
-				.map(|detail| summarize_question(&detail, 64))
+				.map(|detail| text::plain(&Span::parse(detail.get("t").unwrap_or(detail))));
+			out.detail = out
+				.sent_detail
+				.as_ref()
+				.map(|detail| summarize_question(detail, 64))
 				.filter(|detail| !detail.is_empty());
 		}
 		out.labels.push(label);
+		out.sent.push(said);
 		out.ids.push(child.id().to_owned());
 	}
 	out
@@ -1611,10 +1681,8 @@ fn button_key(button: &Node) -> &str {
 }
 
 /// The first of `overlay`'s action buttons keyed one of `keys`.
-fn find_action_button(doc: &Document, overlay: &Node, keys: &[&str]) -> Option<String> {
-	action_buttons(doc, overlay)
-		.find(|b| keys.iter().any(|k| button_key(b).eq_ignore_ascii_case(k)))
-		.map(|b| b.id().to_owned())
+fn find_action_button<'a>(doc: &'a Document, overlay: &'a Node, keys: &[&str]) -> Option<&'a Node> {
+	action_buttons(doc, overlay).find(|b| keys.iter().any(|k| button_key(b).eq_ignore_ascii_case(k)))
 }
 
 fn count_nodes(doc: &Document, node: &Node, test: &impl Fn(&Node) -> bool) -> usize {
@@ -1707,6 +1775,7 @@ mod tests {
 			options: Vec::new(),
 			scopes,
 			whole: true,
+			request: Request::default(),
 			action: PromptAction::ToolApproval {
 				surface: String::from("s:1"),
 				node: String::from("n"),
@@ -1723,7 +1792,7 @@ mod tests {
 		};
 		assert_eq!(scoped.events(Answer::Once), said("allow", Some("once")));
 		assert_eq!(scoped.events(Answer::Session), said("allow", Some("session")));
-		assert_eq!(scoped.events(Answer::Deny), said("deny", None));
+		assert_eq!(scoped.events(Answer::Deny), said("deny", Some("once")));
 		assert!(scoped.events(Answer::Option(0)).is_empty());
 		// One that offers no scopes takes no scope: either allow is its one.
 		let plain = make(false);
@@ -1784,8 +1853,8 @@ mod tests {
 								{"id": "ask.opts.1", "k": "item", "p": {"role": "omp.ask.option", "spans": [{"t": "Postgres"}]}}
 							]},
 							{"id": "ask.actions", "k": "row", "p": {"role": "omp.actions"}, "c": [
-								{"id": "ask.actions.cancel", "k": "row", "p": {"role": "omp.btn"}},
-								{"id": "ask.actions.submit", "k": "row", "p": {"role": "omp.btn"}}
+								{"id": "ask.actions.cancel", "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}},
+								{"id": "ask.actions.submit", "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}}
 							]}
 						]}
 					]}
@@ -1816,7 +1885,7 @@ mod tests {
 		};
 		let button = |key: &str, label: &str, tone: Option<&str>| {
 			let id = format!("perm.actions.{key}");
-			json!({"id": id, "k": "row", "p": {"role": "omp.btn", "tone": tone}, "c": [
+			json!({"id": id, "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}, "tone": tone}, "c": [
 				{"id": format!("{id}.label"), "k": "text", "p": {"text": label}}
 			]})
 		};
@@ -1965,7 +2034,7 @@ mod tests {
 			"id": "perm", "k": "col", "p": {"role": "omp.overlay.permission"}, "c": [
 				{"id": "q", "k": "md", "p": {"role": "omp.ask.question", "text": question}},
 				{"id": "acts", "k": "row", "p": {"role": "omp.actions"}, "c": [
-					{"id": "acts.0", "k": "row", "p": {"role": "omp.btn", "tone": "accent"}, "c": [
+					{"id": "acts.0", "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}, "tone": "accent"}, "c": [
 						{"id": "acts.0.l", "k": "text", "p": {"text": label}}
 					]}
 				]}
@@ -2081,6 +2150,9 @@ mod tests {
 		assert!(tool(json!({"confirm": "strip"})).answers_on_lock_screen(), "a strip has no Always");
 		let both = [json!({"id": "once"}), json!({"id": "session"})];
 		let all = json!([both[0], both[1], {"id": "always", "label": "Always"}]);
+		// Its own Allow would send the scope the program picked.
+		let picked = json!({"confirm": "scopes", "ask": {"scope": "session", "scopes": both}});
+		assert!(!tool(picked).answers_on_lock_screen());
 		for more in [
 			json!({}),
 			json!({"confirm": "card"}),
@@ -2105,7 +2177,7 @@ mod tests {
 	fn a_lock_screen_leaves_a_plan_whose_buttons_say_more_to_tern() {
 		let sheet = |buttons: &[(&str, &str)], head: Value| {
 			let button = |id: &str, label: &str| {
-				json!({"id": id, "k": "row", "p": {"role": "omp.btn"}, "c": [
+				json!({"id": id, "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}, "c": [
 					{"id": format!("{id}.l"), "k": "text", "p": {"text": label}}
 				]})
 			};
@@ -2151,7 +2223,7 @@ mod tests {
 				..stencil_term::Config::default()
 			});
 			let button = |id: &str, label: &str| {
-				json!({"id": id, "k": "row", "p": {"role": "omp.btn"}, "c": [
+				json!({"id": id, "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}, "c": [
 					{"id": format!("{id}.l"), "k": "text", "p": {"text": label}}
 				]})
 			};
@@ -2209,7 +2281,7 @@ mod tests {
 	#[test]
 	fn a_status_message_never_stands_in_for_a_sheets_question() {
 		let button = |key: &str, label: &str| {
-			json!({"id": format!("acts.{key}"), "k": "row", "p": {"role": "omp.btn"}, "c": [
+			json!({"id": format!("acts.{key}"), "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}, "c": [
 				{"id": format!("{key}.l"), "k": "text", "p": {"text": label}}
 			]})
 		};
@@ -2243,6 +2315,104 @@ mod tests {
 		}
 	}
 
+	/// A permission sheet whose Deny and Allow have `actions`.
+	fn permission(deny: &Value, allow: &Value) -> Value {
+		let button = |key: &str, label: &str, actions: &Value| {
+			json!({"id": format!("acts.{key}"), "k": "row",
+				"p": {"role": "omp.btn", "tone": (key == "0").then_some("accent"), "actions": actions},
+				"c": [{"id": format!("{key}.l"), "k": "text", "p": {"text": label}}]})
+		};
+		json!({"id": "s", "k": "col", "p": {"role": "omp.overlay.permission"}, "c": [
+			{"id": "q", "k": "text", "p": {"role": "omp.ask.question", "text": "Run a command?"}},
+			{"id": "acts", "k": "row", "p": {"role": "omp.actions"}, "c": [
+				button("deny", "Deny", deny), button("0", "Allow", allow)
+			]}
+		]})
+	}
+
+	#[test]
+	fn a_button_outside_tern_sends_what_a_click_on_it_sends() {
+		let sheet = permission(&json!({"click": "reject"}), &json!({"click": "allow=once"}));
+		let asked = prompted(&sheet, "");
+		assert!(asked.answers_on_lock_screen());
+		let allow =
+			json!({"ev": "action", "sf": "s1", "id": "acts.0", "act": "allow", "value": "once"});
+		assert_eq!(asked.events(Answer::Option(0)), [allow.clone()]);
+		assert_eq!(asked.events(Answer::Once), [allow]);
+		assert_eq!(asked.events(Answer::Deny), [
+			json!({"ev": "action", "sf": "s1", "id": "acts.deny", "act": "reject"})
+		]);
+	}
+
+	#[test]
+	fn a_button_only_tern_can_press_is_not_offered_outside() {
+		let click = json!({"click": "click"});
+		assert!(prompted(&permission(&click, &click), "").answers_on_lock_screen());
+		// Nothing to press, and what Tern does by itself.
+		for own in [json!({}), json!({"click": "copy"}), json!({"click": "agent:stop"})] {
+			for sheet in [permission(&click, &own), permission(&own, &click)] {
+				let asked = prompted(&sheet, "");
+				assert!(!asked.answers_on_lock_screen(), "{own}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_marker_spelled_out_is_another_request_than_the_character_it_stands_for() {
+		let tool = |target: &str| {
+			let ask = json!({"always": false});
+			let props = json!({"title": "Bash", "status": "ask", "target": target, "ask": ask});
+			json!({"id": "n", "k": "tool", "p": props})
+		};
+		let labelled =
+			|label: &str| questions("Run it?", json!([{"value": "y", "label": label}]), json!({}));
+		for (hidden, spelled) in [
+			(tool("rm a\u{200b}b"), tool("rm a<U+200B>b")),
+			(labelled("a\u{200b}b"), labelled("a<U+200B>b")),
+		] {
+			let (hidden, spelled) = (prompted(&hidden, ""), prompted(&spelled, ""));
+			assert_eq!((&hidden.text, &hidden.options), (&spelled.text, &spelled.options));
+			assert_ne!(hidden, spelled);
+			assert!(!hidden.asks_same(&spelled));
+		}
+	}
+
+	#[test]
+	fn a_request_no_program_reads_answers_to_has_no_buttons() {
+		for listens in [true, false] {
+			let mut screen = Screen::with_config(80, 24, stencil_term::Config {
+				surfaces: true,
+				..stencil_term::Config::default()
+			});
+			let click = json!({"click": "click"});
+			let sheet = permission(&click, &click);
+			let open = json!({"id": "s1", "mode": "inline", "listen": listens});
+			let frame = json!({"sf": "s1", "s": 1, "ops": [["add", "s", "s1", null, sheet]]});
+			for (verb, body) in [("o", open), ("f", frame)] {
+				screen.feed(format!("\x1b_tsp;{verb};{body}\x1b\\").as_bytes());
+			}
+			for asked in [prompt(&screen, ""), prompt_all(&screen, "")] {
+				let asked = asked.expect("a permission");
+				assert_eq!(asked.answerable(), listens);
+				assert_eq!(asked.events(Answer::Once).is_empty(), !listens);
+			}
+		}
+	}
+
+	#[test]
+	fn a_surface_opened_anew_under_the_same_id_asks_anew() {
+		let click = json!({"click": "click"});
+		let sheet = permission(&click, &click);
+		let mut screen = screen_with(&sheet);
+		let first = prompt(&screen, "").expect("a permission");
+		let open = json!({"id": "s1", "mode": "inline"});
+		let frame = json!({"sf": "s1", "s": 1, "ops": [["add", "s", "s1", null, sheet]]});
+		for (verb, body) in [("c", json!({"id": "s1"})), ("o", open), ("f", frame)] {
+			screen.feed(format!("\x1b_tsp;{verb};{body}\x1b\\").as_bytes());
+		}
+		assert_ne!(prompt(&screen, "").expect("asked again"), first);
+	}
+
 	/// A questionnaire's one question `prompt` with `choices`, `more` merged in.
 	fn questions(prompt: &str, choices: Value, more: Value) -> Value {
 		let mut item = json!({"id": "a", "prompt": prompt, "choices": choices, "required": true});
@@ -2258,7 +2428,7 @@ mod tests {
 			{"id": "q", "k": "md", "p": {"role": "omp.ask.question", "text": text}},
 			{"id": "opts", "k": "list", "p": {"role": "omp.ask.options"}, "c": rows},
 			{"id": "acts", "k": "row", "p": {"role": "omp.actions"}, "c": [
-				{"id": "acts.submit", "k": "row", "p": {"role": "omp.btn"}}
+				{"id": "acts.submit", "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}}
 			]}
 		]})
 	}
@@ -2484,7 +2654,7 @@ mod tests {
 				.as_array_mut()
 				.expect("buttons")
 				.push(json!(
-					{"id": format!("acts.{key}"), "k": "row", "p": {"role": "omp.btn"}, "c": [
+					{"id": format!("acts.{key}"), "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}, "c": [
 						{"id": "more", "k": "text", "p": {"text": label}}
 					]}
 				));
@@ -2559,10 +2729,10 @@ mod tests {
 			let sheet = json!({"id": "s", "k": "col", "p": {"role": "omp.overlay.permission"}, "c": [
 				{"id": "q", "k": "text", "p": {"role": "omp.ask.question", "text": "Run a command?"}},
 				{"id": "acts", "k": "row", "p": {"role": "omp.actions"}, "c": [
-					{"id": "acts.deny", "k": "row", "p": {"role": "omp.btn"}, "c": [
+					{"id": "acts.deny", "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}, "c": [
 						{"id": "deny.l", "k": "text", "p": {"text": "Deny"}}
 					]},
-					{"id": "acts.0", "k": "row", "p": {"role": "omp.btn"}, "c": [
+					{"id": "acts.0", "k": "row", "p": {"role": "omp.btn", "actions": {"click": "click"}}, "c": [
 						{"id": "0.l", "k": "text", "p": {"text": "Allow"}},
 						{"id": "0.k", "k": "kbd", "p": {"keys": keys}}
 					]}

@@ -420,6 +420,11 @@ let v2QuestionStaleExpired = scene(
 check(
 	v2QuestionStaleExpired.ask == nil && v2QuestionStaleExpired.shownDetail == nil,
 	"the detail of a stale question goes with its buttons")
+check(
+	v2Question.spoken.contains("SQLite keeps one file; Postgres scales out")
+		&& v2QuestionStale.spoken.contains("SQLite keeps one file; Postgres scales out")
+		&& !v2QuestionStaleExpired.spoken.contains("Postgres"),
+	"VoiceOver says a question's detail for as long as it shows")
 let v2QuestionExpired = scene(
 	sealV2(v2QuestionJSON, state: "waiting", working: 1, waiting: 1),
 	at: Date(timeIntervalSince1970: 1_794_330_600))

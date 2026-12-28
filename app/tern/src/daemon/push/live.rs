@@ -668,6 +668,7 @@ mod tests {
 			options: Vec::new(),
 			scopes,
 			whole: true,
+			request: crate::attention::Request::default(),
 			action: crate::attention::PromptAction::ToolApproval {
 				surface: String::from("s1"),
 				node: String::from("n1"),

@@ -351,8 +351,8 @@ final class LiveUpdate {
     private static Notification.Action answer(Context context, String grant, String ask,
             String answer, String label) {
         Intent press = new Intent(ACTION_ANSWER,
-                StencilNotifications.identity(LiveUpdateState.id(grant), answer), context,
-                StencilActivity.class)
+                StencilNotifications.identity(LiveUpdateState.id(grant),
+                        LiveUpdateState.button(ask, answer)), context, StencilActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(EXTRA_GRANT, grant)
                 .putExtra(EXTRA_ASK, ask)

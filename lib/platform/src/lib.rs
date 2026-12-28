@@ -312,6 +312,11 @@ mod instance;
 mod ios;
 #[allow(dead_code, reason = "each host maps from a different column")]
 mod keycodes;
+// Which notification a click on Apple's systems was made on, tested everywhere.
+#[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
+#[allow(dead_code, reason = "only its tests run off Apple's systems")]
+#[path = "mac/posted.rs"]
+mod mac_posted;
 #[cfg(all(feature = "webview", any(target_os = "macos", target_os = "ios")))]
 mod layers;
 // The iOS host's text-input document, tested everywhere.

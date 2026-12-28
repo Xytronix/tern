@@ -248,6 +248,15 @@ final class LiveUpdateState {
         return phase == Phase.WORKING || phase == Phase.WAITING;
     }
 
+    /**
+     * What tells the button that gives {@code answer} to {@code ask} from every other one of
+     * its grant's update. The system hands an old button the extras of a newer one it cannot
+     * tell from it, and a press on it would then answer what was asked since.
+     */
+    static String button(String ask, String answer) {
+        return ask + "/" + answer;
+    }
+
     /** The buttons that answer the ask, their labels by answer, in the order they show. */
     Map<String, String> answers(Labels labels) {
         Map<String, String> answers = new LinkedHashMap<>();
@@ -274,7 +283,7 @@ final class LiveUpdateState {
     boolean fitsHeadsUp(float fontScale, int widthDp, Labels labels) {
         Map<String, String> answers = answers(labels);
         if (answers.isEmpty()
-                || !HeadsUp.labels(answers.values(), answers.values(), fontScale, widthDp)) {
+                || !HeadsUp.labels(answers.values(), fontScale, widthDp)) {
             return false;
         }
         // Without a question of its own (version 1) the message is what is asked.

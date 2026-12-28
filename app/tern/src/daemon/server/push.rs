@@ -910,13 +910,25 @@ impl Daemon {
 				tracing::debug!(%device, pane, answer = answer.as_str(), "an answer does not apply to this prompt; dropped");
 				continue;
 			}
-			// As a window's input does: it answers what the pane waited
-			// with, and reaches the program through its terminal.
+			// It reaches the program through its terminal, whose screen may be
+			// ahead of what was read of it.
+			let message = p.attention.message().to_owned();
+			let mut asks = false;
+			p.term.respond(|screen| {
+				asks = crate::attention::prompt(screen, &message).as_ref() == Some(&prompt);
+				if asks {
+					for event in &events {
+						screen.surface_event(event);
+					}
+				}
+			});
+			if !asks {
+				tracing::debug!(%device, pane, "an answer to a question its pane left; dropped");
+				continue;
+			}
+			// As a window's input does: it answers what the pane waited with.
 			p.attention.answered();
 			p.attention.acted(Instant::now());
-			for event in events {
-				p.term.respond(|screen| screen.surface_event(&event));
-			}
 			// One answer per question: its buttons leave the surfaces.
 			self.push.asks.spend(pane);
 			self.push.stale = true;

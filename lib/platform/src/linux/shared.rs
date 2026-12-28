@@ -185,7 +185,7 @@ pub struct Waker {
 
 impl Waker {
 	/// A fresh `eventfd`.
-	fn new() -> io::Result<Self> {
+	pub fn new() -> io::Result<Self> {
 		// SAFETY: plain syscall; the result is checked.
 		let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
 		if fd < 0 {

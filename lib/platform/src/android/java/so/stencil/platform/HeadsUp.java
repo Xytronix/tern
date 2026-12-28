@@ -1,6 +1,5 @@
 package so.stencil.platform;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -60,23 +59,21 @@ final class HeadsUp {
     }
 
     /**
-     * Whether the line of buttons {@code shown} shows all of each label in {@code answers},
-     * those of them that matter, no two the same: the host that sends the answers offers none
+     * Whether a line of buttons shows all of each of its {@code labels}, no two the same: the host that sends the answers offers none
      * that only look the same. A non-joiner between two Arabic letters, as Persian spells,
      * draws nothing and takes no room.
      */
-    static boolean labels(Iterable<String> shown, Iterable<String> answers, float fontScale,
-            int widthDp) {
+    static boolean labels(Iterable<String> labels, float fontScale, int widthDp) {
         int room = Math.min(WIDTH, widthDp) - SIDES;
         Set<String> drawn = new HashSet<>();
-        for (String answer : answers) {
-            if (!drawn.add(answer.replaceAll(SPELLED, ""))) {
+        for (String one : labels) {
+            if (!drawn.add(one.replaceAll(SPELLED, ""))) {
                 return false;
             }
             // The system cuts the longest first: a longer button takes no more than this one.
-            float width = button(answer, fontScale);
+            float width = button(one, fontScale);
             float line = 0;
-            for (String label : shown) {
+            for (String label : labels) {
                 line += Math.min(width, button(label, fontScale));
             }
             if (line > room) {
@@ -94,20 +91,21 @@ final class HeadsUp {
     /**
      * Whether a notification saying {@code body} offers its buttons {@code labels}: one that
      * asks for the device to be unlocked ({@code unlock}) has consequences, so they show
-     * only beside all of the body and where its own label is whole.
+     * only beside all of the body and where every label is whole, also those of the others:
+     * what a cut one does is not said.
      */
     static boolean offers(boolean[] unlock, String[] labels, String body, float fontScale,
             int widthDp) {
-        List<String> consequences = new ArrayList<>();
-        for (int i = 0; i < unlock.length; i++) {
-            if (unlock[i]) {
-                consequences.add(labels[i]);
+        for (boolean consequences : unlock) {
+            if (consequences) {
+                // The system draws three buttons at most.
+                List<String> drawn =
+                        Arrays.asList(labels).subList(0, Math.min(3, labels.length));
+                return shows(body, BODY, fontScale, widthDp)
+                        && labels(drawn, fontScale, widthDp);
             }
         }
-        // The system draws three buttons at most.
-        return consequences.isEmpty() || shows(body, BODY, fontScale, widthDp)
-                && labels(Arrays.asList(labels).subList(0, Math.min(3, labels.length)),
-                        consequences, fontScale, widthDp);
+        return true;
     }
 
     /**

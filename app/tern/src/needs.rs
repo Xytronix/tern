@@ -33,7 +33,7 @@ use std::borrow::Cow;
 
 use stencil_i18n::tr;
 use stencil_term::{
-	Screen,
+	Screen, SurfaceId,
 	status::{Blocker, State},
 	surface::Derived,
 };
@@ -334,7 +334,8 @@ pub struct Needs {
 /// document ([`attention::prompt_all`], which reads that document alone).
 #[derive(Debug)]
 struct Asked {
-	surface: String,
+	/// The surface, and whether its program reads answers.
+	surface: (SurfaceId, bool),
 	prompt:  Derived<Option<Prompt>>,
 }
 
@@ -350,7 +351,8 @@ fn asked(
 		return None;
 	};
 	let epoch = surface.doc().epoch();
-	if let Some(seen) = asked.get(&pane).filter(|a| a.surface == surface.id())
+	let of = (surface.key(), surface.listens());
+	if let Some(seen) = asked.get(&pane).filter(|a| a.surface == of)
 		&& let Some(prompt) = seen.prompt.get(epoch)
 	{
 		return prompt.clone();
@@ -358,7 +360,7 @@ fn asked(
 	let prompt = attention::prompt_all(screen, "");
 	let mut read = Derived::default();
 	read.set(epoch, prompt.clone());
-	asked.insert(pane, Asked { surface: surface.id().to_owned(), prompt: read });
+	asked.insert(pane, Asked { surface: of, prompt: read });
 	prompt
 }
 
@@ -697,15 +699,11 @@ impl Needs {
 		let Some(item) = self.items.iter_mut().find(|i| i.key == key && i.live) else {
 			return false;
 		};
-		let Some(asked) = s
-			.pane(key.pane())
-			.and_then(|p| p.term.as_ref())
-			.and_then(|t| attention::prompt_all(t.screen(), ""))
-			.filter(|asked| item.prompt.as_ref() == Some(asked))
-		else {
+		let Some(asked) = &item.prompt else {
 			return false;
 		};
-		if !deliver(s, key.pane(), &asked, answer) {
+		let read = |screen: &Screen| attention::prompt_all(screen, "");
+		if !deliver(s, key.pane(), asked, answer, read) {
 			return false;
 		}
 		item.answered = Some(Answered::Says(Outcome::of(answer, asked.kind), now + ANSWERED_MS));
@@ -769,23 +767,36 @@ impl Needs {
 	}
 }
 
-/// Delivers `answer` to `prompt`, which pane `pane` waits on.
+/// Delivers `answer` to `asked`, which pane `pane` was seen to wait on.
 ///
 /// It goes through the prompt's surface events ([`Prompt::events`]), for a
-/// needs-you card's buttons and a notification's ([`crate::view::notices`]).
-/// False when `answer` does not apply or the pane runs no program.
-pub fn deliver(s: &mut Session, pane: u64, prompt: &Prompt, answer: Answer) -> bool {
-	let events = prompt.events(answer);
+/// needs-you card's buttons and a notification's ([`crate::view::notices`]),
+/// and only while the pane still asks that very request, as `read` reads it
+/// from the screen the answer goes through. False when nothing went.
+pub fn deliver(
+	s: &mut Session,
+	pane: u64,
+	asked: &Prompt,
+	answer: Answer,
+	read: impl Fn(&Screen) -> Option<Prompt>,
+) -> bool {
+	let events = asked.events(answer);
 	if events.is_empty() {
 		return false;
 	}
 	let Some(term) = s.pane_mut(pane).and_then(|p| p.term.as_mut()) else {
 		return false;
 	};
-	for event in events {
-		term.respond(|screen| screen.surface_event(&event));
-	}
-	true
+	let mut asks = false;
+	term.respond(|screen| {
+		asks = read(screen).as_ref() == Some(asked);
+		if asks {
+			for event in &events {
+				screen.surface_event(event);
+			}
+		}
+	});
+	asks
 }
 
 /// `text` when it says anything.

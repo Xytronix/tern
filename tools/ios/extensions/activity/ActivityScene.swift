@@ -250,6 +250,9 @@ struct ActivityScene {
 			parts.append(label)
 		}
 		parts.append(headline)
+		if phase == .waiting, let shownDetail {
+			parts.append(shownDetail)
+		}
 		if isOpen {
 			let models = agents.compactMap { $0.model.isEmpty ? nil : $0.model }
 			if !models.isEmpty {

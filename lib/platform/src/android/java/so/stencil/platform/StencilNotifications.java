@@ -12,8 +12,10 @@ import android.content.res.Configuration;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
+import android.service.notification.StatusBarNotification;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * The app's notifications in the system's shade, for native code's Host::notify
@@ -39,7 +41,7 @@ final class StencilNotifications {
     static final String ACTION_BUTTON = "so.stencil.platform.action.NOTIFICATION_BUTTON";
     /** The notification's id (String). */
     static final String EXTRA_ID = "so.stencil.platform.extra.NOTIFICATION_ID";
-    /** The pressed button's id (String). */
+    /** The pressed button's id (String); for the one that opens the app its post's name for it. */
     static final String EXTRA_ACTION = "so.stencil.platform.extra.NOTIFICATION_ACTION";
     /**
      * requestPermissions' code for PERMISSION (camera.rs asks with 1, storage.rs with 2,
@@ -52,6 +54,8 @@ final class StencilNotifications {
     private static final int PERMISSION_SDK = 33;
     // Android 12, which added Notification.Action.Builder.setAuthenticationRequired.
     private static final int AUTHENTICATION_SDK = 31;
+    // The extra of a notification that names its button HeadsUp.OPEN (ShownButtons.named).
+    private static final String OPENS = "so.stencil.platform.extra.OPENS";
     // The channel of notifications that name none, labeled as the app.
     private static final String DEFAULT_CHANNEL = "default";
     // The app's drawable for the status bar; without one, the app's icon.
@@ -105,11 +109,12 @@ final class StencilNotifications {
         }
         // The system keeps an existing channel as the user set it up.
         manager.createNotificationChannel(channel(channelId, name, urgent));
-        Notification notification = build(activity, id, title, subtitle, body, actionIds,
+        String[] names = ShownButtons.named(actionIds, UUID.randomUUID().toString());
+        Notification notification = build(activity, id, title, subtitle, body, actionIds, names,
                 actionLabels, actionUnlock, silent, channelId);
 
         waiting.remove(id);
-        shown.posted(id, actionIds);
+        shown.posted(id, names);
         if (manager.areNotificationsEnabled()) {
             manager.notify(id, 0, notification);
             return true;
@@ -142,7 +147,7 @@ final class StencilNotifications {
         waiting.remove(id);
         shown.posted(id, NO_ACTIONS);
         manager.notify(id, 0, build(context, id, title, subtitle, body, NO_ACTIONS, NO_ACTIONS,
-                new boolean[0], false, channelId));
+                NO_ACTIONS, new boolean[0], false, channelId));
         return true;
     }
 
@@ -153,11 +158,11 @@ final class StencilNotifications {
 
     /**
      * The notification {@code id} for the channel {@code channelId}, as post
-     * describes it. A tap opens StencilActivity, started when the process has none.
+     * describes it, its buttons told apart by {@code names} (ShownButtons). A tap opens StencilActivity, started when the process has none.
      */
     private static Notification build(Context context, String id, String title, String subtitle,
-            String body, String[] actionIds, String[] actionLabels, boolean[] actionUnlock,
-            boolean silent, String channelId) {
+            String body, String[] actionIds, String[] names, String[] actionLabels,
+            boolean[] actionUnlock, boolean silent, String channelId) {
         Intent tap = new Intent(ACTION_OPEN, identity(id, null), context, StencilActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(EXTRA_ID, id);
@@ -180,12 +185,17 @@ final class StencilNotifications {
         int buttons = HeadsUp.count(actionIds, actionUnlock, actionLabels, title, body,
                 device.fontScale, device.screenWidthDp);
         for (int i = 0; i < buttons; i++) {
-            Intent press = new Intent(ACTION_BUTTON, identity(id, actionIds[i]), context,
-                    NotificationReceiver.class)
+            boolean opens = HeadsUp.OPEN.equals(actionIds[i]);
+            Intent press = new Intent(opens ? ACTION_OPEN : ACTION_BUTTON, identity(id, names[i]),
+                    context, opens ? StencilActivity.class : NotificationReceiver.class)
                     .putExtra(EXTRA_ID, id)
-                    .putExtra(EXTRA_ACTION, actionIds[i]);
+                    .putExtra(EXTRA_ACTION, names[i]);
+            if (opens) {
+                press.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                builder.getExtras().putString(OPENS, names[i]);
+            }
             Notification.Action.Builder action = new Notification.Action.Builder((Icon) null,
-                    actionLabels[i], HeadsUp.OPEN.equals(actionIds[i]) ? open
+                    actionLabels[i], opens ? PendingIntent.getActivity(context, 0, press, PENDING)
                             : PendingIntent.getBroadcast(context, 0, press, PENDING));
             if (actionUnlock[i] && Build.VERSION.SDK_INT >= AUTHENTICATION_SDK) {
                 action.setAuthenticationRequired(true);
@@ -210,6 +220,25 @@ final class StencilNotifications {
     static synchronized void pressed(Context context, String id, String action) {
         if (shown.has(id, action)) {
             remove(context, id);
+        }
+    }
+
+    /**
+     * Takes the notification {@code id} out of the shade once its button {@code name} that
+     * opens the app was pressed, also one an earlier process posted; not when another post
+     * took its place since.
+     */
+    static synchronized void opened(Context context, String id, String name) {
+        if (shown.knows(id)) {
+            pressed(context, id, name);
+            return;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        for (StatusBarNotification posted : manager.getActiveNotifications()) {
+            if (id.equals(posted.getTag())
+                    && name.equals(posted.getNotification().extras.getString(OPENS))) {
+                manager.cancel(id, 0);
+            }
         }
     }
 

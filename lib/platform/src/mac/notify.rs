@@ -25,7 +25,6 @@
 
 use std::{
 	cell::RefCell,
-	collections::HashMap,
 	ptr,
 	sync::atomic::{AtomicBool, Ordering},
 };
@@ -50,7 +49,10 @@ use objc2_user_notifications::{
 };
 use parking_lot::Mutex;
 
-use super::view::StencilView;
+use super::{
+	posted::{self, Posted},
+	view::StencilView,
+};
 use crate::{Event, HostError, Notification, NotificationAction, dispatch::Post as _};
 
 /// The last authorization answer was a refusal.
@@ -61,14 +63,11 @@ static DENIED: AtomicBool = AtomicBool::new(false);
 /// place there.
 const ACTIONS: &str = "stencil.actions";
 
-/// The key in a notification's `userInfo` of the process that posted it
-/// ([`PROCESS`]).
-#[cfg(target_os = "ios")]
-const POSTER: &str = "stencil.process";
+/// The key in a notification's `userInfo` of its post's name ([`Posted`]).
+const POST: &str = "stencil.post";
 
 /// This process, told from every earlier one by when it first posted or heard
 /// a press.
-#[cfg(target_os = "ios")]
 static PROCESS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 	let since = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
@@ -84,7 +83,7 @@ struct State {
 	/// The registered category of each distinct set of buttons.
 	categories: Vec<Retained<UNNotificationCategory>>,
 	/// The window that posted each notification still shown or pending.
-	posted:     HashMap<String, Weak<StencilView>>,
+	posted:     Posted<Weak<StencilView>>,
 }
 
 thread_local! {
@@ -172,7 +171,8 @@ define_class!(
 					put_back(&request);
 				}
 				if let Some(id) = id {
-					DispatchQueue::main().post(move || clicked(id, action));
+					let post = post_name(&request.content().userInfo()).filter(|_| !pushed);
+					DispatchQueue::main().post(move || clicked(id, post.as_deref(), action));
 				}
 			}
 			handler.call(());
@@ -206,8 +206,14 @@ pub fn notify(view: &StencilView, notification: &Notification) -> Result<(), Hos
 	if !notification.silent {
 		content.setSound(Some(&UNNotificationSound::defaultSound()));
 	}
-	let request = STATE.with_borrow_mut(|state| {
+	let (post, request) = STATE.with_borrow_mut(|state| {
 		let state = state.get_or_insert_with(|| install(&center));
+		let post = state
+			.posted
+			.post(&notification.id, Weak::from(view), &PROCESS);
+		let name = NSString::from_str(&post);
+		let name: &AnyObject = &name;
+		let mut info = NSDictionary::from_slices(&[&*NSString::from_str(POST)], &[name]);
 		if !notification.actions.is_empty() {
 			content.setCategoryIdentifier(&category(state, &center, &notification.actions));
 			let ids: Vec<_> = notification
@@ -217,31 +223,22 @@ pub fn notify(view: &StencilView, notification: &Notification) -> Result<(), Hos
 				.collect();
 			let ids = NSArray::from_retained_slice(&ids);
 			let ids: &AnyObject = &ids;
-			#[cfg(target_os = "macos")]
-			let info = NSDictionary::from_slices(&[&*NSString::from_str(ACTIONS)], &[ids]);
-			#[cfg(target_os = "ios")]
-			let info = {
-				let poster = NSString::from_str(&PROCESS);
-				let poster: &AnyObject = &poster;
-				NSDictionary::from_slices(
-					&[&*NSString::from_str(ACTIONS), &*NSString::from_str(POSTER)],
-					&[ids, poster],
-				)
-			};
-			// SAFETY: string keys to an array of strings and a string, all
-			// property-list values, as `userInfo` expects.
-			unsafe { content.setUserInfo(info.cast_unchecked()) };
+			info = NSDictionary::from_slices(
+				&[&*NSString::from_str(POST), &*NSString::from_str(ACTIONS)],
+				&[name, ids],
+			);
 		}
-		state
-			.posted
-			.insert(notification.id.clone(), Weak::from(view));
-		UNNotificationRequest::requestWithIdentifier_content_trigger(
+		// SAFETY: string keys to a string and an array of strings, all
+		// property-list values, as `userInfo` expects.
+		unsafe { content.setUserInfo(info.cast_unchecked()) };
+		let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
 			&NSString::from_str(&notification.id),
 			&content,
 			None,
-		)
+		);
+		(post, request)
 	});
-	authorize(&center, Some((notification.id.clone(), request)));
+	authorize(&center, Some((notification.id.clone(), post, request)));
 	Ok(())
 }
 
@@ -287,8 +284,9 @@ pub fn window_closed(view: &StencilView) {
 		};
 		state
 			.posted
-			.extract_if(|_, poster| poster.load().is_none_or(|poster| ptr::eq(&*poster, view)))
-			.map(|(id, _)| NSString::from_str(&id))
+			.remove_of(|poster| poster.load().is_none_or(|poster| ptr::eq(&*poster, view)))
+			.iter()
+			.map(|id| NSString::from_str(id))
 			.collect()
 	});
 	if !ids.is_empty() {
@@ -310,7 +308,7 @@ fn center() -> Option<Retained<UNUserNotificationCenter>> {
 fn install(center: &UNUserNotificationCenter) -> State {
 	let delegate = NotificationDelegate::new();
 	center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-	State { delegate, categories: Vec::new(), posted: HashMap::new() }
+	State { delegate, categories: Vec::new(), posted: Posted::new() }
 }
 
 /// The app's id for the button the category names `chosen`, as the
@@ -324,30 +322,33 @@ fn action_id(info: &NSDictionary, chosen: &NSString) -> Option<String> {
 	Some(id.downcast_ref::<NSString>()?.to_string())
 }
 
+/// The name of the post whose notification has `info` ([`POST`]).
+fn post_name(info: &NSDictionary) -> Option<String> {
+	let key = NSString::from_str(POST);
+	let key: &AnyObject = &key;
+	Some(
+		info
+			.objectForKey(key)?
+			.downcast_ref::<NSString>()?
+			.to_string(),
+	)
+}
+
 /// Shows the notification of `request` again, silent and without buttons,
 /// unless this process posted it or a newer one under its id: a pressed button
 /// took it down, and only a click on it can still open the app on what it says.
 #[cfg(target_os = "ios")]
 fn put_back(request: &UNNotificationRequest) {
 	let content = request.content();
-	let key = NSString::from_str(POSTER);
-	let key: &AnyObject = &key;
-	let ours = content
-		.userInfo()
-		.objectForKey(key)
-		.and_then(|poster| Some(poster.downcast_ref::<NSString>()?.to_string() == *PROCESS));
-	if ours == Some(true) {
+	if post_name(&content.userInfo()).is_some_and(|post| posted::process(&post) == *PROCESS) {
 		return;
 	}
 	let id = request.identifier().to_string();
 	let [title, subtitle, body] =
 		[content.title(), content.subtitle(), content.body()].map(|text| text.to_string());
 	DispatchQueue::main().post(move || {
-		let newer = STATE.with_borrow(|state| {
-			state
-				.as_ref()
-				.is_some_and(|state| state.posted.contains_key(&id))
-		});
+		let newer =
+			STATE.with_borrow(|state| state.as_ref().is_some_and(|state| state.posted.has(&id)));
 		if newer {
 			return;
 		}
@@ -416,11 +417,11 @@ fn category(
 }
 
 /// Asks for permission (the system prompts only the first time) and records
-/// the answer; then, on the main thread, posts `request` (its id first) if
-/// allowed and still wanted, or forgets it.
+/// the answer; then, on the main thread, posts `request` (its id and its post's
+/// name first) if allowed and still the newest under its id, or forgets it.
 fn authorize(
 	center: &UNUserNotificationCenter,
-	request: Option<(String, Retained<UNNotificationRequest>)>,
+	request: Option<(String, String, Retained<UNNotificationRequest>)>,
 ) {
 	let request = request
 		.zip(MainThreadMarker::new())
@@ -445,14 +446,14 @@ fn authorize(
 			let Some(mtm) = MainThreadMarker::new() else {
 				return;
 			};
-			let (id, request) = request.into_inner(mtm);
+			let (id, post, request) = request.into_inner(mtm);
 			let wanted = STATE.with_borrow_mut(|state| {
 				let posted = &mut state.as_mut()?.posted;
-				if granted {
-					Some(posted.contains_key(&id))
-				} else {
-					posted.remove(&id).map(|_| false)
+				let newest = posted.is_newest(&id, &post);
+				if newest && !granted {
+					posted.remove(&id);
 				}
+				Some(newest && granted)
 			});
 			if wanted == Some(true) {
 				let posted = RcBlock::new(|error: *mut NSError| {
@@ -484,21 +485,23 @@ fn withdraw(ids: &[Retained<NSString>]) {
 	center.removePendingNotificationRequestsWithIdentifiers(&ids);
 }
 
-/// Delivers a click on notification `id` to the window that posted it.
+/// Delivers a click on post `post` of notification `id` to the window that
+/// posts under it.
 #[cfg(target_os = "macos")]
-fn clicked(id: String, action: Option<String>) {
-	let poster = STATE.with_borrow_mut(|state| state.as_mut()?.posted.remove(&id));
+fn clicked(id: String, post: Option<&str>, action: Option<String>) {
+	let poster = STATE.with_borrow_mut(|state| state.as_mut()?.posted.clicked(&id, post));
 	if let Some(view) = poster.and_then(|poster| poster.load()) {
 		view.dispatch(Event::NotificationClicked { id, action });
 	}
 }
 
-/// Delivers a click on notification `id` to the app, once its window exists.
+/// Delivers a click on post `post` of notification `id` to the app, once its
+/// window exists.
 #[cfg(target_os = "ios")]
-fn clicked(id: String, action: Option<String>) {
+fn clicked(id: String, post: Option<&str>, action: Option<String>) {
 	STATE.with_borrow_mut(|state| {
 		if let Some(state) = state {
-			state.posted.remove(&id);
+			state.posted.clicked(&id, post);
 		}
 	});
 	super::app::deliver(Event::NotificationClicked { id, action });

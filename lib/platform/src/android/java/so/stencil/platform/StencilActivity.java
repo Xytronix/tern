@@ -952,8 +952,12 @@ public final class StencilActivity extends NativeActivity {
             if (id == null) {
                 return;
             }
-            // A tap took it out of the shade, the button that opens the app did not.
-            StencilNotifications.remove(this, id);
+            // The system takes a tapped one out of the shade, but not one whose button opens
+            // the app. A newer one may have taken its place since.
+            String button = intent.getStringExtra(StencilNotifications.EXTRA_ACTION);
+            if (button != null) {
+                StencilNotifications.opened(this, id, button);
+            }
             if (clicksReady) {
                 nativeNotificationClicked(id, null);
             } else {

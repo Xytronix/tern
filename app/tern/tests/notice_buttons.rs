@@ -167,6 +167,51 @@ fn a_button_pressed_as_a_newer_request_replaces_its_own_answers_neither() {
 	}
 }
 
+#[test]
+fn a_button_answers_no_request_that_only_looks_the_same() {
+	let (hidden, spelled) = (bash("rm a\u{200b}b"), bash("rm a<U+200B>b"));
+	for away in AWAY {
+		for (asked, later) in [(&hidden, &spelled), (&spelled, &hidden), (&hidden, &hidden)] {
+			let dir = tempfile::tempdir().expect("a folder");
+			let mut window = Asking::open("button-looks", dir.path(), asked, later);
+			window.run(away);
+			assert!(window.offers("Bash rm a<U+200B>b?"), "{away}: it shows whole");
+			let button = window.button("allow-once").expect("its button");
+			window.asks_later();
+			let answered = window.pressed(&button).is_some();
+			assert_eq!(answered, asked == later, "{away}: {asked}, then {later}");
+		}
+	}
+}
+
+#[test]
+fn a_repeated_alert_shows_what_changed_beside_its_words() {
+	let long = "Check the release build on every host ".repeat(9);
+	for away in AWAY {
+		let dir = tempfile::tempdir().expect("a folder");
+		let (hidden, spelled) = (bash("rm a\u{200b}b"), bash("rm a<U+200B>b"));
+		let mut window = Asking::open("button-repeated", dir.path(), &hidden, &spelled);
+		window.title(dir.path(), "omp");
+		window.run(away);
+		let said = "Bash rm a<U+200B>b?";
+		assert!(window.offers(said), "{away}: it shows whole");
+		let first = window.button("allow-once").expect("its button");
+		assert!(window.offers(said), "{away}: a repeat of the same");
+		assert_eq!(window.button("allow-once"), Some(first.clone()), "{away}: is no news");
+		// Another request in the same words has buttons of its own.
+		window.asks_later();
+		assert!(window.offers(said), "{away}: it shows whole too");
+		assert_ne!(window.button("allow-once"), Some(first), "{away}");
+		// And a title that may wrap takes them away.
+		window.title(dir.path(), &long);
+		assert!(!window.offers(said), "{away}: under a long title");
+		let shown = window.shown().expect("still posted");
+		assert_eq!(shown["title"], long.trim(), "{away}");
+		window.title(dir.path(), "omp 2");
+		assert!(window.offers(said), "{away}: a short one brings them back");
+	}
+}
+
 /// What a phone behind other apps still shows once `button` was pressed on the
 /// pane's notification and the system took that down; `None` when nothing.
 fn left_after(window: &mut Asking, button: &str) -> Option<String> {

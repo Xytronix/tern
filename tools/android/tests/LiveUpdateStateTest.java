@@ -52,6 +52,7 @@ public final class LiveUpdateStateTest {
         nonce = hex(vector.getString("nonce_hex"));
         grant = vector.getString("grant");
         PushStore keys = keyed(new File(args[1], "live-keys"));
+        aButtonAnswersOnlyItsOwnAsk();
         aPressTakesDownOnlyThePostItWasMadeOn();
         ownsOnlyItsGrantsUpdate();
         opensTheKnownAnswer(vector);
@@ -112,8 +113,25 @@ public final class LiveUpdateStateTest {
         check(shown.has("pane:7", "allow-once:2"), "its own button takes it down");
         shown.posted("pane:7", new String[0]);
         check(!shown.has("pane:7", "allow-once:2"), "one without buttons stays");
+        // The button that opens the app has the same id on every post.
+        String[] actions = {"allow-once:3", "open"};
+        String[] old = ShownButtons.named(actions, "a");
+        String[] newer = ShownButtons.named(actions, "b");
+        check(old[0].equals("allow-once:3") && !old[1].equals(newer[1]), "it is told apart too");
+        shown.posted("pane:7", old);
+        shown.posted("pane:7", newer);
+        check(!shown.has("pane:7", old[1]), "opening from an old one leaves the newer request");
+        check(shown.has("pane:7", newer[1]), "its own opens the app and goes");
         shown.removed("pane:7");
         check(!shown.has("pane:7", "allow-once:2"), "nothing is left to take down");
+    }
+
+    /** The system gives buttons it cannot tell apart the same extras: the newest one's. */
+    private static void aButtonAnswersOnlyItsOwnAsk() {
+        String allow = LiveUpdateState.button("ask-1", "allow-once");
+        check(!allow.equals(LiveUpdateState.button("ask-2", "allow-once")), "a later ask's");
+        check(!allow.equals(LiveUpdateState.button("ask-1", "deny")), "another answer's");
+        check(allow.equals(LiveUpdateState.button("ask-1", "allow-once")), "the same button");
     }
 
     private static void ownsOnlyItsGrantsUpdate() {
@@ -522,7 +540,7 @@ public final class LiveUpdateStateTest {
         check(!ls.fitsHeadsUp(1.5f, 360, english), "larger text cuts Allow session");
         // A notification the app posts itself is measured the same way.
         boolean[] approval = {true, false, false};
-        String[] words = {"Allow once", "Deny", "Open in Tern"};
+        String[] words = {"Allow once", "Deny", "Open"};
         check(HeadsUp.offers(approval, words, "Bash ls?", 1f, 411), "a short request has them");
         check(HeadsUp.offers(new boolean[] {true, true, false, false},
                 new String[] {"Allow once", "Session", "Deny", "Open in Tern"}, "Bash ls?", 1f, 411),
@@ -571,9 +589,10 @@ public final class LiveUpdateStateTest {
             check(!HeadsUp.offers(approval, cut, "Bash ls?", 1f, 360), cut[0] + " is cut");
         }
         check(HeadsUp.offers(approval, words, "Bash ls?", 1f, 360), "Allow once shows whole");
-        check(HeadsUp.offers(new boolean[] {true, false},
-                new String[] {"Allow once", "Open this request in the app"}, "ls", 1f, 360),
-                "a longer neighbour is cut first");
+        String longOpen = "Open this request in the app";
+        String longDeny = "Deny this one request only";
+        check(!HeadsUp.offers(new boolean[] {true, false}, new String[] {"Allow once", longOpen},
+                "ls", 1f, 360), "a longer neighbour is cut");
         check(HeadsUp.offers(new boolean[] {false}, new String[] {"Open"},
                 "Bash cargo test --workspace?", 1f, 360), "a button without consequences stays");
         // A tap opens Tern too, so its button leaves first where the line is too narrow.
@@ -581,8 +600,15 @@ public final class LiveUpdateStateTest {
         String[] italian = {"Consentire una sola volta", "Negare", "Aprire in Tern"};
         String[] filipino = {"Payagan nang isang beses", "Huwag payagan", "Buksan sa Tern"};
         check(HeadsUp.count(ids, approval, words, "omp", "Bash ls?", 1f, 360) == 3, "all fit");
+        String[] full = {"Allow once", "Deny", "Open in Tern"};
+        check(HeadsUp.count(ids, approval, full, "omp", "Bash ls?", 1f, 360) == 2,
+                "Open in Tern may be cut itself");
         check(HeadsUp.count(ids, approval, italian, "omp", "Bash ls?", 1f, 360) == 2,
                 "Allow is whole without Open in Tern");
+        check(HeadsUp.count(ids, approval, new String[] {"Allow once", "Deny", longOpen}, "omp",
+                "Bash ls?", 1f, 360) == 2, "a cut Open in Tern leaves");
+        check(HeadsUp.count(ids, approval, new String[] {"Allow once", longDeny, "Open"}, "omp",
+                "Bash ls?", 1f, 360) == 0, "a cut Deny takes all with it");
         check(HeadsUp.count(ids, approval, filipino, "omp", "Bash ls?", 1f, 360) == 0,
                 "Allow is cut beside Deny alone");
         check(HeadsUp.count(new String[] {"allow-once", "deny", "other"}, approval, italian,

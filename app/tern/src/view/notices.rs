@@ -77,6 +77,7 @@
 use std::collections::HashMap;
 
 use stencil_i18n::tr;
+use stencil_term::Screen;
 use stencil_window::system::{
 	AppPhase, Notification, NotificationAction, NotificationChannel, Sound,
 };
@@ -148,8 +149,12 @@ struct Offer {
 struct Posted {
 	/// The inbox entry it goes with ([`Entry::first`]).
 	first:    u64,
+	/// The title and session it stands under.
+	heads:    (String, Option<String>),
 	/// What it said ([`notice_body`]).
 	body:     String,
+	/// The approval the pane asked then, with buttons for it or not.
+	asked:    Option<Prompt>,
 	/// What its buttons answer; `None` without buttons, or once one did.
 	offer:    Option<Offer>,
 	/// An approval's outcome took its place, which stays when the entry
@@ -433,14 +438,29 @@ fn due(
 		.filter(|e| e.seq >= from && posts_here(e.alert, active, &s.settings.agents, pushes(e.pane)))
 		.filter_map(|e| Some((e, notification(s, e)?)))
 		.filter_map(|(e, mut n)| {
-			let repeat = posted
-				.get(&e.pane)
-				.is_some_and(|last| last.first == e.first && last.body == n.body);
-			if repeat {
-				return None;
-			}
+			let asked = approval(s, e.pane);
 			let request = notice_request(&n.body);
-			let offer = offer(&n, &n.body, request, approval(s, e.pane));
+			let offer = offer(&n, &n.body, request, asked.clone());
+			let heads = (n.title.clone(), n.subtitle.clone());
+			if let Some(last) = posted
+				.get(&e.pane)
+				.filter(|last| last.first == e.first && last.body == n.body)
+			{
+				// The same words may stand for another request, and buttons go with
+				// the title and session they were posted under.
+				let same = last.asked == asked;
+				let buttons = last.offer.is_some() || offer.is_some();
+				let stands = if same {
+					last.answered || last.heads == heads
+				} else {
+					!buttons && !last.answered && last.heads == heads
+				};
+				if stands {
+					return None;
+				}
+				// The request itself is no news.
+				n.silent = same;
+			}
 			let body = if let Some(offer) = &offer {
 				n.actions = offer.actions();
 				let request = request.to_owned();
@@ -448,7 +468,14 @@ fn due(
 			} else {
 				n.body.clone()
 			};
-			posted.insert(e.pane, Posted { first: e.first, body, offer, answered: false });
+			posted.insert(e.pane, Posted {
+				first: e.first,
+				heads,
+				body,
+				asked,
+				offer,
+				answered: false,
+			});
 			Some(n)
 		})
 		.collect()
@@ -521,9 +548,8 @@ pub fn clicked(app: &mut Tern, id: &str, action: Option<&str>) -> bool {
 		return false;
 	};
 	if let Some(action) = action.filter(|&action| action != NotificationAction::OPEN) {
-		if let Some(answer) = own_answer(app, pane, action)
-			&& answer_approval(app, pane, answer)
-		{
+		if let Some(answer) = own_answer(app, pane, action) {
+			say_outcome(app, pane, answer);
 			return true;
 		}
 		// Only a phone tells its phases.
@@ -584,6 +610,7 @@ fn repost(app: &mut Tern, pane: u64) {
 		return;
 	};
 	n.silent = true;
+	last.heads = (n.title.clone(), n.subtitle.clone());
 	if let Some(asked) = asked {
 		n.body = attention::shown(
 			asked
@@ -592,6 +619,7 @@ fn repost(app: &mut Tern, pane: u64) {
 				.map_or_else(|| asked.text.clone(), |detail| format!("{} {detail}", asked.text)),
 		);
 		let approval = Some(asked).filter(Prompt::is_tool_approval);
+		last.asked.clone_from(&approval);
 		let same = last
 			.offer
 			.as_ref()
@@ -626,10 +654,11 @@ fn offer(n: &Notification, body: &str, request: &str, asked: Option<Prompt>) -> 
 		.and_then(|prompt| Some(Offer { prompt, post: format!("{:x}", crate::random()?) }))
 }
 
-/// The answer button `action` of a notification about pane `pane` with the
-/// local id gives to the pane's approval: only when the notification is the
-/// last this window posted ([`Offer::post`]) and the pane still asks exactly
-/// what its buttons were posted for.
+/// Gives the pane's approval the answer of button `action` on a notification
+/// about pane `pane` with the local id: only when the notification is the last
+/// this window posted ([`Offer::post`]) and the pane still asks exactly what
+/// its buttons were posted for, as [`crate::needs::deliver`] checks. The answer
+/// that went, if any.
 ///
 /// The system may deliver a press on a notification after a newer one took its
 /// place, which has the same id.
@@ -642,16 +671,21 @@ fn offer(n: &Notification, body: &str, request: &str, asked: Option<Prompt>) -> 
 /// answers nothing. That includes an app the system ended and relaunched for
 /// the button: nothing is remembered then, and a fresh launch has no session
 /// state to answer from.
-fn own_answer(app: &Tern, pane: u64, action: &str) -> Option<Answer> {
+fn own_answer(app: &mut Tern, pane: u64, action: &str) -> Option<Answer> {
 	if on_phone(app) && !app.notices.shown.contains(&pane) {
 		return None;
 	}
-	let offer = app.notices.posted.get(&pane)?.offer.as_ref()?;
+	let last = app.notices.posted.get_mut(&pane)?;
+	let offer = last.offer.as_ref()?;
 	let (answer, post) = action.rsplit_once(':')?;
-	if post != offer.post || approval(&app.session, pane)? != offer.prompt {
+	let answer = Answer::of(answer).filter(|_| post == offer.post)?;
+	let read = |screen: &Screen| attention::prompt(screen, "");
+	if !crate::needs::deliver(&mut app.session, pane, &offer.prompt, answer, read) {
 		return None;
 	}
-	Answer::of(answer)
+	last.answered = true;
+	last.offer = None;
+	Some(answer)
 }
 
 /// Whether a notification saying `body` says all of what allowing `asked`
@@ -762,19 +796,8 @@ fn approval(s: &Session, pane: u64) -> Option<Prompt> {
 	attention::prompt(s.pane(pane)?.term.as_ref()?.screen(), "").filter(Prompt::is_tool_approval)
 }
 
-/// Answers the approval pane `pane` waits on from its notification; false
-/// when it no longer asks.
-fn answer_approval(app: &mut Tern, pane: u64, answer: Answer) -> bool {
-	let Some(asked) = approval(&app.session, pane) else {
-		return false;
-	};
-	if !crate::needs::deliver(&mut app.session, pane, &asked, answer) {
-		return false;
-	}
-	if let Some(last) = app.notices.posted.get_mut(&pane) {
-		last.answered = true;
-		last.offer = None;
-	}
+/// Puts what `answer` did in place of pane `pane`'s notification.
+fn say_outcome(app: &mut Tern, pane: u64, answer: Answer) {
 	let label = app
 		.session
 		.pane(pane)
@@ -793,7 +816,6 @@ fn answer_approval(app: &mut Tern, pane: u64, answer: Answer) -> bool {
 		..Notification::default()
 	});
 	app.render();
-	true
 }
 
 /// Pane `pane`'s notification id.
@@ -1013,6 +1035,7 @@ mod tests {
 				options: Vec::new(),
 				scopes,
 				whole: true,
+				request: attention::Request::default(),
 				action: attention::PromptAction::ToolApproval {
 					surface: String::from("s:1"),
 					node: String::from("n"),
