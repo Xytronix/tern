@@ -3489,7 +3489,9 @@ fn cells() -> stencil_term::Screen {
 /// does where a chat slept before.
 #[test]
 fn a_composition_at_the_cells_ends_when_an_editor_opens() {
-	for mut t in [Composing::new(), Composing::asleep().0] {
+	let panes: [fn() -> Composing; 2] = [Composing::new, || Composing::asleep().0];
+	for pane in panes {
+		let mut t = pane();
 		let _rx = t.wake(cells());
 		t.app.ui.focus(t.input);
 		t.input(InputEvent::Preedit { text: "かな".into(), cursor: None });
