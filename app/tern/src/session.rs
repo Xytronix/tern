@@ -1814,7 +1814,7 @@ impl Session {
 						pane.begin_restart();
 						return;
 					},
-					crate::daemon::client::RestartOutcome::Legacy(term) => term,
+					crate::daemon::client::RestartOutcome::Legacy(term) => *term,
 				}
 			} else {
 				daemon.spawn(spawn, config)
