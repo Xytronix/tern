@@ -1015,8 +1015,10 @@ fn show_head(ui: &mut Document, o: &Open) {
 	ui.set_attr(sub, "hidden", top.sub.is_none());
 	if let Some(under) = pushed.then(|| &o.pages[n - 2]) {
 		let label = ui.get_element_by_id("ps-back-t").expect("back label");
-		ui.set_text(label, &under.title);
-		ui.set_attr(back, "aria-label", tr!("phone.sheet.back_to", page = &under.title));
+		// A program can name that page: Back is heard as it is drawn.
+		let page = &*marked(&under.title, HiddenText::Mark);
+		ui.set_text(label, page);
+		ui.set_attr(back, "aria-label", tr!("phone.sheet.back_to", page = page));
 	}
 }
 

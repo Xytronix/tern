@@ -73,6 +73,7 @@ use stencil_thread::Wake;
 use stencil_ui::{
 	Document, EventKind, Key, NodeId, PointerButton, RetainedComponent, Tag, TimerId,
 	css::Transform,
+	text::{HiddenText, marked},
 	top_layer::{InputTrap, LayerTier},
 	ui,
 };
@@ -2134,11 +2135,12 @@ fn run_in(app: &mut Tern, fences: Vec<Fence>) {
 		let run = ui.mount_component::<Button>(
 			fence.head,
 			Button::default()
-				.label(format!("Run in {}", clip(&name, 16)))
+				// Cut first: no marker is cut in two.
+				.label(format!("Run in {}", marked(&clip(&name, 16), HiddenText::Mark)))
 				.icon(Some(Icon::Play))
 				.title(stencil_i18n::tr!(
 					"files_carly.carly_mod.run_in_name",
-					name = stencil_i18n::Arg::display(&name)
+					name = marked(&name, HiddenText::Mark)
 				))
 				.sm(true)
 				.quiet(true),
