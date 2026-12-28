@@ -19,12 +19,13 @@
 //! restarted without a journal) opens the file afresh:
 //! [`FileEvent::Reopened`] tells the app to keep its replica's text and,
 //! when it held unsaved text the fresh one lacks, put it back on top
-//! ([`super::diff::line_changes`]); nothing is overwritten silently. Where
-//! the hub may have the text of others, the window's goes back to the hub
+//! ([`super::diff::line_changes`]); nothing is overwritten silently. As the
+//! hub may have the text of others, the window's goes back to the hub
 //! instead ([`Files::keep`], [`Request::Recover`]), which weighs it against
-//! what it holds: a note's, saved by its hub, always; another file's when
-//! the same hub let go of what the window had. A document that had not loaded
-//! yet has nothing to give back and is read again from the start.
+//! what it holds. The app puts back only what a hub does not weigh, an older
+//! one or a text too large for it, and only over a text without unsaved
+//! changes ([`Files::puts_back`]). A document that had not loaded yet has
+//! nothing to give back and is read again from the start.
 //!
 //! Save, revert and reopen wait until the window's own changes are
 //! acknowledged, so the hub writes (or drops) exactly what the window has.
@@ -693,6 +694,8 @@ struct Lost {
 	version: u64,
 	/// The text holds changes that hub never acknowledged.
 	pending: bool,
+	/// Some of its unsaved changes are this window's ([`Doc::typed`]).
+	typed:   bool,
 	/// The hub linked now was given it.
 	given:   bool,
 }
@@ -717,6 +720,9 @@ struct Doc {
 	/// The disk state the replica grew from (`None`: not known, or the disk
 	/// changed under it).
 	base:     Option<Disk>,
+	/// The file the text put back over it did not grow from, which its hub
+	/// takes for its base: a save asks first ([`Files::outgrown`]).
+	behind:   Option<Disk>,
 	/// The replica holds the whole text.
 	loaded:   bool,
 	/// What the hub last said of the loaded buffer, its version and size: a
@@ -967,6 +973,7 @@ impl Files {
 			clean: None,
 			own: None,
 			base: None,
+			behind: None,
 			loaded: false,
 			latest: None,
 			astray: false,
@@ -1580,7 +1587,10 @@ impl Files {
 			return;
 		};
 		if text.len() > MAX_RECOVER {
-			d.lost.remove(at);
+			// The app puts it back itself, or finds it there.
+			if d.lost.remove(at).typed {
+				d.own = Some(d.sync.version());
+			}
 			return;
 		}
 		d.lost[at].text = Some(text);
@@ -1599,6 +1609,50 @@ impl Files {
 	/// ([`Self::keep`]), which decides what becomes of it.
 	pub fn keeps(&self, doc: u64) -> bool {
 		self.docs.get(&doc).is_some_and(Doc::keeps)
+	}
+
+	/// Whether the app may put `text`, unsaved text of `doc` its hub does not
+	/// weigh, back over the fresh one ([`FileEvent::Loaded`]). Not where that
+	/// has unsaved changes, which may be someone else's: `text` opens as a note
+	/// then.
+	pub fn puts_back(&mut self, doc: u64, text: &Rope) -> bool {
+		let Some(d) = self.docs.get_mut(&doc) else {
+			return false;
+		};
+		if d.is_note() || d.clean == Some(d.sync.version()) {
+			return true;
+		}
+		d.own = None;
+		self.set_aside(doc, text.snapshot());
+		Wake::Later(self.wake.clone()).wake();
+		false
+	}
+
+	/// The app put text back into `doc` that did not grow from its file as it
+	/// is, `disk`: only a save told to writes over that.
+	pub fn outgrown(&mut self, doc: u64, disk: Disk) {
+		if let Some(d) = self.docs.get_mut(&doc) {
+			d.behind = Some(disk);
+		}
+	}
+
+	/// Has `text`, unsaved text of `doc` that does not go into its buffer, open
+	/// as a note. A file's buffer holds what others typed: what was asked of
+	/// the text is not asked of theirs.
+	fn set_aside(&mut self, doc: u64, text: Rope) {
+		let Some(d) = self.docs.get_mut(&doc) else {
+			return;
+		};
+		let note = d.is_note();
+		self.events.push(FileEvent::Draft { host: d.host, text });
+		if note {
+			return;
+		}
+		self.fail_saves(doc, true, unconfirmed());
+		if let Some(d) = self.docs.get_mut(&doc) {
+			d.held.retain(|h| matches!(h, Held::Close));
+		}
+		self.events.push(FileEvent::Returned { doc, held: false });
 	}
 
 	/// Has every text file `doc` holds from lost buffers open as a note: no
@@ -1684,6 +1738,15 @@ impl Files {
 		if self.docs.get(&doc).is_none_or(|d| d.refused) {
 			// Its hub let go of it or refused its changes: nothing is sent.
 			self.save_failed(doc, Error::Denied, vec![save]);
+			Wake::Later(self.wake.clone()).wake();
+			return save;
+		}
+		let behind = self.docs.get(&doc).and_then(|d| d.behind);
+		if let Some(disk) = behind.filter(|disk| to.is_none() && over != Some(disk.hash)) {
+			let failure = SaveFailure::Changed(disk);
+			self
+				.events
+				.push(FileEvent::SaveFailed { doc, failure, saves: vec![save] });
 			Wake::Later(self.wake.clone()).wake();
 			return save;
 		}
@@ -2092,6 +2155,7 @@ impl Files {
 				if meta.clean {
 					d.clean = Some(version);
 					d.base = meta.disk;
+					d.behind = None;
 				} else if d.clean == Some(version) {
 					// What was saved did not reach the file after all.
 					d.clean = None;
@@ -2139,16 +2203,12 @@ impl Files {
 				}
 				// A note's text from a copy out of step is of no known hub.
 				let was = old.unwrap_or_else(|| if d.is_note() { 0 } else { d.was });
-				let recovers = link.is_some_and(|l| l.recovers(d.is_note()))
-					// Text of a hub that is gone goes back over what this one has.
-					&& (d.is_note()
-						|| was >> HUB_BITS != 0 && was >> HUB_BITS == handle >> HUB_BITS);
-				// Its hub let go of the buffer whose text the user dropped: this
-				// one has nothing of it, only what others typed.
+				let recovers = link.is_some_and(|l| l.recovers(d.is_note()));
+				// The buffer whose text the user dropped is gone: this one has only
+				// what others typed, unless it is as its journal left it.
 				let other = d.forsaken()
-					&& old.is_some_and(|old| {
-						old != handle && old >> HUB_BITS != 0 && old >> HUB_BITS == handle >> HUB_BITS
-					});
+					&& old.is_some_and(|old| old != handle)
+					&& !(meta.restored && version == 0);
 				let dirty = d.restart(was, &meta, version, recovers);
 				d.replica = replica;
 				if follows && resumed.is_some() && d.path != meta.path && !d.is_note() {
@@ -2354,6 +2414,7 @@ impl Files {
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
 				d.clean = Some(version);
 				d.base = Some(disk);
+				d.behind = None;
 				let clean = !d.dirty();
 				let mut asked = None;
 				let saves = d
@@ -2413,6 +2474,8 @@ impl Files {
 					return;
 				};
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
+				// Its hub knows from here on.
+				d.behind = None;
 				match kind {
 					DiskChange::Reloaded => {
 						d.clean = Some(version);
@@ -2467,14 +2530,7 @@ impl Files {
 							.position(|l| (l.handle, l.replica) == (was, replica))
 						&& let Some(text) = d.lost.remove(at).text
 					{
-						let note = d.is_note();
-						self.events.push(FileEvent::Draft { host, text });
-						if !note {
-							// The buffer holds what others typed: a save asked of
-							// the text that is a note now is not theirs.
-							self.fail_saves(doc, true, unconfirmed());
-							self.events.push(FileEvent::Returned { doc, held: false });
-						}
+						self.set_aside(doc, text);
 						self.pump(doc);
 					}
 					return;
@@ -2580,8 +2636,23 @@ impl Files {
 					Some(Ticket::Resume(doc)) => doc,
 					Some(Ticket::Recover(doc, was, replica)) => {
 						if let Some(d) = self.docs.get_mut(&doc) {
-							d.lost.retain(|l| (l.handle, l.replica) != (was, replica));
-							d.own = d.own.max(Some(version));
+							let taken = d
+								.lost
+								.iter()
+								.position(|l| (l.handle, l.replica) == (was, replica))
+								.map(|at| d.lost.remove(at));
+							// Another hub does not know what of it was saved: the file
+							// tells, being still the one the text grew from, or in
+							// conflict with it.
+							let hash = |disk: Option<Disk>| disk.map(|disk| disk.hash);
+							let unsaved = |lost: &Lost| {
+								was >> HUB_BITS == handle >> HUB_BITS
+									|| d.base.is_none()
+									|| hash(lost.base) == hash(d.base)
+							};
+							if taken.is_some_and(|lost| lost.typed && unsaved(&lost)) {
+								d.own = d.own.max(Some(version));
+							}
 							if let Some((saved, _)) = saved {
 								d.clean = Some(saved);
 							}
@@ -2716,6 +2787,7 @@ impl Doc {
 				replica: self.replica,
 				version: self.sync.version(),
 				pending,
+				typed: own,
 				given: false,
 			});
 		}
@@ -2725,6 +2797,7 @@ impl Doc {
 		self.own = (own && !recovers).then_some(version);
 		self.clean = meta.clean.then_some(version);
 		self.base = meta.disk;
+		self.behind = None;
 		self.loaded = false;
 		self.latest = None;
 		unsaved && (pending || !self.is_note())
@@ -3320,6 +3393,44 @@ mod save_tests {
 				.any(|r| matches!(r, Request::Recover { .. }));
 			assert_eq!((given, hub.files.keeps(doc)), (weighs, weighs), "level {level}");
 		}
+	}
+
+	/// Text a hub does not weigh goes back over a file without unsaved changes
+	/// only, else it opens as a note; over a file changed since, a save asks.
+	#[test]
+	fn text_a_hub_does_not_weigh_replaces_no_unsaved_text() {
+		for clean in [true, false] {
+			let mut hub = OldHub::at(SAVE_ANSWERS_LEVEL - 1);
+			hub.say(Reply::Meta {
+				id:      0,
+				handle:  OldHub::HANDLE,
+				replica: 1,
+				meta:    Meta {
+					path: String::from("/w/a.txt"),
+					text: stencil_textbuf::encoding::Meta::default(),
+					lossy: false,
+					read_only: false,
+					clean,
+					restored: false,
+					disk: Some(OldHub::DISK),
+				},
+				version: 0,
+				size:    0,
+			});
+			assert_eq!(hub.files.puts_back(hub.doc, &Rope::from("mine")), clean);
+			let left = hub
+				.files
+				.poll()
+				.any(|e| matches!(e, FileEvent::Draft { .. }));
+			assert_eq!(left, !clean, "clean {clean}");
+		}
+		let mut hub = OldHub::at(SAVE_ANSWERS_LEVEL - 1);
+		hub.files.outgrown(hub.doc, OldHub::DISK);
+		let save = hub.files.save(hub.doc, None, None);
+		assert_eq!(answers(&hub.files.poll().collect::<Vec<_>>()), [(false, vec![save])]);
+		assert_eq!(hub.saves(), 0, "written without a question");
+		hub.files.save(hub.doc, None, Some(OldHub::DISK.hash));
+		assert_eq!(hub.saves(), 1);
 	}
 
 	/// A link that goes down takes the answers with it: the saves sent fail.

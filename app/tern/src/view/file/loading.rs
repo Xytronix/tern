@@ -215,10 +215,11 @@ pub(in crate::view) fn failure(error: &wire::Error) -> Failure {
 
 /// Settles document `doc` once the text its hub reopened has loaded over
 /// `mine` ([`FileEvent::Reopened`]). The same text changed nothing, and
-/// text without unsaved changes follows the disk; unsaved text goes back on
-/// top, under the conflict bar when the disk changed under it (the deleted
-/// bar when the file went). A note's unsaved text goes through its hub
-/// ([`client::Files::keep`]), which raises that bar.
+/// text without unsaved changes follows the disk. Unsaved text goes through
+/// its hub ([`client::Files::keep`]), which raises the bars. What that does not
+/// weigh goes back on top here, under the conflict bar when the disk changed
+/// under it (the deleted bar when the file went), or opens as a note
+/// ([`client::Files::puts_back`]).
 pub(super) fn reopened(app: &mut Tern, doc: u64, mine: Mine, now: f64) {
 	if app.files.client.keeps(doc) {
 		return;
@@ -244,13 +245,22 @@ pub(super) fn reopened(app: &mut Tern, doc: u64, mine: Mine, now: f64) {
 			}
 			return;
 		}
+		if !app.files.client.puts_back(doc, &mine.text) {
+			return;
+		}
 		let changes = crate::files::diff::line_changes(&text.text, &mine.text);
 		text.apply_remote(&changes);
 		changes
 	};
+	let Some(d) = app.files.doc_mut(doc) else {
+		return;
+	};
 	let moved = d.disk.map(|disk| disk.hash) != mine.disk.map(|disk| disk.hash);
 	if !gone && (mine.conflict || moved) {
 		d.bar = Bar::Conflict;
+		if let Some(disk) = d.disk {
+			app.files.client.outgrown(doc, disk);
+		}
 	}
 	remote_edit(app, doc, &changes);
 }

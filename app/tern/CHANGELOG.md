@@ -19,6 +19,7 @@ versions (`src/changelog.rs`).
 - Closing a file with Save could lose your newest text when an earlier save, such as an auto-save, was still running
 - Choosing Don't Save on a file also open in another window dropped that window's unsaved text, even if it was only disconnected
 - Coming back to a file after losing the connection could overwrite unsaved text typed there meanwhile; yours now opens as a note
+- Unsaved text put back after losing the connection could be saved over a newer version of the file without asking
 - Save As on a host running an older Tern could report the wrong result
 - Unsaved text could be saved under a file's old name when the file was renamed while you were disconnected
 - Changes you discarded while disconnected could come back once you reconnected

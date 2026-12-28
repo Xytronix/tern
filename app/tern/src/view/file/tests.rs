@@ -1690,9 +1690,12 @@ fn a_reopened_file_raises_the_bar_only_over_a_real_conflict() {
 	app.files.client.in_process(LOCAL, &hub());
 	until(&mut app, "the reopens", |app| {
 		handles.iter().zip(&seqs).all(|(&h, &seq)| {
-			app.files
-				.doc_of_handle(h)
-				.is_some_and(|d| d.disk_seq > seq && d.mine.is_none() && d.load == Load::Ready)
+			app.files.doc_of_handle(h).is_some_and(|d| {
+				d.disk_seq > seq
+					&& d.mine.is_none()
+					&& d.load == Load::Ready
+					&& !app.files.client.keeps(d.id)
+			})
 		})
 	});
 	let seen: Vec<(String, Bar, bool, bool)> = handles
@@ -2182,6 +2185,38 @@ fn back_still_saves_own_edits() {
 	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "mine theirs alpha\n");
 }
 
+/// Back on the phone with its own edits, over a file saved since with other
+/// text: it asks, and the file stays as it is.
+#[test]
+fn back_never_saves_over_a_newer_file() {
+	let auto = crate::settings::AutoSave::AfterDelay(1000);
+	let (_dir, file, [_desk, (mut phone, page)]) = phone_page(auto);
+	type_before(&mut phone, page, "mine ");
+	let doc = phone.files.doc_of_block(page).map(|d| d.id).expect("bound");
+	saves::edited_for_auto_save(&mut phone, doc, true);
+	acknowledged(&mut phone);
+	phone.files.client.disconnect(LOCAL);
+	// The next hub has none of that text, and a window that saves its own.
+	let next = hub();
+	let mut other = client::Files::new();
+	other.in_process(LOCAL, &next);
+	let theirs = other.open(&file, false);
+	hear(&mut other, "the other window's load", |e| matches!(e, FileEvent::Loaded { .. }));
+	other.edit(theirs, &ChangeSet::insert(6, 0, "saved "));
+	other.save(theirs, None, None);
+	hear(&mut other, "the other window's save", |e| matches!(e, FileEvent::Saved { .. }));
+	phone.files.client.in_process(LOCAL, &next);
+	until(&mut phone, "the conflict", |app| {
+		app.files.doc(doc).is_some_and(|d| d.bar == Bar::Conflict)
+			&& shows(app, page).as_deref() == Some("mine theirs alpha\n")
+			&& !app.files.client.keeps(doc)
+	});
+	phone_pop(&mut phone, page, 1);
+	until(&mut phone, "the save's end", |app| closed_or_asked(app, page));
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "saved alpha\n");
+	assert!(phone.session.pane(page).is_some());
+}
+
 /// Edits of this window dropped in another are not its own any more: Back
 /// does not save what is typed there next.
 #[test]
@@ -2242,9 +2277,18 @@ fn back_asks_about_text_typed_while_its_own_was_saved() {
 }
 
 /// The hub is replaced and the next one has the window's text from its
-/// journal: that text is still this window's, for auto-save to write.
+/// journal: that text is still this window's, for auto-save to write, with
+/// what someone else typed there before the window was back.
 #[test]
 fn auto_save_writes_own_text_a_replaced_hub_restored() {
+	for typed in [false, true] {
+		own_text_restored(typed);
+	}
+}
+
+/// [`auto_save_writes_own_text_a_replaced_hub_restored`], another window having
+/// `typed` in the restored text first.
+fn own_text_restored(typed: bool) {
 	let dir = tempfile::tempdir().expect("tmp");
 	let start = || {
 		let journals = dir.path().join("buffers");
@@ -2267,17 +2311,29 @@ fn auto_save_writes_own_text_a_replaced_hub_restored() {
 	let seq = app.files.doc(doc).expect("open").disk_seq;
 	app.files.client.disconnect(LOCAL);
 	drop(old);
-	app.files.client.in_process(LOCAL, &start());
+	let next = start();
+	let mut other = client::Files::new();
+	if typed {
+		other.in_process(LOCAL, &next);
+		let file = app.files.doc(doc).expect("open").file.clone();
+		let theirs = other.open(&file, false);
+		hear(&mut other, "the other window's load", |e| matches!(e, FileEvent::Loaded { .. }));
+		other.edit(theirs, &ChangeSet::insert(5, 0, "theirs "));
+		hear(&mut other, "its change's answer", |e| matches!(e, FileEvent::Edited { ack: true, .. }));
+	}
+	app.files.client.in_process(LOCAL, &next);
 	until(&mut app, "the restored text", |app| {
 		app.files
 			.doc(doc)
 			.is_some_and(|d| d.disk_seq > seq && d.mine.is_none() && d.load == Load::Ready)
+			&& !app.files.client.keeps(doc)
 	});
-	assert_eq!(shows(&app, block).as_deref(), Some("mine "));
+	let text = if typed { "theirs mine " } else { "mine " };
+	assert_eq!(shows(&app, block).as_deref(), Some(text), "someone else typed {typed}");
 	assert_eq!(std::fs::read_to_string(&path).expect("the file"), "");
 	saves::window_blurred(&mut app);
 	until(&mut app, "the auto-save", |_| {
-		std::fs::read_to_string(&path).is_ok_and(|text| text == "mine ")
+		std::fs::read_to_string(&path).is_ok_and(|written| written == text)
 	});
 }
 

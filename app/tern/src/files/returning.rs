@@ -15,7 +15,7 @@ use super::{
 		PATIENCE, Window, acks, draft, fixture, hub, hub_in, in_conflict, is_named, journals, rename,
 		save, told,
 	},
-	wire::{Reply, Request},
+	wire::{Reply, Request, SaveFailure},
 };
 use crate::session::hosts::LOCAL;
 
@@ -150,17 +150,65 @@ fn text_typed_alone_while_away_goes_in() {
 }
 
 /// The hub is replaced between Don't Save and the return: the newer text of
-/// the window that was away still comes back.
+/// the window that was away still comes back, as a note when someone else
+/// typed there first.
 #[test]
 fn text_comes_back_to_a_replaced_hub() {
-	let (_dir, path, old, mut a) = dropped_while_away();
-	a.type_at(0, "newer ");
-	drop(old);
-	let hub = hub();
-	a.files.in_process(LOCAL, &hub);
-	a.until(|w| w.text() == "newer mine base\n" && acks(w) == 2);
-	assert_eq!(Window::open(&hub, &path).text(), "newer mine base\n");
-	assert!(drafts(&a).is_empty());
+	for typed in [false, true] {
+		let (_dir, path, old, mut a) = dropped_while_away();
+		a.type_at(0, "newer ");
+		drop(old);
+		let hub = hub();
+		let mut c = Window::open(&hub, &path);
+		if typed {
+			type_known(&mut c, "theirs ");
+		}
+		a.files.in_process(LOCAL, &hub);
+		a.until(|w| w.heard(|e| matches!(e, FileEvent::Returned { .. })));
+		let (text, notes) = if typed {
+			("theirs base\n", vec!["newer mine base\n"])
+		} else {
+			("newer mine base\n", Vec::new())
+		};
+		c.until(|w| w.text() == text);
+		assert_eq!(a.text(), text);
+		assert_eq!(drafts(&a), notes);
+	}
+}
+
+/// The file was saved with other text before the window with the dropped text
+/// returned: that goes in, in conflict in every window, and no save writes over
+/// the file unless told to.
+#[test]
+fn a_returning_text_never_saves_over_a_file_saved_since() {
+	for replaced in [false, true] {
+		let (_dir, path, first, mut a) = dropped_while_away();
+		let hub = if replaced { hub() } else { first };
+		let mut c = Window::open(&hub, &path);
+		type_known(&mut c, "theirs ");
+		save(&mut c);
+		a.files.in_process(LOCAL, &hub);
+		a.until(|w| w.heard(|e| matches!(e, FileEvent::Returned { held: true, .. })));
+		assert!(a.files.edits(a.doc) && a.heard(in_conflict), "replaced {replaced}");
+		c.until(|w| w.text() == "mine base\n" && w.heard(in_conflict));
+		let mut over = None;
+		for w in [&mut a, &mut c] {
+			w.heard.clear();
+			w.files.save(w.doc, None, None);
+			w.until(|w| {
+				w.heard(|e| matches!(e, FileEvent::SaveFailed { .. } | FileEvent::Saved { .. }))
+			});
+			assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs base\n");
+			over = w.heard.iter().find_map(|e| match e {
+				FileEvent::SaveFailed { failure: SaveFailure::Changed(disk), .. } => Some(disk.hash),
+				_ => None,
+			});
+			assert!(over.is_some(), "replaced {replaced}: {:?}", w.heard);
+		}
+		a.files.save(a.doc, None, over);
+		a.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. })));
+		assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine base\n");
+	}
 }
 
 /// A window of a build from before saves had numbers: its saves are answered,

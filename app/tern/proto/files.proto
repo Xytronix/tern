@@ -54,6 +54,22 @@ message Meta {
   bool restored = 10;
   // The file on disk; unset for a new file not saved yet (or removed).
   Disk disk = 11;
+  // Only in a hot-exit journal: what its text is of.
+  Revision revision = 12;
+}
+
+// A version of a hub's buffer, by which a window's text of that buffer is
+// weighed against its journal.
+message Revision {
+  // The buffer's handle.
+  uint64 handle = 1;
+  uint64 version = 2;
+  // The version its unsaved text was last dropped at.
+  uint64 dropped = 3;
+  // The replica that made its last changes, all in a row, and the version
+  // before them.
+  uint64 tail_replica = 4;
+  uint64 tail_before = 5;
 }
 
 // One replaced range of a change set.

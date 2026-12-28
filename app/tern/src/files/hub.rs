@@ -1359,9 +1359,26 @@ struct Settled {
 }
 
 impl Settled {
-	/// Whether it is `given`, given back before.
+	/// Whether it is `given`, given back before. Hubs of older builds count
+	/// alike: of their buffers that is not known.
 	fn is(&self, given: &Given) -> bool {
-		(self.was, self.replica, self.version) == (given.was, given.replica, given.version)
+		given.was >> HUB_BITS != 0
+			&& (self.was, self.replica, self.version) == (given.was, given.replica, given.version)
+	}
+
+	/// Whether it is of the very revision `given` is, or grew from, whichever
+	/// window gave it.
+	const fn is_of(&self, given: &Given) -> bool {
+		// A copy out of step names its hub alone.
+		given.was >> HUB_BITS != 0
+			&& given.was.trailing_zeros() < HUB_BITS
+			&& self.was == given.was
+			&& self.version == given.version
+	}
+
+	/// Whether it had all of `given`.
+	fn has(&self, given: &Given) -> bool {
+		self.is(given) || !given.pending && self.is_of(given)
 	}
 }
 
@@ -1406,8 +1423,11 @@ struct Entry {
 	save_at:     Option<Instant>,
 	/// Texts windows gave back that are settled.
 	settled:     Vec<Settled>,
-	/// Texts given back by windows its own is still on the way to.
+	/// Texts given back by windows its own is still on the way to, or while a
+	/// save runs.
 	early:       Vec<Given>,
+	/// The buffer its journal was of, which this one goes on from.
+	was:         Option<journal::Revision>,
 	/// The version its unsaved text was last dropped at (Revert, Don't Save):
 	/// a window that saw only what came before may hold text it lacks.
 	dropped:     u64,
@@ -1503,6 +1523,7 @@ impl Entry {
 			save_at: None,
 			settled: Vec::new(),
 			early: Vec::new(),
+			was: None,
 			dropped: 0,
 			tail: (0, 0),
 			closing: false,
@@ -1595,12 +1616,32 @@ impl Entry {
 		if let Some(before) = self.disk.replace(disk)
 			&& (before.mtime, before.size, before.inode) != (disk.mtime, disk.size, disk.inode)
 		{
-			self.followed.push_back(before);
-			if self.followed.len() > PAST {
-				self.followed.pop_front();
-			}
+			self.had_file(before);
 			self.saved_since = false;
 		}
+	}
+
+	/// Its file was as `disk` once: it is known by that too.
+	fn had_file(&mut self, disk: Disk) {
+		self.followed.push_back(disk);
+		if self.followed.len() > PAST {
+			self.followed.pop_front();
+		}
+	}
+
+	/// Its text grew from `base`, not from its file as it is, which `outside`
+	/// tells: a save asks before it writes over that.
+	fn outgrown(&mut self, base: Option<Disk>, outside: Outside) {
+		if let Some(disk) = std::mem::replace(&mut self.disk, base) {
+			self.had_file(disk);
+		}
+		self.clean = None;
+		self.seen = Some(outside);
+	}
+
+	/// The version of `handle`, this buffer, it is at.
+	const fn revision(&self, handle: u64) -> journal::Revision {
+		journal::Revision { handle, version: self.version(), dropped: self.dropped, tail: self.tail }
 	}
 
 	/// The version last saved and the file then, for a window that missed it.
@@ -1623,19 +1664,37 @@ impl Entry {
 	/// What `given` is to this file, open as `handle`: put back when the
 	/// buffer has no unsaved text, or none but what the window had itself.
 	fn weigh_file(&self, handle: u64, given: &Given) -> Verdict {
-		// What the window saw of this very buffer is still in it.
-		let same = given.was == handle && given.version >= self.dropped;
-		// The same text once more, its answer lost. One of another copy says
-		// nothing of this one: the text may have been dropped between them.
-		let again = self.settled.iter().any(|s| s.is(given));
-		if again || given.text == self.rope || same && !given.pending {
+		// The same text once more, its answer lost.
+		if given.text == self.rope || self.settled.iter().any(|s| s.has(given)) {
 			return Verdict::Held;
 		}
-		// Changes of its own whose answer it missed are its own still.
-		let (origin, before) = self.tail;
-		let alone =
-			given.version == self.version() || origin == given.replica && before <= given.version;
-		if self.is_clean() || same && alone {
+		if given.was >> HUB_BITS != 0 {
+			// The buffer the text comes from, where this one goes on from it: this
+			// very one, or the one its journal was of.
+			let own = given.was == handle;
+			let from = if own {
+				Some(self.revision(handle))
+			} else {
+				self.was.filter(|was| was.handle == given.was)
+			};
+			// What the window saw of it is still here.
+			if let Some(from) = from.filter(|from| given.version >= from.dropped) {
+				if !given.pending && given.version <= from.version {
+					return Verdict::Held;
+				}
+				// Changes of its own whose answer it missed are its own still.
+				let (origin, before) = from.tail;
+				let alone =
+					given.version >= from.version || origin == given.replica && before <= given.version;
+				if alone && (own || self.version() == 0) {
+					return Verdict::Newer;
+				}
+			}
+		}
+		// All there is here is the revision it grew from, which another window
+		// gave back. Between two revisions, text may have been dropped.
+		let grew = |s: &Settled| s.is_of(given) && s.at == Some(self.version());
+		if self.is_clean() || self.settled.iter().any(grew) {
 			Verdict::Newer
 		} else {
 			Verdict::Unknown
@@ -1899,7 +1958,7 @@ impl State {
 		let Some(dir) = &self.journals else {
 			return;
 		};
-		for journal::Journal { meta, rope } in journal::load(dir) {
+		for journal::Journal { meta, revision, rope } in journal::load(dir) {
 			let note = note_id(&meta.path).map(str::to_owned);
 			let path = if let Some(id) = &note {
 				let file = self.notes.file(id);
@@ -1925,6 +1984,7 @@ impl State {
 			entry.note = note;
 			entry.clean = None;
 			entry.restored = true;
+			entry.was = revision;
 			entry.journaled = Some(0);
 			entry.idle_since = Some(Instant::now());
 			if let Some(watch) = &self.watch {
@@ -2199,6 +2259,7 @@ impl State {
 						{
 							entry.dropped = entry.version();
 							entry.settled.clear();
+							entry.was = None;
 						}
 					} else {
 						// Of the path it had before: only what a window asked for
@@ -3505,9 +3566,10 @@ impl State {
 		let mut entry = self.files.get_mut(&handle);
 		if let Some(e) = &mut entry
 			&& e.note.is_none()
-			&& e.replicas.iter().any(|r| r.opening == Some(given.conn))
+			&& (e.saving || e.replicas.iter().any(|r| r.opening == Some(given.conn)))
 		{
-			// Weighed once its window hears what becomes of the buffer.
+			// Weighed once its window hears what becomes of the buffer, and
+			// against the file a save under way leaves.
 			e.early.push(given);
 			return;
 		}
@@ -3545,14 +3607,19 @@ impl State {
 			edited = Some(Reply::Edited { handle, version, origin, seq: 0, changes });
 		}
 		let version = entry.version();
-		let before = entry.settled.iter().find(|s| s.is(&given)).map(|s| s.holds);
-		let again = before.is_some();
+		let before = entry
+			.settled
+			.iter()
+			.find(|s| s.has(&given))
+			.map(|s| s.holds);
 		let is_it = entry.rope == given.text;
-		// One that is not the text here comes from this very buffer.
+		// One that is not the text here comes from this very buffer, or was in
+		// the journal it started from.
 		let holds = match before {
 			Some(holds) => holds,
 			None if is_it || entry.note.is_some() => version,
-			None => given.version,
+			None if given.was == handle => given.version,
+			None => 0,
 		};
 		let saved = entry.saved();
 		if entry.settled.len() == SETTLED {
@@ -3565,22 +3632,26 @@ impl State {
 			at: (!given.pending && is_it).then_some(version),
 			holds,
 		});
-		// Its file is not the one the text grew from any more: the window that
-		// gave it back resolves that, asked again if it missed the answer.
+		// Its file is not the one the text grew from any more.
 		let outside = match (given.base, entry.disk) {
-			_ if entry.note.is_some() || !(newer || again) || entry.is_clean() => None,
+			_ if entry.note.is_some() || !newer => None,
 			(Some(_), None) => Some(Outside::Deleted),
 			(base, Some(disk)) if base.is_none_or(|b| b.hash != disk.hash) => {
 				Some(Outside::Modified(disk))
 			},
 			_ => None,
 		};
+		// Its windows may know the file is gone.
+		let told = entry.seen;
+		if let Some(outside) = outside {
+			entry.outgrown(given.base, told.unwrap_or(outside));
+		}
 		if let Some(edited) = edited {
 			self.after_edit(handle);
 			self.broadcast(handle, &edited);
 		}
-		if let Some(outside) = outside {
-			self.send(given.conn, outside.reply(handle, version));
+		if let Some(outside) = outside.filter(|_| told.is_none()) {
+			self.broadcast(handle, &outside.reply(handle, version));
 		}
 		self.send(given.conn, Reply::Resumed { id: given.id, handle, version: holds, saved });
 	}
@@ -3622,16 +3693,16 @@ impl State {
 		}
 		self.journal_writes.push(path.clone());
 		entry.journaling = true;
-		let (meta, rope, version) =
-			(entry.meta(Access::Edit), entry.rope.snapshot(), entry.version());
+		let (meta, rope, revision) =
+			(entry.meta(Access::Edit), entry.rope.snapshot(), entry.revision(handle));
 		let tx = self.tx.clone();
 		self.pool.run(move || {
 			// A journal that cannot be written is retried after the next
 			// edit; the buffer itself is unaffected.
 			tracing::debug!(id = handle, bytes = rope.len(), "hot-exit journal scheduled");
-			let version = journal::write(&dir, &meta, &rope)
+			let version = journal::write(&dir, &meta, revision, &rope)
 				.is_ok()
-				.then_some(version);
+				.then_some(revision.version);
 			let _ = tx.send(Msg::Journaled { handle, path, version });
 		});
 	}
@@ -3826,9 +3897,14 @@ impl State {
 		{
 			return self.drop_entry(handle);
 		}
+		let early = std::mem::take(&mut entry.early);
 		if entry.recheck && !entry.checking {
 			entry.recheck = false;
 			self.check(handle, CheckKind::Watch);
+		}
+		// What windows gave back meanwhile, before the next save writes.
+		for given in early {
+			self.take_back(handle, given);
 		}
 		if self.renames.is_empty()
 			&& let Some(save) = self
@@ -4757,7 +4833,8 @@ impl State {
 			if let Some(dir) = &self.journals
 				&& entry.journaled != Some(entry.version())
 				&& !self.journal_writes.contains(&entry.journal_path())
-				&& journal::write(dir, &entry.meta(Access::Edit), &entry.rope).is_ok()
+				&& journal::write(dir, &entry.meta(Access::Edit), entry.revision(handle), &entry.rope)
+					.is_ok()
 				&& let Some(entry) = self.files.get_mut(&handle)
 			{
 				entry.journaled = Some(entry.version());
@@ -5272,7 +5349,7 @@ mod tests {
 	use super::{
 		Access, Check, CheckKind, Disk, Entry, Error, Going, Landed, Msg, Notes, Pool, Rename,
 		Replica, Reply, Request, Rope, SaveFailure, SaveRequest, Sink, State, TextMeta, creatable,
-		resolve, search_root,
+		journal, resolve, search_root,
 	};
 
 	/// A hub's state with window 1, what that hears, and buffer 42 of
@@ -5515,6 +5592,86 @@ mod tests {
 				assert_eq!(answers, [taken], "{what}, round {round}");
 				assert_eq!(state.files[&HANDLE].rope.to_string(), text, "{what}, round {round}");
 			}
+		}
+	}
+
+	/// A hub that started from a journal weighs a window's text by what the
+	/// journal was of: nothing typed there since goes for it.
+	#[test]
+	fn a_text_given_back_is_weighed_by_the_journal() {
+		// The version the window saw, whether it typed past that, whether
+		// another typed here since, and what the buffer then holds, if taken.
+		let cases = [
+			(3, false, false, Some("base")),
+			(3, false, true, Some("x base")),
+			(4, false, false, Some("new")),
+			(3, true, false, Some("new")),
+			(3, true, true, None),
+			(4, false, true, None),
+			// It missed what another typed, or text was dropped since.
+			(2, true, false, None),
+			(1, false, false, None),
+		];
+		for case in cases {
+			let (version, pending, typed, text) = case;
+			let (mut state, replies) = shared();
+			let entry = state.files.get_mut(&HANDLE).unwrap();
+			entry.clean = None;
+			let was = 7 << 32 | 1;
+			entry.was =
+				Some(journal::Revision { handle: was, version: 3, dropped: 2, tail: (99, 2) });
+			if typed {
+				types(&mut state, 2, 1, "x ");
+			}
+			let before = state.files[&HANDLE].rope.to_string();
+			state.request(1, Request::Recover {
+				id: 90,
+				handle: HANDLE,
+				base: Some(at(1)),
+				was,
+				replica: 7,
+				version,
+				pending,
+				text: Rope::from("new"),
+			});
+			let taken = replies
+				.try_iter()
+				.any(|r| matches!(r, Reply::Resumed { id: 90, .. }));
+			assert_eq!(taken, text.is_some(), "{case:?}");
+			let after = state.files[&HANDLE].rope.to_string();
+			assert_eq!(after, text.map_or(before, String::from), "{case:?}");
+		}
+	}
+
+	/// Two windows give a replaced hub the same revision, one having typed
+	/// past it: in either order the buffer has the further text, and no text
+	/// is left to a window.
+	#[test]
+	fn two_windows_give_back_one_revision() {
+		for further_first in [true, false] {
+			let (mut state, replies) = shared();
+			let mut texts = [("mine base", false), ("more mine base", true)];
+			if further_first {
+				texts.reverse();
+			}
+			for (id, (text, pending)) in texts.into_iter().enumerate() {
+				state.request(1, Request::Recover {
+					id: 90 + id as u64,
+					handle: HANDLE,
+					base: Some(at(1)),
+					was: 7 << 32 | 1,
+					replica: 7 + id as u64,
+					version: 3,
+					pending,
+					text: Rope::from(text),
+				});
+			}
+			let taken = replies
+				.try_iter()
+				.filter(|r| matches!(r, Reply::Resumed { .. }))
+				.count();
+			assert_eq!(taken, 2, "further first {further_first}");
+			assert_eq!(state.files[&HANDLE].rope.to_string(), "more mine base");
 		}
 	}
 

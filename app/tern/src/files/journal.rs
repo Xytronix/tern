@@ -5,7 +5,8 @@
 //! `buffers/` in the daemon's state directory): the magic `TFJ2`, a
 //! length-prefixed header (the file's [`Meta`]: path, encoding, BOM, line
 //! endings and the disk state the buffer was based on, as the protobuf
-//! `tern.files.Meta` of the wire), then the text as one raw deflate stream.
+//! `tern.files.Meta` of the wire, with the [`Revision`] the text is), then the
+//! text as one raw deflate stream.
 //! A `TFJ1` journal, whose header is in the wire's former hand-rolled
 //! encoding, is still read ([`crate::daemon::legacy`]). The hub writes it on
 //! a worker a second after the last edit (streamed from a snapshot of the
@@ -45,12 +46,27 @@ const MAGIC_V1: &[u8; 4] = b"TFJ1";
 /// Scratch space for one round through the (de)compressor.
 const SCRATCH: usize = 256 << 10;
 
+/// A version of a hub's buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision {
+	/// The buffer.
+	pub handle:  u64,
+	/// The version.
+	pub version: u64,
+	/// The version its unsaved text was last dropped at.
+	pub dropped: u64,
+	/// Whose the last changes are, all in a row, and the version before them.
+	pub tail:    (u64, u64),
+}
+
 /// A journal as [`load`] found it.
 pub struct Journal {
 	/// The file it belongs to and how to save it (`restored`, not `clean`).
-	pub meta: Meta,
+	pub meta:     Meta,
+	/// What the text is of (`None`: written by an older build).
+	pub revision: Option<Revision>,
 	/// The unsaved text.
-	pub rope: Rope,
+	pub rope:     Rope,
 }
 
 /// The journal file of the buffer of `path` in `dir`.
@@ -62,9 +78,10 @@ pub fn file(dir: &Path, path: &Path) -> PathBuf {
 	dir.join(name)
 }
 
-/// Writes the journal of `rope`, the text of the file `meta` describes,
-/// into `dir` (created `0700` when missing), replacing the one before.
-pub fn write(dir: &Path, meta: &Meta, rope: &Rope) -> io::Result<()> {
+/// Writes the journal of `rope`, the text of the file `meta` describes at
+/// `revision`, into `dir` (created `0700` when missing), replacing the one
+/// before.
+pub fn write(dir: &Path, meta: &Meta, revision: Revision, rope: &Rope) -> io::Result<()> {
 	let _span =
 		tracing::debug_span!("journal_write", path = %meta.path, bytes = rope.len()).entered();
 	create_dir(dir).inspect_err(|error| {
@@ -74,7 +91,15 @@ pub fn write(dir: &Path, meta: &Meta, rope: &Rope) -> io::Result<()> {
 	let temp = path.with_extension("journal.tmp");
 	let result = (|| {
 		let mut out = File::create(&temp)?;
-		let header = pb::files::Meta::from(meta).encode_to_vec();
+		let mut header = pb::files::Meta::from(meta);
+		header.revision = Some(pb::files::Revision {
+			handle:       revision.handle,
+			version:      revision.version,
+			dropped:      revision.dropped,
+			tail_replica: revision.tail.0,
+			tail_before:  revision.tail.1,
+		});
+		let header = header.encode_to_vec();
 		out.write_all(MAGIC)?;
 		out.write_all(
 			&u32::try_from(header.len())
@@ -203,12 +228,21 @@ pub fn read(path: &Path) -> io::Result<Journal> {
 	let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
 	let mut header = vec![0; len];
 	file.read_exact(&mut header)?;
+	let mut revision = None;
 	let meta = if legacy {
 		legacy::journal_meta_v1(&header)
 	} else {
 		pb::files::Meta::decode(header.as_slice())
 			.map_err(|_| DecodeError::Malformed)
-			.and_then(Meta::try_from)
+			.and_then(|mut header| {
+				revision = header.revision.take().map(|r| Revision {
+					handle:  r.handle,
+					version: r.version,
+					dropped: r.dropped,
+					tail:    (r.tail_replica, r.tail_before),
+				});
+				Meta::try_from(header)
+			})
 	};
 	let mut meta = meta.map_err(|_| invalid("bad header"))?;
 	meta.restored = true;
@@ -229,7 +263,9 @@ pub fn read(path: &Path) -> io::Result<Journal> {
 			pending = &pending[result.bytes_consumed..];
 			text.push(&output[..result.bytes_written])?;
 			match result.status {
-				Ok(MZStatus::StreamEnd) => return Ok(Journal { meta, rope: text.finish()? }),
+				Ok(MZStatus::StreamEnd) => {
+					return Ok(Journal { meta, revision, rope: text.finish()? });
+				},
 				Ok(_) | Err(MZError::Buf) => {},
 				Err(error) => {
 					return Err(invalid(&stencil_i18n::tr!(
@@ -344,7 +380,8 @@ mod tests {
 			restored:  false,
 			disk:      Some(Disk { mtime: 7, size: 9, inode: 11, hash: 13 }),
 		};
-		write(dir.path(), &meta, &Rope::from(text.as_str())).unwrap();
+		let revision = Revision { handle: 15, version: 17, dropped: 3, tail: (5, 16) };
+		write(dir.path(), &meta, revision, &Rope::from(text.as_str())).unwrap();
 		let journals = load(dir.path());
 		assert_eq!(journals.len(), 1);
 		let journal = &journals[0];
@@ -352,6 +389,7 @@ mod tests {
 		assert_eq!(journal.meta.path, meta.path);
 		assert_eq!(journal.meta.text, meta.text);
 		assert_eq!(journal.meta.disk, meta.disk);
+		assert_eq!(journal.revision, Some(revision));
 		assert!(journal.meta.restored && !journal.meta.clean);
 		// Removing it leaves nothing to restore.
 		remove(dir.path(), Path::new(&meta.path));
@@ -416,7 +454,8 @@ mod tests {
 			restored:  false,
 			disk:      None,
 		};
-		write(dir.path(), &meta, &Rope::from("text ".repeat(10_000).as_str())).unwrap();
+		let revision = Revision { handle: 1, version: 1, dropped: 0, tail: (1, 0) };
+		write(dir.path(), &meta, revision, &Rope::from("text ".repeat(10_000).as_str())).unwrap();
 		let path = file(dir.path(), Path::new("/x"));
 		let bytes = fs::read(&path).unwrap();
 		fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
