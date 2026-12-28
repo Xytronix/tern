@@ -132,7 +132,10 @@ fn compile(sources: &[&str], syntax: Syntax, options: &Options) -> Result<Regex,
 		})
 		.collect();
 	let any_case = options.has('i')
-		|| options.has('S') && !sources.iter().any(|source| source.contains(char::is_uppercase));
+		|| options.has('S')
+			&& !sources
+				.iter()
+				.any(|source| source.contains(char::is_uppercase));
 	let mut source = sources.join("|");
 	if options.has('x') {
 		source = format!("^(?:{source})$");
@@ -212,7 +215,11 @@ impl Search {
 			}
 		}
 		if self.count && (matches > 0 || !self.heading) {
-			let name = if self.names { format!("{}:", self.painted(name, "35")) } else { String::new() };
+			let name = if self.names {
+				format!("{}:", self.painted(name, "35"))
+			} else {
+				String::new()
+			};
 			write!(cx.io, "{name}{matches}\n")?;
 		}
 		if self.list && matches > 0 || self.list_not && matches == 0 {
@@ -224,11 +231,22 @@ impl Search {
 
 	/// `text` in the color `code`, if colors are wanted.
 	fn painted(&self, text: &str, code: &str) -> String {
-		if self.color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_owned() }
+		if self.color {
+			format!("\x1b[{code}m{text}\x1b[0m")
+		} else {
+			text.to_owned()
+		}
 	}
 
 	/// Prints a line: one that `matched`, or one around it.
-	fn print(&self, cx: &mut Cx<'_>, name: &str, number: usize, line: &[u8], matched: bool) -> Done<()> {
+	fn print(
+		&self,
+		cx: &mut Cx<'_>,
+		name: &str,
+		number: usize,
+		line: &[u8],
+		matched: bool,
+	) -> Done<()> {
 		let sign = if matched { ':' } else { '-' };
 		let mut head = String::new();
 		if self.names && !self.heading {
@@ -238,7 +256,11 @@ impl Search {
 			head = format!("{head}{}{sign}", self.painted(&number.to_string(), "32"));
 		}
 		if self.only && matched && !self.invert {
-			for found in self.pattern.find_iter(line).filter(|found| !found.is_empty()) {
+			for found in self
+				.pattern
+				.find_iter(line)
+				.filter(|found| !found.is_empty())
+			{
 				cx.io.write(head.as_bytes())?;
 				let text = self.painted(&String::from_utf8_lossy(found.as_bytes()), "1;31");
 				write!(cx.io, "{text}\n")?;
@@ -251,7 +273,11 @@ impl Search {
 		cx.io.write(head.as_bytes())?;
 		let mut at = 0;
 		if self.color && matched && !self.invert {
-			for found in self.pattern.find_iter(line).filter(|found| !found.is_empty()) {
+			for found in self
+				.pattern
+				.find_iter(line)
+				.filter(|found| !found.is_empty())
+			{
 				cx.io.write(&line[at..found.start()])?;
 				cx.io.write(b"\x1b[1;31m")?;
 				cx.io.write(found.as_bytes())?;
@@ -301,7 +327,11 @@ impl Search {
 					self.dir(cx, &path, &name, wanted)?;
 				}
 			} else if wanted(&leaf) {
-				let shown = if self.bare { name.strip_prefix("./").unwrap_or(&name) } else { &name };
+				let shown = if self.bare {
+					name.strip_prefix("./").unwrap_or(&name)
+				} else {
+					&name
+				};
 				self.one(cx, &name, shown)?;
 			}
 		}
@@ -355,7 +385,10 @@ fn is_wanted(globs: &[&str], leaf: &str) -> bool {
 		.iter()
 		.filter_map(|glob| glob.strip_prefix('!'))
 		.any(|glob| wild(glob.trim_end_matches("/**").trim_end_matches('/'), name));
-	let mut only = globs.iter().filter(|glob| !glob.starts_with('!')).peekable();
+	let mut only = globs
+		.iter()
+		.filter(|glob| !glob.starts_with('!'))
+		.peekable();
 	!out && (dir || only.peek().is_none() || only.any(|glob| wild(glob, name)))
 }
 
@@ -433,8 +466,10 @@ pub(super) fn grep(cx: &mut Cx<'_>) -> Done {
 			options.rest.push(".".to_owned());
 		}
 		let out: Vec<String> = options.values('X').map(|glob| format!("!{glob}")).collect();
-		let globs: Vec<&str> =
-			options.values('I').chain(out.iter().map(String::as_str)).collect();
+		let globs: Vec<&str> = options
+			.values('I')
+			.chain(out.iter().map(String::as_str))
+			.collect();
 		for name in &options.rest {
 			search.tree(cx, name, &|leaf| is_wanted(&globs, leaf))?;
 		}
@@ -442,7 +477,11 @@ pub(super) fn grep(cx: &mut Cx<'_>) -> Done {
 	}
 	let mut feed = Feed::new(options.rest);
 	while feed.next_file(cx)? {
-		let name = if feed.name == "-" { "(standard input)".to_owned() } else { feed.name.clone() };
+		let name = if feed.name == "-" {
+			"(standard input)".to_owned()
+		} else {
+			feed.name.clone()
+		};
 		search.file(cx, &mut feed, &name)?;
 	}
 	search.failed |= feed.failed;
@@ -480,7 +519,11 @@ pub(super) fn rg(cx: &mut Cx<'_>) -> Done {
 		}
 		sources.push(options.rest.remove(0));
 	}
-	let syntax = if options.has('F') { Syntax::Plain } else { Syntax::Extended };
+	let syntax = if options.has('F') {
+		Syntax::Plain
+	} else {
+		Syntax::Extended
+	};
 	let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
 	let pattern = match compile(&sources, syntax, &options) {
 		Ok(pattern) => pattern,
@@ -491,14 +534,14 @@ pub(super) fn rg(cx: &mut Cx<'_>) -> Done {
 	};
 	let globs: Vec<&str> = options.values('g').collect();
 	let hidden = options.has('.');
-	let wanted = |leaf: &str| {
-		(hidden && leaf != ".git/" || !leaf.starts_with('.')) && is_wanted(&globs, leaf)
-	};
+	let wanted =
+		|leaf: &str| (hidden && leaf != ".git/" || !leaf.starts_with('.')) && is_wanted(&globs, leaf);
 	if options.has('f') {
 		return list_files(cx, &options.rest, &wanted);
 	}
 	let screen = cx.io.is_screen();
-	let one_file = matches!(options.rest.as_slice(), [name] if cx.path(name).is_ok_and(|p| p.is_file()));
+	let one_file =
+		matches!(options.rest.as_slice(), [name] if cx.path(name).is_ok_and(|p| p.is_file()));
 	// Without a path it reads what is piped in, as ripgrep does.
 	let piped = options.rest.is_empty() && cx.io.is_fed()
 		|| matches!(options.rest.as_slice(), [name] if name == "-");
@@ -549,7 +592,11 @@ fn list_files(cx: &mut Cx<'_>, places: &[String], wanted: &dyn Fn(&str) -> bool)
 						continue;
 					}
 					for (leaf, path) in entries(&path).into_iter().rev() {
-						let label = if path.is_dir() { format!("{leaf}/") } else { leaf.clone() };
+						let label = if path.is_dir() {
+							format!("{leaf}/")
+						} else {
+							leaf.clone()
+						};
 						if !path.is_symlink() && wanted(&label) {
 							left.push((format!("{}/{leaf}", name.trim_end_matches('/')), path));
 						}

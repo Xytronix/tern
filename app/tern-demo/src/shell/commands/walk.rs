@@ -134,7 +134,11 @@ impl Reader<'_> {
 	/// Tests joined by `-o`.
 	fn either(&mut self) -> Result<Test, String> {
 		let left = self.all()?;
-		if self.args.next_if(|arg| *arg == "-o" || *arg == "-or").is_some() {
+		if self
+			.args
+			.next_if(|arg| *arg == "-o" || *arg == "-or")
+			.is_some()
+		{
 			return Ok(Test::Either(Box::new(left), Box::new(self.either()?)));
 		}
 		Ok(left)
@@ -143,7 +147,11 @@ impl Reader<'_> {
 	/// Tests one after the other.
 	fn all(&mut self) -> Result<Test, String> {
 		let mut tests = Vec::new();
-		while self.args.peek().is_some_and(|arg| !matches!(arg.as_str(), "-o" | "-or" | ")")) {
+		while self
+			.args
+			.peek()
+			.is_some_and(|arg| !matches!(arg.as_str(), "-o" | "-or" | ")"))
+		{
 			tests.extend(self.one()?);
 		}
 		Ok(Test::All(tests))
@@ -163,7 +171,9 @@ impl Reader<'_> {
 		let value = self.value(name)?;
 		let sign = value.chars().next().filter(|c| matches!(c, '+' | '-'));
 		let digits = value.trim_start_matches(['+', '-']);
-		let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+		let end = digits
+			.find(|c: char| !c.is_ascii_digit())
+			.unwrap_or(digits.len());
 		let count = digits[..end]
 			.parse()
 			.map_err(|_| format!("{name}: {value}: illegal number"))?;
@@ -192,7 +202,11 @@ impl Reader<'_> {
 				let lower = arg.starts_with("-i");
 				let pattern = self.value(arg)?;
 				Test::Name {
-					pattern: if lower { pattern.to_lowercase() } else { pattern },
+					pattern: if lower {
+						pattern.to_lowercase()
+					} else {
+						pattern
+					},
 					whole: !arg.ends_with("name") || arg == "-wholename",
 					lower,
 				}
@@ -315,8 +329,16 @@ impl Find {
 	) -> Done<bool> {
 		Ok(match test {
 			Test::Name { pattern, whole, lower } => {
-				let text = if *whole { name } else { name.rsplit('/').next().unwrap_or(name) };
-				if *lower { wild(pattern, &text.to_lowercase()) } else { wild(pattern, text) }
+				let text = if *whole {
+					name
+				} else {
+					name.rsplit('/').next().unwrap_or(name)
+				};
+				if *lower {
+					wild(pattern, &text.to_lowercase())
+				} else {
+					wild(pattern, text)
+				}
 			},
 			Test::Kind(kind) => match kind {
 				'd' => meta.is_dir(),
@@ -358,7 +380,11 @@ impl Find {
 				if path == cx.shell.state.vfs.home() || name == "." {
 					return Ok(true);
 				}
-				let gone = if meta.is_dir() { fs::remove_dir(path) } else { fs::remove_file(path) };
+				let gone = if meta.is_dir() {
+					fs::remove_dir(path)
+				} else {
+					fs::remove_file(path)
+				};
 				if let Err(error) = &gone {
 					self.code = cx.trouble(name, error)?;
 				}
@@ -414,11 +440,18 @@ fn find(cx: &mut Cx<'_>) -> Done {
 		Ok(test) => test,
 		Err(problem) => return cx.fail(&problem),
 	};
-	let test = if reader.acts { test } else { Test::All(vec![test, Test::Print { end: '\n' }]) };
+	let test = if reader.acts {
+		test
+	} else {
+		Test::All(vec![test, Test::Print { end: '\n' }])
+	};
 	let mut find = Find { test, depth: reader.depth, found: Vec::new(), code: 0 };
 	let here = [".".to_owned()];
 	for place in if places.is_empty() { &here } else { places } {
-		match cx.link_path(place).and_then(|path| Ok((path.symlink_metadata()?, path))) {
+		match cx
+			.link_path(place)
+			.and_then(|path| Ok((path.symlink_metadata()?, path)))
+		{
 			Ok((_, path)) => find.visit(cx, &path, place, 0)?,
 			Err(error) => find.code = cx.trouble(place, &error)?,
 		}
@@ -451,7 +484,11 @@ fn tree(cx: &mut Cx<'_>) -> Done {
 		Some(Ok(depth)) if depth > 0 => depth,
 		Some(_) => return cx.fail("Invalid level, must be greater than 0."),
 	};
-	let places = if options.rest.is_empty() { vec![".".to_owned()] } else { options.rest.clone() };
+	let places = if options.rest.is_empty() {
+		vec![".".to_owned()]
+	} else {
+		options.rest.clone()
+	};
 	let mut counts = Counts::default();
 	let mut code = 0;
 	for place in places {
@@ -481,7 +518,11 @@ fn tree(cx: &mut Cx<'_>) -> Done {
 
 /// `name` in the color of a directory, on a terminal.
 fn colored(cx: &Cx<'_>, name: &str, dir: bool) -> String {
-	if dir && cx.io.is_screen() { format!("\x1b[34m{name}\x1b[0m") } else { name.to_owned() }
+	if dir && cx.io.is_screen() {
+		format!("\x1b[34m{name}\x1b[0m")
+	} else {
+		name.to_owned()
+	}
 }
 
 /// Prints what is in `dir`, each line after `indent`.
@@ -500,7 +541,11 @@ fn branch(
 	let last = shown.len().saturating_sub(1);
 	for (i, (name, path)) in shown.into_iter().enumerate() {
 		let is_dir = path.is_dir();
-		let (twig, below) = if i == last { ("└── ", "    ") } else { ("├── ", "│   ") };
+		let (twig, below) = if i == last {
+			("└── ", "    ")
+		} else {
+			("├── ", "│   ")
+		};
 		let label = colored(cx, &name, is_dir);
 		write!(cx.io, "{indent}{twig}{label}\n")?;
 		if is_dir {

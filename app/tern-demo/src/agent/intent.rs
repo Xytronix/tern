@@ -66,8 +66,21 @@ pub(super) fn read(prompt: &str) -> Option<Intent> {
 	let any = |list: &[&str]| words.iter().any(|word| list.contains(word));
 	let says = |phrase: &str| lower.contains(phrase);
 	let makes = any(&[
-		"add", "write", "create", "make", "change", "update", "edit", "fix", "extend", "generate",
-		"set", "replace", "improve", "implement", "put",
+		"add",
+		"write",
+		"create",
+		"make",
+		"change",
+		"update",
+		"edit",
+		"fix",
+		"extend",
+		"generate",
+		"set",
+		"replace",
+		"improve",
+		"implement",
+		"put",
 	]);
 	let tests = any(&["test", "tests", "testing", "unittest", "pytest", "coverage"]);
 	let greets = any(&["greeting", "greetings", "greet", "greets", "salutation", "welcome"]);
@@ -111,7 +124,14 @@ pub(super) fn read(prompt: &str) -> Option<Intent> {
 		return Some(Intent::FixTest);
 	}
 	let explains = any(&[
-		"explain", "describe", "overview", "understand", "summarize", "summarise", "summary", "tour",
+		"explain",
+		"describe",
+		"overview",
+		"understand",
+		"summarize",
+		"summarise",
+		"summary",
+		"tour",
 		"architecture",
 	]) || says("what does")
 		|| says("what is this")
@@ -122,7 +142,8 @@ pub(super) fn read(prompt: &str) -> Option<Intent> {
 		|| says("how does")
 		|| says("tell me about");
 	if explains && !makes {
-		let itself = says("about you") || says("do you") || says("are you") || says("how does this demo");
+		let itself =
+			says("about you") || says("do you") || says("are you") || says("how does this demo");
 		return Some(if itself {
 			Intent::About
 		} else {
@@ -142,11 +163,7 @@ pub(super) fn read(prompt: &str) -> Option<Intent> {
 		|| (says("say ") && (makes || words.first() == Some(&"say") || any(&["instead"])))
 	{
 		let runs = any(&["run", "execute", "start"]) && !makes;
-		return Some(if runs {
-			Intent::Run
-		} else {
-			Intent::Greeting
-		});
+		return Some(if runs { Intent::Run } else { Intent::Greeting });
 	}
 	if any(&["run", "execute", "launch"])
 		&& any(&["it", "program", "script", "project", "app", "code", "python", "python3"])
@@ -194,10 +211,24 @@ pub(super) fn wanted(prompt: &str) -> Option<String> {
 	];
 	/// First words that name no greeting.
 	const VAGUE: [&str; 14] = [
-		"something", "anything", "be", "the", "a", "an", "me", "make", "use", "sound", "another",
-		"more", "it", "greet",
+		"something",
+		"anything",
+		"be",
+		"the",
+		"a",
+		"an",
+		"me",
+		"make",
+		"use",
+		"sound",
+		"another",
+		"more",
+		"it",
+		"greet",
 	];
-	let straight = prompt.replace(['“', '”', '«', '»'], "\"").replace(['‘', '’'], "'");
+	let straight = prompt
+		.replace(['“', '”', '«', '»'], "\"")
+		.replace(['‘', '’'], "'");
 	let quoted = straight.split('"').nth(1).map(str::to_owned).or_else(|| {
 		// An apostrophe inside a word opens no quote.
 		let open = straight.find(" '")? + 2;

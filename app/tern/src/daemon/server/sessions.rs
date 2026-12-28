@@ -887,7 +887,8 @@ impl Daemon {
 			},
 		};
 		// The demo computer has no programs, git included.
-		if self.demo.is_some()
+		let demo = self.is_demo();
+		if demo
 			&& let GitRequest::Find { config, .. }
 			| GitRequest::Open { config, .. }
 			| GitRequest::Create { config, .. } = &mut request
@@ -995,7 +996,7 @@ impl Daemon {
 			// The demo computer has no network: authors keep their initials, as
 			// those without a picture do.
 			#[cfg(hosts)]
-			GitRequest::Avatar { email, github } if self.demo.is_none() => {
+			GitRequest::Avatar { email, github } if !demo => {
 				let notes = Arc::clone(&self.notes);
 				client
 					.sessions

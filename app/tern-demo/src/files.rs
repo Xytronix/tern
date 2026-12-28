@@ -148,25 +148,29 @@ const STYLE: &str = "\
 body { margin: 0; font: 17px/1.5 system-ui, sans-serif; }
 main { max-width: 34rem; margin: 0 auto; padding: 4rem 1.5rem; }
 h1 { font-size: 2.25rem; line-height: 1.1; }
-button { font: inherit; padding: .6rem 1.1rem; border: 0; border-radius: .6rem; background: #2f6f94; color: #fff; }
+button { font: inherit; padding: .6rem 1.1rem; border: 0; border-radius: .6rem; background: \
+                     #2f6f94; color: #fff; }
 ";
 
 /// Cells of the notebook: whether each is code, and its text.
 const CELLS: &[(bool, &str)] = &[
 	(false, "# A short tour\nThese cells run on the demo computer. Run them from top to bottom."),
-	(true, "import math\nradius = 3\nprint(f\"area: {math.pi * radius ** 2:.2f}\")\nmath.sqrt(1764)"),
+	(
+		true,
+		"import math\nradius = 3\nprint(f\"area: {math.pi * radius ** 2:.2f}\")\nmath.sqrt(1764)",
+	),
 	(false, "## Numbers\nChange the list and run the cell again."),
 	(
 		true,
-		"import statistics\nscores = [91, 84, 88, 79, 95, 73, 90]\nprint(f\"mean {statistics.mean(scores):.1f}, \
-		 median {statistics.median(scores)}\")\nsorted(scores)",
+		"import statistics\nscores = [91, 84, 88, 79, 95, 73, 90]\nprint(f\"mean \
+		 {statistics.mean(scores):.1f}, median {statistics.median(scores)}\")\nsorted(scores)",
 	),
 	(true, "for score in scores:\n    print(f\"{score} \" + \"#\" * (score // 5))"),
 	(false, "## JSON"),
 	(
 		true,
-		"import json\nreport = {\"count\": len(scores), \"best\": max(scores)}\nprint(json.dumps(report, \
-		 indent=2))",
+		"import json\nreport = {\"count\": len(scores), \"best\": \
+		 max(scores)}\nprint(json.dumps(report, indent=2))",
 	),
 ];
 
@@ -284,7 +288,11 @@ fn sunset() -> io::Result<Vec<u8>> {
 			let (dx, dy) = (x - SUN.0, y - SUN.1);
 			let color = if y >= HORIZON {
 				let glint = dx.abs() < 24 - (y - HORIZON) / 4 && y % 6 < 2;
-				if glint { [255, 196, 120] } else { [38, 70 - (y - HORIZON) / 2, 110 - (y - HORIZON) / 2] }
+				if glint {
+					[255, 196, 120]
+				} else {
+					[38, 70 - (y - HORIZON) / 2, 110 - (y - HORIZON) / 2]
+				}
 			} else if dx * dx + dy * dy <= SUN.2 * SUN.2 {
 				[255, 224, 140]
 			} else {
@@ -321,7 +329,12 @@ fn music(path: &Path) -> rusqlite::Result<()> {
 			for nth in 0..ALBUMS {
 				album += 1;
 				let year = 2008 + (artist * 5 + nth * 4) % 17;
-				albums.execute(params![album as i64, artist as i64 + 1, title(album * 5), year as i64])?;
+				albums.execute(params![
+					album as i64,
+					artist as i64 + 1,
+					title(album * 5),
+					year as i64
+				])?;
 				for position in 1..=TRACKS {
 					track += 1;
 					// Scattered but the same on every device.

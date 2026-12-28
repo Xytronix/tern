@@ -1,11 +1,6 @@
 //! Runs command lines ([`Runner`]).
 
-use std::{
-	fs, io,
-	path::Path,
-	sync::Arc,
-	time::Duration,
-};
+use std::{fs, io, path::Path, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 
@@ -112,7 +107,11 @@ impl Runner<'_> {
 
 	/// Runs a pipeline.
 	fn step(&mut self, step: &Step, out: &Sink) -> Done {
-		let first = if self.term.is_some() { Source::Keyboard } else { Source::Empty };
+		let first = if self.term.is_some() {
+			Source::Keyboard
+		} else {
+			Source::Empty
+		};
 		let Some((last, before)) = step.commands.split_last() else {
 			return Ok(0);
 		};
@@ -130,14 +129,13 @@ impl Runner<'_> {
 				let from = std::mem::replace(&mut source, Source::Pipe(reader));
 				let mut state = self.state.clone();
 				let say = say.clone();
-				let started =
-					stencil_thread::Builder::new("tern-demo-pipe", stencil_thread::Qos::User)
-						.spawn_scoped(scope, move || {
-							let mut runner =
-								Runner { state: &mut state, term: None, cancel, err: Sink::Pipe(say) };
-							// Its end shows in the pipe; its code counts for nothing.
-							let _ = runner.command(command, from, Sink::Pipe(writer));
-						});
+				let started = stencil_thread::Builder::new("tern-demo-pipe", stencil_thread::Qos::User)
+					.spawn_scoped(scope, move || {
+						let mut runner =
+							Runner { state: &mut state, term: None, cancel, err: Sink::Pipe(say) };
+						// Its end shows in the pipe; its code counts for nothing.
+						let _ = runner.command(command, from, Sink::Pipe(writer));
+					});
 				if let Err(error) = started {
 					self.complain(&format!("fork failed: {}", lower(&error)));
 					self.cancel.send(INTERRUPT);
@@ -151,7 +149,10 @@ impl Runner<'_> {
 					Ok(bytes) => self.say(&bytes),
 					Err(flume::RecvTimeoutError::Disconnected) => return done,
 					Err(flume::RecvTimeoutError::Timeout) => {
-						if self.term.is_some_and(|term| !term.tty.pause(Duration::ZERO)) {
+						if self
+							.term
+							.is_some_and(|term| !term.tty.pause(Duration::ZERO))
+						{
 							self.cancel.send(INTERRUPT);
 						}
 					},
@@ -278,7 +279,11 @@ impl Runner<'_> {
 		if name == "/dev/null" {
 			return Ok(Source::Empty);
 		}
-		let file = self.state.vfs.resolve(&self.state.cwd, name).and_then(fs::File::open);
+		let file = self
+			.state
+			.vfs
+			.resolve(&self.state.cwd, name)
+			.and_then(fs::File::open);
 		match file {
 			Ok(file) => Ok(Source::File(file)),
 			Err(error) => Err(Failed::Because(format!("{}: {name}", lower(&error)))),
@@ -293,14 +298,18 @@ impl Runner<'_> {
 			"/dev/stderr" => return Ok(self.err.clone()),
 			_ => {},
 		}
-		let file = self.state.vfs.resolve(&self.state.cwd, name).and_then(|path| {
-			fs::OpenOptions::new()
-				.write(true)
-				.create(true)
-				.append(append)
-				.truncate(!append)
-				.open(path)
-		});
+		let file = self
+			.state
+			.vfs
+			.resolve(&self.state.cwd, name)
+			.and_then(|path| {
+				fs::OpenOptions::new()
+					.write(true)
+					.create(true)
+					.append(append)
+					.truncate(!append)
+					.open(path)
+			});
 		match file {
 			Ok(file) => Ok(Sink::File(Arc::new(file))),
 			Err(error) => Err(Failed::Because(format!("{}: {name}", lower(&error)))),
@@ -318,12 +327,8 @@ impl Runner<'_> {
 		let mut io = Io::new(self.term, source, out, err.clone(), self.cancel);
 		if let Some(program) = program_name(name) {
 			if let Some(command) = commands::find(program) {
-				let runner = Runner {
-					state:  &mut *self.state,
-					term:   self.term,
-					cancel: self.cancel,
-					err,
-				};
+				let runner =
+					Runner { state: &mut *self.state, term: self.term, cancel: self.cancel, err };
 				let done = commands::run(Cx { command, shell: runner, io, args: &args[1..] });
 				return self.settle(done);
 			}
@@ -383,7 +388,9 @@ impl Runner<'_> {
 		args: &[String],
 		io: &mut Io<'_>,
 	) -> Done {
-		let size = self.term.map_or(Size { cols: 80, rows: 24 }, |term| term.tty.size());
+		let size = self
+			.term
+			.map_or(Size { cols: 80, rows: 24 }, |term| term.tty.size());
 		let launch = Launch {
 			program: args[0].clone(),
 			args: args[1..].to_vec(),
@@ -395,7 +402,11 @@ impl Runner<'_> {
 		if let Some(term) = io.screen().filter(|_| io.is_keyboard()) {
 			let code = program.run(term.tty, &launch);
 			term.fresh.set(true);
-			return if term.tty.is_gone() { Err(Halt::Signal(INTERRUPT)) } else { Ok(code) };
+			return if term.tty.is_gone() {
+				Err(Halt::Signal(INTERRUPT))
+			} else {
+				Ok(code)
+			};
 		}
 		// It writes to a terminal of its own, whose text goes on from here.
 		let (events, received) = flume::unbounded();

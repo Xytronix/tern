@@ -56,7 +56,11 @@ impl Status {
 			Ok(found)
 		};
 		let untracked = others.map(list).transpose()?.unwrap_or_default();
-		let ignored = if ignored { list(Others::Ignored)? } else { Vec::new() };
+		let ignored = if ignored {
+			list(Others::Ignored)?
+		} else {
+			Vec::new()
+		};
 		let mut unmerged = index.unmerged();
 		unmerged.retain(|path| paths.has(path.as_bstr()));
 		Ok(Self { index, staged, unstaged, unmerged, untracked, ignored })
@@ -102,8 +106,8 @@ pub fn distance(git: &Git<'_>, name: &str) -> Res<String> {
 	Ok(match (ahead, behind) {
 		(0, 0) => format!("Your branch is up to date with '{them}'.\n"),
 		(_, 0) => format!(
-			"Your branch is ahead of '{them}' by {ahead} commit{}.\n  (use \"git push\" to publish your \
-			 local commits)\n",
+			"Your branch is ahead of '{them}' by {ahead} commit{}.\n  (use \"git push\" to publish \
+			 your local commits)\n",
 			s(ahead)
 		),
 		(0, _) => format!(
@@ -112,9 +116,9 @@ pub fn distance(git: &Git<'_>, name: &str) -> Res<String> {
 			s(behind)
 		),
 		_ => format!(
-			"Your branch and '{them}' have diverged,\nand have {ahead} and {behind} different commits \
-			 each, respectively.\n  (use \"git pull\" if you want to integrate the remote branch with \
-			 yours)\n"
+			"Your branch and '{them}' have diverged,\nand have {ahead} and {behind} different \
+			 commits each, respectively.\n  (use \"git pull\" if you want to integrate the remote \
+			 branch with yours)\n"
 		),
 	})
 }
@@ -130,7 +134,11 @@ enum Form {
 
 /// `git status`.
 pub fn status(git: &Git<'_>, args: &mut Args<'_>) -> Res {
-	let mut form = if git.config.bool("status.short", false) { Form::Short } else { Form::Long };
+	let mut form = if git.config.bool("status.short", false) {
+		Form::Short
+	} else {
+		Form::Long
+	};
 	let mut branch = git.config.bool("status.branch", false);
 	let mut asked_branch = None;
 	let mut stashes = git.config.bool("status.showstash", false);
@@ -284,8 +292,11 @@ fn brief(
 		if nul {
 			return path.to_owned();
 		}
-		let quoted =
-			if relative { format::relative_path(git, path) } else { format::quoted(git, path) };
+		let quoted = if relative {
+			format::relative_path(git, path)
+		} else {
+			format::quoted(git, path)
+		};
 		if quoted.contains(&b' ') && !quoted.starts_with(b"\"") {
 			let mut text = BString::from("\"");
 			text.push_str(&quoted);
@@ -297,7 +308,11 @@ fn brief(
 	for (path, row) in rows {
 		let conflict = status.unmerged.iter().any(|unmerged| unmerged == path);
 		let [x, y] = row.letters.map(|letter| char::from(letter).to_string());
-		let x = if x == " " { x } else { paint(if conflict { RED } else { GREEN }, x) };
+		let x = if x == " " {
+			x
+		} else {
+			paint(if conflict { RED } else { GREEN }, x)
+		};
 		let y = if y == " " { y } else { paint(RED, y) };
 		let mut line = BString::from(format!("{x}{y} "));
 		match row.from {
@@ -337,7 +352,9 @@ fn porcelain(
 	let end = if nul { "\0" } else { "\n" };
 	if branch {
 		let head = git.head()?;
-		let id = head.id().map_or_else(|| String::from("(initial)"), |id| id.to_string());
+		let id = head
+			.id()
+			.map_or_else(|| String::from("(initial)"), |id| id.to_string());
 		out!(git, "# branch.oid {id}{end}");
 		out!(git, "# branch.head {}{end}", head.branch().unwrap_or("(detached)"));
 		if let Some(up) = head.branch().and_then(|name| git.upstream(name)) {
@@ -367,12 +384,20 @@ fn porcelain(
 	for pair in &status.unstaged {
 		rows.entry(pair.path()).or_default().unstaged = Some(pair);
 	}
-	let name = |path: &BStr| if nul { path.to_owned() } else { format::quoted(git, path) };
+	let name = |path: &BStr| {
+		if nul {
+			path.to_owned()
+		} else {
+			format::quoted(git, path)
+		}
+	};
 	let mode = |node: Option<Node>| node.map_or(0, |node| node.mode);
 	let id = |node: Option<Node>| node.map_or_else(|| git.null(), |node| node.id);
 	for (path, row) in rows {
 		let entry = status.index.get(path);
-		let index = entry.filter(|entry| !entry.intended()).map(|entry| entry.node);
+		let index = entry
+			.filter(|entry| !entry.intended())
+			.map(|entry| entry.node);
 		let head = row.staged.map_or(index, |pair| pair.old);
 		let tree = match row.unstaged {
 			Some(pair) => pair.new,
@@ -415,7 +440,9 @@ fn porcelain(
 	for path in &status.unmerged {
 		let sides = status.index.sides(path.as_bstr());
 		let known = sides.iter().flatten().next().map(|node| node.mode);
-		let tree = work.read(path.as_bstr(), known)?.map_or(0, |(mode, _)| mode);
+		let tree = work
+			.read(path.as_bstr(), known)?
+			.map_or(0, |(mode, _)| mode);
 		let letters = status.conflict(path.as_bstr());
 		let letters = letters.as_bstr();
 		out!(
@@ -448,13 +475,17 @@ fn operation(git: &Git<'_>, unmerged: bool, text: &mut String) -> Res {
 			.ok()
 			.map(|text| text.trim_end().to_owned())
 	};
-	let brief = |hex: &str| git.id(hex).map_or_else(|| hex.to_owned(), |id| git.short(id));
+	let brief = |hex: &str| {
+		git.id(hex)
+			.map_or_else(|| hex.to_owned(), |id| git.short(id))
+	};
 	if git.dir.join("MERGE_HEAD").exists() {
 		*text += if unmerged {
 			"You have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge \
 			 --abort\" to abort the merge)\n\n"
 		} else {
-			"All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude merge)\n\n"
+			"All conflicts fixed but you are still merging.\n  (use \"git commit\" to conclude \
+			 merge)\n\n"
 		};
 	} else if git.dir.join("rebase-merge").is_dir() {
 		let onto = brief(&read("rebase-merge/onto").unwrap_or_default());
@@ -500,8 +531,8 @@ fn operation(git: &Git<'_>, unmerged: bool, text: &mut String) -> Res {
 		}
 		*text += &format!("You are currently rebasing branch '{}' on '{onto}'.\n", short(&name));
 		*text += if unmerged {
-			"  (fix conflicts and then run \"git rebase --continue\")\n  (use \"git rebase --skip\" to \
-			 skip this patch)\n  (use \"git rebase --abort\" to check out the original branch)\n\n"
+			"  (fix conflicts and then run \"git rebase --continue\")\n  (use \"git rebase --skip\" \
+			 to skip this patch)\n  (use \"git rebase --abort\" to check out the original branch)\n\n"
 		} else {
 			"  (all conflicts fixed: run \"git rebase --continue\")\n\n"
 		};
@@ -519,8 +550,8 @@ fn operation(git: &Git<'_>, unmerged: bool, text: &mut String) -> Res {
 				format!("all conflicts fixed: run \"git {verb} --continue\"")
 			};
 			*text += &format!(
-				"You are currently {doing} commit {}.\n  ({now})\n  (use \"git {verb} --skip\" to skip \
-				 this patch)\n  (use \"git {verb} --abort\" to cancel the {noun} operation)\n\n",
+				"You are currently {doing} commit {}.\n  ({now})\n  (use \"git {verb} --skip\" to \
+				 skip this patch)\n  (use \"git {verb} --abort\" to cancel the {noun} operation)\n\n",
 				brief(&id)
 			);
 		}
@@ -528,13 +559,7 @@ fn operation(git: &Git<'_>, unmerged: bool, text: &mut String) -> Res {
 	Ok(())
 }
 
-fn print_long(
-	git: &Git<'_>,
-	status: &Status,
-	color: bool,
-	untracked: bool,
-	stashes: bool,
-) -> Res {
+fn print_long(git: &Git<'_>, status: &Status, color: bool, untracked: bool, stashes: bool) -> Res {
 	let hints = git.config.bool("advice.statushints", true);
 	let mut text = String::new();
 	let head = git.head()?;
@@ -610,20 +635,25 @@ fn print_long(
 			.unmerged
 			.iter()
 			.any(|path| matches!(&status.conflict(path.as_bstr()), b"UD" | b"DU" | b"DD"));
-		let both = status.unmerged.iter().all(|path| {
-			matches!(&status.conflict(path.as_bstr()), b"DD")
-		});
+		let both = status
+			.unmerged
+			.iter()
+			.all(|path| matches!(&status.conflict(path.as_bstr()), b"DD"));
 		if hints {
 			if !git.dir.join("MERGE_HEAD").exists() {
 				out!(git, "  (use \"git restore --staged <file>...\" to unstage)\n");
 			}
-			out!(git, "{}", if both {
-				"  (use \"git rm <file>...\" to mark resolution)\n"
-			} else if gone {
-				"  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n"
-			} else {
-				"  (use \"git add <file>...\" to mark resolution)\n"
-			});
+			out!(
+				git,
+				"{}",
+				if both {
+					"  (use \"git rm <file>...\" to mark resolution)\n"
+				} else if gone {
+					"  (use \"git add/rm <file>...\" as appropriate to mark resolution)\n"
+				} else {
+					"  (use \"git add <file>...\" to mark resolution)\n"
+				}
+			);
 		}
 		for path in &status.unmerged {
 			let what = match &status.conflict(path.as_bstr()) {
@@ -646,8 +676,8 @@ fn print_long(
 			let verb = if gone { "add/rm" } else { "add" };
 			out!(
 				git,
-				"  (use \"git {verb} <file>...\" to update what will be committed)\n  (use \"git restore \
-				 <file>...\" to discard changes in working directory)\n"
+				"  (use \"git {verb} <file>...\" to update what will be committed)\n  (use \"git \
+				 restore <file>...\" to discard changes in working directory)\n"
 			);
 		}
 		for pair in &status.unstaged {
@@ -655,10 +685,9 @@ fn print_long(
 		}
 		out!(git, "\n");
 	}
-	for (title, verb, paths) in [
-		("Untracked files", "add", &status.untracked),
-		("Ignored files", "add -f", &status.ignored),
-	] {
+	for (title, verb, paths) in
+		[("Untracked files", "add", &status.untracked), ("Ignored files", "add -f", &status.ignored)]
+	{
 		if paths.is_empty() {
 			continue;
 		}
@@ -682,11 +711,15 @@ fn print_long(
 	}
 	let committable = !status.staged.is_empty();
 	if !untracked && committable {
-		out!(git, "Untracked files not listed{}\n", if hints {
-			" (use -u option to show untracked files)"
-		} else {
-			""
-		});
+		out!(
+			git,
+			"Untracked files not listed{}\n",
+			if hints {
+				" (use -u option to show untracked files)"
+			} else {
+				""
+			}
+		);
 	}
 	if !committable {
 		let last = if !status.unstaged.is_empty() || !status.unmerged.is_empty() {

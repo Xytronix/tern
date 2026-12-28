@@ -43,7 +43,12 @@ pub fn tag(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 				});
 			},
 			Arg::Short('n') => {
-				lines = Some(args.attached().and_then(|n| n.parse().ok()).unwrap_or(1_usize));
+				lines = Some(
+					args
+						.attached()
+						.and_then(|n| n.parse().ok())
+						.unwrap_or(1_usize),
+				);
 				list = true;
 			},
 			Arg::Short('s' | 'u') | Arg::Long("sign" | "local-user") => {

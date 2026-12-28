@@ -40,7 +40,8 @@ pub fn apply(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			})?);
 		}
 	}
-	let patch = String::from_utf8(patch).map_err(|_| fatal("this git applies UTF-8 patches only"))?;
+	let patch =
+		String::from_utf8(patch).map_err(|_| fatal("this git applies UTF-8 patches only"))?;
 	if patch.trim().is_empty() {
 		return Err(Die {
 			code: 128,

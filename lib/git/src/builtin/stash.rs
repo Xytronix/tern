@@ -5,12 +5,10 @@ use gix::bstr::{BString, ByteSlice as _};
 use super::{
 	Die, Res,
 	args::{Arg, Args},
-	diff, error, fatal,
-	files,
+	diff, error, fatal, files,
 	git::{Git, Id, Tree},
 	index::Index,
-	log,
-	merge, out,
+	log, merge, out,
 	refs::{Head, short},
 	status,
 	text::{Favor, Names},
@@ -101,15 +99,19 @@ pub fn stash(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 				options.stat = true;
 			}
 			options.color = git.color(options.asked_color, "diff");
-			let base = commit.parents.first().map(|id| git.tree_of(*id)).transpose()?;
+			let base = commit
+				.parents
+				.first()
+				.map(|id| git.tree_of(*id))
+				.transpose()?;
 			let (gone, came) = git.changed(base, Some(commit.tree))?;
 			let sides = diff::Sides::stored(git);
 			git.put(&sides.print(sides.pairs(gone, came, options.renames)?, &options)?);
 			Ok(())
 		},
 		verb => Err(fatal(format_args!(
-			"'git stash {verb}' is not available: this git knows push, list, show, apply, pop, drop and \
-			 clear. Nothing was changed"
+			"'git stash {verb}' is not available: this git knows push, list, show, apply, pop, drop \
+			 and clear. Nothing was changed"
 		))),
 	}
 }
@@ -148,8 +150,8 @@ fn push(
 			.chain(others.iter().map(|path| path.as_bstr())),
 	) {
 		return Err(error(format_args!(
-			"pathspec ':(prefix:0){missing}' did not match any file(s) known to git\nDid you forget to \
-			 'git add'?"
+			"pathspec ':(prefix:0){missing}' did not match any file(s) known to git\nDid you forget \
+			 to 'git add'?"
 		)));
 	}
 	// The files as they are now, of the paths meant; the others as committed.
@@ -192,13 +194,8 @@ fn push(
 	let who = git.committer()?;
 	let author = git.author(None)?;
 	let index_tree = index.write_tree(git)?;
-	let index_commit = git.write_commit(
-		index_tree,
-		&[base],
-		&author,
-		&who,
-		format!("index on {at}\n").as_bytes(),
-	)?;
+	let index_commit =
+		git.write_commit(index_tree, &[base], &author, &who, format!("index on {at}\n").as_bytes())?;
 	let mut parents = vec![base, index_commit];
 	if !others.is_empty() {
 		let mut files = Tree::new();
@@ -231,7 +228,11 @@ fn push(
 		.into_iter()
 		.filter(|(path, _)| !paths.has(path.as_bstr()))
 		.collect();
-	target.extend(old_tree.into_iter().filter(|(path, _)| paths.has(path.as_bstr())));
+	target.extend(
+		old_tree
+			.into_iter()
+			.filter(|(path, _)| paths.has(path.as_bstr())),
+	);
 	put_back(&work, &mut index, &target, &paths)?;
 	index.save(git)?;
 	if !silent {
@@ -285,7 +286,8 @@ fn apply(git: &Git<'_>, id: Id, silent: bool) -> Res {
 	let work = Work::new(git)?;
 	let mut index = git.lock_index()?;
 	let ours = index.tree();
-	let names = Names { base: "Stash base", ours: "Updated upstream", theirs: "Stashed changes" };
+	let names =
+		Names { base: "Stash base", ours: "Updated upstream", theirs: "Stashed changes" };
 	let merged = merge::trees(
 		git,
 		&git.tree(git.commit(base)?.tree)?,

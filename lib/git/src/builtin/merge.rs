@@ -11,8 +11,7 @@ use gix::{
 use super::{
 	Die, OrDie as _, Res,
 	args::{Arg, Args},
-	commit, diff,
-	err, fatal,
+	commit, diff, err, fatal,
 	git::{EXEC, FILE, Git, Id, LINK, MODULE, Node, Tree},
 	out,
 	text::{self, Favor, Names},
@@ -177,7 +176,10 @@ impl Merger<'_, '_> {
 		let (merged, clash) = self.content(&path, None, a, b, None)?;
 		if clash {
 			self.note(&path, format!("CONFLICT (add/add): Merge conflict in {path}\n"));
-			self.merged.clashes.push((path.clone(), [None, Some(a), Some(b)]));
+			self
+				.merged
+				.clashes
+				.push((path.clone(), [None, Some(a), Some(b)]));
 		}
 		self.placed.insert(path, (merged, false));
 		Ok(())
@@ -186,10 +188,7 @@ impl Merger<'_, '_> {
 	/// A file both sides kept, each at its path.
 	fn both(&mut self, path: &BString, base: Node, a: (BString, Node), b: (BString, Node)) -> Res {
 		let labels = (a.0 != b.0).then(|| {
-			(
-				format!("{}:{}", self.names.ours, a.0),
-				format!("{}:{}", self.names.theirs, b.0),
-			)
+			(format!("{}:{}", self.names.ours, a.0), format!("{}:{}", self.names.theirs, b.0))
 		});
 		let to = if a.0 == b.0 || b.0 == *path {
 			a.0.clone()
@@ -203,16 +202,28 @@ impl Merger<'_, '_> {
 				a.0, self.names.ours, b.0, self.names.theirs
 			);
 			self.note(path, note);
-			self.merged.clashes.push((path.clone(), [Some(base), None, None]));
-			self.merged.clashes.push((a.0.clone(), [None, Some(a.1), None]));
-			self.merged.clashes.push((b.0.clone(), [None, None, Some(b.1)]));
+			self
+				.merged
+				.clashes
+				.push((path.clone(), [Some(base), None, None]));
+			self
+				.merged
+				.clashes
+				.push((a.0.clone(), [None, Some(a.1), None]));
+			self
+				.merged
+				.clashes
+				.push((b.0.clone(), [None, None, Some(b.1)]));
 			self.place(a.0, merged, false)?;
 			return self.place(b.0, merged, true);
 		};
 		let (merged, clash) = self.content(&to, Some(base), a.1, b.1, labels)?;
 		if clash {
 			self.note(&to, format!("CONFLICT (content): Merge conflict in {to}\n"));
-			self.merged.clashes.push((to.clone(), [Some(base), Some(a.1), Some(b.1)]));
+			self
+				.merged
+				.clashes
+				.push((to.clone(), [Some(base), Some(a.1), Some(b.1)]));
 		}
 		self.place(to, merged, false)
 	}
@@ -230,7 +241,8 @@ impl Merger<'_, '_> {
 		};
 		if to != *path {
 			let note = format!(
-				"CONFLICT (rename/delete): {path} renamed to {to} in {with}, but deleted in {without}.\n"
+				"CONFLICT (rename/delete): {path} renamed to {to} in {with}, but deleted in \
+				 {without}.\n"
 			);
 			self.note(&to, note);
 		}
@@ -241,7 +253,11 @@ impl Merger<'_, '_> {
 			);
 			self.note(&to, note);
 		}
-		let sides = if ours { [Some(base), Some(node), None] } else { [Some(base), None, Some(node)] };
+		let sides = if ours {
+			[Some(base), Some(node), None]
+		} else {
+			[Some(base), None, Some(node)]
+		};
 		self.merged.clashes.push((to.clone(), sides));
 		self.place(to, node, !ours)
 	}
@@ -257,7 +273,11 @@ impl Merger<'_, '_> {
 	) -> Res<(Node, bool)> {
 		let regular = |mode: u32| matches!(mode, FILE | EXEC);
 		let known = base.map(|node| node.mode);
-		let mode = if known == Some(a.mode) { b.mode } else { a.mode };
+		let mode = if known == Some(a.mode) {
+			b.mode
+		} else {
+			a.mode
+		};
 		if a.id == b.id && (a.mode == b.mode || base.is_some()) {
 			return Ok((Node { mode, id: a.id }, false));
 		}
@@ -269,7 +289,8 @@ impl Merger<'_, '_> {
 				return Ok((a, false));
 			}
 			if a.mode != MODULE && a.mode != LINK || a.mode != b.mode {
-				let note = format!("CONFLICT (distinct types): {path} had different types on each side\n");
+				let note =
+					format!("CONFLICT (distinct types): {path} had different types on each side\n");
 				self.note(path, note);
 			}
 			return Ok((if self.favor == Favor::Theirs { b } else { a }, self.favor == Favor::None));
@@ -286,7 +307,10 @@ impl Merger<'_, '_> {
 			_ => Vec::new(),
 		};
 		let (ours, theirs) = (self.git.blob(a.id)?, self.git.blob(b.id)?);
-		if [&old, &ours, &theirs].into_iter().any(|data| text::is_binary(data)) {
+		if [&old, &ours, &theirs]
+			.into_iter()
+			.any(|data| text::is_binary(data))
+		{
 			return Ok(match self.favor {
 				Favor::Ours => (Node { mode, id: a.id }, false),
 				Favor::Theirs => (Node { mode, id: b.id }, false),
@@ -326,15 +350,19 @@ impl Merger<'_, '_> {
 			let Some((node, theirs)) = self.placed.remove(path) else {
 				continue;
 			};
-			let name = if theirs { self.names.theirs } else { self.names.ours };
+			let name = if theirs {
+				self.names.theirs
+			} else {
+				self.names.ours
+			};
 			let mut to = path.clone();
 			to.push_str(format!("~{}", name.replace('/', "_")));
 			while self.placed.contains_key(&to) {
 				to.push_str("_0");
 			}
 			let note = format!(
-				"CONFLICT (file/directory): directory in the way of {path} from {name}; moving it to {to} \
-				 instead.\n"
+				"CONFLICT (file/directory): directory in the way of {path} from {name}; moving it to \
+				 {to} instead.\n"
 			);
 			self.note(path, note);
 			let mut found = false;
@@ -345,7 +373,11 @@ impl Merger<'_, '_> {
 				}
 			}
 			if !found {
-				let sides = if theirs { [None, None, Some(node)] } else { [None, Some(node), None] };
+				let sides = if theirs {
+					[None, None, Some(node)]
+				} else {
+					[None, Some(node), None]
+				};
 				self.merged.clashes.push((to.clone(), sides));
 			}
 			self.placed.insert(to, (node, theirs));
@@ -376,13 +408,7 @@ fn base_tree(git: &Git<'_>, bases: &[Id], depth: u8) -> Res<Tree> {
 }
 
 /// Merges commit `theirs` into commit `ours`.
-pub fn commits(
-	git: &Git<'_>,
-	ours: Id,
-	theirs: Id,
-	names: Names<'_>,
-	favor: Favor,
-) -> Res<Merged> {
+pub fn commits(git: &Git<'_>, ours: Id, theirs: Id, names: Names<'_>, favor: Favor) -> Res<Merged> {
 	let bases = git.merge_bases(ours, theirs)?;
 	let base = base_tree(git, &bases, 0)?;
 	let short;
@@ -414,8 +440,8 @@ pub fn conflicting(merged: &Merged, what: &str) -> Die {
 		.map(|(_, note)| note.as_str())
 		.collect();
 	text += &format!(
-		"error: {what} conflicts with the files here, and this git resolves no conflicts. Nothing was \
-		 changed\n"
+		"error: {what} conflicts with the files here, and this git resolves no conflicts. Nothing \
+		 was changed\n"
 	);
 	Die { code: 1, text }
 }
@@ -428,9 +454,9 @@ pub fn unresolved(git: &Git<'_>, doing: &str) -> Res {
 	Err(Die {
 		code: 128,
 		text: format!(
-			"error: {doing} is not possible because you have unmerged files.\nhint: Fix them up in the \
-			 work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and \
-			 make a commit.\nfatal: Exiting because of an unresolved conflict.\n"
+			"error: {doing} is not possible because you have unmerged files.\nhint: Fix them up in \
+			 the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark \
+			 resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.\n"
 		),
 	})
 }
@@ -472,7 +498,9 @@ fn title(git: &Git<'_>, name: &str) -> Res<String> {
 		_ => format!("Merge commit '{name}'"),
 	};
 	text += &into(git)?;
-	if let Some(id) = full.filter(|full| full.starts_with("refs/tags/")).and(git.rev(name))
+	if let Some(id) = full
+		.filter(|full| full.starts_with("refs/tags/"))
+		.and(git.rev(name))
 		&& matches!(git.header(id), Some((Kind::Tag, _)))
 	{
 		text += "\n\n";
@@ -521,7 +549,9 @@ pub fn merge(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			Arg::Long("no-squash") => request.squash = false,
 			Arg::Long("commit") => request.commit = true,
 			Arg::Long("no-commit") => request.commit = false,
-			Arg::Long("no-edit" | "no-verify" | "no-gpg-sign" | "no-log" | "no-progress" | "no-autostash")
+			Arg::Long(
+				"no-edit" | "no-verify" | "no-gpg-sign" | "no-log" | "no-progress" | "no-autostash",
+			)
 			| Arg::Dashes => {},
 			Arg::Long("edit") | Arg::Short('e') => {
 				return Err(args.refused("this git starts no editor; use -m <message>"));
@@ -572,8 +602,8 @@ pub fn merge(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 	unresolved(git, "Merging")?;
 	if git.dir.join("MERGE_HEAD").exists() {
 		return Err(fatal(
-			"You have not concluded your merge (MERGE_HEAD exists).\nPlease, commit your changes before \
-			 you merge.",
+			"You have not concluded your merge (MERGE_HEAD exists).\nPlease, commit your changes \
+			 before you merge.",
 		));
 	}
 	if git.dir.join("CHERRY_PICK_HEAD").exists() {
@@ -587,8 +617,9 @@ pub fn merge(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		[name] => *name,
 		[] => {
 			let head = git.head()?;
-			let branch =
-				head.branch().ok_or_else(|| fatal("No remote for the current branch."))?;
+			let branch = head
+				.branch()
+				.ok_or_else(|| fatal("No remote for the current branch."))?;
 			up = git
 				.upstream(branch)
 				.ok_or_else(|| fatal("No remote for the current branch."))?;
@@ -635,10 +666,10 @@ pub fn join(git: &Git<'_>, theirs: Id, request: &Request<'_>) -> Res {
 		return Err(Die {
 			code: 128,
 			text: String::from(
-				"hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit \
-				 merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this \
-				 message with \"git config set advice.diverging false\"\nfatal: Not possible to \
-				 fast-forward, aborting.\n",
+				"hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \
+				 \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: \
+				 Disable this message with \"git config set advice.diverging false\"\nfatal: Not \
+				 possible to fast-forward, aborting.\n",
 			),
 		});
 	}
@@ -688,14 +719,19 @@ pub fn join(git: &Git<'_>, theirs: Id, request: &Request<'_>) -> Res {
 			),
 		});
 	}
-	let committer = if request.commit && !request.squash { Some(git.committer()?) } else { None };
+	let committer = if request.commit && !request.squash {
+		Some(git.committer()?)
+	} else {
+		None
+	};
 	let names = Names { base: "", ours: "HEAD", theirs: request.name };
 	let merged = commits(git, ours, theirs, names, request.favor)?;
 	if !merged.clashes.is_empty() {
 		return Err(conflicting(&merged, &format!("'{}'", request.name)));
 	}
 	let mut index = git.lock_index()?;
-	work.shift(&mut index, &ours_tree, &merged.tree, Move::Merge)
+	work
+		.shift(&mut index, &ours_tree, &merged.tree, Move::Merge)
 		.map_err(|die| Die { code: 2, text: die.text + "Merge with strategy ort failed.\n" })?;
 	index.save(git)?;
 	for (_, note) in &merged.notes {
@@ -719,7 +755,12 @@ pub fn join(git: &Git<'_>, theirs: Id, request: &Request<'_>) -> Res {
 		out!(git, "Automatic merge went well; stopped before committing as requested\n");
 		return Ok(());
 	};
-	let tree = git.write_tree(merged.tree.iter().map(|(path, node)| (path.as_bstr(), *node)))?;
+	let tree = git.write_tree(
+		merged
+			.tree
+			.iter()
+			.map(|(path, node)| (path.as_bstr(), *node)),
+	)?;
 	let id = git.write_commit(
 		tree,
 		&[ours, theirs],
@@ -738,7 +779,11 @@ pub fn join(git: &Git<'_>, theirs: Id, request: &Request<'_>) -> Res {
 /// Notes the merge of `theirs` as under way.
 fn start(git: &Git<'_>, theirs: Id, request: &Request<'_>) -> Res {
 	std::fs::write(git.dir.join("MERGE_HEAD"), format!("{theirs}\n")).die()?;
-	let mode = if request.forward == Forward::Never { "no-ff" } else { "" };
+	let mode = if request.forward == Forward::Never {
+		"no-ff"
+	} else {
+		""
+	};
 	std::fs::write(git.dir.join("MERGE_MODE"), mode).die()
 }
 

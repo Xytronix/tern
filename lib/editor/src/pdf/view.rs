@@ -460,16 +460,23 @@ pub struct PdfView {
 impl PdfView {
 	/// Mounts a PDF viewer into `parent` and its toolbar controls into `tools`.
 	pub fn mount(ui: &mut Document, parent: NodeId, tools: NodeId, waker: &Wake) -> PdfHandle {
-		let (mut shell, mut sidebar, mut outline_list, mut scroll, mut canvas, mut overlay, mut find_host) =
-			(
-				NodeId::default(),
-				NodeId::default(),
-				NodeId::default(),
-				NodeId::default(),
-				NodeId::default(),
-				NodeId::default(),
-				NodeId::default(),
-			);
+		let (
+			mut shell,
+			mut sidebar,
+			mut outline_list,
+			mut scroll,
+			mut canvas,
+			mut overlay,
+			mut find_host,
+		) = (
+			NodeId::default(),
+			NodeId::default(),
+			NodeId::default(),
+			NodeId::default(),
+			NodeId::default(),
+			NodeId::default(),
+			NodeId::default(),
+		);
 		let root = ui!(retain ui, parent =>
 			<div class="ed-pdf" tabindex="0" role="document" aria-label="PDF document">
 				<div ref={&mut shell} class="ed-pdf-shell">
@@ -1912,7 +1919,11 @@ impl PdfView {
 		scene.rotation = self.rotation;
 
 		let content_w = max_pt_w * scale + STAGE_PAD_X * 2.0;
-		let canvas_w = if content_w <= vp_w + 0.5 { vp_w } else { content_w.ceil() };
+		let canvas_w = if content_w <= vp_w + 0.5 {
+			vp_w
+		} else {
+			content_w.ceil()
+		};
 		let mut y = STAGE_PAD_Y;
 		for page in &mut scene.pages {
 			let sz = eff_size(page.base_size);
@@ -1923,7 +1934,11 @@ impl PdfView {
 			y += h + PAGE_GAP;
 		}
 		let content_h = y - PAGE_GAP + STAGE_PAD_Y;
-		let canvas_h = if content_h <= vp_h + 0.5 { vp_h } else { content_h.ceil() };
+		let canvas_h = if content_h <= vp_h + 0.5 {
+			vp_h
+		} else {
+			content_h.ceil()
+		};
 		drop(scene);
 
 		self.canvas_size = Size::new(canvas_w, canvas_h);

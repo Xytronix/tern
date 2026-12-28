@@ -47,19 +47,21 @@ impl Rig {
 			size,
 		};
 		let (shown, answers) = (Arc::clone(&screen), events.clone());
-		std::thread::spawn(move || {
-			let tty = Tty::new(size, received, move |bytes| {
-				let mut screen = shown.lock();
-				screen.feed(bytes);
-				let mut answer = screen.take_replies();
-				if let Some(surface) = screen.surfaces().live() {
-					let ack = json!({ "ev": "ack", "sf": surface.id(), "s": surface.seq() });
-					answer.extend(format!("\x1b_tsp;e;{ack}\x1b\\").bytes());
-				}
-				let _ = answers.send(Event::Input(answer));
-			});
-			let _ = end.send(Agent { name: "omp".into(), pace }.run(&tty, &launch));
-		});
+		stencil_thread::Builder::new("test-demo-agent", stencil_thread::Qos::User)
+			.spawn(move || {
+				let tty = Tty::new(size, received, move |bytes| {
+					let mut screen = shown.lock();
+					screen.feed(bytes);
+					let mut answer = screen.take_replies();
+					if let Some(surface) = screen.surfaces().live() {
+						let ack = json!({ "ev": "ack", "sf": surface.id(), "s": surface.seq() });
+						answer.extend(format!("\x1b_tsp;e;{ack}\x1b\\").bytes());
+					}
+					let _ = answers.send(Event::Input(answer));
+				});
+				let _ = end.send(Agent { name: "omp".into(), pace }.run(&tty, &launch));
+			})
+			.expect("the agent's thread");
 		let rig = Self { screen, events, dir, ended };
 		rig.until("a composer", |doc| find(doc, |n| n.role() == Some("omp.composer.send")).is_some());
 		rig
@@ -122,7 +124,12 @@ impl Rig {
 	}
 
 	fn state(&self) -> Option<State> {
-		self.screen.lock().status().current().map(|record| record.state)
+		self
+			.screen
+			.lock()
+			.status()
+			.current()
+			.map(|record| record.state)
 	}
 
 	fn file(&self, path: &str) -> Option<String> {
@@ -174,7 +181,11 @@ fn a_waiting_approval_blocks_the_agent_and_a_denial_keeps_the_edit() {
 	rig.send("Change the greeting to Howdy");
 	rig.until("permission", |doc| count(doc, "omp.overlay.permission") == 1);
 	assert_eq!(rig.state(), Some(State::Blocked));
-	assert!(rig.file("src/greet.py").unwrap().contains("f\"Howdy, {name}!\""));
+	assert!(
+		rig.file("src/greet.py")
+			.unwrap()
+			.contains("f\"Howdy, {name}!\"")
+	);
 	rig.press("omp.btn", ".deny");
 	rig.rested(1);
 	assert_eq!(rig.state(), Some(State::Done));
@@ -182,7 +193,11 @@ fn a_waiting_approval_blocks_the_agent_and_a_denial_keeps_the_edit() {
 
 	rig.send("undo");
 	rig.rested(2);
-	assert!(rig.file("src/greet.py").unwrap().contains("f\"Hello, {name}!\""));
+	assert!(
+		rig.file("src/greet.py")
+			.unwrap()
+			.contains("f\"Hello, {name}!\"")
+	);
 }
 
 #[test]
@@ -224,7 +239,11 @@ fn a_plan_changes_nothing_until_it_is_approved() {
 	rig.event(json!({ "ev": "action", "id": "layer.plan.body.actions.approve", "act": "click" }));
 	rig.press("omp.btn", ".allow");
 	rig.rested(2);
-	assert!(rig.file("src/greet.py").unwrap().contains("def part_of_day("));
+	assert!(
+		rig.file("src/greet.py")
+			.unwrap()
+			.contains("def part_of_day(")
+	);
 	assert!(rig.file("tests/test_part_of_day.py").is_some());
 }
 
@@ -236,7 +255,10 @@ fn a_picked_answer_is_the_one_acted_on() {
 	let list = {
 		let screen = rig.screen.lock();
 		let doc = screen.surfaces().live().unwrap().doc();
-		find(doc, |n| n.role() == Some("omp.ask.options")).unwrap().id().to_owned()
+		find(doc, |n| n.role() == Some("omp.ask.options"))
+			.unwrap()
+			.id()
+			.to_owned()
 	};
 	rig.event(json!({ "ev": "select", "id": list, "item": format!("{list}.2") }));
 	rig.press("omp.btn", ".submit");
@@ -255,7 +277,9 @@ fn both_subagents_finish_and_their_transcripts_open_and_close() {
 			&& find(doc, |n| n.role() == Some("omp.tray"))
 				.is_some_and(|tray| tray.prop("quiet") == Some(&json!(true)))
 	});
-	rig.event(json!({ "ev": "action", "id": "dock.tray", "act": "tray.open", "value": "DocsReview" }));
+	rig.event(
+		json!({ "ev": "action", "id": "dock.tray", "act": "tray.open", "value": "DocsReview" }),
+	);
 	rig.until("the agent's view", |doc| {
 		count(doc, "omp.composer.focus") == 1 && count(doc, "omp.user") == 0
 	});
@@ -275,8 +299,12 @@ fn an_unknown_prompt_offers_three_things_and_a_tap_runs_one() {
 	let node = {
 		let screen = rig.screen.lock();
 		let doc = screen.surfaces().live().unwrap().doc();
-		let node = find(doc, |n| n.prop("items").and_then(Value::as_array).is_some_and(|i| i.len() == 3))
-			.expect("three offers");
+		let node = find(doc, |n| {
+			n.prop("items")
+				.and_then(Value::as_array)
+				.is_some_and(|i| i.len() == 3)
+		})
+		.expect("three offers");
 		(node.id().to_owned(), node.prop("items").unwrap()[2]["id"].clone())
 	};
 	rig.event(json!({ "ev": "activate", "id": node.0, "item": node.1 }));

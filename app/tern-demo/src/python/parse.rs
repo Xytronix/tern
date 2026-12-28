@@ -53,7 +53,10 @@ const fn expr(line: u32, kind: Kind) -> Expr {
 
 impl Parser<'_> {
 	fn tok(&self) -> &Tok {
-		self.tokens.get(self.at).map_or(&Tok::End, |token| &token.tok)
+		self
+			.tokens
+			.get(self.at)
+			.map_or(&Tok::End, |token| &token.tok)
 	}
 
 	fn line(&self) -> u32 {
@@ -132,7 +135,11 @@ impl Parser<'_> {
 	}
 
 	fn expect_word(&mut self, word: &str) -> P<()> {
-		if self.take_word(word) { Ok(()) } else { self.error(format!("expected '{word}'")) }
+		if self.take_word(word) {
+			Ok(())
+		} else {
+			self.error(format!("expected '{word}'"))
+		}
 	}
 
 	fn name(&mut self) -> P<Sym> {
@@ -283,7 +290,11 @@ impl Parser<'_> {
 
 	fn or_else(&mut self) -> P<Vec<Stmt>> {
 		let line = self.line();
-		if self.take_word("else") { self.block("'else' statement", line) } else { Ok(Vec::new()) }
+		if self.take_word("else") {
+			self.block("'else' statement", line)
+		} else {
+			Ok(Vec::new())
+		}
 	}
 
 	fn if_rest(&mut self, line: u32) -> P<Do> {
@@ -327,7 +338,11 @@ impl Parser<'_> {
 			let body = self.block("'except' statement", line)?;
 			handlers.push(Handler { line, of, name, body });
 		}
-		let or_else = if handlers.is_empty() { Vec::new() } else { self.or_else()? };
+		let or_else = if handlers.is_empty() {
+			Vec::new()
+		} else {
+			self.or_else()?
+		};
 		let line = self.line();
 		let finally = if self.take_word("finally") {
 			self.block("'finally' statement", line)?
@@ -402,17 +417,21 @@ impl Parser<'_> {
 				}
 			} else {
 				let name = self.param(typed)?;
-				let default = if self.take("=") { Some(self.expr()?) } else { None };
+				let default = if self.take("=") {
+					Some(self.expr()?)
+				} else {
+					None
+				};
 				let mut all = params.plain.iter().chain(&params.named);
 				if all.any(|(other, _)| *other == name) {
-					return self
-						.error(format!("duplicate parameter '{name}' in function definition"));
+					return self.error(format!("duplicate parameter '{name}' in function definition"));
 				}
 				if starred {
 					params.named.push((name, default));
 				} else {
 					if default.is_none() && params.plain.last().is_some_and(|(_, d)| d.is_some()) {
-						return self.error("parameter without a default follows parameter with a default");
+						return self
+							.error("parameter without a default follows parameter with a default");
 					}
 					params.plain.push((name, default));
 				}
@@ -436,7 +455,11 @@ impl Parser<'_> {
 		let line = self.line();
 		self.at += 1;
 		let name = self.name()?;
-		let args = if self.take("(") { self.args()? } else { Vec::new() };
+		let args = if self.take("(") {
+			self.args()?
+		} else {
+			Vec::new()
+		};
 		let body = self.block("class definition", line)?;
 		Ok(Do::Class(Rc::new(ClassDef { name, decorators, args, body, line })))
 	}
@@ -467,7 +490,11 @@ impl Parser<'_> {
 			},
 			"return" => {
 				self.at += 1;
-				Ok(Do::Return(if ends(self) { None } else { Some(self.star_exprs()?) }))
+				Ok(Do::Return(if ends(self) {
+					None
+				} else {
+					Some(self.star_exprs()?)
+				}))
 			},
 			"raise" => {
 				self.at += 1;
@@ -475,7 +502,11 @@ impl Parser<'_> {
 					return Ok(Do::Raise(None, None));
 				}
 				let what = self.expr()?;
-				let from = if self.take_word("from") { Some(self.expr()?) } else { None };
+				let from = if self.take_word("from") {
+					Some(self.expr()?)
+				} else {
+					None
+				};
 				Ok(Do::Raise(Some(what), from))
 			},
 			"global" | "nonlocal" => {
@@ -484,12 +515,20 @@ impl Parser<'_> {
 				while self.take(",") {
 					names.push(self.name()?);
 				}
-				Ok(if word == "global" { Do::Global(names) } else { Do::Nonlocal(names) })
+				Ok(if word == "global" {
+					Do::Global(names)
+				} else {
+					Do::Nonlocal(names)
+				})
 			},
 			"assert" => {
 				self.at += 1;
 				let test = self.expr()?;
-				let message = if self.take(",") { Some(self.expr()?) } else { None };
+				let message = if self.take(",") {
+					Some(self.expr()?)
+				} else {
+					None
+				};
 				Ok(Do::Assert(test, message))
 			},
 			"del" => {
@@ -511,7 +550,11 @@ impl Parser<'_> {
 				let mut names = Vec::new();
 				loop {
 					let module = self.dotted()?;
-					let name = if self.take_word("as") { Some(self.name()?) } else { None };
+					let name = if self.take_word("as") {
+						Some(self.name()?)
+					} else {
+						None
+					};
 					names.push((module, name));
 					if !self.take(",") {
 						return Ok(Do::Import(names));
@@ -535,7 +578,11 @@ impl Parser<'_> {
 				break;
 			}
 		}
-		let module = if self.is_word("import") { String::new() } else { self.dotted()? };
+		let module = if self.is_word("import") {
+			String::new()
+		} else {
+			self.dotted()?
+		};
 		self.expect_word("import")?;
 		if self.take("*") {
 			return Ok(Do::From { module, level, names: Vec::new() });
@@ -544,7 +591,11 @@ impl Parser<'_> {
 		let mut names = Vec::new();
 		loop {
 			let name = self.name()?;
-			let here = if self.take_word("as") { self.name()? } else { name };
+			let here = if self.take_word("as") {
+				self.name()?
+			} else {
+				name
+			};
 			names.push((name, here));
 			if !self.take(",") || (closed && self.is(")")) {
 				break;
@@ -564,7 +615,11 @@ impl Parser<'_> {
 			self.expr()?;
 			let to = self.tokens[self.at - 1].at.1;
 			let annotation = self.source[from..to].to_owned();
-			let value = if self.take("=") { Some(self.star_exprs()?) } else { None };
+			let value = if self.take("=") {
+				Some(self.star_exprs()?)
+			} else {
+				None
+			};
 			return Ok(Do::Annotate(first, annotation, value));
 		}
 		if let Tok::Op(op) = self.tok()
@@ -604,7 +659,8 @@ impl Parser<'_> {
 				if all
 					.iter()
 					.filter(|item| matches!(item.kind, Kind::Star(_)))
-					.count() > 1
+					.count()
+					> 1
 				{
 					return self.error("multiple starred expressions in assignment");
 				}
@@ -648,10 +704,7 @@ impl Parser<'_> {
 		}
 		self.at += 1;
 		let name = self.hide();
-		out.push(Stmt {
-			line,
-			kind: Do::Assign(vec![expr(line, Kind::Name(name))], subject),
-		});
+		out.push(Stmt { line, kind: Do::Assign(vec![expr(line, Kind::Name(name))], subject) });
 		let mut cases = Vec::new();
 		while !matches!(self.tok(), Tok::Dedent | Tok::End) {
 			let line = self.line();
@@ -774,7 +827,11 @@ impl Parser<'_> {
 			Tok::Op("(") => {
 				self.at += 1;
 				let before = self.at;
-				let test = if self.is(")") { None } else { Some(self.pattern(subject)?) };
+				let test = if self.is(")") {
+					None
+				} else {
+					Some(self.pattern(subject)?)
+				};
 				if let Some(test) = test
 					&& self.take(")")
 				{
@@ -930,7 +987,11 @@ impl Parser<'_> {
 		}
 		let ends = matches!(self.tok(), Tok::Newline | Tok::End)
 			|| [")", "]", "}", ";", "="].iter().any(|op| self.is(op));
-		let value = if ends { None } else { Some(Box::new(self.star_exprs()?)) };
+		let value = if ends {
+			None
+		} else {
+			Some(Box::new(self.star_exprs()?))
+		};
 		Ok(expr(line, Kind::Yield(value)))
 	}
 
@@ -1061,10 +1122,10 @@ impl Parser<'_> {
 				Tok::Op(">=") => Compare::Ge,
 				Tok::Keyword("in") => Compare::In,
 				Tok::Keyword("is") => {
-					if matches!(self.tokens.get(self.at + 1), Some(Token {
-						tok: Tok::Keyword("not"),
-						..
-					})) {
+					if matches!(
+						self.tokens.get(self.at + 1),
+						Some(Token { tok: Tok::Keyword("not"), .. })
+					) {
 						self.at += 1;
 						Compare::IsNot
 					} else {
@@ -1072,10 +1133,10 @@ impl Parser<'_> {
 					}
 				},
 				Tok::Keyword("not")
-					if matches!(self.tokens.get(self.at + 1), Some(Token {
-						tok: Tok::Keyword("in"),
-						..
-					})) =>
+					if matches!(
+						self.tokens.get(self.at + 1),
+						Some(Token { tok: Tok::Keyword("in"), .. })
+					) =>
 				{
 					self.at += 1;
 					Compare::NotIn
@@ -1085,7 +1146,11 @@ impl Parser<'_> {
 			self.at += 1;
 			rest.push((compare, self.bit_or()?));
 		}
-		Ok(if rest.is_empty() { first } else { expr(line, Kind::Compare(Box::new(first), rest)) })
+		Ok(if rest.is_empty() {
+			first
+		} else {
+			expr(line, Kind::Compare(Box::new(first), rest))
+		})
 	}
 
 	fn bit_or(&mut self) -> P<Expr> {

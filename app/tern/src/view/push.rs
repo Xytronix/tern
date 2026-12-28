@@ -453,7 +453,7 @@ pub fn sync(app: &mut Tern) {
 			.session
 			.hosts()
 			.iter()
-			.any(|host| pushes(&app.session, host) && link(&app.session, host).is_some())
+			.any(|host| pushes(&app.session, host) && host.link.state == HostState::Connected)
 	{
 		app.push.asked = true;
 		app.system.register_push();
@@ -530,7 +530,10 @@ fn link<'a>(session: &'a Session, host: &Host) -> Option<&'a crate::daemon::clie
 /// Whether `host` may push: a remote host, but not the demo computer, which
 /// runs inside this app and tells it everything itself.
 fn pushes(session: &Session, host: &Host) -> bool {
-	!host.is_local() && !session.host_spec(host.id).is_some_and(|spec| spec.is_demo())
+	!host.is_local()
+		&& !session
+			.host_spec(host.id)
+			.is_some_and(|spec| spec.is_demo())
 }
 
 /// Tells the system whose pushes the app in front shows by itself: those of
@@ -594,7 +597,8 @@ fn want(app: &mut Tern) {
 		.session
 		.hosts()
 		.iter()
-		.filter(|h| pushes(&app.session, h)) {
+		.filter(|h| pushes(&app.session, h))
+	{
 		let client = link(&app.session, host);
 		let conn = client.map(|client| {
 			let kept = before
@@ -626,7 +630,10 @@ fn want(app: &mut Tern) {
 	}
 	// A saved host out of the window (disconnected, not forgotten) keeps
 	// its grant.
-	for saved in remote::hosts().into_iter().filter(|saved| !saved.spec.is_demo()) {
+	for saved in remote::hosts()
+		.into_iter()
+		.filter(|saved| !saved.spec.is_demo())
+	{
 		let address = saved.spec.to_string();
 		if !wants.iter().any(|w| w.address == address) {
 			let label = saved.name.unwrap_or_else(|| saved.spec.name());

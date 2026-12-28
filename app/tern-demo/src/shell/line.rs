@@ -54,21 +54,29 @@ impl Place {
 	/// The cell the cursor blinks in: past the last column, the next row's
 	/// first.
 	const fn cell(self, cols: usize) -> Self {
-		if self.col >= cols { Self { row: self.row + 1, col: 0 } } else { self }
+		if self.col >= cols {
+			Self { row: self.row + 1, col: 0 }
+		} else {
+			self
+		}
 	}
 }
 
 /// Columns `cluster` takes at column `col`; a tab is drawn as blanks.
 fn cells(cluster: &str, col: usize) -> usize {
-	if cluster == "\t" { 8 - col % 8 } else { xutf::width_str(cluster) }
+	if cluster == "\t" {
+		8 - col % 8
+	} else {
+		xutf::width_str(cluster)
+	}
 }
 
 /// Choices shown below the line.
 struct Menu {
 	/// The choices.
-	items: Vec<Choice>,
+	items:  Vec<Choice>,
 	/// Where the word they replace starts.
-	start: usize,
+	start:  usize,
 	/// The one put in, once Tab goes through them.
 	chosen: Option<usize>,
 }
@@ -122,13 +130,18 @@ impl Editor<'_> {
 
 	/// The byte after the character at the cursor.
 	fn after(&self) -> usize {
-		self.at + xutf::graphemes_str(&self.text[self.at..]).next().map_or(0, str::len)
+		self.at
+			+ xutf::graphemes_str(&self.text[self.at..])
+				.next()
+				.map_or(0, str::len)
 	}
 
 	/// The bytes of the cursor's line in a text of several.
 	fn line(&self) -> (usize, usize) {
 		let start = self.text[..self.at].rfind('\n').map_or(0, |at| at + 1);
-		let end = self.text[self.at..].find('\n').map_or(self.text.len(), |at| self.at + at);
+		let end = self.text[self.at..]
+			.find('\n')
+			.map_or(self.text.len(), |at| self.at + at);
 		(start, end)
 	}
 
@@ -233,7 +246,12 @@ impl Editor<'_> {
 		self.below.clear();
 		let Some(menu) = &self.menu else { return };
 		let cols = self.cols();
-		let widest = menu.items.iter().map(|item| xutf::width_str(&item.label)).max().unwrap_or(0);
+		let widest = menu
+			.items
+			.iter()
+			.map(|item| xutf::width_str(&item.label))
+			.max()
+			.unwrap_or(0);
 		let width = (widest + 2).min(cols);
 		let columns = ((cols + 2) / width).max(1);
 		let rows = menu.items.len().div_ceil(columns);
@@ -263,7 +281,9 @@ impl Editor<'_> {
 		if rows > most {
 			let left = rows.saturating_sub(first + most) * columns;
 			if left > 0 {
-				self.below.push(format!("\x1b[2m… more: Tab goes on\x1b[0m"));
+				self
+					.below
+					.push(format!("\x1b[2m… more: Tab goes on\x1b[0m"));
 			}
 		}
 	}
@@ -274,7 +294,13 @@ impl Editor<'_> {
 		if let Some(menu) = &mut self.menu {
 			let count = menu.items.len();
 			let next = match menu.chosen {
-				None => if back { count - 1 } else { 0 },
+				None => {
+					if back {
+						count - 1
+					} else {
+						0
+					}
+				},
 				Some(at) if back => (at + count - 1) % count,
 				Some(at) => (at + 1) % count,
 			};
@@ -289,7 +315,11 @@ impl Editor<'_> {
 		match items.as_slice() {
 			[] => self.term.tty.write(b"\x07"),
 			[only] => {
-				let end = if self.text[self.at..].starts_with(' ') { "" } else { only.end.as_str() };
+				let end = if self.text[self.at..].starts_with(' ') {
+					""
+				} else {
+					only.end.as_str()
+				};
 				let text = format!("{}{end}", only.text);
 				self.text.replace_range(start..self.at, &text);
 				self.at = start + text.len();
@@ -297,7 +327,11 @@ impl Editor<'_> {
 			[first, rest @ ..] => {
 				let mut len = first.text.len();
 				for item in rest {
-					let same = first.text.char_indices().zip(item.text.chars()).find(|((_, a), b)| a != b);
+					let same = first
+						.text
+						.char_indices()
+						.zip(item.text.chars())
+						.find(|((_, a), b)| a != b);
 					len = len.min(same.map_or(item.text.len(), |((at, _), _)| at));
 				}
 				let shared = first.text[..len].to_owned();
@@ -321,7 +355,11 @@ impl Editor<'_> {
 		loop {
 			let found = |from: usize| {
 				(!sought.is_empty())
-					.then(|| history[..from].iter().rposition(|line| line.contains(&sought)))
+					.then(|| {
+						history[..from]
+							.iter()
+							.rposition(|line| line.contains(&sought))
+					})
 					.flatten()
 			};
 			let hit = found(from);
@@ -329,7 +367,11 @@ impl Editor<'_> {
 				self.text.clone_from(&history[line]);
 				self.at = self.text.find(&sought).unwrap_or(0);
 			}
-			let failed = if hit.is_none() && !sought.is_empty() { "failing " } else { "" };
+			let failed = if hit.is_none() && !sought.is_empty() {
+				"failing "
+			} else {
+				""
+			};
 			let label = format!("{failed}bck-i-search: {sought}_");
 			self.below = vec![fit(&label, self.cols() - 1).to_owned()];
 			self.draw(false);
@@ -426,7 +468,10 @@ pub(super) fn read(
 				// Most typing is this: one more letter at the end of a short
 				// line needs nothing drawn again.
 				let cols = editor.cols();
-				if end && c.is_ascii() && editor.text.len() + column.col < cols && editor.text.is_ascii()
+				if end
+					&& c.is_ascii()
+					&& editor.text.len() + column.col < cols
+					&& editor.text.is_ascii()
 					&& !editor.text.contains(['\n', '\t'])
 				{
 					term.tty.write(&[c as u8]);
@@ -513,5 +558,8 @@ pub(super) fn read(
 
 /// The byte of the character `count` of `line`, or its end.
 fn nth(line: &str, count: usize) -> usize {
-	line.char_indices().nth(count).map_or(line.len(), |(at, _)| at)
+	line
+		.char_indices()
+		.nth(count)
+		.map_or(line.len(), |(at, _)| at)
 }

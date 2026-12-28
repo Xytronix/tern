@@ -104,11 +104,13 @@ fn git(cx: &mut Cx<'_>) -> Done {
 			continue;
 		}
 		// `-m`, `-am`: a message is no path, whatever it says.
-		is_message = arg == "--message" || arg.starts_with('-') && !arg.starts_with("--") && arg.ends_with('m');
+		is_message =
+			arg == "--message" || arg.starts_with('-') && !arg.starts_with("--") && arg.ends_with('m');
 		match real_arg(cx, arg) {
 			Ok(arg) => args.push(arg),
 			Err(path) => {
-				cx.io.error(&format!("fatal: '{path}' is outside the home, all there is here\n"))?;
+				cx.io
+					.error(&format!("fatal: '{path}' is outside the home, all there is here\n"))?;
 				return Ok(128);
 			},
 		}
@@ -117,12 +119,17 @@ fn git(cx: &mut Cx<'_>) -> Done {
 		match message(cx)? {
 			Some(text) => args.extend(["-m".to_owned(), text]),
 			None => {
-				cx.io.error("Aborting commit due to empty commit message.\n")?;
+				cx.io
+					.error("Aborting commit due to empty commit message.\n")?;
 				return Ok(1);
 			},
 		}
 	}
-	let input = if cx.io.is_fed() { Some(cx.io.read_all()?) } else { None };
+	let input = if cx.io.is_fed() {
+		Some(cx.io.read_all()?)
+	} else {
+		None
+	};
 	cx.io.flush()?;
 	let output = run_git(cx, &args, input.as_deref());
 	let vfs = cx.shell.state.vfs.clone();
@@ -184,7 +191,10 @@ fn message(cx: &mut Cx<'_>) -> Done<Option<String>> {
 	}
 	let status = run_git(cx, &words("-c color.ui=never status"), None);
 	let status = String::from_utf8_lossy(&status.stdout).into_owned();
-	let mut text = String::from("\n# Write what changed above, then save and leave.\n# Lines that start with # are left out.\n#\n");
+	let mut text = String::from(
+		"\n# Write what changed above, then save and leave.\n# Lines that start with # are left \
+		 out.\n#\n",
+	);
 	for line in status.lines() {
 		text.push_str(format!("# {line}").trim_end());
 		text.push('\n');
@@ -196,7 +206,10 @@ fn message(cx: &mut Cx<'_>) -> Done<Option<String>> {
 	let shown = cx.shell.state.vfs.show(&file);
 	cx.start(vec!["nano".to_owned(), shown])?;
 	let written = fs::read_to_string(&file).unwrap_or_default();
-	let lines: Vec<&str> = written.lines().filter(|line| !line.starts_with('#')).collect();
+	let lines: Vec<&str> = written
+		.lines()
+		.filter(|line| !line.starts_with('#'))
+		.collect();
 	let written = lines.join("\n").trim().to_owned();
 	Ok((!written.is_empty()).then_some(written))
 }
@@ -235,7 +248,11 @@ impl Host for Console<'_, '_> {
 		if self.halt.is_some() {
 			return false;
 		}
-		let done = if time.is_zero() { self.cx.io.look() } else { self.cx.io.sleep(time) };
+		let done = if time.is_zero() {
+			self.cx.io.look()
+		} else {
+			self.cx.io.sleep(time)
+		};
 		self.went(done).is_some()
 	}
 
@@ -243,7 +260,11 @@ impl Host for Console<'_, '_> {
 		self.write(prompt);
 		let line = self.cx.io.read_line();
 		let line = self.went(line)??;
-		Some(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned())
+		Some(
+			String::from_utf8_lossy(&line)
+				.trim_end_matches(['\r', '\n'])
+				.to_owned(),
+		)
 	}
 }
 
@@ -261,7 +282,10 @@ fn with_console<T>(cx: &mut Cx<'_>, work: impl FnOnce(&mut Console<'_, '_>) -> T
 
 fn python3(cx: &mut Cx<'_>) -> Done {
 	let args = cx.args;
-	let at = args.iter().take_while(|arg| matches!(arg.as_str(), "-u" | "-i" | "-B" | "-q")).count();
+	let at = args
+		.iter()
+		.take_while(|arg| matches!(arg.as_str(), "-u" | "-i" | "-B" | "-q"))
+		.count();
 	let source = match &args[at..] {
 		[flag, ..] if flag == "-V" || flag == "--version" => {
 			write!(cx.io, "Python 3 (Tern's own, for the demo computer)\n")?;
@@ -286,9 +310,7 @@ fn python3(cx: &mut Cx<'_>) -> Done {
 			let path = match cx.path(name) {
 				Ok(path) if path.is_file() => path,
 				Ok(_) => {
-					cx.fail(&format!(
-						"can't open file '{name}': [Errno 2] No such file or directory"
-					))?;
+					cx.fail(&format!("can't open file '{name}': [Errno 2] No such file or directory"))?;
 					return Ok(2);
 				},
 				Err(error) => return cx.trouble(name, &error),
@@ -378,9 +400,9 @@ fn repl(cx: &mut Cx<'_>) -> Done {
 /// A test found in a file.
 struct Test {
 	/// Its name, with its class: `TestGreet::test_name`.
-	name: String,
+	name:  String,
 	/// The Python that runs it.
-	call: String,
+	call:  String,
 	/// What it asks for, if it takes arguments.
 	needs: Option<String>,
 }
@@ -398,14 +420,23 @@ fn tests(source: &str) -> Vec<Test> {
 				.map(|rest| rest.split(['(', ':']).next().unwrap_or(rest).trim())
 				.filter(|name| name.starts_with("Test"));
 		}
-		let Some((name, rest)) = text.strip_prefix("def ").and_then(|rest| rest.split_once('(')) else {
+		let Some((name, rest)) = text
+			.strip_prefix("def ")
+			.and_then(|rest| rest.split_once('('))
+		else {
 			continue;
 		};
 		if !name.starts_with("test") || indent > 0 && class.is_none() {
 			continue;
 		}
 		let takes = rest.split(')').next().unwrap_or_default().trim();
-		let takes = if class.is_some() { takes.trim_start_matches("self").trim_start_matches([',', ' ']) } else { takes };
+		let takes = if class.is_some() {
+			takes
+				.trim_start_matches("self")
+				.trim_start_matches([',', ' '])
+		} else {
+			takes
+		};
 		found.push(Test {
 			name:  class.map_or_else(|| name.to_owned(), |class| format!("{class}::{name}")),
 			call:  class.map_or_else(|| format!("{name}()"), |class| format!("{class}().{name}()")),
@@ -425,9 +456,10 @@ fn test_files(path: &Path, found: &mut Vec<PathBuf>) {
 			if !matches!(name.as_str(), "node_modules" | "venv" | "__pycache__") {
 				test_files(&path, found);
 			}
-		} else if name.strip_suffix(".py").is_some_and(|stem| {
-			stem.starts_with("test_") || stem.ends_with("_test")
-		}) {
+		} else if name
+			.strip_suffix(".py")
+			.is_some_and(|stem| stem.starts_with("test_") || stem.ends_with("_test"))
+		{
 			found.push(path);
 		}
 	}
@@ -464,7 +496,10 @@ fn paths(root: &Path, file: &Path) -> String {
 	let dirs = [root.join("src"), root.to_path_buf(), file.parent().unwrap_or(root).to_path_buf()];
 	let mut text = String::from("import sys\n");
 	for dir in dirs.iter().filter(|dir| dir.is_dir()) {
-		let quoted = dir.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+		let quoted = dir
+			.to_string_lossy()
+			.replace('\\', "\\\\")
+			.replace('"', "\\\"");
 		text.push_str(&format!("sys.path.insert(0, \"{quoted}\")\n"));
 	}
 	text
@@ -491,7 +526,8 @@ fn pytest(cx: &mut Cx<'_>) -> Done {
 			Ok(path) if path.is_dir() => test_files(&path, &mut files),
 			Ok(path) if path.is_file() => files.push(path),
 			_ => {
-				cx.io.error(&format!("ERROR: file or directory not found: {name}\n"))?;
+				cx.io
+					.error(&format!("ERROR: file or directory not found: {name}\n"))?;
 				return Ok(4);
 			},
 		}
@@ -503,7 +539,11 @@ fn pytest(cx: &mut Cx<'_>) -> Done {
 		if let Some(word) = options.value('k') {
 			tests.retain(|test| test.name.contains(word));
 		}
-		let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+		let shown = path
+			.strip_prefix(&root)
+			.unwrap_or(&path)
+			.display()
+			.to_string();
 		// `file.py::test_name` asks for one test.
 		let asked: Vec<&str> = options
 			.rest
@@ -521,7 +561,10 @@ fn pytest(cx: &mut Cx<'_>) -> Done {
 	if !quiet {
 		let project = cx.shell.state.vfs.show(&root);
 		write!(cx.io, "{}\n", rule("test session starts", "=", cols))?;
-		write!(cx.io, "platform demo -- Python 3, pytest as the demo computer has it\nrootdir: {project}\n")?;
+		write!(
+			cx.io,
+			"platform demo -- Python 3, pytest as the demo computer has it\nrootdir: {project}\n"
+		)?;
 		write!(cx.io, "collected {total} item{}\n\n", if total == 1 { "" } else { "s" })?;
 	}
 	let (mut done, mut passed) = (0, 0);
@@ -561,14 +604,26 @@ fn pytest(cx: &mut Cx<'_>) -> Done {
 			let id = format!("{shown}::{}", test.name);
 			let good = result.is_ok();
 			let color = |text: &str, code: &str, screen: bool| {
-				if screen { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_owned() }
+				if screen {
+					format!("\x1b[{code}m{text}\x1b[0m")
+				} else {
+					text.to_owned()
+				}
 			};
 			let screen = cx.io.is_screen();
 			if verbose {
-				let word = if good { color("PASSED", "32", screen) } else { color("FAILED", "31", screen) };
+				let word = if good {
+					color("PASSED", "32", screen)
+				} else {
+					color("FAILED", "31", screen)
+				};
 				write!(cx.io, "{id} {word} [{:>3}%]\n", done * 100 / total.max(1))?;
 			} else {
-				let mark = if good { color(".", "32", screen) } else { color("F", "31", screen) };
+				let mark = if good {
+					color(".", "32", screen)
+				} else {
+					color("F", "31", screen)
+				};
 				cx.io.write(mark.as_bytes())?;
 				marks.push('.');
 			}
@@ -608,9 +663,13 @@ fn pytest(cx: &mut Cx<'_>) -> Done {
 		write!(cx.io, "{}\n", rule("short test summary info", "=", cols))?;
 		for (id, problem) in &failures {
 			let why = problem.lines().find(|line| {
-				line.split([':', ' ']).next().is_some_and(|word| word.ends_with("Error"))
+				line
+					.split([':', ' '])
+					.next()
+					.is_some_and(|word| word.ends_with("Error"))
 			});
-			let row = format!("FAILED {id}{}", why.map_or_else(String::new, |why| format!(" - {why}")));
+			let row =
+				format!("FAILED {id}{}", why.map_or_else(String::new, |why| format!(" - {why}")));
 			write!(cx.io, "{}\n", fit(&row, cols.max(id.len() + 7)))?;
 		}
 	}
@@ -621,7 +680,11 @@ fn pytest(cx: &mut Cx<'_>) -> Done {
 		(failed, 0) => format!("{failed} failed in {seconds:.2}s"),
 		(failed, passed) => format!("{failed} failed, {passed} passed in {seconds:.2}s"),
 	};
-	let line = if quiet { summary } else { rule(&summary, "=", cols) };
+	let line = if quiet {
+		summary
+	} else {
+		rule(&summary, "=", cols)
+	};
 	let code = if !failures.is_empty() {
 		FAILED
 	} else if passed == 0 {
@@ -651,7 +714,8 @@ fn npm(cx: &mut Cx<'_>) -> Done {
 			},
 			_ => {
 				return cx.fail(&format!(
-					"`npm {command}` needs the network or Node.js, which the demo computer does not have"
+					"`npm {command}` needs the network or Node.js, which the demo computer does not \
+					 have"
 				));
 			},
 		},
@@ -677,7 +741,9 @@ fn npm(cx: &mut Cx<'_>) -> Done {
 		Ok(package) => package,
 		Err(problem) => return cx.fail(&format!("package.json: {problem}")),
 	};
-	let scripts = package.get("scripts").and_then(|scripts| scripts.as_object());
+	let scripts = package
+		.get("scripts")
+		.and_then(|scripts| scripts.as_object());
 	if script.is_empty() {
 		write!(cx.io, "Scripts available via `npm run`:\n")?;
 		for (name, line) in scripts.into_iter().flatten() {
@@ -685,11 +751,18 @@ fn npm(cx: &mut Cx<'_>) -> Done {
 		}
 		return Ok(0);
 	}
-	let line = scripts.and_then(|scripts| scripts.get(script)).and_then(|line| line.as_str());
+	let line = scripts
+		.and_then(|scripts| scripts.get(script))
+		.and_then(|line| line.as_str());
 	let Some(line) = line else {
 		return cx.fail(&format!("Missing script: \"{script}\""));
 	};
-	let field = |name: &str| package.get(name).and_then(|value| value.as_str()).unwrap_or_default();
+	let field = |name: &str| {
+		package
+			.get(name)
+			.and_then(|value| value.as_str())
+			.unwrap_or_default()
+	};
 	write!(cx.io, "\n> {}@{} {script}\n> {line}\n\n", field("name"), field("version"))?;
 	cx.io.flush()?;
 	// The script runs where the package is, in a shell of its own.
@@ -719,8 +792,8 @@ mod checks {
 	fn tests_are_found_in_functions_and_classes() {
 		let found = tests(
 			"def helper():\n\tdef test_inner(): pass\ndef test_a():\n    pass\nclass TestB:\n    def \
-			 test_c(self):\n        pass\n    def test_d(self, tmp_path): pass\nclass Other:\n    def \
-			 test_e(self): pass\n",
+			 test_c(self):\n        pass\n    def test_d(self, tmp_path): pass\nclass Other:\n    \
+			 def test_e(self): pass\n",
 		);
 		let names: Vec<&str> = found.iter().map(|test| test.name.as_str()).collect();
 		assert_eq!(names, ["test_a", "TestB::test_c", "TestB::test_d"]);

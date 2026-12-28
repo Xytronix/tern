@@ -8167,6 +8167,7 @@ dependencies = [
  "smallvec",
  "stencil-color",
  "stencil-encoding",
+ "stencil-fonts-geist",
  "stencil-gfx",
  "stencil-hash",
  "stencil-image",
@@ -8179,6 +8180,10 @@ dependencies = [
  "tempfile",
  "zstd",
 ]
+
+[[package]]
+name = "stencil-fonts-geist"
+version = "0.1.0"
 
 [[package]]
 name = "stencil-fonts-symbols"
@@ -9161,6 +9166,7 @@ name = "stencil-theme-geist"
 version = "0.1.0"
 dependencies = [
  "stencil-cfg",
+ "stencil-fonts-geist",
  "stencil-kit",
  "stencil-ui",
 ]
@@ -10192,7 +10198,7 @@ dependencies = [
 
 [[package]]
 name = "tern-sdk"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
  "libc",

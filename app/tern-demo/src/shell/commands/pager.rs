@@ -199,7 +199,8 @@ fn tail(cx: &mut Cx<'_>) -> Done {
 			title(cx, &feed.name, first)?;
 		}
 		first = false;
-		if options.has('f') && feed.name != "-"
+		if options.has('f')
+			&& feed.name != "-"
 			&& let Ok(path) = cx.path(&feed.name)
 		{
 			let len = path.metadata().map_or(0, |meta| meta.len());
@@ -208,8 +209,11 @@ fn tail(cx: &mut Cx<'_>) -> Done {
 		let mut kept: VecDeque<Vec<u8>> = VecDeque::new();
 		let mut seen = 0;
 		while let Some(line) = feed.line(cx)? {
-			let pieces: Vec<Vec<u8>> =
-				if bytes.is_some() { line.into_iter().map(|byte| vec![byte]).collect() } else { vec![line] };
+			let pieces: Vec<Vec<u8>> = if bytes.is_some() {
+				line.into_iter().map(|byte| vec![byte]).collect()
+			} else {
+				vec![line]
+			};
 			for piece in pieces {
 				seen += 1;
 				if from_start {
@@ -305,7 +309,11 @@ impl Pager {
 					self.rows.push(std::mem::replace(&mut row, style.clone()));
 					width = 0;
 				}
-				row.push_str(if shown.len() == 8 && cluster == "\t" { &shown[..cells] } else { shown });
+				row.push_str(if shown.len() == 8 && cluster == "\t" {
+					&shown[..cells]
+				} else {
+					shown
+				});
 				width += cells;
 			}
 			self.rows.push(row);
@@ -386,9 +394,9 @@ fn less(cx: &mut Cx<'_>) -> Done {
 			.iter()
 			.take(page)
 			.map(|row| match &pager.pattern {
-				Some(pattern) if pattern.is_match(&plain(row)) => {
-					pattern.replace_all(&plain(row), "\x1b[7m$0\x1b[27m").into_owned()
-				},
+				Some(pattern) if pattern.is_match(&plain(row)) => pattern
+					.replace_all(&plain(row), "\x1b[7m$0\x1b[27m")
+					.into_owned(),
 				_ => row.clone(),
 			})
 			.collect();

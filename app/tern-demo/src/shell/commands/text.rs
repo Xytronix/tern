@@ -1,11 +1,7 @@
 //! Commands on text: `wc`, `sort`, `uniq`, `cut`, `tr`, `echo`, `printf` and
 //! the like, and the table's rows of `sed` and `diff`.
 
-use std::{
-	cmp::Ordering,
-	fs,
-	io::Write,
-};
+use std::{cmp::Ordering, fs, io::Write};
 
 use super::{Command, Cx, Feed, USAGE, diff, sed};
 use crate::shell::{io::Done, parse::unescape};
@@ -119,7 +115,10 @@ pub(super) const COMMANDS: &[Command] = &[
 		name:    "seq",
 		about:   "print numbers",
 		usage:   "[-w] [-s separator] [first [step]] last",
-		options: &[("-w", "All as wide as the widest."), ("-s separator", "What stands between them.")],
+		options: &[
+			("-w", "All as wide as the widest."),
+			("-s separator", "What stands between them."),
+		],
 		run:     seq,
 	},
 ];
@@ -225,7 +224,11 @@ fn printf(cx: &mut Cx<'_>) -> Done {
 					let value: f64 = text.parse().unwrap_or(0.0);
 					let precise = precise.unwrap_or(6);
 					signed(
-						&if kind == 'e' { format!("{value:.precise$e}") } else { format!("{value:.precise$}") },
+						&if kind == 'e' {
+							format!("{value:.precise$e}")
+						} else {
+							format!("{value:.precise$}")
+						},
 						&flags,
 					)
 				},
@@ -271,10 +274,15 @@ fn signed(number: &str, flags: &str) -> String {
 /// A whole number as C writes them: `42`, `0x2a`, `052`, or `'c` for a
 /// character's.
 fn whole(text: &str) -> Option<i64> {
-	if let Some(c) = text.strip_prefix(['\'', '"']).and_then(|rest| rest.chars().next()) {
+	if let Some(c) = text
+		.strip_prefix(['\'', '"'])
+		.and_then(|rest| rest.chars().next())
+	{
 		return Some(i64::from(u32::from(c)));
 	}
-	let (sign, digits) = text.strip_prefix('-').map_or((1, text), |digits| (-1, digits));
+	let (sign, digits) = text
+		.strip_prefix('-')
+		.map_or((1, text), |digits| (-1, digits));
 	let value = if let Some(hex) = digits.strip_prefix("0x") {
 		i64::from_str_radix(hex, 16)
 	} else if digits.len() > 1 && digits.starts_with('0') {
@@ -346,7 +354,11 @@ fn leading(text: &str, sizes: bool) -> f64 {
 fn key<'a>(line: &'a str, separator: Option<char>, first: usize, last: usize) -> &'a str {
 	let mut starts = vec![0];
 	if let Some(separator) = separator {
-		starts.extend(line.match_indices(separator).map(|(at, _)| at + separator.len_utf8()));
+		starts.extend(
+			line
+				.match_indices(separator)
+				.map(|(at, _)| at + separator.len_utf8()),
+		);
 	} else {
 		let mut blank = true;
 		for (at, c) in line.char_indices() {
@@ -358,7 +370,11 @@ fn key<'a>(line: &'a str, separator: Option<char>, first: usize, last: usize) ->
 	}
 	let start = starts.get(first.max(1) - 1).copied().unwrap_or(line.len());
 	let gap = separator.map_or(0, char::len_utf8);
-	let end = if last == 0 { line.len() } else { starts.get(last).map_or(line.len(), |at| at - gap) };
+	let end = if last == 0 {
+		line.len()
+	} else {
+		starts.get(last).map_or(line.len(), |at| at - gap)
+	};
 	line.get(start..end.max(start)).unwrap_or_default()
 }
 
@@ -367,13 +383,17 @@ fn sort(cx: &mut Cx<'_>) -> Done {
 	let Some(options) = cx.options("bfghnrusV", "kto", &long)? else {
 		return Ok(USAGE);
 	};
-	let separator = options.value('t').and_then(|text| unescape(text).0.chars().next());
+	let separator = options
+		.value('t')
+		.and_then(|text| unescape(text).0.chars().next());
 	let mut keys = Vec::new();
 	for text in options.values('k') {
 		let (first, last) = text.split_once(',').unwrap_or((text, "0"));
 		// `2n`, `1.3`: the field; letters count for this key.
 		let field = |text: &str| {
-			let end = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+			let end = text
+				.find(|c: char| !c.is_ascii_digit())
+				.unwrap_or(text.len());
 			text[..end].parse::<usize>().ok()
 		};
 		let (Some(first), Some(last)) = (field(first), field(last)) else {
@@ -402,14 +422,21 @@ fn sort(cx: &mut Cx<'_>) -> Done {
 	let compare = |a: &String, b: &String| {
 		if keys.is_empty() {
 			let order = by(a, b, false);
-			return if options.has('r') { order.reverse() } else { order };
+			return if options.has('r') {
+				order.reverse()
+			} else {
+				order
+			};
 		}
 		keys
 			.iter()
 			.map(|&(first, last, numbers, back)| {
-				let order =
-					by(key(a, separator, first, last), key(b, separator, first, last), numbers);
-				if back || options.has('r') { order.reverse() } else { order }
+				let order = by(key(a, separator, first, last), key(b, separator, first, last), numbers);
+				if back || options.has('r') {
+					order.reverse()
+				} else {
+					order
+				}
 			})
 			.find(|order| order.is_ne())
 			.unwrap_or(Ordering::Equal)
@@ -429,7 +456,10 @@ fn sort(cx: &mut Cx<'_>) -> Done {
 		lines.dedup_by(|a, b| compare(a, b).is_eq());
 	}
 	if let Some(name) = options.value('o') {
-		let text: String = lines.iter().flat_map(|line| [line.as_str(), "\n"]).collect();
+		let text: String = lines
+			.iter()
+			.flat_map(|line| [line.as_str(), "\n"])
+			.collect();
 		if let Err(error) = cx.path(name).and_then(|path| fs::write(path, text)) {
 			return cx.trouble(name, &error);
 		}
@@ -480,8 +510,16 @@ fn ranges(text: &str) -> Option<Vec<(usize, usize)>> {
 		.split(',')
 		.map(|part| {
 			let (first, last) = part.split_once('-').unwrap_or((part, part));
-			let first = if first.is_empty() { 1 } else { first.parse().ok()? };
-			let last = if last.is_empty() { usize::MAX } else { last.parse().ok()? };
+			let first = if first.is_empty() {
+				1
+			} else {
+				first.parse().ok()?
+			};
+			let last = if last.is_empty() {
+				usize::MAX
+			} else {
+				last.parse().ok()?
+			};
 			(first > 0 && first <= last).then_some((first, last))
 		})
 		.collect()
@@ -491,14 +529,20 @@ fn cut(cx: &mut Cx<'_>) -> Done {
 	let Some(options) = cx.options("sn", "fcbd", &[("fields", 'f'), ("delimiter", 'd')])? else {
 		return Ok(USAGE);
 	};
-	let list = ['f', 'c', 'b'].into_iter().find_map(|flag| Some((flag, options.value(flag)?)));
+	let list = ['f', 'c', 'b']
+		.into_iter()
+		.find_map(|flag| Some((flag, options.value(flag)?)));
 	let Some((kind, list)) = list else {
 		return cx.misused("say which fields or characters");
 	};
 	let Some(ranges) = ranges(list) else {
 		return cx.fail(&format!("[-{kind}] list: illegal list value"));
 	};
-	let wanted = |i: usize| ranges.iter().any(|(first, last)| (*first..=*last).contains(&(i + 1)));
+	let wanted = |i: usize| {
+		ranges
+			.iter()
+			.any(|(first, last)| (*first..=*last).contains(&(i + 1)))
+	};
 	let separator = options.value('d').unwrap_or("\t").to_owned();
 	if separator.chars().count() != 1 {
 		return cx.fail("bad delimiter");
@@ -513,18 +557,30 @@ fn cut(cx: &mut Cx<'_>) -> Done {
 				cx.io.write(line.as_bytes())?;
 			},
 			'f' => {
-				let fields: Vec<&str> =
-					line.split(&separator).enumerate().filter(|(i, _)| wanted(*i)).map(|(_, f)| f).collect();
+				let fields: Vec<&str> = line
+					.split(&separator)
+					.enumerate()
+					.filter(|(i, _)| wanted(*i))
+					.map(|(_, f)| f)
+					.collect();
 				cx.io.write(fields.join(&separator).as_bytes())?;
 			},
 			'b' => {
-				let bytes: Vec<u8> =
-					line.bytes().enumerate().filter(|(i, _)| wanted(*i)).map(|(_, b)| b).collect();
+				let bytes: Vec<u8> = line
+					.bytes()
+					.enumerate()
+					.filter(|(i, _)| wanted(*i))
+					.map(|(_, b)| b)
+					.collect();
 				cx.io.write(&bytes)?;
 			},
 			_ => {
-				let text: String =
-					line.chars().enumerate().filter(|(i, _)| wanted(*i)).map(|(_, c)| c).collect();
+				let text: String = line
+					.chars()
+					.enumerate()
+					.filter(|(i, _)| wanted(*i))
+					.map(|(_, c)| c)
+					.collect();
 				cx.io.write(text.as_bytes())?;
 			},
 		}
@@ -600,9 +656,10 @@ fn tr(cx: &mut Cx<'_>) -> Done {
 				continue;
 			}
 			let c = match to.last() {
-				Some(&end) if hit && !remove => {
-					place.and_then(|place| to.get(place)).copied().unwrap_or(end)
-				},
+				Some(&end) if hit && !remove => place
+					.and_then(|place| to.get(place))
+					.copied()
+					.unwrap_or(end),
 				_ => c,
 			};
 			let squeezes = squeezed.contains(&c) != (but && to.is_empty());

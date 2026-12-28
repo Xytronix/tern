@@ -152,7 +152,9 @@ impl Interp {
 	pub fn new(cwd: PathBuf) -> Self {
 		let cwd = cwd.canonicalize().unwrap_or(cwd);
 		let globals = Globals::default();
-		globals.borrow_mut().insert(sym::NAME, Value::from("__main__"));
+		globals
+			.borrow_mut()
+			.insert(sym::NAME, Value::from("__main__"));
 		let mut seed = [0u8; 8];
 		// Without the system's random numbers a session has the clock's.
 		let now = std::time::SystemTime::now()
@@ -205,7 +207,9 @@ impl Interp {
 	/// # Errors
 	/// When it raised or does not parse.
 	pub fn run(&mut self, source: &str, host: &mut dyn Host) -> Result<Option<String>, Failure> {
-		Ok(self.run_as("<stdin>", source, host)?.map(|value| value.text))
+		Ok(self
+			.run_as("<stdin>", source, host)?
+			.map(|value| value.text))
 	}
 
 	/// [`Self::run`] with the source called `name` in tracebacks: the last
@@ -240,7 +244,9 @@ impl Interp {
 		if let Some(dir) = file.parent() {
 			self.state.path = dir.to_path_buf();
 		}
-		self.state.argv = std::iter::once(shown.clone()).chain(args.iter().cloned()).collect();
+		self.state.argv = std::iter::once(shown.clone())
+			.chain(args.iter().cloned())
+			.collect();
 		self
 			.state
 			.globals
@@ -256,7 +262,11 @@ impl Interp {
 			},
 			Err(failure) => {
 				host.write_error(&format!("{failure}\n"));
-				if failure.name == "KeyboardInterrupt" { 130 } else { 1 }
+				if failure.name == "KeyboardInterrupt" {
+					130
+				} else {
+					1
+				}
 			},
 		}
 	}
@@ -267,8 +277,7 @@ impl Interp {
 		source: &str,
 		host: &mut dyn Host,
 	) -> Result<Option<Rich>, Failure> {
-		let source =
-			Rc::new(Source { name: Rc::from(name), text: Rc::from(source), own: false });
+		let source = Rc::new(Source { name: Rc::from(name), text: Rc::from(source), own: false });
 		let globals = Rc::clone(&self.state.globals);
 		let mut vm = Vm::new(&mut self.state, host);
 		let value = code(&source)
@@ -309,7 +318,11 @@ impl Interp {
 					// A property's getter is the program's code: not run for a list.
 					let value = match types::class_of(&object).lookup(name) {
 						Some(value @ Value::Property(_)) => value,
-						_ => vm.find_attr(&object, name).ok().flatten().unwrap_or(Value::None),
+						_ => vm
+							.find_attr(&object, name)
+							.ok()
+							.flatten()
+							.unwrap_or(Value::None),
 					};
 					found.push((name.to_string(), value));
 				}
@@ -325,7 +338,11 @@ impl Interp {
 				.and_then(|(module, _)| vm.import(module.trim(), &own_source()).ok());
 			if let Some(module) = from {
 				for name in vm.dir(&module) {
-					let value = vm.find_attr(&module, name).ok().flatten().unwrap_or(Value::None);
+					let value = vm
+						.find_attr(&module, name)
+						.ok()
+						.flatten()
+						.unwrap_or(Value::None);
 					found.push((name.to_string(), value));
 				}
 			} else {
@@ -354,11 +371,16 @@ impl Interp {
 				.map(|signature| format!("{name}{signature}"));
 			out.push(Match { text: name, kind, signature });
 		}
-		out.extend(words.iter().filter(|word| word.starts_with(typed)).map(|word| Match {
-			text:      (*word).to_owned(),
-			kind:      if module { "module" } else { "keyword" },
-			signature: None,
-		}));
+		out.extend(
+			words
+				.iter()
+				.filter(|word| word.starts_with(typed))
+				.map(|word| Match {
+					text:      (*word).to_owned(),
+					kind:      if module { "module" } else { "keyword" },
+					signature: None,
+				}),
+		);
 		if typed.is_empty() && !before[..start].ends_with('.') && !module {
 			out.clear();
 		}
@@ -416,9 +438,10 @@ impl Interp {
 	pub fn inspect(&mut self, source: &str, cursor: usize, whole: bool) -> Option<String> {
 		let part = |c: char| c == '_' || c == '.' || c.is_alphanumeric();
 		let cursor = cursor.min(source.len());
-		let start = source.get(..cursor)?.rfind(|c| !part(c)).map_or(0, |at| {
-			at + source[at..].chars().next().map_or(1, char::len_utf8)
-		});
+		let start = source
+			.get(..cursor)?
+			.rfind(|c| !part(c))
+			.map_or(0, |at| at + source[at..].chars().next().map_or(1, char::len_utf8));
 		let end = source[cursor..]
 			.find(|c: char| !part(c) || c == '.')
 			.map_or(source.len(), |at| cursor + at);
@@ -532,7 +555,11 @@ fn own_source() -> Source {
 /// The exception for source that is not Python.
 fn syntax_error(error: &Syntax, source: &Source) -> Exc {
 	let raised = raise(error.kind, error.message.as_str());
-	let line = source.text.lines().nth(error.line as usize - 1).unwrap_or("");
+	let line = source
+		.text
+		.lines()
+		.nth(error.line as usize - 1)
+		.unwrap_or("");
 	{
 		let mut attrs = raised.0.attrs.borrow_mut();
 		for (name, value) in [
@@ -581,14 +608,12 @@ fn trace(vm: &mut Vm<'_>, error: &Exc, depth: usize, out: &mut String) {
 		(raised.cause.clone(), raised.context.clone().filter(|_| !raised.quiet))
 	};
 	let before = match (&cause, &context) {
-		(Some(cause), _) => Some((
-			cause,
-			"The above exception was the direct cause of the following exception:",
-		)),
-		(None, Some(context)) => Some((
-			context,
-			"During handling of the above exception, another exception occurred:",
-		)),
+		(Some(cause), _) => {
+			Some((cause, "The above exception was the direct cause of the following exception:"))
+		},
+		(None, Some(context)) => {
+			Some((context, "During handling of the above exception, another exception occurred:"))
+		},
 		_ => None,
 	};
 	if let Some((before, why)) = before
@@ -674,7 +699,9 @@ impl Vm<'_> {
 		let mut out = Rich { text: self.repr(value)?, ..Rich::default() };
 		if matches!(value, Value::Instance(_)) {
 			let mut form = |name| -> R<Option<Value>> {
-				Ok(self.custom(value, name, Vec::new())?.filter(|value| !value.is_none()))
+				Ok(self
+					.custom(value, name, Vec::new())?
+					.filter(|value| !value.is_none()))
 			};
 			let text = |value: Option<Value>| match value {
 				Some(Value::Str(text)) => Some(text.to_string()),
@@ -697,15 +724,22 @@ impl Vm<'_> {
 	fn table(&mut self, items: &[Value]) -> R<Option<String>> {
 		const ROWS: usize = 100;
 		let escape = |text: &str| {
-			text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+			text
+				.replace('&', "&amp;")
+				.replace('<', "&lt;")
+				.replace('>', "&gt;")
 		};
 		let mut columns: Vec<String> = Vec::new();
 		let mut rows = Vec::new();
 		for item in items.iter().take(ROWS) {
-			let Value::Dict(dict) = item else { return Ok(None) };
+			let Value::Dict(dict) = item else {
+				return Ok(None);
+			};
 			let mut row = Vec::new();
 			for (key, value) in self.pairs(&Value::Dict(Rc::clone(dict)))? {
-				let Value::Str(key) = key else { return Ok(None) };
+				let Value::Str(key) = key else {
+					return Ok(None);
+				};
 				if !columns.iter().any(|column| **column == **key) {
 					columns.push(key.to_string());
 				}
@@ -724,7 +758,10 @@ impl Vm<'_> {
 		for row in rows {
 			out.push_str("<tr>");
 			for column in &columns {
-				let value = row.iter().find(|(key, _)| key == column).map_or("", |(_, v)| v);
+				let value = row
+					.iter()
+					.find(|(key, _)| key == column)
+					.map_or("", |(_, v)| v);
 				out.push_str(&format!("<td>{}</td>", escape(value)));
 			}
 			out.push_str("</tr>");

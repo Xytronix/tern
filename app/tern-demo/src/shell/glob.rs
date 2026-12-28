@@ -7,7 +7,8 @@ use super::vfs::Vfs;
 /// Whether `pattern` matches all of `text`; `\` before a character makes it
 /// stand for itself.
 pub(super) fn wild(pattern: &str, text: &str) -> bool {
-	let (pattern, text): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+	let (pattern, text): (Vec<char>, Vec<char>) =
+		(pattern.chars().collect(), text.chars().collect());
 	let (mut p, mut t) = (0, 0);
 	// Where to go on after the last `*` when what follows it does not match.
 	let mut star: Option<(usize, usize)> = None;
@@ -93,9 +94,16 @@ fn plain(pattern: &str) -> String {
 /// The files `pattern` matches seen from `cwd`, sorted, named as the pattern
 /// names them; `**` matches any depth of directories.
 pub(super) fn files(vfs: &Vfs, cwd: &Path, pattern: &str) -> Vec<String> {
-	let mut found = vec![if pattern.starts_with('/') { "/".to_owned() } else { String::new() }];
+	let mut found = vec![if pattern.starts_with('/') {
+		"/".to_owned()
+	} else {
+		String::new()
+	}];
 	let only_dirs = pattern.ends_with('/');
-	let mut parts = pattern.split('/').filter(|part| !part.is_empty()).peekable();
+	let mut parts = pattern
+		.split('/')
+		.filter(|part| !part.is_empty())
+		.peekable();
 	while let Some(part) = parts.next() {
 		let last = parts.peek().is_none();
 		let mut next = Vec::new();
@@ -119,7 +127,10 @@ pub(super) fn files(vfs: &Vfs, cwd: &Path, pattern: &str) -> Vec<String> {
 				// there (`/Users`) is taken on trust until the whole is.
 				if !last {
 					next.push(path + "/");
-				} else if vfs.resolve_link(cwd, &path).is_ok_and(|real| real.symlink_metadata().is_ok()) {
+				} else if vfs
+					.resolve_link(cwd, &path)
+					.is_ok_and(|real| real.symlink_metadata().is_ok())
+				{
 					next.push(path);
 				}
 			}
@@ -139,9 +150,7 @@ fn names(vfs: &Vfs, cwd: &Path, base: &str) -> Vec<(String, bool)> {
 	};
 	entries
 		.flatten()
-		.map(|entry| {
-			(entry.file_name().to_string_lossy().into_owned(), entry.path().is_dir())
-		})
+		.map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path().is_dir()))
 		.collect()
 }
 
@@ -149,7 +158,10 @@ fn names(vfs: &Vfs, cwd: &Path, base: &str) -> Vec<(String, bool)> {
 fn below(vfs: &Vfs, cwd: &Path, base: &str, found: &mut Vec<String>) {
 	for (name, dir) in names(vfs, cwd, base) {
 		let path = format!("{base}{name}");
-		let linked = || vfs.resolve_link(cwd, &path).is_ok_and(|real| real.is_symlink());
+		let linked = || {
+			vfs.resolve_link(cwd, &path)
+				.is_ok_and(|real| real.is_symlink())
+		};
 		if dir && !name.starts_with('.') && !linked() {
 			let path = path + "/";
 			found.push(path.clone());

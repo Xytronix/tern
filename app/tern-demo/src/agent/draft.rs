@@ -306,7 +306,9 @@ fn line_start(text: &str, at: usize) -> usize {
 
 /// The end of the line holding `at`.
 fn line_end(text: &str, at: usize) -> usize {
-	text[at..].find('\n').map_or(text.len(), |newline| at + newline)
+	text[at..]
+		.find('\n')
+		.map_or(text.len(), |newline| at + newline)
 }
 
 /// The files `text` names, when it is nothing but absolute paths of files
@@ -334,9 +336,7 @@ fn words(text: &str) -> Vec<String> {
 	while let Some(c) = chars.next() {
 		match (c, quote) {
 			(c, Some(open)) if c == open => quote = None,
-			('\\', None | Some('"')) => word
-				.get_or_insert_default()
-				.extend(chars.next()),
+			('\\', None | Some('"')) => word.get_or_insert_default().extend(chars.next()),
 			('\'' | '"', None) => {
 				quote = Some(c);
 				word.get_or_insert_default();
@@ -364,8 +364,7 @@ mod tests {
 			.replace('(', "\\(")
 			.replace(')', "\\)");
 		let mut draft = Draft::default();
-		let paste =
-			|text: &str| Key { text: Some(text.to_owned()), ..Key::named("paste") };
+		let paste = |text: &str| Key { text: Some(text.to_owned()), ..Key::named("paste") };
 		draft.key(&paste(&escaped));
 		draft.key(&paste(&escaped));
 		draft.key(&paste("/no/such/file.png"));

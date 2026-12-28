@@ -10,9 +10,13 @@
 	--bar-end: 3px;
 	--bar-r: 7px;
 	position: absolute;
-	top: calc(var(--bar-top, 0px) + max(var(--bar-end), calc(var(--bar-corner-tr, 0px) - var(--bar-r))));
+	top: calc(
+		var(--bar-top, 0px) + max(var(--bar-end), calc(var(--bar-corner-tr, 0px) - var(--bar-r)))
+	);
 	right: calc(var(--bar-right, 0px) + var(--bar-aside, 0px) + 3px);
-	bottom: calc(var(--bar-bottom, 0px) + max(var(--bar-end), calc(var(--bar-corner-br, 0px) - var(--bar-r))));
+	bottom: calc(
+		var(--bar-bottom, 0px) + max(var(--bar-end), calc(var(--bar-corner-br, 0px) - var(--bar-r)))
+	);
 	z-index: 4;
 	box-sizing: border-box;
 	width: 14px;
@@ -75,9 +79,4 @@
 	position: absolute;
 	inset: 0;
 	pointer-events: none;
-}
-
-/* Native scroll containers paired with a .kit-bar hide the engine's bare thumb. */
-.kit-scroll {
-	scrollbar-width: none;
 }

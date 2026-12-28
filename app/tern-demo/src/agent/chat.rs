@@ -271,9 +271,7 @@ pub(super) fn ms(time: Duration) -> u64 {
 
 /// Milliseconds since the epoch.
 pub(super) fn epoch() -> u64 {
-	SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.map_or(0, ms)
+	SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, ms)
 }
 
 impl Chat {
@@ -661,10 +659,15 @@ impl Chat {
 	fn drafted(&mut self) {
 		self.leaving = None;
 		for file in &mut self.draft.files {
-			let Some(kind) = file.kind.filter(|_| file.blob.is_none() && file.is_picture()) else {
+			let Some(kind) = file
+				.kind
+				.filter(|_| file.blob.is_none() && file.is_picture())
+			else {
 				continue;
 			};
-			if file.size > MAX_PICTURE || !matches!(kind.mime(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+			if file.size > MAX_PICTURE
+				|| !matches!(kind.mime(), "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+			{
 				continue;
 			}
 			let sent = std::fs::read(&file.path)
@@ -677,7 +680,9 @@ impl Chat {
 			}
 		}
 		let cwd = &self.cwd;
-		self.completion.update(&self.draft, || project::files_below(cwd));
+		self
+			.completion
+			.update(&self.draft, || project::files_below(cwd));
 	}
 
 	/// Sends the draft.
@@ -885,7 +890,14 @@ impl Chat {
 		self.todo = None;
 		self.sheet = None;
 		self.stop = false;
-		self.report(if interrupted { Status::Idle } else { Status::Done }, None);
+		self.report(
+			if interrupted {
+				Status::Idle
+			} else {
+				Status::Done
+			},
+			None,
+		);
 		// Tern may let go of old blocks in a very long session.
 		if self.viewing.is_none() && self.paint().is_ok() {
 			for block in self.blocks.iter().rev().take(16) {

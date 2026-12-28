@@ -83,11 +83,13 @@ fn hand(stream: Stream) -> io::Result<()> {
 	*HOME.lock() = Some(machine.home().to_path_buf());
 	let (way, windows) = flume::unbounded();
 	let kept = dir.clone();
-	stencil_thread::Builder::new("tern-demo-daemon", stencil_thread::Qos::User).spawn(move || {
-		if let Err(error) = server::serve_demo(&kept, &Demo { machine, windows }) {
-			tracing::error!(error = %error, "the demo computer stopped");
-		}
-	})?;
+	stencil_thread::Builder::new("tern-demo-daemon", stencil_thread::Qos::User).spawn(
+		move || {
+			if let Err(error) = server::serve_demo(&kept, &Demo { machine, windows }) {
+				tracing::error!(error = %error, "the demo computer stopped");
+			}
+		},
+	)?;
 	// The daemon holds the other end until it ends.
 	let _ = way.send(stream);
 	*running = Some(Way { dir, windows: way });
@@ -104,7 +106,9 @@ fn dir() -> io::Result<PathBuf> {
 		None => super::state::state_dir().map(|dir| dir.join("demo")),
 	}
 	.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no directory to keep state in"))?;
-	stencil_os::fs::private_dirs().recursive(true).create(&dir)?;
+	stencil_os::fs::private_dirs()
+		.recursive(true)
+		.create(&dir)?;
 	Ok(dir)
 }
 

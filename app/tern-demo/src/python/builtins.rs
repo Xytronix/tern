@@ -14,7 +14,11 @@ use super::{
 /// Everything a program knows without importing.
 pub(super) fn all() -> Names {
 	let mut names = types::all();
-	names.extend(FUNCTIONS.iter().map(|native| (Sym::new(native.name), Value::Native(native))));
+	names.extend(
+		FUNCTIONS
+			.iter()
+			.map(|native| (Sym::new(native.name), Value::Native(native))),
+	);
 	names.insert(Sym::new("NotImplemented"), Value::NotImplemented);
 	names.insert(Sym::new("Ellipsis"), Value::Ellipsis);
 	names.insert(Sym::new("__debug__"), Value::Bool(true));
@@ -76,7 +80,11 @@ fn sum(vm: &mut Vm<'_>, a: Args) -> R<Value> {
 		let small = matches!(item, Value::Float(_) | Value::Int(_));
 		if let (Value::Float(sum), Some(x), true) = (&total, item.as_f64(), small) {
 			let next = sum + x;
-			lost += if sum.abs() >= x.abs() { (sum - next) + x } else { (x - next) + sum };
+			lost += if sum.abs() >= x.abs() {
+				(sum - next) + x
+			} else {
+				(x - next) + sum
+			};
 			total = Value::Float(next);
 		} else {
 			total = vm.binary(Binary::Add, &total, &item)?;
@@ -105,7 +113,9 @@ fn round(vm: &mut Vm<'_>, a: Args) -> R<Value> {
 			vm.call_with(&class, vec![Value::Float(n.round_ties_even())])
 		},
 		(Value::Float(n), Some(digits)) if n.is_finite() => Ok(Value::Float(if digits >= 0 {
-			format!("{n:.*}", digits.min(330) as usize).parse().unwrap_or(n)
+			format!("{n:.*}", digits.min(330) as usize)
+				.parse()
+				.unwrap_or(n)
 		} else {
 			let scale = 10f64.powi(-digits.max(-400) as i32);
 			(n / scale).round_ties_even() * scale
@@ -173,10 +183,7 @@ fn name(value: &Value) -> R<Sym> {
 fn radix(vm: &mut Vm<'_>, a: Args, radix: u32, prefix: &str) -> R<Value> {
 	let [value] = a.exactly()?;
 	let number = vm.whole(&value)?.ok_or_else(|| {
-		type_error(format!(
-			"'{}' object cannot be interpreted as an integer",
-			types::name_of(&value)
-		))
+		type_error(format!("'{}' object cannot be interpreted as an integer", types::name_of(&value)))
 	})?;
 	let sign = if number.is_negative() { "-" } else { "" };
 	Ok(Value::from(format!("{sign}{prefix}{}", number.magnitude().to_str_radix(radix))))
@@ -231,7 +238,11 @@ pub(super) fn signature(vm: &mut Vm<'_>, value: &Value) -> R<Option<String>> {
 	let code = &function.code;
 	let mut parts = Vec::new();
 	let first_default = code.plain - function.defaults.len();
-	for (at, name) in code.locals[..code.plain].iter().enumerate().skip(usize::from(bound)) {
+	for (at, name) in code.locals[..code.plain]
+		.iter()
+		.enumerate()
+		.skip(usize::from(bound))
+	{
 		parts.push(match at.checked_sub(first_default) {
 			Some(at) => format!("{name}={}", vm.repr(&function.defaults[at])?),
 			None => name.to_string(),
@@ -262,7 +273,8 @@ pub(super) fn signature(vm: &mut Vm<'_>, value: &Value) -> R<Option<String>> {
 fn help(vm: &mut Vm<'_>, a: Args) -> R<Value> {
 	let [value] = a.bind(["object"], 0)?;
 	let Some(value) = value else {
-		vm.host.write("Type help(thing) for help on a function, class or module.\n");
+		vm.host
+			.write("Type help(thing) for help on a function, class or module.\n");
 		return Ok(Value::None);
 	};
 	let mut out = String::new();

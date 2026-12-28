@@ -121,6 +121,7 @@ impl Claim {
 	pub(in crate::daemon) fn private() -> Self {
 		Self { bound: None, stop: Arc::default() }
 	}
+
 	/// Whether windows can still reach this daemon: on Unix, false once its
 	/// socket file was removed (its temporary directory cleaned up, say) or
 	/// replaced, so a daemon nothing can reach any more ends instead of
@@ -137,8 +138,7 @@ impl Claim {
 		#[cfg(unix)]
 		{
 			self.bound.as_ref().is_none_or(|bound| {
-				std::fs::symlink_metadata(&bound.socket)
-					.is_ok_and(|m| (m.dev(), m.ino()) == bound.file)
+				std::fs::symlink_metadata(&bound.socket).is_ok_and(|m| (m.dev(), m.ino()) == bound.file)
 			})
 		}
 		#[cfg(windows)]
@@ -351,10 +351,7 @@ pub(in crate::daemon) fn bind(socket: &Path) -> io::Result<Option<(Claim, Listen
 /// listening socket), for a daemon handing them to the image it `exec`s
 /// ([`adopt`]); `None` for a claim on no socket.
 #[cfg(unix)]
-pub(in crate::daemon) fn descriptors(
-	claim: &Claim,
-	listener: &Listener,
-) -> Option<(RawFd, RawFd)> {
+pub(in crate::daemon) fn descriptors(claim: &Claim, listener: &Listener) -> Option<(RawFd, RawFd)> {
 	let bound = claim.bound.as_ref()?;
 	Some((bound.lock.as_raw_fd(), listener.socket.as_raw_fd()))
 }

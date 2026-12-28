@@ -24,10 +24,7 @@ pub(super) const COMMANDS: &[Command] = &[
 		name:    "date",
 		about:   "print the date and time",
 		usage:   "[-u] [+format]",
-		options: &[
-			("-u", "In UTC."),
-			("+format", "As the format says: +%Y-%m-%d, +%H:%M, +%s."),
-		],
+		options: &[("-u", "In UTC."), ("+format", "As the format says: +%Y-%m-%d, +%H:%M, +%s.")],
 		run:     date,
 	},
 	Command {
@@ -44,7 +41,13 @@ pub(super) const COMMANDS: &[Command] = &[
 		options: &[("seconds", "May have parts, or end in m or h.")],
 		run:     sleep,
 	},
-	Command { name: "whoami", about: "print your name", usage: "", options: &[], run: whoami },
+	Command {
+		name:    "whoami",
+		about:   "print your name",
+		usage:   "",
+		options: &[],
+		run:     whoami,
+	},
 	Command {
 		name:    "hostname",
 		about:   "print the computer's name",
@@ -247,11 +250,7 @@ fn lasted(then: Instant) -> String {
 
 /// The line `uptime` and `top` show.
 fn uptime_line() -> String {
-	format!(
-		"{}  up {}, 1 user",
-		Zoned::now().strftime("%H:%M"),
-		lasted(processes::started())
-	)
+	format!("{}  up {}, 1 user", Zoned::now().strftime("%H:%M"), lasted(processes::started()))
 }
 
 fn uptime(cx: &mut Cx<'_>) -> Done {
@@ -292,7 +291,10 @@ fn top(cx: &mut Cx<'_>) -> Done {
 	loop {
 		let (cols, height) = screen.size();
 		let running = processes::running();
-		let shells = running.iter().filter(|(_, process)| process.cancel.is_none()).count();
+		let shells = running
+			.iter()
+			.filter(|(_, process)| process.cancel.is_none())
+			.count();
 		let mut rows = vec![
 			uptime_line(),
 			format!("Programs: {} total, {shells} shells", running.len()),
@@ -300,7 +302,12 @@ fn top(cx: &mut Cx<'_>) -> Done {
 			format!("\x1b[7m{HEAD:<cols$}"),
 		];
 		// The newest first: what runs now matters most.
-		rows.extend(running.iter().rev().map(|(pid, process)| row(*pid, process)));
+		rows.extend(
+			running
+				.iter()
+				.rev()
+				.map(|(pid, process)| row(*pid, process)),
+		);
 		rows.truncate(height.saturating_sub(1));
 		for (i, text) in rows.iter_mut().enumerate() {
 			let extra = if i == 3 { "\x1b[7m".len() } else { 0 };
@@ -356,7 +363,10 @@ fn kill(cx: &mut Cx<'_>) -> Done {
 			code = cx.fail(&format!("illegal pid: {arg}"))?;
 			continue;
 		};
-		match processes::running().into_iter().find(|(running, _)| *running == pid) {
+		match processes::running()
+			.into_iter()
+			.find(|(running, _)| *running == pid)
+		{
 			Some((_, Process { cancel: Some(cancel), .. })) => cancel.send(signal),
 			Some(_) => {
 				code = cx.fail(&format!("{pid} is a shell: `exit` or closing its tab ends it"))?;

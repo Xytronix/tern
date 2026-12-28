@@ -80,7 +80,9 @@ fn dirs(cx: &mut Cx<'_>, style: &Style, paths: [&Path; 2], names: &[String; 2]) 
 		if inner.iter().any(|path| path.is_symlink()) {
 			continue;
 		}
-		let below = names.clone().map(|name| format!("{}/{leaf}", name.trim_end_matches('/')));
+		let below = names
+			.clone()
+			.map(|name| format!("{}/{leaf}", name.trim_end_matches('/')));
 		if let Some(only) = (0..2).find(|i| !inner[1 - i].exists()) {
 			write!(cx.io, "Only in {}: {leaf}\n", names[only])?;
 			code = 1;
@@ -101,7 +103,11 @@ fn dirs(cx: &mut Cx<'_>, style: &Style, paths: [&Path; 2], names: &[String; 2]) 
 fn files(cx: &mut Cx<'_>, style: &Style, paths: [&Path; 2], names: &[String; 2]) -> Done {
 	let mut texts = Vec::new();
 	for (path, name) in paths.into_iter().zip(names) {
-		let bytes = if name == "-" { Ok(cx.io.read_all()?) } else { read_file(path) };
+		let bytes = if name == "-" {
+			Ok(cx.io.read_all()?)
+		} else {
+			read_file(path)
+		};
 		match bytes {
 			Ok(bytes) => texts.push(bytes),
 			Err(error) => {
@@ -179,7 +185,11 @@ fn plain(cx: &mut Cx<'_>, style: &Style, before: &str, after: &str) -> Done<()> 
 		}
 		let (mut gone, mut come) = if run.removed { (count, 0) } else { (0, count) };
 		while let Some(next) = runs.next_if(|run| run.added || run.removed) {
-			if next.removed { gone += next.count as usize } else { come += next.count as usize }
+			if next.removed {
+				gone += next.count as usize
+			} else {
+				come += next.count as usize
+			}
 		}
 		// A side without lines names the line before the change.
 		let range = |at: usize, count: usize| match count {

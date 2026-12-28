@@ -441,7 +441,12 @@ impl Chat {
 
 	/// Writes `text` to the project's file `path`, shown as an edit or a new
 	/// file; whether it could.
-	pub(super) fn write(&mut self, project: &Project, path: &str, text: String) -> Result<bool, Halt> {
+	pub(super) fn write(
+		&mut self,
+		project: &Project,
+		path: &str,
+		text: String,
+	) -> Result<bool, Halt> {
 		let shown = project.shown(path);
 		let full = project.root.join(path);
 		let old = project.read(path);

@@ -6,7 +6,9 @@ use indexmap::{IndexMap, IndexSet};
 use stencil_hash::{FixedState, HashSet};
 
 use super::{
-	ast::{Arg, Binary, Comp, Compare, Def, Do, Expr, Handler, Kind, Make, Params, Part, Stmt, Unary},
+	ast::{
+		Arg, Binary, Comp, Compare, Def, Do, Expr, Handler, Kind, Make, Params, Part, Stmt, Unary,
+	},
 	lex::Syntax,
 	value::{Sym, Value, sym},
 };
@@ -131,39 +133,39 @@ pub(super) struct Source {
 
 /// A function's, a class body's or a module's code.
 pub(super) struct Code {
-	pub(super) name:       Rc<str>,
-	pub(super) source:     Rc<Source>,
-	pub(super) line:       u32,
-	pub(super) ops:        Vec<Op>,
+	pub(super) name:      Rc<str>,
+	pub(super) source:    Rc<Source>,
+	pub(super) line:      u32,
+	pub(super) ops:       Vec<Op>,
 	/// Each instruction's line.
-	pub(super) lines:      Vec<u32>,
-	pub(super) consts:     Vec<Value>,
+	pub(super) lines:     Vec<u32>,
+	pub(super) consts:    Vec<Value>,
 	/// The keyword names of its calls.
-	pub(super) keywords:   Vec<Vec<Sym>>,
+	pub(super) keywords:  Vec<Vec<Sym>>,
 	/// Its variables, the parameters first.
-	pub(super) locals:     Vec<Sym>,
+	pub(super) locals:    Vec<Sym>,
 	/// The variables it shares with functions in it, then those it takes
 	/// from around it.
-	pub(super) cells:      Vec<Sym>,
+	pub(super) cells:     Vec<Sym>,
 	/// How many of `cells` are its own.
-	pub(super) own_cells:  usize,
+	pub(super) own_cells: usize,
 	/// The enclosing code's cells the others are.
-	pub(super) captures:   Vec<u32>,
+	pub(super) captures:  Vec<u32>,
 	/// Parameters that live in cells: local, cell.
-	pub(super) boxed:      Vec<(u32, u32)>,
-	pub(super) plain:      usize,
-	pub(super) only_pos:   usize,
-	pub(super) named:      usize,
+	pub(super) boxed:     Vec<(u32, u32)>,
+	pub(super) plain:     usize,
+	pub(super) only_pos:  usize,
+	pub(super) named:     usize,
 	/// The keyword-only parameters with a default, in order.
-	pub(super) defaulted:  Vec<Sym>,
-	pub(super) star:       bool,
-	pub(super) stars:      bool,
-	pub(super) generator:  bool,
-	pub(super) doc:        Option<Value>,
+	pub(super) defaulted: Vec<Sym>,
+	pub(super) star:      bool,
+	pub(super) stars:     bool,
+	pub(super) generator: bool,
+	pub(super) doc:       Option<Value>,
 	/// A comprehension's: tracebacks show the code around it instead.
-	pub(super) hidden:     bool,
+	pub(super) hidden:    bool,
 	/// Its `def`'s lines, for `??`.
-	pub(super) last_line:  u32,
+	pub(super) last_line: u32,
 }
 
 type Set = IndexSet<Sym, FixedState>;
@@ -183,8 +185,14 @@ struct Scan {
 impl Scan {
 	fn def(params: &Params, body: &[Stmt]) -> Self {
 		let mut scan = Self::default();
-		let plain = params.plain.iter().chain(&params.named).map(|(name, _)| *name);
-		scan.assigned.extend(plain.chain(params.star).chain(params.stars));
+		let plain = params
+			.plain
+			.iter()
+			.chain(&params.named)
+			.map(|(name, _)| *name);
+		scan
+			.assigned
+			.extend(plain.chain(params.star).chain(params.stars));
 		scan.stmts(body);
 		scan
 	}
@@ -209,7 +217,12 @@ impl Scan {
 	}
 
 	fn params(&mut self, params: &Params) {
-		for default in params.plain.iter().chain(&params.named).filter_map(|(_, d)| d.as_ref()) {
+		for default in params
+			.plain
+			.iter()
+			.chain(&params.named)
+			.filter_map(|(_, d)| d.as_ref())
+		{
 			self.expr(default);
 		}
 	}
@@ -482,9 +495,9 @@ pub(super) fn module(body: &[Stmt], source: Rc<Source>) -> C<Rc<Code>> {
 /// The string a body starts with.
 fn doc(body: &[Stmt]) -> Option<Value> {
 	match body.first() {
-		Some(Stmt { kind: Do::Expr(Expr { kind: Kind::Const(text @ Value::Str(_)), .. }), .. }) => {
-			Some(text.clone())
-		},
+		Some(Stmt {
+			kind: Do::Expr(Expr { kind: Kind::Const(text @ Value::Str(_)), .. }), ..
+		}) => Some(text.clone()),
 		_ => None,
 	}
 }
@@ -581,7 +594,10 @@ impl Compiler {
 			+ unit.code.named
 			+ usize::from(unit.code.star)
 			+ usize::from(unit.code.stars);
-		unit.code.boxed.retain(|(local, _)| (*local as usize) < params);
+		unit
+			.code
+			.boxed
+			.retain(|(local, _)| (*local as usize) < params);
 		unit.code
 	}
 
@@ -955,20 +971,18 @@ impl Compiler {
 					self.emit(Op::Pop);
 				}
 			},
-			Do::Raise(what, from) => {
-				match what {
-					None => {
-						self.emit(Op::Reraise);
-					},
-					Some(what) => {
-						self.expr(what)?;
-						if let Some(from) = from {
-							self.expr(from)?;
-						}
-						self.line = stmt.line;
-						self.emit(Op::Raise(from.is_some()));
-					},
-				}
+			Do::Raise(what, from) => match what {
+				None => {
+					self.emit(Op::Reraise);
+				},
+				Some(what) => {
+					self.expr(what)?;
+					if let Some(from) = from {
+						self.expr(from)?;
+					}
+					self.line = stmt.line;
+					self.emit(Op::Raise(from.is_some()));
+				},
 			},
 			Do::Try { body, handlers, or_else, finally } => {
 				if finally.is_empty() {
@@ -997,9 +1011,10 @@ impl Compiler {
 			Do::With(items, body) => self.with(items, body)?,
 			Do::Global(names) => {
 				if self.unit().scope == Scope::Function
-					&& let Some(name) = names.iter().find(|n| self.units.last().is_some_and(|u| {
-						u.locals.contains_key(*n)
-					})) {
+					&& let Some(name) = names
+						.iter()
+						.find(|n| self.units.last().is_some_and(|u| u.locals.contains_key(*n)))
+				{
 					return self.error(format!("name '{name}' is parameter and global"));
 				}
 			},
@@ -1202,13 +1217,21 @@ impl Compiler {
 		let params = &def.params;
 		let line = self.line;
 		let mut count = 0;
-		for default in params.plain.iter().filter_map(|(_, default)| default.as_ref()) {
+		for default in params
+			.plain
+			.iter()
+			.filter_map(|(_, default)| default.as_ref())
+		{
 			self.expr(default)?;
 			count += 1;
 		}
 		self.emit(Op::Tuple(count));
 		let mut count = 0;
-		for default in params.named.iter().filter_map(|(_, default)| default.as_ref()) {
+		for default in params
+			.named
+			.iter()
+			.filter_map(|(_, default)| default.as_ref())
+		{
 			self.expr(default)?;
 			count += 1;
 		}
@@ -1431,7 +1454,11 @@ impl Compiler {
 	}
 
 	fn in_function(&mut self, message: &str) -> C {
-		if self.unit().scope == Scope::Function { Ok(()) } else { self.error(message) }
+		if self.unit().scope == Scope::Function {
+			Ok(())
+		} else {
+			self.error(message)
+		}
 	}
 
 	fn format(&mut self, parts: &[Part]) -> C {
@@ -1465,7 +1492,9 @@ impl Compiler {
 				return Ok(());
 			}
 		}
-		let simple = args.iter().all(|arg| matches!(arg, Arg::One(_) | Arg::Named(..)));
+		let simple = args
+			.iter()
+			.all(|arg| matches!(arg, Arg::One(_) | Arg::Named(..)));
 		if !simple || args.len() > 200 {
 			self.expr(function)?;
 			self.emit(Op::List(0));
@@ -1564,7 +1593,11 @@ impl Compiler {
 		comp.value.iter().for_each(|value| scan.expr(value));
 		scan.assigned = own;
 		scan.yields = comp.make == Make::Generator;
-		let name = if comp.make == Make::Generator { "<genexpr>" } else { "<comprehension>" };
+		let name = if comp.make == Make::Generator {
+			"<genexpr>"
+		} else {
+			"<comprehension>"
+		};
 		self.begin(Scope::Function, name, scan, line);
 		let code = &mut self.unit().code;
 		code.plain = 1;

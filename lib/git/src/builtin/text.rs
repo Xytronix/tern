@@ -35,9 +35,13 @@ impl Space {
 		match self {
 			Self::Exact => Cow::Borrowed(line),
 			Self::End => Cow::Borrowed(line.trim_end()),
-			Self::All => {
-				Cow::Owned(line.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect())
-			},
+			Self::All => Cow::Owned(
+				line
+					.iter()
+					.copied()
+					.filter(|b| !b.is_ascii_whitespace())
+					.collect(),
+			),
 			Self::Amount => {
 				let mut key = Vec::with_capacity(line.len());
 				for &b in line.trim_end() {
@@ -74,7 +78,8 @@ pub fn changes(old: &[&[u8]], new: &[&[u8]], space: Space, how: Algorithm) -> Ve
 	input.update_after(new.iter().map(|line| space.key(line)));
 	let mut diff = Diff::compute(how, &input);
 	diff.postprocess_lines(&input);
-	diff.hunks()
+	diff
+		.hunks()
 		.map(|hunk| {
 			let range = |range: Range<u32>| range.start as usize..range.end as usize;
 			(range(hunk.before), range(hunk.after))
@@ -98,7 +103,8 @@ pub fn hunks(changes: &[Change], old_len: usize, context: usize, gap: usize) -> 
 	let mut at = 0;
 	while at < changes.len() {
 		let mut end = at + 1;
-		while end < changes.len() && changes[end].0.start - changes[end - 1].0.end <= 2 * context + gap
+		while end < changes.len()
+			&& changes[end].0.start - changes[end - 1].0.end <= 2 * context + gap
 		{
 			end += 1;
 		}

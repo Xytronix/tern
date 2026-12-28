@@ -68,10 +68,41 @@ const NATIVE: &[(&str, &[Native])] = &[
 
 /// Modules people ask for that are not here.
 const KNOWN: &[&str] = &[
-	"argparse", "asyncio", "calendar", "decimal", "django", "flask", "glob", "hashlib", "http",
-	"inspect", "logging", "matplotlib", "multiprocessing", "numpy", "pandas", "pickle", "platform",
-	"pytest", "requests", "scipy", "secrets", "shutil", "sklearn", "socket", "sqlite3", "subprocess",
-	"tempfile", "threading", "tkinter", "torch", "turtle", "unittest", "urllib", "uuid", "warnings",
+	"argparse",
+	"asyncio",
+	"calendar",
+	"decimal",
+	"django",
+	"flask",
+	"glob",
+	"hashlib",
+	"http",
+	"inspect",
+	"logging",
+	"matplotlib",
+	"multiprocessing",
+	"numpy",
+	"pandas",
+	"pickle",
+	"platform",
+	"pytest",
+	"requests",
+	"scipy",
+	"secrets",
+	"shutil",
+	"sklearn",
+	"socket",
+	"sqlite3",
+	"subprocess",
+	"tempfile",
+	"threading",
+	"tkinter",
+	"torch",
+	"turtle",
+	"unittest",
+	"urllib",
+	"uuid",
+	"warnings",
 ];
 
 /// The Python part of module `name`.
@@ -94,10 +125,12 @@ pub(super) fn is_known(name: &str) -> bool {
 
 /// Every module there is, for completion.
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
-	SOURCES
-		.iter()
-		.map(|(name, _)| *name)
-		.chain(NATIVE.iter().map(|(name, _)| *name).filter(|name| source(name).is_none()))
+	SOURCES.iter().map(|(name, _)| *name).chain(
+		NATIVE
+			.iter()
+			.map(|(name, _)| *name)
+			.filter(|name| source(name).is_none()),
+	)
 }
 
 /// Puts what module `name` has here into `names`; whether there is one.
@@ -107,7 +140,11 @@ pub(super) fn fill(vm: &Vm<'_>, name: &str, names: &Globals) -> R<bool> {
 	}
 	let mut names = names.borrow_mut();
 	for (_, natives) in NATIVE.iter().filter(|(module, _)| *module == name) {
-		names.extend(natives.iter().map(|native| (Sym::new(native.name), Value::Native(native))));
+		names.extend(
+			natives
+				.iter()
+				.map(|native| (Sym::new(native.name), Value::Native(native))),
+		);
 	}
 	let mut set = |name: &str, value: Value| {
 		names.insert(Sym::new(name), value);
@@ -132,7 +169,13 @@ pub(super) fn fill(vm: &Vm<'_>, name: &str, names: &Globals) -> R<bool> {
 			set("byteorder", Value::from("little"));
 			set(
 				"argv",
-				Value::list(vm.state.argv.iter().map(|arg| Value::from(arg.as_str())).collect()),
+				Value::list(
+					vm.state
+						.argv
+						.iter()
+						.map(|arg| Value::from(arg.as_str()))
+						.collect(),
+				),
 			);
 			set("path", Value::list(vec![Value::from(files::shown(vm.state, &vm.state.path))]));
 			set("executable", Value::from("/usr/bin/python3"));
@@ -191,9 +234,7 @@ fn number(vm: &mut Vm<'_>, value: &Value) -> R<f64> {
 			Err(raise("OverflowError", "int too large to convert to float"))
 		},
 		Some(n) => Ok(n),
-		None => {
-			Err(type_error(format!("must be real number, not {}", types::name_of(value))))
-		},
+		None => Err(type_error(format!("must be real number, not {}", types::name_of(value)))),
 	}
 }
 
@@ -249,10 +290,7 @@ fn rounded(vm: &mut Vm<'_>, a: Args, f: fn(f64) -> f64, method: &str) -> R<Value
 
 fn whole(vm: &mut Vm<'_>, value: &Value) -> R<BigInt> {
 	vm.whole(value)?.ok_or_else(|| {
-		type_error(format!(
-			"'{}' object cannot be interpreted as an integer",
-			types::name_of(value)
-		))
+		type_error(format!("'{}' object cannot be interpreted as an integer", types::name_of(value)))
 	})
 }
 
@@ -766,7 +804,12 @@ fn compiled(pattern: &str, flags: i64) -> R<Regex> {
 		return Ok(regex);
 	}
 	let mut source = pattern.replace("\\Z", "\\z");
-	for (group, why) in [("(?=", "look-ahead"), ("(?!", "look-ahead"), ("(?<=", "look-behind"), ("(?<!", "look-behind")] {
+	for (group, why) in [
+		("(?=", "look-ahead"),
+		("(?!", "look-ahead"),
+		("(?<=", "look-behind"),
+		("(?<!", "look-behind"),
+	] {
 		if source.contains(group) {
 			return Err(raise(
 				"ValueError",
@@ -1070,7 +1113,13 @@ fn json_string(text: &str, ascii: bool, out: &mut String) {
 	out.push('"');
 }
 
-fn write_json(vm: &mut Vm<'_>, value: &Value, style: &Style, depth: usize, out: &mut String) -> R<()> {
+fn write_json(
+	vm: &mut Vm<'_>,
+	value: &Value,
+	style: &Style,
+	depth: usize,
+	out: &mut String,
+) -> R<()> {
 	vm.tick()?;
 	Vm::room(out.len())?;
 	if depth > 200 {

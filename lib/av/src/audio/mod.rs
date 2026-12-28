@@ -18,8 +18,8 @@ use symphonia::core::{
 	formats::probe::Hint,
 	io::{MediaSource as SymphoniaSource, MediaSourceStream, MediaSourceStreamOptions},
 };
-use self::opus::OpusDecoder;
 
+use self::opus::OpusDecoder;
 pub use self::{
 	player::{AudioPlayer, AudioState},
 	probe::{AudioInfo, AudioMetadata, extract_waveform, probe_audio},

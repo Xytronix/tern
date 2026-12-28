@@ -347,17 +347,14 @@ pub(super) fn compaction(key: &str, summary: Option<&str>) -> Node<Msg> {
 	let Some(summary) = summary else {
 		return section
 			.head(Node::from(
-				row
-					.child(ui::spinner().key("spin").style("starburst"))
+				row.child(ui::spinner().key("spin").style("starburst"))
 					.child(ui::text(ui::span("Compacting context").style("muted")).key("label"))
 					.child(ui::elapsed().key("age").format("short").age(0)),
 			))
 			.into();
 	};
 	section
-		.head(Node::from(
-			row.child(ui::text(ui::span("Compacted").style("muted")).key("label")),
-		))
+		.head(Node::from(row.child(ui::text(ui::span("Compacted").style("muted")).key("label"))))
 		.collapsible(true)
 		.collapsed(true)
 		.child(ui::md(summary).key("summary"))
@@ -510,7 +507,12 @@ impl Card {
 					.into()
 			},
 			Call::Todo { phases, .. } => node
-				.child(ui::checklist().key("list").mode("full").prop("phases", phases))
+				.child(
+					ui::checklist()
+						.key("list")
+						.mode("full")
+						.prop("phases", phases),
+				)
 				.into(),
 			Call::Ask { question, options, picked } => node
 				.collapsible(true)
@@ -537,18 +539,14 @@ impl Card {
 
 	/// The box of a command run: the command, its output, how it ended.
 	fn run(&self, command: &str, output: &str, exit: Option<i32>) -> Node<Msg> {
-		let mut run = ui::col()
-			.key("run")
-			.role("omp.run")
-			.gap("none")
-			.child(
-				ui::code(command)
-					.key("input")
-					.role("omp.tool.bash.command")
-					.lang("bash")
-					.wrap(true)
-					.prop("preview", json!({ "lines": 6 })),
-			);
+		let mut run = ui::col().key("run").role("omp.run").gap("none").child(
+			ui::code(command)
+				.key("input")
+				.role("omp.tool.bash.command")
+				.lang("bash")
+				.wrap(true)
+				.prop("preview", json!({ "lines": 6 })),
+		);
 		if !output.trim().is_empty() {
 			run = run.child(
 				ui::ansi(output.trim_end())
@@ -568,9 +566,14 @@ impl Card {
 		if self.stage == Stage::Failed {
 			run = run.tone("error");
 		}
-		let mut time = ui::elapsed().key("time").role("omp.run.time").format("short");
+		let mut time = ui::elapsed()
+			.key("time")
+			.role("omp.run.time")
+			.format("short");
 		time = match self.took {
-			Some(took) => time.age(i64::try_from(took).unwrap_or(i64::MAX)).stopped(took),
+			Some(took) => time
+				.age(i64::try_from(took).unwrap_or(i64::MAX))
+				.stopped(took),
 			None => time.age(0),
 		};
 		run.child(
@@ -756,7 +759,13 @@ impl Dock<'_> {
 					.prop("quiet", !self.agents.iter().any(|agent| agent.running))
 					.on_action("agents.open", Msg::Agents)
 					.on_action_with("tray.open", |a| {
-						Msg::View(a.value.as_ref().and_then(Value::as_str).unwrap_or_default().to_owned())
+						Msg::View(
+							a.value
+								.as_ref()
+								.and_then(Value::as_str)
+								.unwrap_or_default()
+								.to_owned(),
+						)
 					})
 					.children(self.agents.iter().map(Face::card))
 					.into(),
@@ -787,19 +796,23 @@ impl Dock<'_> {
 			.role("omp.hud")
 			.justify("end")
 			.child(
-				ui::row().key("pill").role("omp.hud.pill").align("center").child(
-					ui::row()
-						.key("agents")
-						.role("omp.hud.seg")
-						.gap("xs")
-						.align("center")
-						.title("Subagents")
-						.aria("Subagents")
-						.actions(Actions::new().click("agents.open"))
-						.on_click(Msg::Agents)
-						.child(ui::icon("users").key("icon").tone("accent"))
-						.child(ui::text(running.to_string()).key("count").wrap("none")),
-				),
+				ui::row()
+					.key("pill")
+					.role("omp.hud.pill")
+					.align("center")
+					.child(
+						ui::row()
+							.key("agents")
+							.role("omp.hud.seg")
+							.gap("xs")
+							.align("center")
+							.title("Subagents")
+							.aria("Subagents")
+							.actions(Actions::new().click("agents.open"))
+							.on_click(Msg::Agents)
+							.child(ui::icon("users").key("icon").tone("accent"))
+							.child(ui::text(running.to_string()).key("count").wrap("none")),
+					),
 			)
 			.into()
 	}
@@ -901,10 +914,8 @@ impl Dock<'_> {
 			.on_action("interrupt", Msg::Stop)
 			.on_action("focus:Main", Msg::Back);
 		for agent in &self.agents {
-			editor = editor.on_action(
-				format!("focus:{}", agent.name),
-				Msg::View(agent.name.to_owned()),
-			);
+			editor =
+				editor.on_action(format!("focus:{}", agent.name), Msg::View(agent.name.to_owned()));
 		}
 		if self.folded {
 			editor = editor.prop("folded", true);
@@ -976,7 +987,11 @@ impl Dock<'_> {
 					.actions(Actions::new().click("status.model"))
 					.on_click(Msg::Model)
 					.child(ui::icon("model").key("icon"))
-					.child(ui::text(ui::span(self.model).style("accent")).key("name").wrap("none"))
+					.child(
+						ui::text(ui::span(self.model).style("accent"))
+							.key("name")
+							.wrap("none"),
+					)
 					.child(ui::icon("chev").key("chev")),
 			)
 			.child(
@@ -1086,7 +1101,12 @@ fn chip(file: &Attached) -> Node<Msg> {
 		.prop("kind", "image")
 		.head(file.name())
 		.end(close)
-		.child(ui::image().key("picture").blob(blob.as_str()).prop("alt", file.name()))
+		.child(
+			ui::image()
+				.key("picture")
+				.blob(blob.as_str())
+				.prop("alt", file.name()),
+		)
 		.child(ui::text(size(file.size)).key("size").wrap("none"))
 		.into()
 }

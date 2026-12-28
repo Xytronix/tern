@@ -104,7 +104,6 @@ impl Sym {
 	pub(super) fn text(self) -> Rc<str> {
 		INTERNER.with_borrow(|interner| Rc::clone(&interner.names[self.0 as usize]))
 	}
-
 }
 
 impl std::fmt::Display for Sym {
@@ -123,7 +122,11 @@ impl Str {
 	/// `text` as a value's string.
 	pub(super) fn new(text: impl Into<Box<str>>) -> Rc<Self> {
 		let text = text.into();
-		let chars = if text.is_ascii() { text.len() } else { text.chars().count() };
+		let chars = if text.is_ascii() {
+			text.len()
+		} else {
+			text.chars().count()
+		};
 		Rc::new(Self { text, chars })
 	}
 
@@ -359,10 +362,10 @@ impl Class {
 
 /// An object of a class written in Python, or an exception.
 pub(super) struct Instance {
-	pub(super) class: Rc<Class>,
-	pub(super) attrs: RefCell<Names>,
+	pub(super) class:  Rc<Class>,
+	pub(super) attrs:  RefCell<Names>,
 	/// The built-in value it extends (a `dict` subclass's dict).
-	pub(super) data:  RefCell<Value>,
+	pub(super) data:   RefCell<Value>,
 	/// What an exception carries besides its attributes.
 	pub(super) raised: RefCell<Raised>,
 }
@@ -411,11 +414,23 @@ pub(super) enum Iter {
 	Str(Rc<Str>, usize),
 	Bytes(Rc<Vec<u8>>, usize),
 	/// The next number and how many are left.
-	Range { next: i64, left: usize, step: i64 },
+	Range {
+		next: i64,
+		left: usize,
+		step: i64,
+	},
 	/// A dict's or set's entries: its length when the loop began.
-	Dict { dict: Rc<RefCell<Dict>>, part: Part, at: usize, len: usize },
+	Dict {
+		dict: Rc<RefCell<Dict>>,
+		part: Part,
+		at:   usize,
+		len:  usize,
+	},
 	Enumerate(Value, i64),
-	Zip { of: Vec<Value>, strict: bool },
+	Zip {
+		of:     Vec<Value>,
+		strict: bool,
+	},
 	Map(Value, Vec<Value>),
 	Filter(Value, Value),
 	/// A sequence read backwards: how many are left.
@@ -469,7 +484,11 @@ impl Dict {
 	}
 
 	/// The slot whose key `is` it says, among those hashed `hash`.
-	pub(super) fn find(&self, hash: u64, mut is: impl FnMut(usize, &Value) -> bool) -> Option<usize> {
+	pub(super) fn find(
+		&self,
+		hash: u64,
+		mut is: impl FnMut(usize, &Value) -> bool,
+	) -> Option<usize> {
 		self
 			.table
 			.find(hash, |&slot| {
@@ -502,7 +521,10 @@ impl Dict {
 	/// Takes the entry out of slot `at`.
 	pub(super) fn remove(&mut self, at: usize) -> Option<Entry> {
 		let entry = self.entries.get_mut(at)?.take()?;
-		if let Ok(found) = self.table.find_entry(entry.hash, |&slot| slot as usize == at) {
+		if let Ok(found) = self
+			.table
+			.find_entry(entry.hash, |&slot| slot as usize == at)
+		{
 			found.remove();
 		}
 		while self.entries.last().is_some_and(Option::is_none) {
@@ -540,7 +562,9 @@ impl Dict {
 
 /// The hash of the entry in `slot`.
 fn hash_in(entries: &[Option<Entry>], slot: u32) -> u64 {
-	entries[slot as usize].as_ref().map_or(0, |entry| entry.hash)
+	entries[slot as usize]
+		.as_ref()
+		.map_or(0, |entry| entry.hash)
 }
 
 impl Value {
@@ -589,7 +613,11 @@ impl Value {
 		match self {
 			Self::Instance(instance) => {
 				let data = instance.data.borrow();
-				if data.is_none() { self.clone() } else { data.clone() }
+				if data.is_none() {
+					self.clone()
+				} else {
+					data.clone()
+				}
 			},
 			_ => self.clone(),
 		}

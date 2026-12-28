@@ -59,9 +59,9 @@ pub(super) struct Syntax {
 /// The words that are not names.
 pub(super) const KEYWORDS: &[&str] = &[
 	"False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-	"def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
-	"is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with",
-	"yield",
+	"def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+	"in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+	"with", "yield",
 ];
 
 /// The operators, longest first.
@@ -86,15 +86,8 @@ struct Lexer<'a> {
 
 /// The tokens of `source`, whose first line is number `line`.
 pub(super) fn tokens(source: &str, line: u32) -> Result<Vec<Token>, Syntax> {
-	let mut lexer = Lexer {
-		source,
-		at: 0,
-		line,
-		start: 0,
-		indents: vec![0],
-		open: Vec::new(),
-		out: Vec::new(),
-	};
+	let mut lexer =
+		Lexer { source, at: 0, line, start: 0, indents: vec![0], open: Vec::new(), out: Vec::new() };
 	lexer.run()?;
 	Ok(lexer.out)
 }
@@ -242,9 +235,13 @@ impl Lexer<'_> {
 					},
 				}
 			}
-			let width = rest[..rest.len() - body.len()]
-				.chars()
-				.fold(0, |width, c| if c == '\t' { width / 8 * 8 + 8 } else { width + 1 });
+			let width = rest[..rest.len() - body.len()].chars().fold(0, |width, c| {
+				if c == '\t' {
+					width / 8 * 8 + 8
+				} else {
+					width + 1
+				}
+			});
 			self.at = self.source.len() - body.len();
 			let now = self.indents.last().copied().unwrap_or(0);
 			if width > now {
@@ -258,8 +255,7 @@ impl Lexer<'_> {
 				if self.indents.last() != Some(&width) {
 					return Err(Syntax {
 						kind: "IndentationError",
-						..self
-							.error("unindent does not match any outer indentation level", false)
+						..self.error("unindent does not match any outer indentation level", false)
 					});
 				}
 			}
@@ -281,7 +277,12 @@ impl Lexer<'_> {
 			}
 		} else if ")]}".contains(c) {
 			let Some((open, ..)) = self.open.pop() else {
-				return Err(self.error_at(format!("unmatched '{c}'"), self.line, self.col(from), false));
+				return Err(self.error_at(
+					format!("unmatched '{c}'"),
+					self.line,
+					self.col(from),
+					false,
+				));
 			};
 			if !matches!((open, c), ('(', ')') | ('[', ']') | ('{', '}')) {
 				return Err(self.error_at(
@@ -341,7 +342,10 @@ impl Lexer<'_> {
 						break;
 					}
 					end += 1 + usize::from(signed);
-					while bytes.get(end).is_some_and(|b| b.is_ascii_digit() || *b == b'_') {
+					while bytes
+						.get(end)
+						.is_some_and(|b| b.is_ascii_digit() || *b == b'_')
+					{
 						end += 1;
 					}
 					float = true;
@@ -392,14 +396,20 @@ impl Lexer<'_> {
 		let (line, col) = (self.line, self.col(from));
 		let quote = &self.source[self.at..=self.at];
 		let triple = self.rest().starts_with(&quote.repeat(3));
-		let close = if triple { quote.repeat(3) } else { quote.to_owned() };
+		let close = if triple {
+			quote.repeat(3)
+		} else {
+			quote.to_owned()
+		};
 		self.at += close.len();
 		let raw = prefix.contains('r');
 		let body = self.at;
 		if prefix.contains('f') {
 			let pieces = self.pieces(&close, raw, 0, (line, col))?;
 			self.at += close.len();
-			self.out.push(Token { tok: Tok::Format(pieces), line, col, at: (from, self.at) });
+			self
+				.out
+				.push(Token { tok: Tok::Format(pieces), line, col, at: (from, self.at) });
 			return Ok(());
 		}
 		loop {
@@ -432,10 +442,18 @@ impl Lexer<'_> {
 		let text = &self.source[body..self.at];
 		self.at += close.len();
 		let tok = if prefix.contains('b') {
-			let text = if raw { text.to_owned() } else { unescape(text, true) };
+			let text = if raw {
+				text.to_owned()
+			} else {
+				unescape(text, true)
+			};
 			Tok::Bytes(text.chars().map(|c| c as u32 as u8).collect())
 		} else {
-			Tok::Str(if raw { text.to_owned() } else { unescape(text, false) })
+			Tok::Str(if raw {
+				text.to_owned()
+			} else {
+				unescape(text, false)
+			})
 		};
 		self.out.push(Token { tok, line, col, at: (from, self.at) });
 		Ok(())
@@ -492,7 +510,10 @@ impl Lexer<'_> {
 					if let Some(next) = self.peek() {
 						// A named escape's braces are the escape's.
 						if next == 'N' && self.rest().starts_with("N{") {
-							let end = self.rest().find('}').map_or(self.rest().len(), |end| end + 1);
+							let end = self
+								.rest()
+								.find('}')
+								.map_or(self.rest().len(), |end| end + 1);
 							text.push_str(&self.source[self.at..self.at + end]);
 							self.at += end;
 							continue;
@@ -550,7 +571,11 @@ impl Lexer<'_> {
 					'"' | '\'' => {
 						let one = c.to_string();
 						let three = one.repeat(3);
-						let end = if self.rest().starts_with(&three) { three } else { one };
+						let end = if self.rest().starts_with(&three) {
+							three
+						} else {
+							one
+						};
 						self.at += end.len();
 						quote = Some(end);
 						continue;
@@ -580,7 +605,9 @@ impl Lexer<'_> {
 		// `{value=}` shows its own source.
 		let trimmed = whole.trim_end();
 		let debug = trimmed.ends_with('=')
-			&& !["==", "!=", "<=", ">="].iter().any(|op| trimmed.ends_with(op));
+			&& !["==", "!=", "<=", ">="]
+				.iter()
+				.any(|op| trimmed.ends_with(op));
 		let source = if debug {
 			out.push(Piece::Text(whole.to_owned()));
 			&trimmed[..trimmed.len() - 1]
@@ -593,10 +620,12 @@ impl Lexer<'_> {
 			self.at += 1;
 			conversion = self.peek().filter(|c| "rsa".contains(*c));
 			if conversion.is_none() {
-				return Err(self.error(
-					"f-string: invalid conversion character: expected 's', 'r', or 'a'",
-					false,
-				));
+				return Err(
+					self.error(
+						"f-string: invalid conversion character: expected 's', 'r', or 'a'",
+						false,
+					),
+				);
 			}
 			self.at += 1;
 		}
@@ -638,7 +667,9 @@ fn unescape(text: &str, bytes: bool) -> String {
 		let mut code = |digits: usize| {
 			let mut code = 0;
 			for _ in 0..digits {
-				let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else { break };
+				let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+					break;
+				};
 				code = code * 16 + digit;
 				chars.next();
 			}
@@ -660,7 +691,9 @@ fn unescape(text: &str, bytes: bool) -> String {
 			'0'..='7' => {
 				let mut code = c.to_digit(8).unwrap_or(0);
 				for _ in 0..2 {
-					let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else { break };
+					let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else {
+						break;
+					};
 					code = code * 8 + digit;
 					chars.next();
 				}

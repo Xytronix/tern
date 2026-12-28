@@ -10,8 +10,8 @@ use super::{
 	ast::{Binary, Compare},
 	ops::object_repr,
 	value::{
-		Class, Dict, Exc, Instance, Iter, Names, Native, Part, Property, R, Range, Str, Sym, Ty, Value,
-		sym,
+		Class, Dict, Exc, Instance, Iter, Names, Native, Part, Property, R, Range, Str, Sym, Ty,
+		Value, sym,
 	},
 	vm::{Args, Vm},
 };
@@ -148,7 +148,11 @@ impl Types {
 		};
 		let mut types: HashMap<Ty, Rc<Class>> = HashMap::default();
 		for (ty, name, _, natives) in TYPES_LIST {
-			let base = types.get(if *ty == Ty::Bool { &Ty::Int } else { &Ty::Object });
+			let base = types.get(if *ty == Ty::Bool {
+				&Ty::Int
+			} else {
+				&Ty::Object
+			});
 			let class = make(name, *ty, base, natives);
 			types.insert(*ty, class);
 		}
@@ -223,7 +227,14 @@ pub(super) fn raise_with(kind: &str, args: Vec<Value>) -> Exc {
 /// An exception of the built-in class `kind` that says `message`.
 pub(super) fn raise(kind: &str, message: impl Into<String>) -> Exc {
 	let message = message.into();
-	raise_with(kind, if message.is_empty() { Vec::new() } else { vec![Value::from(message)] })
+	raise_with(
+		kind,
+		if message.is_empty() {
+			Vec::new()
+		} else {
+			vec![Value::from(message)]
+		},
+	)
 }
 
 /// A `TypeError`.
@@ -374,10 +385,9 @@ pub(super) fn int(vm: &mut Vm<'_>, value: &Value) -> R<i64> {
 		Some(n) => n
 			.to_i64()
 			.ok_or_else(|| raise("OverflowError", "Python int too large to convert to C ssize_t")),
-		None => Err(type_error(format!(
-			"'{}' object cannot be interpreted as an integer",
-			name_of(value)
-		))),
+		None => {
+			Err(type_error(format!("'{}' object cannot be interpreted as an integer", name_of(value))))
+		},
 	}
 }
 
@@ -701,12 +711,17 @@ impl Str {
 
 /// The part of `this` a search's `start` and `end` leave, with the
 /// characters before it.
-fn window(vm: &mut Vm<'_>, this: &Rc<Str>, start: Option<Value>, end: Option<Value>) -> R<(usize, Rc<Str>)> {
+fn window(
+	vm: &mut Vm<'_>,
+	this: &Rc<Str>,
+	start: Option<Value>,
+	end: Option<Value>,
+) -> R<(usize, Rc<Str>)> {
 	if start.is_none() && end.is_none() {
 		return Ok((0, Rc::clone(this)));
 	}
 	let parts = [start.unwrap_or(Value::None), end.unwrap_or(Value::None), Value::None];
-	let (from, _, _) = super::ops::slice(&parts, this.chars())?;
+	let (from, ..) = super::ops::slice(&parts, this.chars())?;
 	let part = vm.index(&Value::Str(Rc::clone(this)), &Value::Slice(Rc::new(parts)))?;
 	Ok((from as usize, text(&part)?))
 }
@@ -717,7 +732,11 @@ fn find(vm: &mut Vm<'_>, mut a: Args, last: bool) -> R<Option<i64>> {
 	let [needle, start, end] = a.bind(["sub", "start", "end"], 1)?;
 	let needle = text(&needle.unwrap_or(Value::None))?;
 	let (before, part) = window(vm, &this, start, end)?;
-	let at = if last { part.rfind(&**needle) } else { part.find(&**needle) };
+	let at = if last {
+		part.rfind(&**needle)
+	} else {
+		part.find(&**needle)
+	};
 	Ok(at.map(|at| (before + part[..at].chars().count()) as i64))
 }
 
@@ -732,7 +751,11 @@ fn affixed(vm: &mut Vm<'_>, mut a: Args, ends: bool) -> R<Value> {
 	};
 	for affix in &any {
 		let affix = text(affix)?;
-		if if ends { part.ends_with(&**affix) } else { part.starts_with(&**affix) } {
+		if if ends {
+			part.ends_with(&**affix)
+		} else {
+			part.starts_with(&**affix)
+		} {
 			return Ok(Value::Bool(true));
 		}
 	}
@@ -821,12 +844,20 @@ fn partition(mut a: Args, last: bool) -> R<Value> {
 	let this = this_text(&mut a)?;
 	let [sep] = a.exactly()?;
 	let sep = text(&sep)?;
-	let at = if last { this.rfind(&**sep) } else { this.find(&**sep) };
+	let at = if last {
+		this.rfind(&**sep)
+	} else {
+		this.find(&**sep)
+	};
 	let empty = || Value::from("");
 	let whole = Value::Str(Rc::clone(&this));
 	Ok(Value::tuple(match at {
 		Some(at) => {
-			vec![Value::from(&this[..at]), Value::Str(Rc::clone(&sep)), Value::from(&this[at + sep.len()..])]
+			vec![
+				Value::from(&this[..at]),
+				Value::Str(Rc::clone(&sep)),
+				Value::from(&this[at + sep.len()..]),
+			]
 		},
 		None if last => vec![empty(), empty(), whole],
 		None => vec![whole, empty(), empty()],
@@ -1357,13 +1388,11 @@ const TUPLE: &[Native] = natives! {
 fn update(vm: &mut Vm<'_>, dict: &Rc<RefCell<Dict>>, a: Args) -> R<()> {
 	let Args { name, pos, kw } = a;
 	if pos.len() > 1 {
-		return Err(type_error(format!(
-			"{name} expected at most 1 argument, got {}",
-			pos.len()
-		)));
+		return Err(type_error(format!("{name} expected at most 1 argument, got {}", pos.len())));
 	}
 	if let Some(from) = pos.first() {
-		let mapping = matches!(from.plain(), Value::Dict(_)) || vm.find_attr(from, sym::KEYS)?.is_some();
+		let mapping =
+			matches!(from.plain(), Value::Dict(_)) || vm.find_attr(from, sym::KEYS)?.is_some();
 		let pairs = if mapping {
 			vm.pairs(from)?
 		} else {
@@ -1529,7 +1558,11 @@ fn combine(vm: &mut Vm<'_>, a: Args, op: Binary) -> R<Value> {
 fn related(vm: &mut Vm<'_>, a: Args, above: bool) -> R<Value> {
 	let [this, other] = a.exactly()?;
 	let (this, other) = (vm.as_set(&this.plain())?, vm.as_set(&other)?);
-	let (small, large) = if above { (&other, &this) } else { (&this, &other) };
+	let (small, large) = if above {
+		(&other, &this)
+	} else {
+		(&this, &other)
+	};
 	vm.subset(small, large).map(Value::Bool)
 }
 
@@ -1702,8 +1735,19 @@ pub(super) fn advance(vm: &mut Vm<'_>, iter: &Value) -> R<Value> {
 
 /// The `StopIteration` of an iterator that just ended.
 fn stopped(vm: &mut Vm<'_>, iter: &Value) -> Exc {
-	let value = if matches!(iter, Value::Gen(_)) { vm.take_returned() } else { Value::None };
-	raise_with("StopIteration", if value.is_none() { Vec::new() } else { vec![value] })
+	let value = if matches!(iter, Value::Gen(_)) {
+		vm.take_returned()
+	} else {
+		Value::None
+	};
+	raise_with(
+		"StopIteration",
+		if value.is_none() {
+			Vec::new()
+		} else {
+			vec![value]
+		},
+	)
 }
 
 const ITER: &[Native] = natives! {
@@ -1862,13 +1906,16 @@ impl Vm<'_> {
 		if reverse {
 			pairs.reverse();
 		}
-		let numbers = pairs
-			.iter()
-			.all(|(by, _)| matches!(by, Value::Int(_)) || matches!(by, Value::Float(n) if !n.is_nan()));
+		let numbers = pairs.iter().all(|(by, _)| {
+			matches!(by, Value::Int(_)) || matches!(by, Value::Float(n) if !n.is_nan())
+		});
 		if numbers {
 			pairs.sort_by(|(a, _), (b, _)| match (a, b) {
 				(Value::Int(a), Value::Int(b)) => a.cmp(b),
-				_ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Ordering::Equal),
+				_ => a
+					.as_f64()
+					.partial_cmp(&b.as_f64())
+					.unwrap_or(Ordering::Equal),
 			});
 		} else if pairs.iter().all(|(by, _)| matches!(by, Value::Str(_))) {
 			pairs.sort_by(|(a, _), (b, _)| match (a, b) {
@@ -1897,7 +1944,11 @@ impl Vm<'_> {
 		let (mut left, mut right) = (left.into_iter().peekable(), right.into_iter().peekable());
 		while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
 			let less = self.compare(Compare::Lt, &b.0, &a.0)?;
-			let next = if self.truth(&less)? { right.next() } else { left.next() };
+			let next = if self.truth(&less)? {
+				right.next()
+			} else {
+				left.next()
+			};
 			out.extend(next);
 		}
 		out.extend(left);
@@ -1912,9 +1963,11 @@ impl Vm<'_> {
 		}
 		let of = match value.plain() {
 			plain @ (Value::Dict(_) | Value::View(..)) => Value::list(self.collect(&plain)?),
-			plain @ (Value::List(_) | Value::Tuple(_) | Value::Str(_) | Value::Range(_) | Value::Bytes(_)) => {
-				plain
-			},
+			plain @ (Value::List(_)
+			| Value::Tuple(_)
+			| Value::Str(_)
+			| Value::Range(_)
+			| Value::Bytes(_)) => plain,
 			plain @ Value::Instance(_) if self.find_attr(&plain, sym::GETITEM)?.is_some() => plain,
 			_ => return Err(type_error(format!("'{}' object is not reversible", name_of(value)))),
 		};

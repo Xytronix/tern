@@ -16,9 +16,9 @@ pub(super) enum Piece {
 	/// `$NAME`, `${NAME}` and `${NAME:-word}`.
 	Variable {
 		/// The name, or one of `?`, `$`, `#`, `@`, `0`–`9`.
-		name:    String,
+		name:   String,
 		/// Whether it stands in double quotes.
-		quoted:  bool,
+		quoted: bool,
 		/// What `${…}` does with it.
 		change: Change,
 	},
@@ -128,9 +128,17 @@ const UNSUPPORTED: &[&str] = &[
 ///
 /// # Errors
 /// When it is wrong or goes on.
-pub(super) fn parse(source: &str, aliases: &BTreeMap<String, String>) -> Result<Vec<Step>, Problem> {
-	let mut parser =
-		Parser { source: source.chars().collect(), at: 0, aliases, replaced: Vec::new(), texts: Vec::new() };
+pub(super) fn parse(
+	source: &str,
+	aliases: &BTreeMap<String, String>,
+) -> Result<Vec<Step>, Problem> {
+	let mut parser = Parser {
+		source: source.chars().collect(),
+		at: 0,
+		aliases,
+		replaced: Vec::new(),
+		texts: Vec::new(),
+	};
 	parser.steps()
 }
 
@@ -184,7 +192,10 @@ impl Parser<'_> {
 
 	/// Takes `text` if it comes next.
 	fn take(&mut self, text: &str) -> bool {
-		let found = text.chars().enumerate().all(|(i, c)| self.look(i) == Some(c));
+		let found = text
+			.chars()
+			.enumerate()
+			.all(|(i, c)| self.look(i) == Some(c));
 		if found {
 			self.at += text.chars().count();
 		}
@@ -225,7 +236,11 @@ impl Parser<'_> {
 					continue;
 				},
 				None if when != When::Always => {
-					return Err(Problem::Open(if when == When::Success { "cmdand" } else { "cmdor" }));
+					return Err(Problem::Open(if when == When::Success {
+						"cmdand"
+					} else {
+						"cmdor"
+					}));
 				},
 				None => break,
 				Some(_) => {},
@@ -247,7 +262,11 @@ impl Parser<'_> {
 				return Err(self.wrong());
 			}
 		}
-		if self.texts.is_empty() { Ok(steps) } else { Err(Problem::Open("heredoc")) }
+		if self.texts.is_empty() {
+			Ok(steps)
+		} else {
+			Err(Problem::Open("heredoc"))
+		}
 	}
 
 	/// Skips a comment.
@@ -274,7 +293,9 @@ impl Parser<'_> {
 			self.at += 1;
 			let both = self.take("&");
 			if both && let Some(command) = commands.last_mut() {
-				command.redirects.push(Redirect { from: 2, to: Target::Same(1) });
+				command
+					.redirects
+					.push(Redirect { from: 2, to: Target::Same(1) });
 			}
 			self.blanks();
 			while self.take("\n") {
@@ -299,9 +320,15 @@ impl Parser<'_> {
 					self.at += 2;
 					let append = self.take(">");
 					let file = self.target()?;
-					let to = if append { Target::Append(file) } else { Target::Write(file) };
+					let to = if append {
+						Target::Append(file)
+					} else {
+						Target::Write(file)
+					};
 					command.redirects.push(Redirect { from: 1, to });
-					command.redirects.push(Redirect { from: 2, to: Target::Same(1) });
+					command
+						.redirects
+						.push(Redirect { from: 2, to: Target::Same(1) });
 					continue;
 				},
 				Some('&') => break,
@@ -328,7 +355,8 @@ impl Parser<'_> {
 			}
 			if command.words.is_empty() {
 				if let Some(name) = self.assigned() {
-					let word = if matches!(self.peek(), None | Some(' ' | '\t' | '\n' | ';' | '|' | '&')) {
+					let word = if matches!(self.peek(), None | Some(' ' | '\t' | '\n' | ';' | '|' | '&'))
+					{
 						Word::new()
 					} else {
 						self.word()?
@@ -352,7 +380,11 @@ impl Parser<'_> {
 			}
 			command.words.push(word);
 		}
-		if command == Command::default() { Err(self.wrong()) } else { Ok(command) }
+		if command == Command::default() {
+			Err(self.wrong())
+		} else {
+			Ok(command)
+		}
 	}
 
 	/// Takes `NAME=` if it comes next.
@@ -400,7 +432,11 @@ impl Parser<'_> {
 		self.blanks();
 		let start = self.at;
 		let word = self.word()?;
-		if self.at == start { Err(self.wrong()) } else { Ok(word) }
+		if self.at == start {
+			Err(self.wrong())
+		} else {
+			Ok(word)
+		}
 	}
 
 	/// A redirection of `from`, at its `<` or `>`.
@@ -412,7 +448,9 @@ impl Parser<'_> {
 		} else if self.take("<<") {
 			let tabs = self.take("-");
 			let word = self.target()?;
-			let literal = word.iter().any(|piece| matches!(piece, Piece::Text { quoted: true, .. }));
+			let literal = word
+				.iter()
+				.any(|piece| matches!(piece, Piece::Text { quoted: true, .. }));
 			let end = word
 				.iter()
 				.filter_map(|piece| match piece {
@@ -460,7 +498,11 @@ impl Parser<'_> {
 					.map_or(self.source.len(), |len| self.at + len);
 				let line: String = self.source[self.at..end].iter().collect();
 				self.at = (end + 1).min(self.source.len());
-				let line = if pending.tabs { line.trim_start_matches('\t') } else { &line };
+				let line = if pending.tabs {
+					line.trim_start_matches('\t')
+				} else {
+					&line
+				};
 				if line == pending.end {
 					break;
 				}
@@ -695,7 +737,9 @@ impl Parser<'_> {
 
 	/// The name of a variable, passed over; empty when none comes next.
 	fn name(&mut self) -> String {
-		let special = self.peek().is_some_and(|c| "?$#@*!".contains(c) || c.is_ascii_digit());
+		let special = self
+			.peek()
+			.is_some_and(|c| "?$#@*!".contains(c) || c.is_ascii_digit());
 		let len = if special {
 			1
 		} else {

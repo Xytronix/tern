@@ -539,7 +539,6 @@ pub fn mount(ui: &mut Document, parent: NodeId, id: u64, state: &mut LinearState
 		ev.stop();
 		crate::view::defer(doc, move |app| on_wheel(app, id, dy, precise));
 	});
-
 }
 
 /// Synchronizes the visible virtualized disassembly rows and scrollbar thumb.
@@ -1226,8 +1225,6 @@ fn format_breadcrumb(view: &DisasmView) -> String {
 		(None, None) => String::from("Disassembly"),
 	}
 }
-
-
 
 const fn row_kind_class(kind: LinearRowKind) -> &'static str {
 	match kind {

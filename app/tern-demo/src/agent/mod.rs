@@ -109,11 +109,11 @@ fn help(name: &str) -> String {
 		format!("{name} is not on the demo computer; the demo agent answers in its place.\n\n")
 	};
 	format!(
-		"{stands_in}The demo agent: a scripted stand-in for a coding agent. It works offline and\n\
-		 really changes the files of the folder it starts in.\n\nUsage:\n  {name}            Open \
-		 the chat\n  {name} \"prompt\"   Open the chat and send a prompt\n  {name} --help     Show \
-		 this help\n\nIn the chat, type / for commands. Connect a computer in Tern to run the real \
-		 {name}.\n"
+		"{stands_in}The demo agent: a scripted stand-in for a coding agent. It works offline \
+		 and\nreally changes the files of the folder it starts in.\n\nUsage:\n  {name}            \
+		 Open the chat\n  {name} \"prompt\"   Open the chat and send a prompt\n  {name} --help     \
+		 Show this help\n\nIn the chat, type / for commands. Connect a computer in Tern to run the \
+		 real {name}.\n"
 	)
 }
 

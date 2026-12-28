@@ -60,8 +60,23 @@ const COMMANDS: &[(&str, &str)] = &[
 
 /// Commands of git this one leaves out.
 const MISSING: &[&str] = &[
-	"am", "annotate", "archive", "bisect", "blame", "bundle", "cherry-pick", "describe", "gc",
-	"grep", "hash-object", "lfs", "notes", "rebase", "revert", "sparse-checkout", "submodule",
+	"am",
+	"annotate",
+	"archive",
+	"bisect",
+	"blame",
+	"bundle",
+	"cherry-pick",
+	"describe",
+	"gc",
+	"grep",
+	"hash-object",
+	"lfs",
+	"notes",
+	"rebase",
+	"revert",
+	"sparse-checkout",
+	"submodule",
 	"write-tree",
 ];
 
@@ -74,8 +89,8 @@ pub fn known(name: &str) -> bool {
 pub fn unknown(name: &str) -> Die {
 	if MISSING.contains(&name) {
 		return super::fatal(format_args!(
-			"'git {name}' is not available on this computer: its git is built in and leaves this command \
-			 out. Nothing was changed"
+			"'git {name}' is not available on this computer: its git is built in and leaves this \
+			 command out. Nothing was changed"
 		));
 	}
 	let mut text = format!("git: '{name}' is not a git command. See 'git --help'.\n");
@@ -136,7 +151,11 @@ pub fn help(cx: &Cx<'_>, name: Option<&str>) -> Res {
 		None => out!(cx, "{}", overview()),
 		Some(name) => match COMMANDS.iter().find(|(known, _)| *known == name) {
 			Some((_, does)) => {
-				let does = if does.is_empty() { "A command for scripts" } else { does };
+				let does = if does.is_empty() {
+					"A command for scripts"
+				} else {
+					does
+				};
 				out!(cx, "git {name} - {does}\n");
 			},
 			None => return Err(unknown(name)),

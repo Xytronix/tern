@@ -49,7 +49,12 @@ fn stage(
 	if known == Some(MODULE) || path.ends_with(b"/") {
 		let path = path.strip_suffix(b"/").unwrap_or(path).as_bstr();
 		let head = super::git::at(&work.at(path))
-			.and_then(|dir| gix::open::Options::isolated().open_path_as_is(true).open(dir).ok())
+			.and_then(|dir| {
+				gix::open::Options::isolated()
+					.open_path_as_is(true)
+					.open(dir)
+					.ok()
+			})
 			.and_then(|repo| repo.to_thread_local().head_id().ok().map(gix::Id::detach));
 		match head {
 			Some(id) => {
@@ -62,7 +67,8 @@ fn stage(
 				return Err(Die {
 					code: 128,
 					text: format!(
-						"error: '{path}/' does not have a commit checked out\nfatal: adding files failed\n"
+						"error: '{path}/' does not have a commit checked out\nfatal: adding files \
+						 failed\n"
 					),
 				});
 			},
@@ -99,7 +105,9 @@ pub fn add(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 					"+x" => EXEC,
 					"-x" => FILE,
 					other => {
-						return Err(fatal(format_args!("--chmod param '{other}' must be either -x or +x")));
+						return Err(fatal(format_args!(
+							"--chmod param '{other}' must be either -x or +x"
+						)));
 					},
 				});
 			},
@@ -154,9 +162,9 @@ pub fn add(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			return Err(Die {
 				code: 1,
 				text: format!(
-					"The following paths are ignored by one of your .gitignore files:\n{}\nhint: Use -f if \
-					 you really want to add them.\nhint: Disable this message with \"git config set \
-					 advice.addIgnoredFile false\"\n",
+					"The following paths are ignored by one of your .gitignore files:\n{}\nhint: Use \
+					 -f if you really want to add them.\nhint: Disable this message with \"git config \
+					 set advice.addIgnoredFile false\"\n",
 					ignored.join("\n")
 				),
 			});
@@ -169,9 +177,7 @@ pub fn add(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 	let mut changed: Vec<(BString, Option<u32>)> = Vec::new();
 	for entry in &index.entries {
 		if paths.has(entry.path.as_bstr())
-			&& (entry.stage > 0
-				|| entry.intended()
-				|| work.node(entry, time)? != Some(entry.node))
+			&& (entry.stage > 0 || entry.intended() || work.node(entry, time)? != Some(entry.node))
 		{
 			changed.push((entry.path.clone(), Some(entry.node.mode)));
 		}
@@ -376,7 +382,11 @@ pub fn mv(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			Some(bad("can not move directory into itself"))
 		} else if work.look(dest.as_bstr()).is_some() && !force {
 			Some(bad("destination exists"))
-		} else if !work.at(dest.as_bstr()).parent().is_some_and(std::path::Path::is_dir) {
+		} else if !work
+			.at(dest.as_bstr())
+			.parent()
+			.is_some_and(std::path::Path::is_dir)
+		{
 			Some(bad("destination directory does not exist"))
 		} else {
 			None
@@ -452,7 +462,11 @@ pub fn checkout_paths(
 			.cloned()
 			.chain(index.entries.iter().map(|entry| entry.path.clone()))
 			.collect(),
-		None => index.entries.iter().map(|entry| entry.path.clone()).collect(),
+		None => index
+			.entries
+			.iter()
+			.map(|entry| entry.path.clone())
+			.collect(),
 	};
 	if let Some(missing) = paths.missing(known.iter().map(|path| path.as_bstr())) {
 		return Err(error(format_args!(
@@ -617,7 +631,8 @@ fn unstage(index: &mut Index, tree: &Tree, paths: &Paths) {
 	for entry in std::mem::take(&mut index.entries) {
 		if !paths.has(entry.path.as_bstr()) {
 			kept.push(entry);
-		} else if entry.stage == 0 && tree.get(&entry.path) == Some(&entry.node) && !entry.intended() {
+		} else if entry.stage == 0 && tree.get(&entry.path) == Some(&entry.node) && !entry.intended()
+		{
 			same.insert(entry.path.clone());
 			kept.push(entry);
 		}
@@ -737,12 +752,18 @@ pub fn reset(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 				return Err(fatal("Cannot do a keep reset in the middle of a merge."));
 			}
 			let mut index = git.lock_index()?;
-			let from = old.map(|id| git.tree(git.commit(id)?.tree)).transpose()?.unwrap_or_default();
+			let from = old
+				.map(|id| git.tree(git.commit(id)?.tree))
+				.transpose()?
+				.unwrap_or_default();
 			work
 				.shift(&mut index, &from, &new, Move::Reset)
 				.map_err(|die| Die {
 					code: 128,
-					text: format!("{}fatal: Could not reset index file to revision '{name}'.\n", die.text),
+					text: format!(
+						"{}fatal: Could not reset index file to revision '{name}'.\n",
+						die.text
+					),
 				})?;
 			// What was staged is so no more; the worktree keeps it.
 			unstage(&mut index, &new, &Paths::default());
@@ -829,7 +850,11 @@ pub fn reset_merge(git: &Git<'_>, work: &Work<'_>, to: Id) -> Res {
 	let mut index = git.lock_index()?;
 	let new = git.tree(git.commit(to)?.tree)?;
 	let time = index.time;
-	let mut paths: Vec<BString> = index.entries.iter().map(|entry| entry.path.clone()).collect();
+	let mut paths: Vec<BString> = index
+		.entries
+		.iter()
+		.map(|entry| entry.path.clone())
+		.collect();
 	paths.extend(new.keys().cloned());
 	paths.sort_unstable();
 	paths.dedup();
@@ -840,12 +865,15 @@ pub fn reset_merge(git: &Git<'_>, work: &Work<'_>, to: Id) -> Res {
 			if Some(entry.node) == target {
 				continue;
 			}
-			if work.node(entry, time)?.is_some_and(|node| node != entry.node) {
+			if work
+				.node(entry, time)?
+				.is_some_and(|node| node != entry.node)
+			{
 				return Err(Die {
 					code: 128,
 					text: format!(
-						"error: Entry '{path}' not uptodate. Cannot merge.\nfatal: Could not reset index \
-						 file to revision 'HEAD'.\n"
+						"error: Entry '{path}' not uptodate. Cannot merge.\nfatal: Could not reset \
+						 index file to revision 'HEAD'.\n"
 					),
 				});
 			}

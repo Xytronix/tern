@@ -105,23 +105,23 @@ pub(super) enum Sink {
 /// A command's input and output.
 pub(super) struct Io<'a> {
 	/// The terminal, for a command that runs in front.
-	term:       Option<&'a Term<'a>>,
+	term:              Option<&'a Term<'a>>,
 	/// Input.
-	source:     Source,
+	source:            Source,
 	/// Input received and not read yet.
-	ahead:      Vec<u8>,
+	ahead:             Vec<u8>,
 	/// Output.
-	pub(super) out: Sink,
+	pub(super) out:    Sink,
 	/// Error output.
-	pub(super) err: Sink,
+	pub(super) err:    Sink,
 	/// Output not written yet.
-	buffer:     Vec<u8>,
+	buffer:            Vec<u8>,
 	/// Bytes sent to the terminal since the last rest.
-	burst:      usize,
+	burst:             usize,
 	/// What stops the command.
 	pub(super) cancel: &'a Arc<Cancel>,
 	/// When it last looked for an interrupt.
-	looked:     Instant,
+	looked:            Instant,
 }
 
 impl<'a> Io<'a> {
@@ -272,7 +272,10 @@ impl<'a> Io<'a> {
 			self.cancel.sleep(time);
 		}
 		self.looked = Instant::now();
-		self.cancel.signal().map_or(Ok(()), |signal| Err(Halt::Signal(signal)))
+		self
+			.cancel
+			.signal()
+			.map_or(Ok(()), |signal| Err(Halt::Signal(signal)))
 	}
 
 	/// The next bytes of input; `None` at its end.
@@ -359,12 +362,16 @@ pub(super) fn typed_line(term: &Term<'_>) -> Done<String> {
 			Key::Hangup => return Err(Halt::Signal(INTERRUPT)),
 			Key::Backspace => {
 				if let Some((at, last)) = xutf::grapheme_indices_str(&line).last() {
-					term.tty.write("\x08 \x08".repeat(xutf::width_str(last)).as_bytes());
+					term
+						.tty
+						.write("\x08 \x08".repeat(xutf::width_str(last)).as_bytes());
 					line.truncate(at);
 				}
 			},
 			Key::Ctrl('u') => {
-				term.tty.write("\x08 \x08".repeat(xutf::width_str(&line)).as_bytes());
+				term
+					.tty
+					.write("\x08 \x08".repeat(xutf::width_str(&line)).as_bytes());
 				line.clear();
 			},
 			Key::Char(c) => {

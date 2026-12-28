@@ -45,7 +45,11 @@ pub struct Pair {
 impl Pair {
 	/// The path it is listed under.
 	pub fn path(&self) -> &BStr {
-		if self.status == 'D' { self.old_path.as_bstr() } else { self.new_path.as_bstr() }
+		if self.status == 'D' {
+			self.old_path.as_bstr()
+		} else {
+			self.new_path.as_bstr()
+		}
 	}
 
 	/// How alike the sides are, in percent.
@@ -101,7 +105,9 @@ impl Sides<'_> {
 			return Ok(held[usize::from(new)].clone());
 		}
 		if let Some(work) = self.work.filter(|_| new) {
-			return Ok(work.file(path, Some(node.mode))?.map_or_default(|(_, data)| data));
+			return Ok(work
+				.file(path, Some(node.mode))?
+				.map_or_default(|(_, data)| data));
 		}
 		self.git.blob(node.id)
 	}
@@ -190,7 +196,8 @@ impl Sides<'_> {
 		}
 		from.retain(|old| !used[*old]);
 		to.retain(|new| !found.contains_key(new));
-		if !from.is_empty() && !to.is_empty() && from.len() * to.len() <= RENAME_LIMIT * RENAME_LIMIT {
+		if !from.is_empty() && !to.is_empty() && from.len() * to.len() <= RENAME_LIMIT * RENAME_LIMIT
+		{
 			let old: Vec<Spans> = from
 				.iter()
 				.map(|&at| {
@@ -545,8 +552,13 @@ impl Options {
 				}
 			},
 			Arg::Long(
-				"no-ext-diff" | "no-textconv" | "no-indent-heuristic" | "indent-heuristic"
-				| "no-color-moved" | "ita-invisible-in-index" | "ita-visible-in-index",
+				"no-ext-diff"
+				| "no-textconv"
+				| "no-indent-heuristic"
+				| "indent-heuristic"
+				| "no-color-moved"
+				| "ita-invisible-in-index"
+				| "ita-visible-in-index",
 			) => {},
 			Arg::Long("ext-diff" | "textconv") => {
 				return Err(args.refused("this git starts no programs"));
@@ -662,7 +674,11 @@ impl Printer<'_, '_> {
 
 	/// `path` for a line of a listing.
 	fn name(&self, path: &BStr) -> BString {
-		if self.options.nul { path.to_owned() } else { format::quoted(self.git(), path) }
+		if self.options.nul {
+			path.to_owned()
+		} else {
+			format::quoted(self.git(), path)
+		}
 	}
 
 	fn all(&mut self, pairs: &[Pair]) -> Res {
@@ -715,8 +731,10 @@ impl Printer<'_, '_> {
 			}
 		}
 		if options.numstat || options.stat || options.shortstat {
-			let counts: Vec<Counts> =
-				pairs.iter().map(|pair| self.counts(pair)).collect::<Res<_>>()?;
+			let counts: Vec<Counts> = pairs
+				.iter()
+				.map(|pair| self.counts(pair))
+				.collect::<Res<_>>()?;
 			// Space alone changed: not a change under -w.
 			let shown: Vec<(&Pair, Counts)> = pairs
 				.iter()
@@ -753,7 +771,8 @@ impl Printer<'_, '_> {
 	}
 
 	fn counts(&self, pair: &Pair) -> Res<Counts> {
-		if pair.status == 'R' && pair.score == MAX_SCORE || pair.old.map(|n| n.id) == pair.new.map(|n| n.id)
+		if pair.status == 'R' && pair.score == MAX_SCORE
+			|| pair.old.map(|n| n.id) == pair.new.map(|n| n.id)
 		{
 			let binary = !self.options.text && text::is_binary(&self.content(pair, true)?);
 			return Ok(Counts { binary: binary.then_some((0, 0)), ..Counts::default() });
@@ -768,11 +787,13 @@ impl Printer<'_, '_> {
 			self.options.space,
 			self.options.algorithm,
 		);
-		Ok(changes.iter().fold(Counts::default(), |sum, (old, new)| Counts {
-			added:   sum.added + new.len(),
-			removed: sum.removed + old.len(),
-			binary:  None,
-		}))
+		Ok(changes
+			.iter()
+			.fold(Counts::default(), |sum, (old, new)| Counts {
+				added:   sum.added + new.len(),
+				removed: sum.removed + old.len(),
+				binary:  None,
+			}))
 	}
 
 	fn numstat(&mut self, shown: &[(&Pair, Counts)]) {
@@ -837,7 +858,11 @@ impl Printer<'_, '_> {
 		}
 		let part = |path: &BStr| -> BString {
 			let end = path.len() - tail;
-			if end > head { path[head..end].into() } else { BString::default() }
+			if end > head {
+				path[head..end].into()
+			} else {
+				BString::default()
+			}
 		};
 		let mut text = BString::default();
 		if head + tail > 0 {
@@ -859,7 +884,11 @@ impl Printer<'_, '_> {
 			.iter()
 			.map(|(pair, _)| self.moved(pair).to_str_lossy().into_owned())
 			.collect();
-		let longest = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
+		let longest = names
+			.iter()
+			.map(|name| name.chars().count())
+			.max()
+			.unwrap_or(0);
 		let most = shown
 			.iter()
 			.filter(|(_, counts)| counts.binary.is_none())
@@ -895,9 +924,11 @@ impl Printer<'_, '_> {
 			let len = name.chars().count();
 			let mut line = String::from(" ");
 			if len > column {
-				let cut: String =
-					name.chars().skip(len - column.saturating_sub(3)).collect();
-				let cut = cut.find('/').map_or(cut.as_str(), |slash| &cut[slash..]).to_owned();
+				let cut: String = name.chars().skip(len - column.saturating_sub(3)).collect();
+				let cut = cut
+					.find('/')
+					.map_or(cut.as_str(), |slash| &cut[slash..])
+					.to_owned();
 				let _ = write!(line, "...{cut}");
 				let used = cut.chars().count() + 3;
 				line.extend(std::iter::repeat_n(' ', column.saturating_sub(used)));
@@ -920,8 +951,13 @@ impl Printer<'_, '_> {
 					line.push(' ');
 				}
 				if graph <= most {
-					let scale =
-						|n: usize| if n == 0 { 0 } else { 1 + n * (graph - 1) / most };
+					let scale = |n: usize| {
+						if n == 0 {
+							0
+						} else {
+							1 + n * (graph - 1) / most
+						}
+					};
 					let mut all = scale(total);
 					if all < 2 && added > 0 && removed > 0 {
 						all = 2;
@@ -1046,7 +1082,11 @@ impl Printer<'_, '_> {
 		let binary = !self.options.text && (text::is_binary(&old) || text::is_binary(&new));
 		let full = self.options.full_index || binary && self.options.binary;
 		let id = |id: Id| {
-			if full { id.to_string() } else { git.short_to(id, self.options.abbrev) }
+			if full {
+				id.to_string()
+			} else {
+				git.short_to(id, self.options.abbrev)
+			}
 		};
 		let mut index = format!("index {}..{}", id(old_id), id(new_id));
 		if old_mode == new_mode {
@@ -1064,7 +1104,11 @@ impl Printer<'_, '_> {
 				}
 			} else {
 				let side = |node: Option<Node>, name: &BString| {
-					if node.is_some() { name.clone() } else { BString::from("/dev/null") }
+					if node.is_some() {
+						name.clone()
+					} else {
+						BString::from("/dev/null")
+					}
 				};
 				self.out.extend_from_slice(b"Binary files ");
 				self.out.extend_from_slice(&side(pair.old, &a));
@@ -1107,8 +1151,7 @@ impl Printer<'_, '_> {
 
 	fn hunks(&mut self, old: &[&[u8]], new: &[&[u8]], changes: &[text::Change]) {
 		for hunk in text::hunks(changes, old.len(), self.options.context, self.options.gap) {
-			let mut head =
-				format!("@@ -{} +{} @@", span(&hunk.old), span(&hunk.new)).into_bytes();
+			let mut head = format!("@@ -{} +{} @@", span(&hunk.old), span(&hunk.new)).into_bytes();
 			if self.options.color {
 				head = paint(CYAN, head.to_str_lossy()).into_bytes();
 			}
@@ -1144,7 +1187,9 @@ impl Printer<'_, '_> {
 
 /// Prints `line` after its `signs`, colored by them.
 fn put_line(out: &mut Vec<u8>, signs: &[u8], line: &[u8], color: bool) {
-	let (text, whole) = line.strip_suffix(b"\n").map_or((line, false), |text| (text, true));
+	let (text, whole) = line
+		.strip_suffix(b"\n")
+		.map_or((line, false), |text| (text, true));
 	let added = signs.contains(&b'+');
 	let code = if added {
 		GREEN
@@ -1211,13 +1256,18 @@ pub fn totals(files: usize, added: usize, removed: usize) -> String {
 fn literal(out: &mut Vec<u8>, data: &[u8]) -> Res {
 	const DIGITS: &[u8; 85] =
 		b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
-	let mut deflate = gix::zlib::stream::deflate::Write::new(Vec::new(), gix::zlib::Compression::DEFAULT);
+	let mut deflate =
+		gix::zlib::stream::deflate::Write::new(Vec::new(), gix::zlib::Compression::DEFAULT);
 	deflate.write_all(data).die()?;
 	deflate.flush().die()?;
 	let _ = writeln!(out, "literal {}", data.len());
 	for chunk in deflate.into_inner().chunks(52) {
 		let len = chunk.len() as u8;
-		out.push(if len <= 26 { b'A' + len - 1 } else { b'a' + len - 27 });
+		out.push(if len <= 26 {
+			b'A' + len - 1
+		} else {
+			b'a' + len - 27
+		});
 		for group in chunk.chunks(4) {
 			let mut word = [0; 4];
 			word[..group.len()].copy_from_slice(group);
@@ -1248,12 +1298,12 @@ struct Lost {
 #[derive(Clone, Default)]
 struct Merged {
 	/// Which parents lack it.
-	new:     u32,
-	lost:    Vec<Lost>,
+	new:   u32,
+	lost:  Vec<Lost>,
 	/// Whether it is shown.
-	show:    bool,
+	show:  bool,
 	/// It is only context: what was lost before it is not shown.
-	quiet:   bool,
+	quiet: bool,
 }
 
 /// Adds the lines parent `bit` lost to `known`, one with the same line of
@@ -1322,7 +1372,11 @@ fn combined_hunks(
 			let mut at = Vec::with_capacity(count + 2);
 			for (index, merged) in merged.iter().enumerate() {
 				at.push(line);
-				line += merged.lost.iter().filter(|lost| lost.parents & bit != 0).count();
+				line += merged
+					.lost
+					.iter()
+					.filter(|lost| lost.parents & bit != 0)
+					.count();
 				line += usize::from(index < count && merged.new & bit == 0);
 			}
 			at.push(line);
@@ -1334,7 +1388,11 @@ fn combined_hunks(
 	}
 	let context = options.context;
 	let tail = |merged: &[Merged], begin: usize, end: usize| {
-		if begin < end && merged[end - 1].new == 0 { end - 1 } else { end }
+		if begin < end && merged[end - 1].new == 0 {
+			end - 1
+		} else {
+			end
+		}
 	};
 	let mut index = 0;
 	while index <= count {
@@ -1355,13 +1413,11 @@ fn combined_hunks(
 		}
 		// The same change against every parent, or changes that differ by
 		// parent, are the merge's own; anything else came from one side.
-		let mut kinds = merged[index..end]
-			.iter()
-			.flat_map(|line| {
-				std::iter::once(line.new)
-					.filter(|&new| new != 0)
-					.chain(line.lost.iter().map(|lost| lost.parents))
-			});
+		let mut kinds = merged[index..end].iter().flat_map(|line| {
+			std::iter::once(line.new)
+				.filter(|&new| new != 0)
+				.chain(line.lost.iter().map(|lost| lost.parents))
+		});
 		let first = kinds.next().unwrap_or(0);
 		if kinds.all(|kind| kind == first) && first != all {
 			for line in &mut merged[index..end] {
@@ -1372,7 +1428,9 @@ fn combined_hunks(
 	}
 	// Context around what is left.
 	let next = |merged: &[Merged], from: usize, show: bool| {
-		(from..=count).find(|&at| merged[at].show == show).unwrap_or(count + 1)
+		(from..=count)
+			.find(|&at| merged[at].show == show)
+			.unwrap_or(count + 1)
 	};
 	let mut index = next(&merged, 0, true);
 	if index > count {
@@ -1433,7 +1491,10 @@ fn combined_hunks(
 		if let Some(line) = function {
 			// git leaves the last character out.
 			let line = line.trim_end();
-			let last = line[..line.len().min(40)].trim_end().len().saturating_sub(1);
+			let last = line[..line.len().min(40)]
+				.trim_end()
+				.len()
+				.saturating_sub(1);
 			if last > 0 {
 				out.push(b' ');
 				out.extend_from_slice(&line[..last]);
@@ -1491,7 +1552,11 @@ fn combined_file(
 	}
 	let id = |node: Option<Node>| {
 		let id = node.map_or_else(|| git.null(), |node| node.id);
-		if options.full_index { id.to_string() } else { git.short_to(id, options.abbrev) }
+		if options.full_index {
+			id.to_string()
+		} else {
+			git.short_to(id, options.abbrev)
+		}
 	};
 	let list = |parts: Vec<String>| parts.join(",");
 	let named = |prefix: &str| {
@@ -1510,20 +1575,34 @@ fn combined_file(
 		if result.is_none() {
 			header.push(format!(
 				"deleted file mode {}",
-				list(parents.iter().map(|node| format!("{:06o}", mode(*node))).collect())
+				list(
+					parents
+						.iter()
+						.map(|node| format!("{:06o}", mode(*node)))
+						.collect()
+				)
 			));
 		} else if added {
 			header.push(format!("new file mode {:06o}", mode(result)));
 		} else {
 			header.push(format!(
 				"mode {}..{:06o}",
-				list(parents.iter().map(|node| format!("{:06o}", mode(*node))).collect()),
+				list(
+					parents
+						.iter()
+						.map(|node| format!("{:06o}", mode(*node)))
+						.collect()
+				),
 				mode(result)
 			));
 		}
 	}
 	if any && !binary {
-		header.push(if added { String::from("--- /dev/null") } else { format!("--- {}", named("a/")) });
+		header.push(if added {
+			String::from("--- /dev/null")
+		} else {
+			format!("--- {}", named("a/"))
+		});
 		header.push(if result.is_none() {
 			String::from("+++ /dev/null")
 		} else {
@@ -1684,8 +1763,9 @@ pub fn split<'a>(
 				if paths.is_empty() && revision(value)? {
 					if !dashed && git.root().is_ok() && exists(git, value) {
 						return Err(fatal(format_args!(
-							"ambiguous argument '{value}': both revision and filename\nUse '--' to separate \
-							 paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+							"ambiguous argument '{value}': both revision and filename\nUse '--' to \
+							 separate paths from revisions, like this:\n'git <command> [<revision>...] \
+							 -- [<file>...]'"
 						)));
 					}
 					continue;
@@ -1759,7 +1839,11 @@ pub fn diff(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			git.put(&sides.print(pairs, &options)?);
 			git.put(&extra);
 		}
-		if any && options.exit_code { Err(quiet(1)) } else { Ok(()) }
+		if any && options.exit_code {
+			Err(quiet(1))
+		} else {
+			Ok(())
+		}
 	};
 	let within = |mut tree: Tree| {
 		tree.retain(|path, _| paths.has(path.as_bstr()));
@@ -1784,12 +1868,14 @@ pub fn diff(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		let (gone, came) = git.changed(Some(git.tree_of(old)?), Some(git.tree_of(new)?))?;
 		return finish(&stored, within(gone), within(came), Vec::new());
 	}
-	let ids: Vec<Id> = objects.iter().map(|spec| git.need(spec)).collect::<Res<_>>()?;
+	let ids: Vec<Id> = objects
+		.iter()
+		.map(|spec| git.need(spec))
+		.collect::<Res<_>>()?;
 	let kinds: Vec<_> = ids.iter().map(|id| git.peel(*id)).collect::<Res<_>>()?;
 	if let [(gix::objs::Kind::Blob, a), (gix::objs::Kind::Blob, b)] = kinds.as_slice() {
-		let name = |spec: &str| -> BString {
-			spec.rsplit_once(':').map_or(spec, |(_, path)| path).into()
-		};
+		let name =
+			|spec: &str| -> BString { spec.rsplit_once(':').map_or(spec, |(_, path)| path).into() };
 		let node = |id: Id| Some(Node { mode: FILE, id });
 		let pair = Pair {
 			status:   'M',
@@ -1802,7 +1888,11 @@ pub fn diff(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		if a != b {
 			git.put(&stored.print(vec![pair], &options)?);
 		}
-		return if a != b && options.exit_code { Err(quiet(1)) } else { Ok(()) };
+		return if a != b && options.exit_code {
+			Err(quiet(1))
+		} else {
+			Ok(())
+		};
 	}
 	match ids.as_slice() {
 		[a, b] if !cached => {
@@ -1875,7 +1965,11 @@ pub fn diff(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 
 /// What a listing says of a path in conflict.
 fn unmerged(git: &Git<'_>, path: &BStr, options: &Options) -> Vec<u8> {
-	let name = if options.nul { path.to_owned() } else { format::quoted(git, path) };
+	let name = if options.nul {
+		path.to_owned()
+	} else {
+		format::quoted(git, path)
+	};
 	let end = if options.nul { "\0" } else { "\n" };
 	let mut text = Vec::new();
 	if options.raw {
@@ -1942,13 +2036,19 @@ pub fn diff_tree(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			if !no_id {
 				super::out!(git, "{}\n", commit.id);
 			}
-			let old = commit.parents.first().map(|id| git.tree_of(*id)).transpose()?;
+			let old = commit
+				.parents
+				.first()
+				.map(|id| git.tree_of(*id))
+				.transpose()?;
 			(old, commit.tree)
 		},
 		_ => {
 			return Err(Die {
 				code: 129,
-				text: String::from("usage: git diff-tree [<options>] <tree-ish> [<tree-ish>] [<path>...]\n"),
+				text: String::from(
+					"usage: git diff-tree [<options>] <tree-ish> [<tree-ish>] [<path>...]\n",
+				),
 			});
 		},
 	};
@@ -1959,7 +2059,11 @@ pub fn diff_tree(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 	let pairs = sides.pairs(gone, came, options.renames)?;
 	let any = !pairs.is_empty();
 	git.put(&sides.print(pairs, &options)?);
-	if any && options.exit_code { Err(quiet(1)) } else { Ok(()) }
+	if any && options.exit_code {
+		Err(quiet(1))
+	} else {
+		Ok(())
+	}
 }
 
 /// `git diff --no-index`: two files on disk.

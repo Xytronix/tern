@@ -2452,7 +2452,11 @@ impl<'a> Emitter<'a> {
 			Value::Colors(c) if !c.is_empty() => c[0],
 			_ => Rgba::new(0.0, 0.0, 0.0, 0.42),
 		};
-		let held_axis = doc.input.bar_axis().filter(|&(n, _)| n == node).map(|(_, a)| a);
+		let held_axis = doc
+			.input
+			.bar_axis()
+			.filter(|&(n, _)| n == node)
+			.map(|(_, a)| a);
 		let g = snapped.geometry(doc, node);
 		let bars = scrollbar::bars(doc, node, &g);
 		for (axis, bar) in bars.into_iter().enumerate() {
@@ -2472,9 +2476,13 @@ impl<'a> Emitter<'a> {
 					thumb.h += 2.0;
 				}
 				let fg = n.style.computed.color(Property::Color);
-				let stronger = base.premultiply().lerp(fg.premultiply(), 0.35).unpremultiply();
+				let stronger = base
+					.premultiply()
+					.lerp(fg.premultiply(), 0.35)
+					.unpremultiply();
 				let radii = gfx::Radii::all((policy.thumb + 2.0) * 0.5);
-				self.scene
+				self
+					.scene
 					.fill(thumb, radii, &gfx::Paint::Solid(stronger.fade(alpha)));
 			} else {
 				let paint = gfx::Paint::Solid(base.fade(alpha));

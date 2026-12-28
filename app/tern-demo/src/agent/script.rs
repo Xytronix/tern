@@ -17,11 +17,11 @@ use super::{
 };
 
 /// What the agent says of itself.
-pub(super) const ABOUT: &str =
-	"I'm the demo agent. I follow a script instead of thinking: no model runs here, and nothing \
-	 leaves this device. The files I change are real, though, and so are the approvals, questions \
-	 and subagents you see.\n\nConnect a computer in Tern to work with the real omp, or with Claude \
-	 Code, Codex and the others.";
+pub(super) const ABOUT: &str = "I'm the demo agent. I follow a script instead of thinking: no \
+                                model runs here, and nothing leaves this device. The files I \
+                                change are real, though, and so are the approvals, questions and \
+                                subagents you see.\n\nConnect a computer in Tern to work with the \
+                                real omp, or with Claude Code, Codex and the others.";
 
 /// Everything there is a script for, to tap.
 pub(super) const ALL: [(&str, &str); 9] = [
@@ -80,7 +80,8 @@ pub(super) fn answer(chat: &mut Chat, prompt: &Prompt) -> Told {
 			Ok(())
 		},
 		None => {
-			chat.think("Nothing in my script covers this. I should say so and offer what I can do.")?;
+			chat
+				.think("Nothing in my script covers this. I should say so and offer what I can do.")?;
 			chat.say(
 				"I don't have a script for that. I'm the demo agent: I only play the parts I was \
 				 written for, and no model runs here.\n\nConnect a computer in Tern and the real omp \
@@ -199,9 +200,7 @@ fn greeting(chat: &mut Chat, project: &Project, wanted: Option<String>) -> Told 
 
 /// Says that a run failed.
 fn failed(chat: &mut Chat) -> Told {
-	chat.say(
-		"That run failed; the output above says why. Say “undo” to put my change back.",
-	)
+	chat.say("That run failed; the output above says why. Say “undo” to put my change back.")
 }
 
 /// Adds the next test and runs them.
@@ -239,9 +238,7 @@ fn add_test(chat: &mut Chat, project: &Project) -> Told {
 	match chat.python(project, TESTS, "Running the tests")? {
 		None => chat.say("Not run, then. The test is in the file for when you want it."),
 		Some(ran) if ran.ok => passed(chat, &ran),
-		Some(_) => {
-			chat.say("It fails. Say “fix the failing test” and I'll look into it.")
-		},
+		Some(_) => chat.say("It fails. Say “fix the failing test” and I'll look into it."),
 	}
 }
 
@@ -324,7 +321,9 @@ fn fix_test(chat: &mut Chat, project: &Project) -> Told {
 		))?;
 	}
 	if BLANK.is_in(&tests) && !project::greets_blank(&source) {
-		chat.think("greet puts a blank name into the sentence as it is. It should fall back to a word.")?;
+		chat.think(
+			"greet puts a blank name into the sentence as it is. It should fall back to a word.",
+		)?;
 		match project::with_blank(&source) {
 			Some(changed) => source = changed,
 			None => return unknown_file(chat, GREET),
@@ -336,8 +335,8 @@ fn fix_test(chat: &mut Chat, project: &Project) -> Told {
 	}
 	if !chat.changed {
 		return chat.say(
-			"This failure isn't one my script knows, so I changed nothing. The output above names the \
-			 line; the real omp would take it from there.",
+			"This failure isn't one my script knows, so I changed nothing. The output above names \
+			 the line; the real omp would take it from there.",
 		);
 	}
 	match chat.python(project, TESTS, "Running the tests again")? {
@@ -428,8 +427,8 @@ fn explain(chat: &mut Chat, project: &Project) -> Told {
 /// Adds the section the README lacks.
 fn readme(chat: &mut Chat, project: &Project) -> Told {
 	chat.think(
-		"I'll check which sections the README has. The missing one should be written from what is in \
-		 the project.",
+		"I'll check which sections the README has. The missing one should be written from what is \
+		 in the project.",
 	)?;
 	let files = chat.list(project)?;
 	let old = if files.iter().any(|file| file == README) {
@@ -440,8 +439,8 @@ fn readme(chat: &mut Chat, project: &Project) -> Told {
 	let source = project.read(GREET);
 	let Some((heading, body)) = project::next_section(&old, source.as_deref(), &files) else {
 		return chat.say(
-			"The README already says how to run the project, how to test it and which files it has. I \
-			 have nothing to add.",
+			"The README already says how to run the project, how to test it and which files it has. \
+			 I have nothing to add.",
 		);
 	};
 	let text = project::with_section(&old, &project.name(), heading, &body);
@@ -481,16 +480,16 @@ fn undo(chat: &mut Chat, project: &Project) -> Told {
 
 /// Asks which greeting to use, and uses it.
 fn ask(chat: &mut Chat, project: &Project) -> Told {
-	const OPTIONS: &[(&str, &str)] = &[
-		("Friendly", "Hey there, Tern!"),
-		("Formal", "Good day, Tern!"),
-		("Pirate", "Ahoy, Tern!"),
-	];
+	const OPTIONS: &[(&str, &str)] =
+		&[("Friendly", "Hey there, Tern!"), ("Formal", "Good day, Tern!"), ("Pirate", "Ahoy, Tern!")];
 	const GREETINGS: [&str; 3] = ["Hey there", "Good day", "Ahoy"];
 	const QUESTION: &str = "How should the program greet people?";
 	chat.think("There are a few good answers here, so the user should pick.")?;
 	chat.say("One question before I touch the greeting.")?;
-	let options: Vec<String> = OPTIONS.iter().map(|(label, _)| (*label).to_owned()).collect();
+	let options: Vec<String> = OPTIONS
+		.iter()
+		.map(|(label, _)| (*label).to_owned())
+		.collect();
 	chat.call(
 		Call::Ask { question: QUESTION.to_owned(), options, picked: None },
 		Stage::Pending,
@@ -513,7 +512,8 @@ fn ask(chat: &mut Chat, project: &Project) -> Told {
 
 /// Shows what Markdown can hold.
 fn markdown(chat: &mut Chat) -> Told {
-	chat.think("A table, a code block, a diagram and a formula, all about the same small program.")?;
+	chat
+		.think("A table, a code block, a diagram and a formula, all about the same small program.")?;
 	chat.say(
 		"### A tour of Markdown\n\nReplies can mix **bold**, *italic*, `code`, ~~old~~ and \
 		 [links](https://commonmark.org).\n\n| Input | Output | Characters |\n| --- | --- | ---: \
@@ -582,8 +582,8 @@ fn plan(chat: &mut Chat, notes: Vec<String>) -> Told {
 	chat.todos(&phases(feature, 0, &notes), format!("0/{total}"))?;
 	chat.say(&format!("I have a plan: **{}**. Have a look before I start.", feature.title))?;
 	let mut changes = format!(
-		"1. Add `{name}` to `{GREET}`: it {does}.\n2. Test it in `{test}` and run that file.\n3. Add \
-		 a line about it to `{README}`.",
+		"1. Add `{name}` to `{GREET}`: it {does}.\n2. Test it in `{test}` and run that file.\n3. \
+		 Add a line about it to `{README}`.",
 		name = feature.name,
 		does = feature.does,
 		test = feature.test_path(),
@@ -805,7 +805,11 @@ fn review_code(source: Option<&str>, tested: bool) -> String {
 		"- `{GREET}` defines {} function{}, {}.",
 		functions.len(),
 		if functions.len() == 1 { "" } else { "s" },
-		if typed { "with return types" } else { "not all with a return type" }
+		if typed {
+			"with return types"
+		} else {
+			"not all with a return type"
+		}
 	));
 	findings.push(if project::greets_blank(source) {
 		"- A blank name is handled: it greets a friend.".to_owned()
@@ -826,9 +830,12 @@ fn review_docs(readme: Option<&str>, tested: bool) -> String {
 		return format!("- There is no `{README}`.");
 	};
 	let says = |heading: &str, yes: &str, no: &str| {
-		let has = readme
-			.lines()
-			.any(|line| line.trim_start_matches('#').trim().eq_ignore_ascii_case(heading));
+		let has = readme.lines().any(|line| {
+			line
+				.trim_start_matches('#')
+				.trim()
+				.eq_ignore_ascii_case(heading)
+		});
 		format!("- {}", if has { yes } else { no })
 	};
 	let mut findings = vec![says(

@@ -62,8 +62,12 @@ pub(super) struct State {
 /// Whether a variable the terminal gave is for the user to see: not one of
 /// Tern's own, a secret, or a path of the device the demo computer runs on.
 fn is_shown(name: &str, value: &str) -> bool {
-	!["TERN_", "KITTY_", "OSC", "HOME", "PWD", "OLDPWD"].iter().any(|own| name.starts_with(own))
-		&& !["TOKEN", "SECRET", "KEY"].iter().any(|secret| name.contains(secret))
+	!["TERN_", "KITTY_", "OSC", "HOME", "PWD", "OLDPWD"]
+		.iter()
+		.any(|own| name.starts_with(own))
+		&& !["TOKEN", "SECRET", "KEY"]
+			.iter()
+			.any(|secret| name.contains(secret))
 		&& (!value.contains('/') || value.starts_with(HOME))
 }
 
@@ -104,7 +108,11 @@ impl State {
 		] {
 			state.export(name, value);
 		}
-		for (name, value) in launch.env.iter().filter(|(name, value)| is_shown(name, value)) {
+		for (name, value) in launch
+			.env
+			.iter()
+			.filter(|(name, value)| is_shown(name, value))
+		{
 			state.export(name, value);
 		}
 		state.export("HOME", HOME);
@@ -132,7 +140,10 @@ impl State {
 			_ => {
 				return match name.parse::<usize>() {
 					Ok(at) => self.args.get(at - 1).cloned(),
-					Err(_) => self.variables.get(name).map(|variable| variable.value.clone()),
+					Err(_) => self
+						.variables
+						.get(name)
+						.map(|variable| variable.value.clone()),
 				};
 			},
 		})
@@ -148,7 +159,10 @@ impl State {
 
 	/// Whether programs see variable `name`.
 	pub(super) fn is_exported(&self, name: &str) -> bool {
-		self.variables.get(name).is_some_and(|variable| variable.exported)
+		self
+			.variables
+			.get(name)
+			.is_some_and(|variable| variable.exported)
 	}
 
 	/// Sets variable `name` for programs to see.
@@ -185,7 +199,11 @@ impl State {
 			.iter()
 			.filter(|(name, _)| !self.is_exported(name))
 			.cloned()
-			.chain(self.exported().map(|(name, value)| (name.to_owned(), value.to_owned())))
+			.chain(
+				self
+					.exported()
+					.map(|(name, value)| (name.to_owned(), value.to_owned())),
+			)
 			.collect()
 	}
 
@@ -217,7 +235,9 @@ fn load_history(home: &Path) -> Vec<String> {
 	let mut lines: Vec<String> = Vec::new();
 	let mut open = false;
 	for line in text.lines() {
-		let (line, goes_on) = line.strip_suffix('\\').map_or((line, false), |line| (line, true));
+		let (line, goes_on) = line
+			.strip_suffix('\\')
+			.map_or((line, false), |line| (line, true));
 		match lines.last_mut().filter(|_| open) {
 			Some(last) => {
 				last.push('\n');

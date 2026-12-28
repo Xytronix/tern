@@ -231,7 +231,7 @@ fn frame(app: &mut Tern, id: u64) -> Option<Frame> {
 		Some((path, named)) => (Place::new(own.host, path), Some(named)),
 		None => (own, None),
 	};
-	let (root, view) = changes::follow(app, dir);
+	let (root, view) = changes::follow(app, dir, Sheet::Block(id));
 	// Until the repository is read its snapshot is a placeholder (`HEAD`
 	// on `main`) or the cache's.
 	let branch = app

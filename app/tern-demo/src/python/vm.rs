@@ -55,7 +55,10 @@ impl Args {
 		let Self { name, pos, kw } = self;
 		if pos.len() > N {
 			let (few, s) = (if required < N { "at most" } else { "exactly" }, plural(N));
-			return Err(type_error(format!("{name}() takes {few} {N} argument{s} ({} given)", pos.len())));
+			return Err(type_error(format!(
+				"{name}() takes {few} {N} argument{s} ({} given)",
+				pos.len()
+			)));
 		}
 		let mut out = [const { None }; N];
 		for (slot, value) in out.iter_mut().zip(pos) {
@@ -83,12 +86,23 @@ impl Args {
 	/// All its arguments, each needed, none named.
 	pub(super) fn exactly<const N: usize>(self) -> R<[Value; N]> {
 		if let Some((key, _)) = self.kw.first() {
-			return Err(type_error(format!("{}() takes no keyword arguments, not '{key}'", self.name)));
+			return Err(type_error(format!(
+				"{}() takes no keyword arguments, not '{key}'",
+				self.name
+			)));
 		}
 		let given = self.pos.len();
 		self.pos.try_into().map_err(|_| {
-			let count = if N == 1 { String::from("one") } else { N.to_string() };
-			type_error(format!("{}() takes exactly {count} argument{} ({given} given)", self.name, plural(N)))
+			let count = if N == 1 {
+				String::from("one")
+			} else {
+				N.to_string()
+			};
+			type_error(format!(
+				"{}() takes exactly {count} argument{} ({given} given)",
+				self.name,
+				plural(N)
+			))
 		})
 	}
 
@@ -305,7 +319,11 @@ impl<'a> Vm<'a> {
 
 	/// Refuses to make something of `size` items or bytes.
 	pub(super) fn room(size: usize) -> R<()> {
-		if size > MAX_SIZE { Err(raise("MemoryError", "")) } else { Ok(()) }
+		if size > MAX_SIZE {
+			Err(raise("MemoryError", ""))
+		} else {
+			Ok(())
+		}
 	}
 
 	// Running.
@@ -468,7 +486,10 @@ impl<'a> Vm<'a> {
 					}
 				},
 				Op::LoadName(name) => {
-					let own = f.names.as_ref().and_then(|n| n.borrow().get(&name).cloned());
+					let own = f
+						.names
+						.as_ref()
+						.and_then(|n| n.borrow().get(&name).cloned());
 					let value = match own {
 						Some(value) => value,
 						None => self.global(f, name)?,
@@ -477,7 +498,10 @@ impl<'a> Vm<'a> {
 				},
 				Op::LoadNameOrCell(at) => {
 					let name = f.code.cells[at as usize];
-					let own = f.names.as_ref().and_then(|n| n.borrow().get(&name).cloned());
+					let own = f
+						.names
+						.as_ref()
+						.and_then(|n| n.borrow().get(&name).cloned());
 					let value = own.or_else(|| f.cells[at as usize].borrow().clone());
 					match value {
 						Some(value) => f.push(value),
@@ -651,7 +675,9 @@ impl<'a> Vm<'a> {
 				},
 				Op::DictUpdate | Op::DictMerge => {
 					let from = f.pop();
-					let Value::Dict(dict) = f.top(0) else { continue };
+					let Value::Dict(dict) = f.top(0) else {
+						continue;
+					};
 					let pairs = self.pairs(&from)?;
 					for (key, value) in pairs {
 						if matches!(op, Op::DictMerge) {
@@ -809,7 +835,9 @@ impl<'a> Vm<'a> {
 				Op::Function(at) => {
 					let kw_defaults = self.collect(&f.pop())?;
 					let defaults = self.collect(&f.pop())?;
-					let Value::Code(code) = &f.code.consts[at as usize] else { continue };
+					let Value::Code(code) = &f.code.consts[at as usize] else {
+						continue;
+					};
 					let function = Function {
 						defaults,
 						kw_defaults: code.defaulted.iter().copied().zip(kw_defaults).collect(),
@@ -827,11 +855,16 @@ impl<'a> Vm<'a> {
 				Op::Class(at) => {
 					let keywords = f.pop();
 					let bases = f.pop();
-					let Value::Code(code) = &f.code.consts[at as usize] else { continue };
+					let Value::Code(code) = &f.code.consts[at as usize] else {
+						continue;
+					};
 					let mut frame = Frame::new(Rc::clone(code), Rc::clone(&f.globals));
-					frame
-						.cells
-						.extend(code.captures.iter().map(|&cell| Rc::clone(&f.cells[cell as usize])));
+					frame.cells.extend(
+						code
+							.captures
+							.iter()
+							.map(|&cell| Rc::clone(&f.cells[cell as usize])),
+					);
 					frame.names = Some(Globals::default());
 					let keywords = self
 						.pairs(&keywords)?
@@ -886,7 +919,10 @@ impl<'a> Vm<'a> {
 					f.guards.pop();
 				},
 				Op::Caught => {
-					let caught = f.handling.last().map_or(Value::None, |e| Value::Instance(Rc::clone(&e.0)));
+					let caught = f
+						.handling
+						.last()
+						.map_or(Value::None, |e| Value::Instance(Rc::clone(&e.0)));
 					f.push(caught);
 				},
 				Op::Catches => {
@@ -901,16 +937,23 @@ impl<'a> Vm<'a> {
 					f.handling.pop();
 				},
 				Op::Reraise => {
-					return Err(f.handling.last().cloned().unwrap_or_else(|| {
-						raise("RuntimeError", "No active exception to reraise")
-					}));
+					return Err(
+						f.handling
+							.last()
+							.cloned()
+							.unwrap_or_else(|| raise("RuntimeError", "No active exception to reraise")),
+					);
 				},
 				Op::Raise(from) => {
 					let from = if from { Some(f.pop()) } else { None };
 					let what = f.pop();
 					let error = self.exception(&what)?;
 					if let Some(from) = from {
-						let cause = if from.is_none() { None } else { Some(self.exception(&from)?) };
+						let cause = if from.is_none() {
+							None
+						} else {
+							Some(self.exception(&from)?)
+						};
 						let mut raised = error.0.raised.borrow_mut();
 						raised.quiet = true;
 						raised.cause = cause;
@@ -962,7 +1005,9 @@ impl<'a> Vm<'a> {
 					f.push(Value::Bool(stop));
 				},
 				Op::Import(at) => {
-					let Value::Str(path) = f.code.consts[at as usize].clone() else { continue };
+					let Value::Str(path) = f.code.consts[at as usize].clone() else {
+						continue;
+					};
 					let module = self.import(&path, &f.code.source)?;
 					f.push(module);
 				},
@@ -972,7 +1017,9 @@ impl<'a> Vm<'a> {
 					f.push(value);
 				},
 				Op::ImportAll => {
-					let Value::Module(module) = f.pop() else { continue };
+					let Value::Module(module) = f.pop() else {
+						continue;
+					};
 					let listed = module.names.borrow().get(&sym::ALL_).cloned();
 					let wanted: Option<Vec<Sym>> = match listed {
 						Some(listed) => Some(
@@ -1117,7 +1164,8 @@ impl<'a> Vm<'a> {
 		let Some(new) = class.lookup(sym::NEW) else {
 			return Err(type_error(format!("cannot create '{}' instances", class.name)));
 		};
-		let mut given = Args { name: "", pos: Vec::with_capacity(args.pos.len() + 1), kw: Vec::new() };
+		let mut given =
+			Args { name: "", pos: Vec::with_capacity(args.pos.len() + 1), kw: Vec::new() };
 		given.pos.push(Value::Class(Rc::clone(class)));
 		given.pos.extend(args.pos.iter().cloned());
 		given.kw.clone_from(&args.kw);
@@ -1153,7 +1201,11 @@ impl<'a> Vm<'a> {
 	}
 
 	/// The class a finished class body makes.
-	fn class(&mut self, frame: &Frame, (bases, keywords): (Vec<Value>, Vec<(Sym, Value)>)) -> R<Value> {
+	fn class(
+		&mut self,
+		frame: &Frame,
+		(bases, keywords): (Vec<Value>, Vec<(Sym, Value)>),
+	) -> R<Value> {
 		let names = frame
 			.names
 			.as_ref()
@@ -1182,7 +1234,9 @@ impl<'a> Vm<'a> {
 		let mut classes: Vec<Rc<Class>> = Vec::new();
 		for base in bases {
 			match base {
-				Value::Class(base) if matches!(base.ty, Ty::Bool | Ty::NoneType | Ty::Range | Ty::Slice) => {
+				Value::Class(base)
+					if matches!(base.ty, Ty::Bool | Ty::NoneType | Ty::Range | Ty::Slice) =>
+				{
 					return Err(type_error(format!(
 						"type '{}' is not an acceptable base type",
 						base.name
@@ -1221,7 +1275,11 @@ impl<'a> Vm<'a> {
 				_ => continue,
 			};
 			let qualified = Value::from(format!("{name}.{key}"));
-			function.attrs.borrow_mut().entry(sym::QUALNAME).or_insert(qualified);
+			function
+				.attrs
+				.borrow_mut()
+				.entry(sym::QUALNAME)
+				.or_insert(qualified);
 		}
 		Ok(Rc::new(Class {
 			name: Sym::new(name),
@@ -1247,12 +1305,17 @@ impl<'a> Vm<'a> {
 			if let Value::Instance(instance) = &value
 				&& let Some(set_name) = instance.class.custom(sym::SET_NAME)
 			{
-				let args = vec![value.clone(), Value::Class(Rc::clone(class)), Value::from(&*name.text())];
+				let args =
+					vec![value.clone(), Value::Class(Rc::clone(class)), Value::from(&*name.text())];
 				self.call_with(&set_name, args)?;
 			}
 		}
 		let hook = class.above.iter().find_map(|above| {
-			if above.builtin { None } else { above.names.borrow().get(&sym::INIT_SUBCLASS).cloned() }
+			if above.builtin {
+				None
+			} else {
+				above.names.borrow().get(&sym::INIT_SUBCLASS).cloned()
+			}
 		});
 		if let Some(hook) = hook {
 			let hook = match hook {
@@ -1343,8 +1406,11 @@ impl<'a> Vm<'a> {
 			Value::Range(range) => {
 				Iter::Range { next: range.start, left: range.len(), step: range.step }
 			},
-			Value::Dict(dict) | Value::Set(dict) | Value::Frozen(dict) => {
-				Iter::Dict { dict: Rc::clone(dict), part: Part::Keys, at: 0, len: dict.borrow().len() }
+			Value::Dict(dict) | Value::Set(dict) | Value::Frozen(dict) => Iter::Dict {
+				dict: Rc::clone(dict),
+				part: Part::Keys,
+				at:   0,
+				len:  dict.borrow().len(),
 			},
 			Value::View(dict, part) => {
 				Iter::Dict { dict: Rc::clone(dict), part: *part, at: 0, len: dict.borrow().len() }
@@ -1656,19 +1722,33 @@ impl<'a> Vm<'a> {
 	/// The names `object` has.
 	pub(super) fn dir(&self, object: &Value) -> Vec<Sym> {
 		let of_class = |class: &Class, out: &mut Names| {
-			for each in std::iter::once(&class.names).chain(class.above.iter().map(|above| &above.names)) {
+			for each in
+				std::iter::once(&class.names).chain(class.above.iter().map(|above| &above.names))
+			{
 				out.extend(each.borrow().keys().map(|name| (*name, Value::None)));
 			}
 		};
 		let mut out = Names::default();
 		match object {
 			Value::Module(module) => {
-				out.extend(module.names.borrow().keys().map(|name| (*name, Value::None)));
+				out.extend(
+					module
+						.names
+						.borrow()
+						.keys()
+						.map(|name| (*name, Value::None)),
+				);
 			},
 			Value::Class(class) => of_class(class, &mut out),
 			_ => {
 				if let Value::Instance(instance) = object {
-					out.extend(instance.attrs.borrow().keys().map(|name| (*name, Value::None)));
+					out.extend(
+						instance
+							.attrs
+							.borrow()
+							.keys()
+							.map(|name| (*name, Value::None)),
+					);
 				}
 				of_class(&types::class_of(object), &mut out);
 			},
@@ -1804,7 +1884,9 @@ impl<'a> Vm<'a> {
 	/// `value`, an attribute of `class`, as `object` sees it.
 	fn bound(&mut self, value: &Value, object: &Value, class: &Rc<Class>) -> R<Value> {
 		Ok(match value {
-			Value::Func(_) | Value::Native(_) => Value::Method(Rc::new((object.clone(), value.clone()))),
+			Value::Func(_) | Value::Native(_) => {
+				Value::Method(Rc::new((object.clone(), value.clone())))
+			},
 			Value::ClassMethod(function) => {
 				Value::Method(Rc::new((Value::Class(Rc::clone(class)), (**function).clone())))
 			},
@@ -1840,7 +1922,12 @@ impl<'a> Vm<'a> {
 
 	/// Calls the special method `name` a class written in Python gave
 	/// `object`; `None` when there is none.
-	pub(super) fn custom(&mut self, object: &Value, name: Sym, args: Vec<Value>) -> R<Option<Value>> {
+	pub(super) fn custom(
+		&mut self,
+		object: &Value,
+		name: Sym,
+		args: Vec<Value>,
+	) -> R<Option<Value>> {
 		let Value::Instance(instance) = object else {
 			return Ok(None);
 		};
@@ -1881,7 +1968,9 @@ impl<'a> Vm<'a> {
 								),
 							));
 						}
-						return self.call_with(&property.set, vec![object.clone(), value]).map(drop);
+						return self
+							.call_with(&property.set, vec![object.clone(), value])
+							.map(drop);
 					},
 					Some(Value::Instance(descriptor)) => {
 						if let Some(set) = descriptor.class.custom(sym::SET) {
@@ -1892,9 +1981,12 @@ impl<'a> Vm<'a> {
 					_ => {},
 				}
 				if let Some(slots) = instance.class.custom(sym::SLOTS)
-					&& instance.class.above.iter().all(|class| {
-						class.builtin || class.names.borrow().contains_key(&sym::SLOTS)
-					}) {
+					&& instance
+						.class
+						.above
+						.iter()
+						.all(|class| class.builtin || class.names.borrow().contains_key(&sym::SLOTS))
+				{
 					let slots = match slots {
 						Value::Str(_) => vec![slots],
 						_ => self.collect(&slots)?,
@@ -1942,7 +2034,9 @@ impl<'a> Vm<'a> {
 				if let Some(Value::Property(property)) = instance.class.custom(name)
 					&& !property.del.is_none()
 				{
-					return self.call_with(&property.del, vec![object.clone()]).map(drop);
+					return self
+						.call_with(&property.del, vec![object.clone()])
+						.map(drop);
 				}
 				instance.attrs.borrow_mut().shift_remove(&name)
 			},
@@ -1963,7 +2057,10 @@ impl<'a> Vm<'a> {
 		let level = path.len() - path.trim_start_matches('.').len();
 		let name = &path[level..];
 		if level > 0 && from.own {
-			return Err(raise("ImportError", "attempted relative import with no known parent package"));
+			return Err(raise(
+				"ImportError",
+				"attempted relative import with no known parent package",
+			));
 		}
 		let mut parts = name.split('.');
 		let first = parts.next().unwrap_or(name);
@@ -2029,11 +2126,14 @@ impl<'a> Vm<'a> {
 		}
 		let names = Globals::default();
 		names.borrow_mut().insert(sym::NAME, Value::from(name));
-		let module = Value::Module(Rc::new(Module { name: Rc::from(name), names: Rc::clone(&names) }));
+		let module =
+			Value::Module(Rc::new(Module { name: Rc::from(name), names: Rc::clone(&names) }));
 		// A folder's file wins over a module of the same name, as in Python.
 		let (text, shown, own) = if let Some((path, text)) = files::module(self.state, name) {
 			let shown = files::shown(self.state, &path);
-			names.borrow_mut().insert(sym::FILE, Value::from(shown.as_str()));
+			names
+				.borrow_mut()
+				.insert(sym::FILE, Value::from(shown.as_str()));
 			(text, shown, false)
 		} else if modules::fill(self, name, &names)? {
 			self.state.modules.insert(key, module.clone());
@@ -2105,7 +2205,10 @@ fn bind(function: &Function, args: Args, locals: &mut [Option<Value>]) -> R<()> 
 			let key = Value::from(&*key.text());
 			rest.push(super::ops::hash_str(&key), key, value);
 		} else {
-			return Err(type_error(format!("{}() got an unexpected keyword argument '{key}'", name())));
+			return Err(type_error(format!(
+				"{}() got an unexpected keyword argument '{key}'",
+				name()
+			)));
 		}
 	}
 	if let Some(rest) = rest {
@@ -2190,9 +2293,9 @@ fn catches(class: &Rc<Class>, by: &Value) -> R<bool> {
 			}
 			Ok(false)
 		},
-		_ => Err(type_error(
-			"catching classes that do not inherit from BaseException is not allowed",
-		)),
+		_ => {
+			Err(type_error("catching classes that do not inherit from BaseException is not allowed"))
+		},
 	}
 }
 
@@ -2279,7 +2382,11 @@ fn nearest(text: &str, among: impl Iterator<Item = Sym>) -> Option<Rc<str>> {
 	}
 	among
 		.map(|name| name.text())
-		.filter(|name| !name.starts_with(['#', '.']) && &**name != text && name.starts_with('_') == text.starts_with('_'))
+		.filter(|name| {
+			!name.starts_with(['#', '.'])
+				&& &**name != text
+				&& name.starts_with('_') == text.starts_with('_')
+		})
 		.map(|name| (distance(text, &name), name))
 		.filter(|(distance, _)| *distance <= most)
 		.min_by_key(|(distance, _)| *distance)

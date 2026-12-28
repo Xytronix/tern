@@ -152,7 +152,10 @@ pub fn commit(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			Arg::Short('n' | 'v') => {},
 			Arg::Long("no-verify" | "no-gpg-sign" | "no-post-rewrite" | "no-status" | "verbose") => {},
 			Arg::Short('S') | Arg::Long("gpg-sign") => return Err(unsigned()),
-			Arg::Short('e') | Arg::Long("edit") | Arg::Short('p') | Arg::Long("patch" | "interactive") => {
+			Arg::Short('e')
+			| Arg::Long("edit")
+			| Arg::Short('p')
+			| Arg::Long("patch" | "interactive") => {
 				return Err(args.refused("this git asks nothing; use -m <message>"));
 			},
 			Arg::Dashes => {},
@@ -197,7 +200,11 @@ pub fn commit(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		if merging.exists() && !request.include {
 			return Err(fatal("cannot do a partial commit during a merge."));
 		}
-		let tree = old.as_ref().map(|old| git.tree(old.tree)).transpose()?.unwrap_or_default();
+		let tree = old
+			.as_ref()
+			.map(|old| git.tree(old.tree))
+			.transpose()?
+			.unwrap_or_default();
 		if let Some(missing) = paths.missing(
 			index
 				.entries
@@ -215,7 +222,11 @@ pub fn commit(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			picked = Some(with_paths(&index, tree, &paths));
 		}
 	} else if request.only && request.amend {
-		let tree = old.as_ref().map(|old| git.tree(old.tree)).transpose()?.unwrap_or_default();
+		let tree = old
+			.as_ref()
+			.map(|old| git.tree(old.tree))
+			.transpose()?
+			.unwrap_or_default();
 		picked = Some(with_paths(&index, tree, &paths));
 	} else if request.only || request.include {
 		return Err(fatal("No paths with --include/--only does not make sense."));
@@ -254,9 +265,9 @@ pub fn commit(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			index.save(git)?;
 			out!(
 				git,
-				"You asked to amend the most recent commit, but doing so would make\nit empty. You can \
-				 repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git \
-				 reset HEAD^\".\n"
+				"You asked to amend the most recent commit, but doing so would make\nit empty. You \
+				 can repeat your command with --allow-empty, or you can\nremove the commit entirely \
+				 with \"git reset HEAD^\".\n"
 			);
 			return Err(quiet(1));
 		}
@@ -267,7 +278,11 @@ pub fn commit(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		if !request.silent {
 			status::long(git, &Paths::default())?;
 		}
-		return if request.dry && !empty { Ok(()) } else { Err(quiet(1)) };
+		return if request.dry && !empty {
+			Ok(())
+		} else {
+			Err(quiet(1))
+		};
 	}
 	let mut message = match request.message {
 		Some(message) => message,
@@ -364,7 +379,11 @@ pub fn summary(git: &Git<'_>, id: Id, dated: bool) -> Res {
 		Head::Branch { name, .. } => super::refs::short(&name).to_owned(),
 		Head::Detached(_) => String::from("detached HEAD"),
 	};
-	let root = if commit.parents.is_empty() { " (root-commit)" } else { "" };
+	let root = if commit.parents.is_empty() {
+		" (root-commit)"
+	} else {
+		""
+	};
 	out!(git, "[{on}{root} {}] {}\n", git.short(id), commit.subject());
 	let (a, c) = (&commit.author, &commit.committer);
 	if (&a.name, &a.email) != (&c.name, &c.email) {
@@ -374,7 +393,11 @@ pub fn summary(git: &Git<'_>, id: Id, dated: bool) -> Res {
 		out!(git, " Date: {}\n", DateMode::Default.show(a));
 	}
 	if commit.parents.len() < 2 {
-		let old = commit.parents.first().map(|id| git.tree_of(*id)).transpose()?;
+		let old = commit
+			.parents
+			.first()
+			.map(|id| git.tree_of(*id))
+			.transpose()?;
 		let (gone, came) = git.changed(old, Some(commit.tree))?;
 		let mut options = diff::Options::new(git);
 		options.shortstat = true;

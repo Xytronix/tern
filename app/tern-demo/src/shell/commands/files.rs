@@ -38,7 +38,13 @@ pub(super) const COMMANDS: &[Command] = &[
 		options: &[],
 		run:     cd,
 	},
-	Command { name: "pwd", about: "print the directory", usage: "", options: &[], run: pwd },
+	Command {
+		name:    "pwd",
+		about:   "print the directory",
+		usage:   "",
+		options: &[],
+		run:     pwd,
+	},
 	Command {
 		name:    "mkdir",
 		about:   "make directories",
@@ -148,7 +154,11 @@ fn mode(meta: &Metadata) -> String {
 		"-"
 	});
 	for (i, letter) in "rwxrwxrwx".chars().enumerate() {
-		out.push(if bits & (0o400 >> i) != 0 { letter } else { '-' });
+		out.push(if bits & (0o400 >> i) != 0 {
+			letter
+		} else {
+			'-'
+		});
 	}
 	out
 }
@@ -161,7 +171,9 @@ fn time(meta: &Metadata, now: &Zoned) -> String {
 		.and_then(|time| Timestamp::try_from(time).ok())
 		.unwrap_or_default()
 		.to_zoned(TimeZone::system());
-	let old = now.checked_sub(OLD_MONTHS.months()).is_ok_and(|limit| changed < limit);
+	let old = now
+		.checked_sub(OLD_MONTHS.months())
+		.is_ok_and(|limit| changed < limit);
 	changed
 		.strftime(if old { "%b %e  %Y" } else { "%b %e %H:%M" })
 		.to_string()
@@ -169,7 +181,10 @@ fn time(meta: &Metadata, now: &Zoned) -> String {
 
 /// A name as a terminal can show it.
 fn printable(name: &str) -> String {
-	name.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+	name
+		.chars()
+		.map(|c| if c.is_control() { '?' } else { c })
+		.collect()
 }
 
 impl Shown {
@@ -219,7 +234,11 @@ fn ls(cx: &mut Cx<'_>) -> Done {
 			Ok((path, meta)) => {
 				let dir = meta.is_dir() && !options.has('d');
 				let shown = Shown { name: printable(name), path, meta };
-				if dir { dirs.push(shown) } else { files.push(shown) }
+				if dir {
+					dirs.push(shown)
+				} else {
+					files.push(shown)
+				}
 			},
 			Err(error) => {
 				failed = true;
@@ -257,11 +276,7 @@ fn ls(cx: &mut Cx<'_>) -> Done {
 				let name = entry.file_name().to_string_lossy().into_owned();
 				let hidden = name.starts_with('.') && !all && !options.has('A');
 				(!hidden).then_some(())?;
-				Some(Shown {
-					name: printable(&name),
-					meta: entry.metadata().ok()?,
-					path: entry.path(),
-				})
+				Some(Shown { name: printable(&name), meta: entry.metadata().ok()?, path: entry.path() })
 			})
 			.collect();
 		if options.has('R') {
@@ -324,7 +339,11 @@ fn list(cx: &mut Cx<'_>, options: &super::Options, mut files: Vec<Shown>, total:
 		return Ok(());
 	}
 	let extra = usize::from(mark);
-	let widest = files.iter().map(|file| xutf::width_str(&file.name)).max().unwrap_or(0);
+	let widest = files
+		.iter()
+		.map(|file| xutf::width_str(&file.name))
+		.max()
+		.unwrap_or(0);
 	let width = widest + extra + 2;
 	// The last column needs no gap after it.
 	let columns = ((cx.io.cols() + 2) / width).max(1);
@@ -351,13 +370,21 @@ fn list_long(
 	mark: bool,
 ) -> Done<()> {
 	let size = |meta: &Metadata| {
-		if options.has('h') { human(meta.len()) } else { meta.len().to_string() }
+		if options.has('h') {
+			human(meta.len())
+		} else {
+			meta.len().to_string()
+		}
 	};
 	if total {
 		let blocks: u64 = files.iter().map(|file| unix(&file.meta).2).sum();
 		write!(cx.io, "total {blocks}\n")?;
 	}
-	let width = files.iter().map(|file| size(&file.meta).len()).max().unwrap_or(0);
+	let width = files
+		.iter()
+		.map(|file| size(&file.meta).len())
+		.max()
+		.unwrap_or(0);
 	let links = files
 		.iter()
 		.map(|file| unix(&file.meta).1.to_string().len())
@@ -393,10 +420,12 @@ fn cd(cx: &mut Cx<'_>) -> Done {
 		[name] => (name.as_str(), cx.path(name)),
 		_ => return cx.fail("too many arguments"),
 	};
-	let dir = dir.and_then(|dir| if dir.metadata()?.is_dir() {
-		Ok(dir)
-	} else {
-		Err(io::ErrorKind::NotADirectory.into())
+	let dir = dir.and_then(|dir| {
+		if dir.metadata()?.is_dir() {
+			Ok(dir)
+		} else {
+			Err(io::ErrorKind::NotADirectory.into())
+		}
 	});
 	match dir {
 		Ok(dir) => {
@@ -426,7 +455,11 @@ fn mkdir(cx: &mut Cx<'_>) -> Done {
 	}
 	let mut code = 0;
 	for name in &options.rest {
-		let made = if options.has('p') { make_all(cx, name) } else { cx.path(name).and_then(fs::create_dir) };
+		let made = if options.has('p') {
+			make_all(cx, name)
+		} else {
+			cx.path(name).and_then(fs::create_dir)
+		};
 		match made {
 			Ok(()) if options.has('v') => write!(cx.io, "{name}\n")?,
 			Ok(()) => {},
@@ -440,7 +473,10 @@ fn mkdir(cx: &mut Cx<'_>) -> Done {
 fn make_all(cx: &Cx<'_>, name: &str) -> io::Result<()> {
 	// Each part on its own: a path is only known to stay inside the home
 	// once what is above it is there.
-	let ends = name.match_indices('/').map(|(at, _)| at).chain([name.len()]);
+	let ends = name
+		.match_indices('/')
+		.map(|(at, _)| at)
+		.chain([name.len()]);
 	for end in ends.filter(|&end| end > 0) {
 		let path = match cx.path(&name[..end]) {
 			// `/Users` is above the home and not to be made.
@@ -506,7 +542,10 @@ fn touch(cx: &mut Cx<'_>) -> Done {
 /// directory to put them in. `None` when they make no sense, which the user
 /// was told.
 fn operands(cx: &mut Cx<'_>, names: &[String]) -> Done<Option<(Vec<String>, String, bool)>> {
-	let Some((target, sources)) = names.split_last().filter(|(_, sources)| !sources.is_empty()) else {
+	let Some((target, sources)) = names
+		.split_last()
+		.filter(|(_, sources)| !sources.is_empty())
+	else {
 		cx.misused("missing operand")?;
 		return Ok(None);
 	};
@@ -526,7 +565,14 @@ fn inside(cx: &Cx<'_>, source: &str, target: &str) -> io::Result<(String, PathBu
 	let shown = format!("{}/{}", target.trim_end_matches('/'), leaf.to_string_lossy());
 	let path = dir.join(leaf);
 	// A link there leads where it leads: ask the way again.
-	Ok((shown.clone(), if path.is_symlink() { cx.path(&shown)? } else { path }))
+	Ok((
+		shown.clone(),
+		if path.is_symlink() {
+			cx.path(&shown)?
+		} else {
+			path
+		},
+	))
 }
 
 fn cp(cx: &mut Cx<'_>) -> Done {
@@ -666,7 +712,11 @@ fn mv(cx: &mut Cx<'_>) -> Done {
 /// a real one stays by the directory itself.
 fn follow(cx: &mut Cx<'_>, from: &Path, to: &Path) {
 	if let Ok(rest) = cx.shell.state.cwd.strip_prefix(from) {
-		let cwd = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+		let cwd = if rest.as_os_str().is_empty() {
+			to.to_path_buf()
+		} else {
+			to.join(rest)
+		};
 		let before = cx.shell.state.before.clone();
 		cx.shell.state.enter(cwd);
 		cx.shell.state.before = before;
@@ -680,12 +730,18 @@ fn rm(cx: &mut Cx<'_>) -> Done {
 	};
 	let force = options.has('f');
 	if options.rest.is_empty() {
-		return if force { Ok(0) } else { cx.misused("missing operand") };
+		return if force {
+			Ok(0)
+		} else {
+			cx.misused("missing operand")
+		};
 	}
 	let deep = options.has('R') || options.has('r');
 	let mut code = 0;
 	for name in &options.rest {
-		let path = cx.link_path(name).and_then(|path| Ok((path.symlink_metadata()?, path)));
+		let path = cx
+			.link_path(name)
+			.and_then(|path| Ok((path.symlink_metadata()?, path)));
 		let (meta, path) = match path {
 			Ok(found) => found,
 			Err(error) if force && error.kind() == io::ErrorKind::NotFound => continue,
@@ -694,7 +750,11 @@ fn rm(cx: &mut Cx<'_>) -> Done {
 				continue;
 			},
 		};
-		let leaf = name.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+		let leaf = name
+			.trim_end_matches('/')
+			.rsplit('/')
+			.next()
+			.unwrap_or_default();
 		if path == cx.shell.state.vfs.home() {
 			code = cx.fail("the home directory may not be removed; `rm -rf ~/*` empties it")?;
 			continue;
@@ -711,7 +771,11 @@ fn rm(cx: &mut Cx<'_>) -> Done {
 			code = code.max(remove_all(cx, &path, name, options.has('v'))?);
 			continue;
 		}
-		let removed = if meta.is_dir() { fs::remove_dir(&path) } else { fs::remove_file(&path) };
+		let removed = if meta.is_dir() {
+			fs::remove_dir(&path)
+		} else {
+			fs::remove_file(&path)
+		};
 		match removed {
 			Ok(()) if options.has('v') => write!(cx.io, "{name}\n")?,
 			Ok(()) => {},
@@ -748,7 +812,9 @@ fn remove_all(cx: &mut Cx<'_>, path: &Path, name: &str, verbose: bool) -> Done {
 /// is none.
 fn changed_mode(text: &str, bits: u32) -> Option<u32> {
 	if text.starts_with(|c: char| c.is_ascii_digit()) {
-		return u32::from_str_radix(text, 8).ok().filter(|mode| *mode <= 0o7777);
+		return u32::from_str_radix(text, 8)
+			.ok()
+			.filter(|mode| *mode <= 0o7777);
 	}
 	let mut bits = bits & 0o7777;
 	for clause in text.split(',') {
@@ -853,7 +919,10 @@ fn du(cx: &mut Cx<'_>) -> Done {
 	}
 	let mut code = 0;
 	for name in &options.rest {
-		match cx.path(name).and_then(|path| Ok((path.symlink_metadata()?, path))) {
+		match cx
+			.path(name)
+			.and_then(|path| Ok((path.symlink_metadata()?, path)))
+		{
 			Ok((_, path)) => {
 				measure(cx, &options, &path, name, depth, true)?;
 			},
@@ -877,11 +946,19 @@ fn measure(
 	let dir = meta.as_ref().is_some_and(Metadata::is_dir);
 	let mut total = meta.map_or(0, |meta| unix(&meta).2);
 	if dir {
-		let mut entries: Vec<PathBuf> =
-			fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+		let mut entries: Vec<PathBuf> = fs::read_dir(path)
+			.into_iter()
+			.flatten()
+			.flatten()
+			.map(|entry| entry.path())
+			.collect();
 		entries.sort_unstable();
 		for entry in entries {
-			let leaf = entry.file_name().unwrap_or_default().to_string_lossy().into_owned();
+			let leaf = entry
+				.file_name()
+				.unwrap_or_default()
+				.to_string_lossy()
+				.into_owned();
 			total += if depth == 0 {
 				blocks(&entry)
 			} else {
@@ -910,8 +987,8 @@ fn df(cx: &mut Cx<'_>) -> Done {
 	let used = human(blocks(cx.shell.state.vfs.home()) * 512);
 	write!(
 		cx.io,
-		"Filesystem    Used Mounted on\ndemo       {used:>7} {}\n\nThe demo computer has no disk of its \
-		 own: its files are kept in the app.\n",
+		"Filesystem    Used Mounted on\ndemo       {used:>7} {}\n\nThe demo computer has no disk of \
+		 its own: its files are kept in the app.\n",
 		crate::shell::vfs::HOME
 	)?;
 	Ok(0)

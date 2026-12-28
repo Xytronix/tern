@@ -41,6 +41,15 @@ pub(super) fn at(
 	})
 }
 
+impl Document {
+	/// Stops drawing `node`'s vertical overlay scrollbar, for a widget that
+	/// shows its own; the horizontal one stays.
+	pub fn replace_vertical_scrollbar(&mut self, node: NodeId) {
+		self.node_mut(node).input.own_bar = true;
+		self.mark_repaint(node);
+	}
+}
+
 /// Makes `held` the container and axis whose scrollbar the pointer holds
 /// ([`super::InputState::bar`]). The one that lets go keeps showing for the
 /// usual hold and fade after a scroll.

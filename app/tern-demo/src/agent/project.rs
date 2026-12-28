@@ -152,9 +152,7 @@ pub(super) fn with_blank(source: &str) -> Option<String> {
 	source.contains(&line).then(|| {
 		source.replacen(
 			&line,
-			&format!(
-				"    who = name.strip() or \"friend\"\n    return f\"{greeting}, {{who}}!\"\n"
-			),
+			&format!("    who = name.strip() or \"friend\"\n    return f\"{greeting}, {{who}}!\"\n"),
 			1,
 		)
 	})
@@ -230,7 +228,9 @@ pub(super) fn with_case(tests: Option<&str>, case: Case, greeting: &str) -> Opti
 	let main = tests.find(MAIN)?;
 	let report = main + tests[main..].rfind("    print(\"")?;
 	let count = tests[..main].matches("\ndef test_").count() + 1;
-	let after = tests[report..].find('\n').map_or("", |end| &tests[report + end + 1..]);
+	let after = tests[report..]
+		.find('\n')
+		.map_or("", |end| &tests[report + end + 1..]);
 	Some(format!(
 		"{}{code}\n\n{}    {name}()\n    print(\"{count} passed\")\n{after}",
 		&tests[..main],
@@ -243,12 +243,15 @@ pub(super) fn with_case(tests: Option<&str>, case: Case, greeting: &str) -> Opti
 pub(super) fn expecting(tests: &str, greeting: &str) -> Option<String> {
 	let mut changed = String::with_capacity(tests.len());
 	for line in tests.split_inclusive('\n') {
-		let old = line.contains("assert greet(").then_some(line).and_then(|line| {
-			const SAYS: &str = "== \"";
-			let start = line.find(SAYS)? + SAYS.len();
-			let len = line[start..].rfind(", ")?;
-			Some(start..start + len)
-		});
+		let old = line
+			.contains("assert greet(")
+			.then_some(line)
+			.and_then(|line| {
+				const SAYS: &str = "== \"";
+				let start = line.find(SAYS)? + SAYS.len();
+				let len = line[start..].rfind(", ")?;
+				Some(start..start + len)
+			});
 		match old {
 			Some(old) => {
 				changed.push_str(&line[..old.start]);
@@ -288,8 +291,8 @@ const FEATURES: [Feature; 2] = [
 		code:   "def part_of_day(hour: int) -> str:\n    if hour < 12:\n        return \"Good \
 		         morning\"\n    if hour < 18:\n        return \"Good afternoon\"\n    return \"Good \
 		         evening\"\n",
-		checks: "    assert part_of_day(8) == \"Good morning\"\n    assert part_of_day(12) == \"Good \
-		         afternoon\"\n    assert part_of_day(18) == \"Good evening\"\n",
+		checks: "    assert part_of_day(8) == \"Good morning\"\n    assert part_of_day(12) == \
+		         \"Good afternoon\"\n    assert part_of_day(18) == \"Good evening\"\n",
 	},
 	Feature {
 		title:  "Greet several people at once",
@@ -297,10 +300,10 @@ const FEATURES: [Feature; 2] = [
 		why:    "`greet` takes one name. A guest list needs a line per person, and the callers \
 		         should not have to write that loop themselves.",
 		does:   "greets every name of a list, one line each",
-		code:   "def greet_all(names: list) -> str:\n    return \"\\n\".join([greet(name) for name in \
-		         names])\n",
-		checks: "    lines = greet_all([\"Ada\", \"Grace\"]).split(\"\\n\")\n    assert len(lines) == \
-		         2\n    assert \"Ada\" in lines[0]\n    assert \"Grace\" in lines[1]\n",
+		code:   "def greet_all(names: list) -> str:\n    return \"\\n\".join([greet(name) for name \
+		         in names])\n",
+		checks: "    lines = greet_all([\"Ada\", \"Grace\"]).split(\"\\n\")\n    assert len(lines) \
+		         == 2\n    assert \"Ada\" in lines[0]\n    assert \"Grace\" in lines[1]\n",
 	},
 ];
 
@@ -373,9 +376,12 @@ pub(super) fn next_section(
 		("Files", body)
 	};
 	let has = |heading: &str| {
-		readme
-			.lines()
-			.any(|line| line.trim_start_matches('#').trim().eq_ignore_ascii_case(heading))
+		readme.lines().any(|line| {
+			line
+				.trim_start_matches('#')
+				.trim()
+				.eq_ignore_ascii_case(heading)
+		})
 	};
 	let mut sections = Vec::with_capacity(3);
 	if source.is_some() {

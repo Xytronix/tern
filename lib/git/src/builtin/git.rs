@@ -132,19 +132,19 @@ pub struct TagObject {
 
 /// A command's repository.
 pub(crate) struct Git<'a> {
-	cx:          &'a Cx<'a>,
+	cx:         &'a Cx<'a>,
 	/// The object and ref store.
-	pub repo:    gix::Repository,
+	pub repo:   gix::Repository,
 	/// This worktree's git directory.
-	pub dir:     PathBuf,
+	pub dir:    PathBuf,
 	/// The shared one.
-	pub common:  PathBuf,
-	root:        Option<PathBuf>,
+	pub common: PathBuf,
+	root:       Option<PathBuf>,
 	/// The command's directory below the root: empty, or ending in `/`.
-	pub prefix:  String,
+	pub prefix: String,
 	/// The configuration in effect.
-	pub config:  Config,
-	commits:     RefCell<HashMap<Id, Rc<Commit>>>,
+	pub config: Config,
+	commits:    RefCell<HashMap<Id, Rc<Commit>>>,
 }
 
 impl<'a> Deref for Git<'a> {
@@ -158,7 +158,8 @@ impl<'a> Deref for Git<'a> {
 /// Whether `dir` is a git directory.
 fn is_git_dir(dir: &Path) -> bool {
 	dir.join("HEAD").symlink_metadata().is_ok()
-		&& (dir.join("commondir").is_file() || dir.join("objects").is_dir() && dir.join("refs").is_dir())
+		&& (dir.join("commondir").is_file()
+			|| dir.join("objects").is_dir() && dir.join("refs").is_dir())
 }
 
 /// The git directory a `.git` file names.
@@ -589,10 +590,7 @@ impl<'a> Git<'a> {
 	}
 
 	/// Stores the tree holding `files`.
-	pub fn write_tree<'t>(
-		&self,
-		files: impl IntoIterator<Item = (&'t BStr, Node)>,
-	) -> Res<Id> {
+	pub fn write_tree<'t>(&self, files: impl IntoIterator<Item = (&'t BStr, Node)>) -> Res<Id> {
 		let files: Vec<(&BStr, Node)> = files.into_iter().collect();
 		self.write_level(&files, 0)
 	}
@@ -613,7 +611,11 @@ impl<'a> Git<'a> {
 				continue;
 			};
 			let dir = &path[..=skip + slash];
-			let end = at + files[at..].iter().take_while(|(path, _)| path.starts_with(dir)).count();
+			let end = at
+				+ files[at..]
+					.iter()
+					.take_while(|(path, _)| path.starts_with(dir))
+					.count();
 			let id = self.write_level(&files[at..end], dir.len())?;
 			level.push((rest[..=slash].to_vec(), &rest[..slash], Node { mode: DIR, id }));
 			at = end;
@@ -643,20 +645,26 @@ impl<'a> Git<'a> {
 
 	fn identity(&self, var: &str, key: &str, date: Option<&str>) -> Res<Sig> {
 		let ask = |env: &str, name: &str| {
-			self.var(&format!("GIT_{var}_{env}"))
+			self
+				.var(&format!("GIT_{var}_{env}"))
 				.or_else(|| self.config.get(&format!("{key}.{name}")))
 				.or_else(|| self.config.get(&format!("user.{name}")))
 				.or_else(|| self.var("EMAIL").filter(|_| name == "email"))
 		};
 		let (Some(name), Some(email)) = (ask("NAME", "name"), ask("EMAIL", "email")) else {
-			let whose = if var == "AUTHOR" { "Author" } else { "Committer" };
+			let whose = if var == "AUTHOR" {
+				"Author"
+			} else {
+				"Committer"
+			};
 			return Err(Die {
 				code: 128,
 				text: format!(
-					"{whose} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config \
-					 --global user.email \"you@example.com\"\n  git config --global user.name \"Your \
-					 Name\"\n\nto set your account's default identity.\nOmit --global to set the identity \
-					 only in this repository.\n\nfatal: unable to auto-detect email address\n"
+					"{whose} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git \
+					 config --global user.email \"you@example.com\"\n  git config --global user.name \
+					 \"Your Name\"\n\nto set your account's default identity.\nOmit --global to set \
+					 the identity only in this repository.\n\nfatal: unable to auto-detect email \
+					 address\n"
 				),
 			});
 		};
@@ -701,7 +709,10 @@ fn understood(config: &Config) -> Res {
 	if version > 1 {
 		return Err(fatal(format_args!("Expected git repo version <= 1, found {version}")));
 	}
-	if config.get("extensions.refstorage").is_some_and(|name| name != "files") {
+	if config
+		.get("extensions.refstorage")
+		.is_some_and(|name| name != "files")
+	{
 		return Err(fatal("this git reads no reftable repositories"));
 	}
 	if version == 1 {
@@ -710,8 +721,13 @@ fn understood(config: &Config) -> Res {
 			.filter(|name| {
 				!matches!(
 					*name,
-					"noop" | "preciousobjects" | "partialclone" | "worktreeconfig" | "objectformat"
-						| "refstorage" | "relativeworktrees"
+					"noop"
+						| "preciousobjects"
+						| "partialclone"
+						| "worktreeconfig"
+						| "objectformat"
+						| "refstorage"
+						| "relativeworktrees"
 				)
 			})
 			.map(|name| format!("\t{name}\n"))
@@ -733,7 +749,10 @@ fn understood(config: &Config) -> Res {
 /// `git init`.
 pub fn init(cx: &Cx<'_>, args: &mut Args<'_>) -> Res {
 	let config = Config::global(cx)?;
-	let mut branch = config.get("init.defaultbranch").unwrap_or("main").to_owned();
+	let mut branch = config
+		.get("init.defaultbranch")
+		.unwrap_or("main")
+		.to_owned();
 	let (mut named, mut bare, mut silent, mut hash) = (false, false, false, "sha1");
 	let mut dir = None;
 	while let Some(arg) = args.next() {
@@ -763,7 +782,11 @@ pub fn init(cx: &Cx<'_>, args: &mut Args<'_>) -> Res {
 		super::err!(cx, "warning: re-init: ignored --initial-branch={branch}\n");
 	}
 	if !silent {
-		let what = if again { "Reinitialized existing" } else { "Initialized empty" };
+		let what = if again {
+			"Reinitialized existing"
+		} else {
+			"Initialized empty"
+		};
 		out!(cx, "{what} Git repository in {}/\n", at.display());
 	}
 	Ok(())
@@ -778,7 +801,11 @@ pub fn create(dir: &Path, branch: &str, bare: bool, hash: &str) -> Res<(PathBuf,
 	if !matches!(hash, "sha1" | "sha256") {
 		return Err(fatal(format_args!("unknown hash algorithm '{hash}'")));
 	}
-	let at = if bare { dir.to_path_buf() } else { dir.join(".git") };
+	let at = if bare {
+		dir.to_path_buf()
+	} else {
+		dir.join(".git")
+	};
 	if is_git_dir(&at) {
 		return Ok((at, true));
 	}
@@ -801,8 +828,8 @@ pub fn create(dir: &Path, branch: &str, bare: bool, hash: &str) -> Res<(PathBuf,
 		("description", "Unnamed repository; edit this file 'description' to name the repository.\n"),
 		(
 			"info/exclude",
-			"# git ls-files --others --exclude-from=.git/info/exclude\n# Lines that start with '#' are \
-			 comments.\n",
+			"# git ls-files --others --exclude-from=.git/info/exclude\n# Lines that start with '#' \
+			 are comments.\n",
 		),
 		// Last: a directory without it is no repository.
 		("HEAD", &format!("ref: refs/heads/{branch}\n")),

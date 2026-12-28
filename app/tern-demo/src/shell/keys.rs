@@ -66,11 +66,11 @@ pub(super) enum Key {
 /// The terminal as the shell and its commands use it.
 pub(super) struct Term<'a> {
 	/// The terminal.
-	pub(super) tty: &'a Tty,
+	pub(super) tty:   &'a Tty,
 	/// Whether the last thing written ended a line.
 	pub(super) fresh: Cell<bool>,
 	/// Bytes received and not read as keys yet.
-	bytes:          RefCell<Vec<u8>>,
+	bytes:            RefCell<Vec<u8>>,
 }
 
 /// What the start of a run of bytes is.
@@ -292,12 +292,10 @@ mod tests {
 
 	#[test]
 	fn keys_split_between_reads_arrive_whole() {
-		assert_eq!(keys(&[b"\xe6\x97", b"\xa5\x1b", b"[1;3", b"D\x1b[200~a\rb", b"\x1b[201~\x01"]), [
-			Key::Char('日'),
-			Key::WordLeft,
-			Key::Paste("a\nb".to_owned()),
-			Key::Ctrl('a'),
-		]);
+		assert_eq!(
+			keys(&[b"\xe6\x97", b"\xa5\x1b", b"[1;3", b"D\x1b[200~a\rb", b"\x1b[201~\x01"]),
+			[Key::Char('日'), Key::WordLeft, Key::Paste("a\nb".to_owned()), Key::Ctrl('a'),]
+		);
 	}
 
 	#[test]

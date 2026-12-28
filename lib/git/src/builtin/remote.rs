@@ -68,23 +68,20 @@ fn locate(cx: &Cx<'_>, base: &Path, url: &str) -> Res<PathBuf> {
 }
 
 /// Runs `with` on the repository `url` names.
-fn visit<T>(
-	cx: &Cx<'_>,
-	base: &Path,
-	url: &str,
-	with: impl FnOnce(&Git<'_>) -> Res<T>,
-) -> Res<T> {
+fn visit<T>(cx: &Cx<'_>, base: &Path, url: &str, with: impl FnOnce(&Git<'_>) -> Res<T>) -> Res<T> {
 	let path = locate(cx, base, url)?;
 	let mut bare = path.clone().into_os_string();
 	bare.push(".git");
-	let dir = git::at(&path).or_else(|| git::at(Path::new(&bare))).ok_or_else(|| Die {
-		code: 128,
-		text: format!(
-			"fatal: '{url}' does not appear to be a git repository\nfatal: Could not read from remote \
-			 repository.\n\nPlease make sure you have the correct access rights\nand the repository \
-			 exists.\n"
-		),
-	})?;
+	let dir = git::at(&path)
+		.or_else(|| git::at(Path::new(&bare)))
+		.ok_or_else(|| Die {
+			code: 128,
+			text: format!(
+				"fatal: '{url}' does not appear to be a git repository\nfatal: Could not read from \
+				 remote repository.\n\nPlease make sure you have the correct access rights\nand the \
+				 repository exists.\n"
+			),
+		})?;
 	let there = Cx::new(path, None, cx.env.clone());
 	let found = Found { dir: dir.clone(), common: dir, root: None };
 	with(&Git::open_at(&there, found)?)
@@ -243,7 +240,11 @@ fn fetch_from(git: &Git<'_>, name: &str, request: &Fetch<'_>) -> Res {
 		let mut heads = String::new();
 		let mut failed = false;
 		for (from, id, to, force) in &wants {
-			let merge = if asked { true } else { merges.as_ref() == Some(from) };
+			let merge = if asked {
+				true
+			} else {
+				merges.as_ref() == Some(from)
+			};
 			let kind = if from.starts_with("refs/tags/") {
 				format!("tag '{}' of ", short(from))
 			} else if from == "HEAD" {
@@ -251,18 +252,21 @@ fn fetch_from(git: &Git<'_>, name: &str, request: &Fetch<'_>) -> Res {
 			} else {
 				format!("branch '{}' of ", short(from))
 			};
-			let line = format!(
-				"{id}\t{}\t{kind}{}\n",
-				if merge { "" } else { "not-for-merge" },
-				shown(&url)
-			);
+			let line =
+				format!("{id}\t{}\t{kind}{}\n", if merge { "" } else { "not-for-merge" }, shown(&url));
 			if merge {
 				heads.insert_str(0, &line);
 			} else {
 				heads += &line;
 			}
 			let Some(to) = to else {
-				lines.push(('*', String::from("branch"), short(from).to_owned(), String::from("FETCH_HEAD"), ""));
+				lines.push((
+					'*',
+					String::from("branch"),
+					short(from).to_owned(),
+					String::from("FETCH_HEAD"),
+					"",
+				));
 				continue;
 			};
 			let old = git.lookup(to)?;
@@ -273,12 +277,18 @@ fn fetch_from(git: &Git<'_>, name: &str, request: &Fetch<'_>) -> Res {
 				lines.push((mark, what, short(from).to_owned(), short(to).to_owned(), why));
 			};
 			let Some(old) = old else {
-				let what = if to.starts_with("refs/tags/") { "[new tag]" } else { "[new branch]" };
+				let what = if to.starts_with("refs/tags/") {
+					"[new tag]"
+				} else {
+					"[new branch]"
+				};
 				git.update(to, *id, Some(None), "fetch: storing head")?;
 				line('*', what.to_owned(), "");
 				continue;
 			};
-			if current.as_ref().is_some_and(|branch| *to == format!("refs/heads/{branch}"))
+			if current
+				.as_ref()
+				.is_some_and(|branch| *to == format!("refs/heads/{branch}"))
 				&& !git.is_bare()
 			{
 				return Err(fatal(format_args!(
@@ -323,7 +333,10 @@ fn fetch_from(git: &Git<'_>, name: &str, request: &Fetch<'_>) -> Res {
 				}
 			}
 		}
-		if named && !asked && let Head::Branch { name: theirs_head, id: Some(_) } = &head {
+		if named
+			&& !asked
+			&& let Head::Branch { name: theirs_head, id: Some(_) } = &head
+		{
 			let own = format!("refs/remotes/{name}/HEAD");
 			if let Some(track) = git.tracking(name, theirs_head)
 				&& git.repo.try_find_reference(own.as_str()).die()?.is_none()
@@ -334,7 +347,12 @@ fn fetch_from(git: &Git<'_>, name: &str, request: &Fetch<'_>) -> Res {
 		}
 		std::fs::write(git.dir.join("FETCH_HEAD"), heads).die()?;
 		if !request.silent && !lines.is_empty() {
-			let width = lines.iter().map(|line| line.2.len()).max().unwrap_or(0).max(10);
+			let width = lines
+				.iter()
+				.map(|line| line.2.len())
+				.max()
+				.unwrap_or(0)
+				.max(10);
 			err!(git, "From {}\n", shown(&url));
 			for (mark, what, from, to, why) in lines {
 				err!(git, " {mark} {what:<17} {from:<width$} -> {to}{why}\n");
@@ -444,7 +462,8 @@ pub fn push(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 				.ok_or_else(|| {
 					fatal(
 						"You are not currently on a branch.\nTo push the history leading to the current \
-						 (detached HEAD)\nstate now, use\n\n    git push <remote> HEAD:<name-of-remote-branch>",
+						 (detached HEAD)\nstate now, use\n\n    git push <remote> \
+						 HEAD:<name-of-remote-branch>",
 					)
 				});
 		}
@@ -472,7 +491,11 @@ pub fn push(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		}
 		let (from, to) = spec.split_once(':').unwrap_or((spec, spec));
 		if from.is_empty() {
-			let to = if to.starts_with("refs/") { to.to_owned() } else { format!("refs/heads/{to}") };
+			let to = if to.starts_with("refs/") {
+				to.to_owned()
+			} else {
+				format!("refs/heads/{to}")
+			};
 			moves.push((String::new(), None, to, true));
 			continue;
 		}
@@ -504,8 +527,9 @@ pub fn push(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 	if moves.is_empty() && !all && !tags {
 		let branch = head.branch().ok_or_else(|| {
 			fatal(
-				"You are not currently on a branch.\nTo push the history leading to the current (detached \
-				 HEAD)\nstate now, use\n\n    git push <remote> HEAD:<name-of-remote-branch>\n",
+				"You are not currently on a branch.\nTo push the history leading to the current \
+				 (detached HEAD)\nstate now, use\n\n    git push <remote> \
+				 HEAD:<name-of-remote-branch>\n",
 			)
 		})?;
 		let id = head.id().ok_or_else(|| Die {
@@ -524,8 +548,9 @@ pub fn push(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			},
 			_ => {
 				return Err(fatal(format_args!(
-					"The current branch {branch} has no upstream branch.\nTo push the current branch and \
-					 set the remote as upstream, use\n\n    git push --set-upstream {name} {branch}\n"
+					"The current branch {branch} has no upstream branch.\nTo push the current branch \
+					 and set the remote as upstream, use\n\n    git push --set-upstream {name} \
+					 {branch}\n"
 				)));
 			},
 		};
@@ -551,8 +576,8 @@ pub fn push(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 					return Err(Die {
 						code: 1,
 						text: format!(
-							"error: unable to delete '{}': remote ref does not exist\nerror: failed to push \
-							 some refs to '{url}'\n",
+							"error: unable to delete '{}': remote ref does not exist\nerror: failed to \
+							 push some refs to '{url}'\n",
 							short(to)
 						),
 					});
@@ -591,7 +616,10 @@ pub fn push(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 				continue;
 			}
 			if lease && !force && !jump {
-				let seen = git.tracking(&name, to).map(|track| git.lookup(&track)).transpose()?;
+				let seen = git
+					.tracking(&name, to)
+					.map(|track| git.lookup(&track))
+					.transpose()?;
 				if seen.flatten() != Some(old) {
 					reject("[rejected]", "stale info");
 					continue;
@@ -605,17 +633,25 @@ pub fn push(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			} else if force || lease || *jump {
 				lines.push(format!(" + {:<17} {named} (forced update)\n", format!("{a}...{b}")));
 			} else {
-				reject("[rejected]", if known { "non-fast-forward" } else { "fetch first" });
+				reject(
+					"[rejected]",
+					if known {
+						"non-fast-forward"
+					} else {
+						"fetch first"
+					},
+				);
 				hint = if known {
-					"hint: Updates were rejected because the tip of your current branch is behind\nhint: its \
-					 remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' \
-					 before pushing again.\nhint: See the 'Note about fast-forwards' in 'git push --help' for \
-					 details.\n"
+					"hint: Updates were rejected because the tip of your current branch is \
+					 behind\nhint: its remote counterpart. If you want to integrate the remote \
+					 changes,\nhint: use 'git pull' before pushing again.\nhint: See the 'Note about \
+					 fast-forwards' in 'git push --help' for details.\n"
 				} else {
-					"hint: Updates were rejected because the remote contains work that you do not\nhint: have \
-					 locally. This is usually caused by another repository pushing to\nhint: the same ref. If \
-					 you want to integrate the remote changes, use\nhint: 'git pull' before pushing \
-					 again.\nhint: See the 'Note about fast-forwards' in 'git push --help' for details.\n"
+					"hint: Updates were rejected because the remote contains work that you do \
+					 not\nhint: have locally. This is usually caused by another repository pushing \
+					 to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: \
+					 'git pull' before pushing again.\nhint: See the 'Note about fast-forwards' in 'git \
+					 push --help' for details.\n"
 				};
 				continue;
 			}
@@ -676,11 +712,8 @@ pub fn pull(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		Some("only") => Some(Forward::Only),
 		_ => None,
 	};
-	let (mut rebase, mut chosen, mut silent) = (
-		git.config.get("pull.rebase").map(config::is_true),
-		false,
-		false,
-	);
+	let (mut rebase, mut chosen, mut silent) =
+		(git.config.get("pull.rebase").map(config::is_true), false, false);
 	let mut fetching = Fetch { prune: false, tags: None, silent: false, specs: Vec::new() };
 	let mut values = Vec::new();
 	while let Some(arg) = args.next() {
@@ -710,18 +743,18 @@ pub fn pull(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			if up.remote != "." {
 				fetch_from(git, &up.remote, &fetching)?;
 			}
-			let id = git.lookup(&up.track)?.ok_or_else(|| {
-				fatal(format_args!("couldn't find remote ref {}", short(&up.merge)))
-			})?;
+			let id = git
+				.lookup(&up.track)?
+				.ok_or_else(|| fatal(format_args!("couldn't find remote ref {}", short(&up.merge))))?;
 			(format!("{}\t{}", short(&up.merge), up.remote), id)
 		},
 		([], None) => {
 			let text = match &branch {
 				Some(branch) => format!(
-					"There is no tracking information for the current branch.\nPlease specify which branch \
-					 you want to merge with.\nSee git-pull(1) for details.\n\n    git pull <remote> \
-					 <branch>\n\nIf you wish to set tracking information for this branch you can do so \
-					 with:\n\n    git branch --set-upstream-to=<remote>/<branch> {branch}\n\n"
+					"There is no tracking information for the current branch.\nPlease specify which \
+					 branch you want to merge with.\nSee git-pull(1) for details.\n\n    git pull \
+					 <remote> <branch>\n\nIf you wish to set tracking information for this branch you \
+					 can do so with:\n\n    git branch --set-upstream-to=<remote>/<branch> {branch}\n\n"
 				),
 				None => String::from(
 					"You are not currently on a branch.\nPlease specify which branch you want to merge \
@@ -766,10 +799,10 @@ pub fn pull(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			return Err(Die {
 				code: 128,
 				text: String::from(
-					"hint: You have divergent branches and need to specify how to reconcile them.\nhint: \
-					 Use one of these:\nhint:\nhint:   git pull --no-rebase  # merge\nhint:   git pull \
-					 --ff-only    # fast-forward only\nhint:\nfatal: Need to specify how to reconcile \
-					 divergent branches.\n",
+					"hint: You have divergent branches and need to specify how to reconcile \
+					 them.\nhint: Use one of these:\nhint:\nhint:   git pull --no-rebase  # \
+					 merge\nhint:   git pull --ff-only    # fast-forward only\nhint:\nfatal: Need to \
+					 specify how to reconcile divergent branches.\n",
 				),
 			});
 		}
@@ -864,14 +897,19 @@ fn fill(
 	std::fs::create_dir_all(at).die()?;
 	let (dir, _) = git::create(at, &current, bare, "sha1")?;
 	let inner = Cx::new(at.to_path_buf(), None, cx.env.clone());
-	let found = Found { dir: dir.clone(), common: dir, root: (!bare).then(|| at.to_path_buf()) };
+	let found =
+		Found { dir: dir.clone(), common: dir, root: (!bare).then(|| at.to_path_buf()) };
 	{
 		let new = Git::open_at(&inner, found.clone())?;
 		// An absolute URL: the clone may be anywhere.
 		let stored = if url.contains("://") {
 			url.to_owned()
 		} else {
-			path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).display().to_string()
+			path
+				.canonicalize()
+				.unwrap_or_else(|_| path.to_path_buf())
+				.display()
+				.to_string()
 		};
 		config::set_local(&new, &format!("remote.{remote}.url"), Some(&stored))?;
 		let spec = if bare {
@@ -894,9 +932,7 @@ fn fill(
 	let track = format!("refs/remotes/{remote}/{current}");
 	let Some(id) = new.lookup(&track)? else {
 		if branch.is_some() {
-			return Err(fatal(format_args!(
-				"Remote branch {current} not found in upstream {remote}"
-			)));
+			return Err(fatal(format_args!("Remote branch {current} not found in upstream {remote}")));
 		}
 		err!(cx, "warning: You appear to have cloned an empty repository.\n");
 		return Ok(());
@@ -925,7 +961,11 @@ pub fn ls_remote(cx: &Cx<'_>, args: &mut Args<'_>) -> Res {
 	let name = values.first().copied().unwrap_or("origin");
 	let (from, url) = match Git::open(cx) {
 		Ok(git) => {
-			let url = git.config.get(&format!("remote.{name}.url")).unwrap_or(name).to_owned();
+			let url = git
+				.config
+				.get(&format!("remote.{name}.url"))
+				.unwrap_or(name)
+				.to_owned();
 			(base(&git).to_path_buf(), url)
 		},
 		Err(_) => (cx.cwd.clone(), name.to_owned()),

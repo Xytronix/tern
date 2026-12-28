@@ -88,12 +88,7 @@ pub fn run(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Output {
 /// `HOME`, `COLUMNS`, and `GIT_PAGER_IN_USE` for a reader that is a terminal
 /// (colors and ref names in the log, as git decides them itself). This
 /// process's environment is never read.
-pub fn run_env(
-	dir: &Path,
-	args: &[&str],
-	input: Option<&[u8]>,
-	env: &[(&str, &str)],
-) -> Output {
+pub fn run_env(dir: &Path, args: &[&str], input: Option<&[u8]>, env: &[(&str, &str)]) -> Output {
 	let mut cx = Cx::new(
 		dir.to_path_buf(),
 		input,
@@ -202,7 +197,8 @@ macro_rules! err {
 		$cx.warn(format_args!($($arg)*))
 	};
 }
-use {err, out};
+use err;
+use out;
 
 impl<'a> Cx<'a> {
 	const fn new(cwd: PathBuf, input: Option<&'a [u8]>, env: Vec<(String, String)>) -> Self {
@@ -267,8 +263,7 @@ impl<'a> Cx<'a> {
 
 	/// Whether a terminal reads the output.
 	fn terminal(&self) -> bool {
-		self.var("GIT_PAGER_IN_USE")
-			.is_some_and(config::is_true)
+		self.var("GIT_PAGER_IN_USE").is_some_and(config::is_true)
 	}
 }
 
@@ -289,7 +284,11 @@ fn dispatch(cx: &mut Cx<'_>, args: &[String]) -> Res {
 					if !to.is_dir() {
 						return Err(fatal(format_args!(
 							"cannot change to '{dir}': {}",
-							if to.exists() { "Not a directory" } else { "No such file or directory" }
+							if to.exists() {
+								"Not a directory"
+							} else {
+								"No such file or directory"
+							}
 						)));
 					}
 					cx.cwd = to;
@@ -357,7 +356,10 @@ fn expand_alias(cx: &Cx<'_>, name: &str, rest: &[String]) -> Res<(String, Vec<St
 
 /// Runs the command `name` with its arguments.
 fn command(cx: &mut Cx<'_>, name: &str, rest: &[String]) -> Res {
-	if rest.first().is_some_and(|arg| arg == "--help" || arg == "-h") {
+	if rest
+		.first()
+		.is_some_and(|arg| arg == "--help" || arg == "-h")
+	{
 		return help::help(cx, Some(name));
 	}
 	let mut args = Args::new(rest);
@@ -374,8 +376,8 @@ fn command(cx: &mut Cx<'_>, name: &str, rest: &[String]) -> Res {
 			return Err(Die {
 				code: 129,
 				text: String::from(
-					"warning: Not a git repository. This git compares files inside one only\nusage: git diff \
-					 --no-index [<options>] <path> <path>\n",
+					"warning: Not a git repository. This git compares files inside one only\nusage: \
+					 git diff --no-index [<options>] <path> <path>\n",
 				),
 			});
 		},

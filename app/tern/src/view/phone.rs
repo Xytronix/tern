@@ -2211,10 +2211,7 @@ fn demo_ready(app: &Tern) -> bool {
 	app.session
 		.host(id)
 		.is_some_and(|host| host.link.state == crate::session::hosts::HostState::Connected)
-		&& app
-			.session
-			.host_spec(id)
-			.is_some_and(|spec| spec.is_demo())
+		&& app.session.host_spec(id).is_some_and(|spec| spec.is_demo())
 		&& super::world::ready(app)
 }
 

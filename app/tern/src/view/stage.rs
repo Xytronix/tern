@@ -1253,6 +1253,23 @@ pub fn retime_still(ui: &mut stencil_ui::Document, root: NodeId) {
 	ui.retime_subtree(root, parked.then_some(STILL_DELAY_MS));
 }
 
+/// The scrolling lists and panes that take the shared scrollbar as the
+/// pointer enters them ([`stencil_kit::Scrollbar::adopt`]). Those whose view
+/// attaches one itself are not here, nor are menus, tooltips and capped text
+/// boxes: the capsule would cover too much of them.
+const LISTS: &str =
+	"\
+	.ex-list-body, .ex-grid-scroll, .ex-col, .ps-list, .tn-crumbs-list, .pr-list, .wg-secs, .ai-list, \
+	 .cb-log, .bd-cards, .bd-lanes, .bd-sh-body, .kd-hscr, .gl-rows, .gl-sidebar, .ghr-side, \
+	 .ghr-main, .ghf-tree, .nb-sheet-body, .nb-vars-scroll, .sq-hex-scroll, .sq-st-list, \
+	 .sq-pl-list, .sq-pr-scroll, .sq-lt, .da-side-list, .da-pseudo-body, .da-hex-body, \
+	 .da-sheet-body, .da-drawer-body, .pk-scroll, .pk-pv, .sf-ov-body, .sf-doc-scroll, \
+	 .sf-tape-body, .sf-tape-insp-body, .sf-split-body, .sf-wr-list, .sf-wr-viewport, \
+	 .ed-arch-tree, .ed-dl-scroll, .ed-dl-detail, .ed-dj-list, .ed-dr-list, .ed-dr-side, \
+	 .ed-dt-scroll, .ed-contents-list, .ed-cmp-list, .ed-docx, .ed-diagram, .ed-pdf-outline-list, \
+	 .ed-slides-nav-list, .ed-slides-stage-wrap, .ed-slides-notes-body, .tb-scroll, .gr-scroll, \
+	 [data-role='omp.plan.body']";
+
 /// Mounts the stage and its empty state into the panel.
 pub fn mount(app: &mut Tern) {
 	let panel = app.regions.panel;
@@ -1289,6 +1306,7 @@ pub fn mount(app: &mut Tern) {
 	let body = app.ui.body();
 	app.ui
 		.on_capture_event(body, EventKind::PointerDown, edge_bar);
+	stencil_kit::Scrollbar::adopt(&mut app.ui, body, LISTS);
 }
 
 /// Marks the stage `.win-tr` / `.win-br` / `.win-bl` while its top-right /

@@ -96,7 +96,11 @@ impl Reader<'_> {
 
 	/// `source` as a pattern.
 	fn pattern(&self, source: &str, any_case: bool) -> Result<Regex, String> {
-		let source = if self.extended { source.to_owned() } else { basic(source) };
+		let source = if self.extended {
+			source.to_owned()
+		} else {
+			basic(source)
+		};
 		RegexBuilder::new(&source)
 			.case_insensitive(any_case)
 			.build()
@@ -105,7 +109,10 @@ impl Reader<'_> {
 
 	/// A number.
 	fn number(&mut self) -> Option<usize> {
-		let end = self.rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(self.rest.len());
+		let end = self
+			.rest
+			.find(|c: char| !c.is_ascii_digit())
+			.unwrap_or(self.rest.len());
 		let (digits, rest) = self.rest.split_at(end);
 		self.rest = rest;
 		digits.parse().ok()
@@ -145,7 +152,9 @@ impl Reader<'_> {
 				Some('d') => Action::Delete,
 				Some('q') => Action::Quit,
 				Some('=') => Action::Number,
-				Some(c) => return Err(format!("`{c}' is not on the demo computer; s, p, d, q and = are")),
+				Some(c) => {
+					return Err(format!("`{c}' is not on the demo computer; s, p, d, q and = are"));
+				},
 				None => return Err("command expected".to_owned()),
 			};
 			while self.take(|c| c == ' ').is_some() {}
@@ -161,7 +170,9 @@ impl Reader<'_> {
 		const OPEN: &str = "unterminated substitute pattern";
 		let end = self.take(|c| !c.is_whitespace() && c != '\\').ok_or(OPEN)?;
 		let source = self.until(end).ok_or(OPEN)?;
-		let text = self.until(end).ok_or("unterminated substitute replacement")?;
+		let text = self
+			.until(end)
+			.ok_or("unterminated substitute replacement")?;
 		let (mut from, mut all, mut print, mut any_case) = (1, false, false, false);
 		loop {
 			if self.rest.starts_with(|c: char| c.is_ascii_digit()) {
@@ -255,7 +266,14 @@ impl Step {
 }
 
 /// Runs `steps` on a line; adds what they print to `out`. Whether to stop.
-fn apply(steps: &mut [Step], mut line: String, number: usize, last: bool, quiet: bool, out: &mut String) -> bool {
+fn apply(
+	steps: &mut [Step],
+	mut line: String,
+	number: usize,
+	last: bool,
+	quiet: bool,
+	out: &mut String,
+) -> bool {
 	let mut stops = false;
 	for step in steps {
 		if !step.applies(&line, number, last) {
@@ -305,8 +323,7 @@ pub(super) fn sed(cx: &mut Cx<'_>) -> Done {
 	let Some(mut options) = cx.options_of(&args, "Enru", "e", &[("quiet", 'n')])? else {
 		return Ok(USAGE);
 	};
-	let mut script: String =
-		options.values('e').flat_map(|part| [part, "\n"]).collect();
+	let mut script: String = options.values('e').flat_map(|part| [part, "\n"]).collect();
 	if script.is_empty() {
 		if options.rest.is_empty() {
 			return cx.misused("a script is missing");
@@ -328,8 +345,9 @@ pub(super) fn sed(cx: &mut Cx<'_>) -> Done {
 		for name in &options.rest {
 			let edited = cx.path(name).and_then(|path| {
 				let text = super::read_file(&path)?;
-				let text = String::from_utf8(text)
-					.map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Not a text file"))?;
+				let text = String::from_utf8(text).map_err(|_| {
+					std::io::Error::new(std::io::ErrorKind::InvalidData, "Not a text file")
+				})?;
 				Ok((path, text))
 			});
 			let (path, text) = match edited {
@@ -355,7 +373,8 @@ pub(super) fn sed(cx: &mut Cx<'_>) -> Done {
 			let kept = if suffix.is_empty() {
 				Ok(())
 			} else {
-				cx.path(&format!("{name}{suffix}")).and_then(|kept| fs::write(kept, &text))
+				cx.path(&format!("{name}{suffix}"))
+					.and_then(|kept| fs::write(kept, &text))
 			};
 			if let Err(error) = kept.and_then(|()| fs::write(path, out)) {
 				code = cx.trouble(name, &error)?;

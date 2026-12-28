@@ -79,14 +79,7 @@ pub(super) const STEPS: &[Step] = &[
 		Act::Tell,
 		None
 	),
-	step!(
-		"tour.git.title",
-		"tour.git.text",
-		Act::Run(Command::NewGitBlock),
-		PANE,
-		Act::Tell,
-		None
-	),
+	step!("tour.git.title", "tour.git.text", Act::Run(Command::NewGitBlock), PANE, Act::Tell, None),
 	step!(
 		"tour.files.title",
 		"tour.files.text",

@@ -13,7 +13,13 @@ use crate::shell::{
 
 /// The commands.
 pub(super) const COMMANDS: &[Command] = &[
-	Command { name: "help", about: "list what is here", usage: "[command]", options: &[], run: help },
+	Command {
+		name:    "help",
+		about:   "list what is here",
+		usage:   "[command]",
+		options: &[],
+		run:     help,
+	},
 	Command {
 		name:    "man",
 		about:   "show a command's manual",
@@ -115,8 +121,20 @@ pub(super) const COMMANDS: &[Command] = &[
 	},
 	Command { name: "true", about: "succeed", usage: "", options: &[], run: |_| Ok(0) },
 	Command { name: "false", about: "fail", usage: "", options: &[], run: |_| Ok(1) },
-	Command { name: "clear", about: "clear the screen", usage: "", options: &[], run: clear },
-	Command { name: "exit", about: "leave the shell", usage: "[code]", options: &[], run: exit },
+	Command {
+		name:    "clear",
+		about:   "clear the screen",
+		usage:   "",
+		options: &[],
+		run:     clear,
+	},
+	Command {
+		name:    "exit",
+		about:   "leave the shell",
+		usage:   "[code]",
+		options: &[],
+		run:     exit,
+	},
 ];
 
 fn help(cx: &mut Cx<'_>) -> Done {
@@ -124,16 +142,27 @@ fn help(cx: &mut Cx<'_>) -> Done {
 		return man(cx);
 	}
 	let bold = |text: &str, screen: bool| {
-		if screen { format!("\x1b[1m{text}\x1b[0m") } else { text.to_owned() }
+		if screen {
+			format!("\x1b[1m{text}\x1b[0m")
+		} else {
+			text.to_owned()
+		}
 	};
 	let screen = cx.io.is_screen();
-	write!(cx.io, "This is the demo computer. It lives inside Tern: no network, and nothing leaves this \
-		device. Its files are real, so Tern's Files and Git show what you do here.\n")?;
+	write!(
+		cx.io,
+		"This is the demo computer. It lives inside Tern: no network, and nothing leaves this \
+		 device. Its files are real, so Tern's Files and Git show what you do here.\n"
+	)?;
 	let agents = [("Agents", PROGRAMS.to_vec())];
 	let groups = all()
 		.iter()
 		.map(|group| {
-			let rows = group.commands.iter().map(|command| (command.name, command.about)).collect();
+			let rows = group
+				.commands
+				.iter()
+				.map(|command| (command.name, command.about))
+				.collect();
 			(group.title, rows)
 		})
 		.chain(agents);
@@ -154,7 +183,10 @@ fn man(cx: &mut Cx<'_>) -> Done {
 	let args = cx.args;
 	// `man 1 ls` names a section first; there is only one.
 	let Some(name) = args.iter().rfind(|arg| !arg.starts_with('-')) else {
-		write!(cx.io, "What manual page do you want?\nFor example, try 'man ls'. `help` lists them.\n")?;
+		write!(
+			cx.io,
+			"What manual page do you want?\nFor example, try 'man ls'. `help` lists them.\n"
+		)?;
 		return Ok(1);
 	};
 	if let Some(command) = find(name) {
@@ -198,7 +230,10 @@ fn which(cx: &mut Cx<'_>) -> Done {
 				write!(cx.io, "/usr/bin/{program}\n")?;
 				continue;
 			}
-		} else if cx.path(name).is_ok_and(|path| path.is_file() && is_runnable(&path)) {
+		} else if cx
+			.path(name)
+			.is_ok_and(|path| path.is_file() && is_runnable(&path))
+		{
 			write!(cx.io, "{name}\n")?;
 			continue;
 		}
@@ -217,7 +252,10 @@ fn alias(cx: &mut Cx<'_>) -> Done {
 	let mut code = 0;
 	for arg in cx.args {
 		if let Some((name, value)) = arg.split_once('=') {
-			cx.shell.state.aliases.insert(name.to_owned(), value.to_owned());
+			cx.shell
+				.state
+				.aliases
+				.insert(name.to_owned(), value.to_owned());
 		} else if let Some(value) = cx.shell.state.aliases.get(arg).cloned() {
 			write!(cx.io, "{arg}={}\n", quote(&value))?;
 		} else {
@@ -249,7 +287,9 @@ fn export(cx: &mut Cx<'_>) -> Done {
 		return list(cx, true);
 	}
 	for arg in cx.args {
-		let (name, value) = arg.split_once('=').map_or((arg.as_str(), None), |(n, v)| (n, Some(v)));
+		let (name, value) = arg
+			.split_once('=')
+			.map_or((arg.as_str(), None), |(n, v)| (n, Some(v)));
 		if !is_name(name) {
 			return cx.fail(&format!("not valid in this context: {name}"));
 		}
@@ -273,7 +313,11 @@ fn unset(cx: &mut Cx<'_>) -> Done {
 fn list(cx: &mut Cx<'_>, quoted: bool) -> Done {
 	let mut text = String::new();
 	for (name, value) in cx.shell.state.exported() {
-		let value = if quoted { quote(value) } else { value.to_owned() };
+		let value = if quoted {
+			quote(value)
+		} else {
+			value.to_owned()
+		};
 		text.push_str(&format!("{name}={value}\n"));
 	}
 	cx.io.write(text.as_bytes())?;
@@ -289,7 +333,13 @@ fn env(cx: &mut Cx<'_>) -> Done {
 		state.export(name, value);
 		args = rest;
 	}
-	in_own(cx, state, |cx| if args.is_empty() { list(cx, false) } else { cx.start(args.to_vec()) })
+	in_own(cx, state, |cx| {
+		if args.is_empty() {
+			list(cx, false)
+		} else {
+			cx.start(args.to_vec())
+		}
+	})
 }
 
 /// Runs `work` with `state` as the shell's, which stays as it was.
@@ -330,12 +380,19 @@ fn xargs(cx: &mut Cx<'_>) -> Done {
 			_ => return cx.misused(&format!("invalid option -- {letter}")),
 		}
 	}
-	let command = if args.is_empty() { vec!["echo".to_owned()] } else { args.to_vec() };
+	let command = if args.is_empty() {
+		vec!["echo".to_owned()]
+	} else {
+		args.to_vec()
+	};
 	let input = String::from_utf8_lossy(&cx.io.read_all()?).into_owned();
 	let mut code = 0;
 	if let Some(mark) = mark {
 		for line in input.lines().filter(|line| !line.trim().is_empty()) {
-			let words = command.iter().map(|word| word.replace(&mark, line.trim())).collect();
+			let words = command
+				.iter()
+				.map(|word| word.replace(&mark, line.trim()))
+				.collect();
 			code = code.max(cx.start(words)?);
 		}
 		return Ok(code);
@@ -347,7 +404,11 @@ fn xargs(cx: &mut Cx<'_>) -> Done {
 		input.split_whitespace().collect()
 	};
 	for some in words.chunks(most.min(words.len().max(1))) {
-		let line = command.iter().cloned().chain(some.iter().map(|&word| word.to_owned())).collect();
+		let line = command
+			.iter()
+			.cloned()
+			.chain(some.iter().map(|&word| word.to_owned()))
+			.collect();
 		code = code.max(cx.start(line)?);
 	}
 	Ok(code)

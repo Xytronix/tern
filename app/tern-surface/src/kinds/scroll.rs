@@ -43,9 +43,7 @@ use stencil_hash::HashSet;
 use stencil_i18n::tr;
 use stencil_kit::{Scrollbar, ScrollbarHandle};
 use stencil_term::Node;
-use stencil_ui::{
-	Document, EventKind, NodeId, PointerButton, ScrollBehavior, Tag, TimerId,
-};
+use stencil_ui::{Document, EventKind, NodeId, PointerButton, ScrollBehavior, Tag, TimerId};
 use tern_icons::Icon;
 
 use crate::{
@@ -284,13 +282,7 @@ fn build(cx: &mut Cx<'_>, id: &str, m: &mut Mounted) {
 
 /// Hooks scrolling and the chip and pill clicks of node `id` (the overlay
 /// scrollbar itself is driven by [`Scrollbar`]).
-fn hook(
-	cx: &mut Cx<'_>,
-	id: &str,
-	view: NodeId,
-	more: NodeId,
-	jump: NodeId,
-) {
+fn hook(cx: &mut Cx<'_>, id: &str, view: NodeId, more: NodeId, jump: NodeId) {
 	let key = id.to_owned();
 	let rc = Rc::downgrade(cx.rc);
 	cx.on(view, EventKind::Scroll, move |st: &mut State, ui, ev| {

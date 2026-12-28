@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use etude::{ChannelMapping, MultistreamDecoder};
 use symphonia::core::{
 	audio::{
-		AsGenericAudioBufferRef, AudioBuffer, AudioMut, AudioSpec, Channels,
-		GenericAudioBufferRef, Position,
+		AsGenericAudioBufferRef, AudioBuffer, AudioMut, AudioSpec, Channels, GenericAudioBufferRef,
+		Position,
 	},
 	codecs::{
 		CodecInfo,
@@ -23,11 +23,8 @@ use symphonia::core::{
 /// Maximum Opus packet duration: 120 ms at 48 kHz.
 const MAX_FRAME_SAMPLES: usize = 5_760;
 
-static CODEC_INFO: CodecInfo = CodecInfo {
-	short_name: "opus",
-	long_name:  "Opus (etude)",
-	profiles:   &[],
-};
+static CODEC_INFO: CodecInfo =
+	CodecInfo { short_name: "opus", long_name: "Opus (etude)", profiles: &[] };
 
 static SUPPORTED_CODECS: LazyLock<[SupportedAudioCodec; 1]> =
 	LazyLock::new(|| [SupportedAudioCodec { id: CODEC_ID_OPUS, info: CODEC_INFO }]);
@@ -54,7 +51,8 @@ impl OpusDecoder {
 			return unsupported_error("opus: invalid codec");
 		}
 
-		// Opus always decodes at 48 kHz unless a valid native rate is explicitly requested.
+		// Opus always decodes at 48 kHz unless a valid native rate is explicitly
+		// requested.
 		let sample_rate = match params.sample_rate {
 			Some(r @ (8_000 | 12_000 | 16_000 | 24_000 | 48_000)) => r,
 			_ => 48_000,
@@ -91,11 +89,7 @@ impl OpusDecoder {
 					(ch, gain, extra[19], extra[20], extra[21..21 + ch].to_vec())
 				}
 			} else {
-				let ch = params
-					.channels
-					.as_ref()
-					.map(Channels::count)
-					.unwrap_or(2);
+				let ch = params.channels.as_ref().map(Channels::count).unwrap_or(2);
 				if ch == 0 || ch > 2 {
 					return unsupported_error("opus: unsupported channel count without OpusHead");
 				}
@@ -114,7 +108,9 @@ impl OpusDecoder {
 			.clone()
 			.unwrap_or_else(|| default_channels(channel_count));
 		let mut params = params.clone();
-		params.with_sample_rate(sample_rate).with_channels(channels.clone());
+		params
+			.with_sample_rate(sample_rate)
+			.with_channels(channels.clone());
 
 		let max_frames = (MAX_FRAME_SAMPLES * sample_rate as usize) / 48_000;
 		let spec = AudioSpec::new(sample_rate, channels);

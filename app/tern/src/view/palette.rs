@@ -1658,7 +1658,8 @@ fn host_items(app: &Tern) -> Vec<Item> {
 				group:  "Add".into(),
 				icon:   Command::TryDemo.icon().any(),
 				label:  Command::TryDemo.label().into_owned(),
-				sub:    stencil_i18n::tr!("core.palette.a_pretend_computer_inside_the_app").into_owned(),
+				sub:    stencil_i18n::tr!("core.palette.a_pretend_computer_inside_the_app")
+					.into_owned(),
 				keys:   Command::TryDemo.keys(),
 				danger: false,
 			});

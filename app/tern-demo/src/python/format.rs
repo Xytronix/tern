@@ -27,7 +27,10 @@ impl Spec {
 		let invalid = || {
 			raise(
 				"ValueError",
-				format!("Invalid format specifier '{text}' for object of type '{}'", types::name_of(of)),
+				format!(
+					"Invalid format specifier '{text}' for object of type '{}'",
+					types::name_of(of)
+				),
 			)
 		};
 		let chars: Vec<char> = text.chars().collect();
@@ -72,9 +75,11 @@ impl Spec {
 		}
 		if let Some(after) = rest.strip_prefix('.') {
 			let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-			spec.precision = Some(after[..digits].parse().map_err(|_| {
-				raise("ValueError", "Format specifier missing precision")
-			})?);
+			spec.precision = Some(
+				after[..digits]
+					.parse()
+					.map_err(|_| raise("ValueError", "Format specifier missing precision"))?,
+			);
 			rest = &after[digits..];
 		}
 		let mut kinds = rest.chars();
@@ -158,7 +163,11 @@ fn float_body(n: f64, kind: Option<char>, precision: Option<usize>, alternate: b
 			let exponent: i32 = exponent.parse().unwrap_or(0);
 			let sign = if exponent < 0 { '-' } else { '+' };
 			let text = format!("{digits}e{sign}{:02}", exponent.abs());
-			if kind == Some('E') { text.to_uppercase() } else { text }
+			if kind == Some('E') {
+				text.to_uppercase()
+			} else {
+				text
+			}
 		},
 		Some(c) => {
 			let text = general(n, precision.unwrap_or(6), alternate);
@@ -167,7 +176,11 @@ fn float_body(n: f64, kind: Option<char>, precision: Option<usize>, alternate: b
 		None => match precision {
 			Some(precision) => {
 				let text = general(n, precision, false);
-				if text.contains(['.', 'e']) { text } else { text + ".0" }
+				if text.contains(['.', 'e']) {
+					text
+				} else {
+					text + ".0"
+				}
 			},
 			None => float_repr(n),
 		},
@@ -187,10 +200,7 @@ impl Vm<'_> {
 		let unknown = |kind: char| {
 			raise(
 				"ValueError",
-				format!(
-					"Unknown format code '{kind}' for object of type '{}'",
-					types::name_of(value)
-				),
+				format!("Unknown format code '{kind}' for object of type '{}'", types::name_of(value)),
 			)
 		};
 		match &plain {
@@ -441,7 +451,11 @@ impl Vm<'_> {
 			};
 			out.push_str(&match kind {
 				's' | 'r' | 'a' => {
-					let text = if kind == 's' { self.str(&value)? } else { self.repr(&value)? };
+					let text = if kind == 's' {
+						self.str(&value)?
+					} else {
+						self.repr(&value)?
+					};
 					let text: String = match spec.precision {
 						Some(most) => text.chars().take(most).collect(),
 						None => text,
@@ -466,7 +480,11 @@ impl Vm<'_> {
 					let Some(number) = number else {
 						return Err(type_error(format!(
 							"%{kind} format: a {} number is required, not {}",
-							if "xXo".contains(kind) { "n integer" } else { "real" },
+							if "xXo".contains(kind) {
+								"n integer"
+							} else {
+								"real"
+							},
 							types::name_of(&value)
 						)));
 					};
@@ -476,7 +494,11 @@ impl Vm<'_> {
 						_ => 10,
 					};
 					let digits = number.magnitude().to_str_radix(radix);
-					let digits = if kind == 'X' { digits.to_uppercase() } else { digits };
+					let digits = if kind == 'X' {
+						digits.to_uppercase()
+					} else {
+						digits
+					};
 					let digits = format!("{digits:0>width$}", width = spec.precision.unwrap_or(0));
 					spec.pad(spec.sign(number.is_negative()), &digits, '>')
 				},

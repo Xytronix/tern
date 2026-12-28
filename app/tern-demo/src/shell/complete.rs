@@ -26,9 +26,34 @@ pub(super) struct Choices {
 
 /// Git commands offered after `git`.
 const GIT: &[&str] = &[
-	"add", "bisect", "blame", "branch", "checkout", "cherry-pick", "clean", "commit", "config",
-	"diff", "grep", "init", "log", "merge", "mv", "rebase", "reflog", "remote", "reset", "restore",
-	"revert", "rm", "show", "stash", "status", "switch", "tag", "worktree",
+	"add",
+	"bisect",
+	"blame",
+	"branch",
+	"checkout",
+	"cherry-pick",
+	"clean",
+	"commit",
+	"config",
+	"diff",
+	"grep",
+	"init",
+	"log",
+	"merge",
+	"mv",
+	"rebase",
+	"reflog",
+	"remote",
+	"reset",
+	"restore",
+	"revert",
+	"rm",
+	"show",
+	"stash",
+	"status",
+	"switch",
+	"tag",
+	"worktree",
 ];
 
 /// The word at the cursor and what comes before it.
@@ -82,7 +107,8 @@ fn last_word(line: &str) -> Word {
 	}
 	// `NAME=value` before a command is not the command.
 	let sets = word.before.iter().take_while(|word| {
-		word.split_once('=')
+		word
+			.split_once('=')
 			.is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 	});
 	let sets = sets.count();
@@ -116,7 +142,11 @@ pub(super) fn complete(state: &State, line: &str, at: usize) -> Choices {
 		&& word.quote.is_none()
 	{
 		return plain(
-			state.names().filter(|known| known.starts_with(name)).map(|known| format!("${known}")).collect(),
+			state
+				.names()
+				.filter(|known| known.starts_with(name))
+				.map(|known| format!("${known}"))
+				.collect(),
 		);
 	}
 	let is_path = word.text.contains('/') || word.text.starts_with('~');
@@ -124,12 +154,16 @@ pub(super) fn complete(state: &State, line: &str, at: usize) -> Choices {
 	let named = match command {
 		None if !is_path => Some(command_names(state)),
 		Some("man" | "help" | "which" | "type") => Some(command_names(state)),
-		Some("git") if word.before.len() == 1 => Some(GIT.iter().map(|&name| name.to_owned()).collect()),
+		Some("git") if word.before.len() == 1 => {
+			Some(GIT.iter().map(|&name| name.to_owned()).collect())
+		},
 		_ => None,
 	};
 	if let Some(names) = named {
-		let mut names: Vec<String> =
-			names.into_iter().filter(|name| name.starts_with(&word.text)).collect();
+		let mut names: Vec<String> = names
+			.into_iter()
+			.filter(|name| name.starts_with(&word.text))
+			.collect();
 		names.sort_unstable();
 		names.dedup();
 		return plain(names);
@@ -167,9 +201,7 @@ fn files(state: &State, word: &Word, only_dirs: bool) -> Vec<Choice> {
 	};
 	let mut names: Vec<(String, bool)> = entries
 		.flatten()
-		.map(|entry| {
-			(entry.file_name().to_string_lossy().into_owned(), entry.path().is_dir())
-		})
+		.map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path().is_dir()))
 		.filter(|(name, is_dir)| {
 			(!name.starts_with('.') || leaf.starts_with('.')) && (*is_dir || !only_dirs)
 		})

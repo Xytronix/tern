@@ -147,8 +147,7 @@ pub fn start(app: &mut Tern) {
 	stop(app);
 	let body = app.ui.body();
 	let ui = &mut app.ui;
-	let (mut dim, mut ring, mut card) =
-		(NodeId::default(), NodeId::default(), NodeId::default());
+	let (mut dim, mut ring, mut card) = (NodeId::default(), NodeId::default(), NodeId::default());
 	let root = ui!(retain ui, body =>
 		<div id="tn-tour" class="tn-tour">
 			<div ref={&mut dim} class="tr-dim" aria-hidden="true"/>
@@ -349,7 +348,11 @@ fn show(app: &mut Tern, at: Option<Rect>) {
 	let (card, number, last) = (tour.card, tour.step + 1, tour.step + 1 == STEPS.len());
 	let (title, text) = ((step.title)(), (step.text)());
 	let of = tr!("tour.step_of", number = number, count = STEPS.len());
-	let go = if last { tr!("tour.done") } else { tr!("tour.next") };
+	let go = if last {
+		tr!("tour.done")
+	} else {
+		tr!("tour.next")
+	};
 	let ui = &mut app.ui;
 	ui!(patch ui, card =>
 		<section class="tr-card" role="dialog" aria-live="polite" aria-labelledby="tn-tour-t">
@@ -419,8 +422,8 @@ fn clip(hole: Option<Rect>, width: f32, height: f32) -> String {
 	let r = RADIUS.min(w / 2.0).min(h / 2.0);
 	let (right, bottom) = (x + w, y + h);
 	format!(
-		"clip-path:path(evenodd,\"M0 0H{width}V{height}H0Z M{} {y}H{}A{r} {r} 0 0 1 {right} {}V{}A{r} \
-		 {r} 0 0 1 {} {bottom}H{}A{r} {r} 0 0 1 {x} {}V{}A{r} {r} 0 0 1 {} {y}Z\")",
+		"clip-path:path(evenodd,\"M0 0H{width}V{height}H0Z M{} {y}H{}A{r} {r} 0 0 1 {right} \
+		 {}V{}A{r} {r} 0 0 1 {} {bottom}H{}A{r} {r} 0 0 1 {x} {}V{}A{r} {r} 0 0 1 {} {y}Z\")",
 		x + r,
 		right - r,
 		y + r,

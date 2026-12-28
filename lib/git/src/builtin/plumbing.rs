@@ -141,8 +141,8 @@ pub fn ls_files(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		return Err(Die {
 			code: 1,
 			text: format!(
-				"error: pathspec '{missing}' did not match any file(s) known to git\nDid you forget to \
-				 'git add'?\n"
+				"error: pathspec '{missing}' did not match any file(s) known to git\nDid you forget \
+				 to 'git add'?\n"
 			),
 		});
 	}
@@ -157,7 +157,11 @@ pub fn ls_files(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		}
 	};
 	if others {
-		let mut found = if ignored { Vec::new() } else { work.others(&index, Others::All)? };
+		let mut found = if ignored {
+			Vec::new()
+		} else {
+			work.others(&index, Others::All)?
+		};
 		if ignored || !standard {
 			found.extend(work.others(&index, Others::Ignored)?);
 			found.sort_unstable();
@@ -275,7 +279,11 @@ pub fn merge_base(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 	};
 	let (a, b) = (commit(a)?, commit(b)?);
 	if ancestor {
-		return if git.is_ancestor(a, b)? { Ok(()) } else { Err(quiet(1)) };
+		return if git.is_ancestor(a, b)? {
+			Ok(())
+		} else {
+			Err(quiet(1))
+		};
 	}
 	let bases = git.merge_bases(a, b)?;
 	if bases.is_empty() {
@@ -310,7 +318,11 @@ pub fn rev_parse(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			Arg::Long("show-toplevel") => out!(git, "{}\n", git.root()?.display()),
 			Arg::Long("absolute-git-dir") => out!(git, "{}\n", git.dir.display()),
 			Arg::Long(which @ ("git-dir" | "git-common-dir")) => {
-				let dir = if which == "git-dir" { &git.dir } else { &git.common };
+				let dir = if which == "git-dir" {
+					&git.dir
+				} else {
+					&git.common
+				};
 				let nested = git.root().is_ok_and(|root| root.join(".git") == *dir);
 				if nested && !absolute && git.prefix.is_empty() {
 					out!(git, ".git\n");
@@ -374,7 +386,11 @@ pub fn rev_parse(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		}
 	}
 	if verify && !any {
-		return Err(if silent { quiet(1) } else { fatal("Needed a single revision") });
+		return Err(if silent {
+			quiet(1)
+		} else {
+			fatal("Needed a single revision")
+		});
 	}
 	Ok(())
 }
@@ -450,8 +466,8 @@ pub fn worktree(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			Arg::Long("porcelain") => porcelain = true,
 			Arg::Value(verb) if !list => {
 				return Err(fatal(format_args!(
-					"'git worktree {verb}' is not available: this git only lists worktrees. Nothing was \
-					 changed"
+					"'git worktree {verb}' is not available: this git only lists worktrees. Nothing \
+					 was changed"
 				)));
 			},
 			_ => return Err(args.unknown()),

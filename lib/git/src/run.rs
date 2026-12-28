@@ -249,12 +249,7 @@ pub(crate) fn output(
 
 /// No program can be started here.
 #[cfg(not(hosts))]
-fn spawn(
-	_: Command,
-	program: &str,
-	_: &[&str],
-	_: Option<&[u8]>,
-) -> Result<Answer, GitError> {
+fn spawn(_: Command, program: &str, _: &[&str], _: Option<&[u8]>) -> Result<Answer, GitError> {
 	let source = std::io::ErrorKind::Unsupported.into();
 	Err(GitError::Spawn { program: program.to_owned(), source })
 }

@@ -11,8 +11,7 @@ use flume::Sender;
 use crate::{
 	Event, Program, Size, Tty,
 	agent::Agent,
-	files,
-	seed,
+	files, seed,
 	shell::{self, Shell},
 };
 
@@ -55,7 +54,9 @@ impl Machine {
 			// made.
 			let draft = dir.join("home.new");
 			let _ = std::fs::remove_dir_all(&draft);
-			stencil_os::fs::private_dirs().recursive(true).create(&draft)?;
+			stencil_os::fs::private_dirs()
+				.recursive(true)
+				.create(&draft)?;
 			seed::fill(&draft)?;
 			files::fill(&draft)?;
 			std::fs::rename(&draft, &home)?;
@@ -100,7 +101,9 @@ impl Machine {
 
 /// The program called `name`, by its name or a path to it.
 pub(crate) fn program(name: &str) -> Option<Box<dyn Program>> {
-	let name = Path::new(name).file_name().map_or(name, |leaf| leaf.to_str().unwrap_or(name));
+	let name = Path::new(name)
+		.file_name()
+		.map_or(name, |leaf| leaf.to_str().unwrap_or(name));
 	match name {
 		"omp" | "claude" | "codex" => Some(Box::new(Agent::new(name))),
 		"" | "sh" | "bash" | "zsh" => Some(Box::new(Shell)),

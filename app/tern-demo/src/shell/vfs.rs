@@ -162,14 +162,27 @@ mod tests {
 		std::os::unix::fs::symlink(home.join("a"), home.join("in")).unwrap();
 		std::os::unix::fs::symlink(root.join("new"), home.join("dangling")).unwrap();
 		let vfs = Vfs::new(&home);
-		for path in ["..", "../secret", "a/../../secret", "/etc/passwd", "/", "up", "up/secret",
-			"/Users/demo/../x", "/Users/demonstration", "dangling"]
-		{
+		for path in [
+			"..",
+			"../secret",
+			"a/../../secret",
+			"/etc/passwd",
+			"/",
+			"up",
+			"up/secret",
+			"/Users/demo/../x",
+			"/Users/demonstration",
+			"dangling",
+		] {
 			assert!(vfs.resolve(&home, path).is_err(), "{path}");
 		}
 		assert_eq!(vfs.resolve(&home, "in/b/..").unwrap(), home.join("a"));
 		assert_eq!(vfs.resolve(&home.join("a"), "/Users/demo/new").unwrap(), home.join("new"));
-		assert_eq!(vfs.resolve(&home, home.join("a").to_str().unwrap()).unwrap(), home.join("a"));
+		assert_eq!(
+			vfs.resolve(&home, home.join("a").to_str().unwrap())
+				.unwrap(),
+			home.join("a")
+		);
 		assert_eq!(vfs.resolve_link(&home, "up").unwrap(), home.join("up"));
 		assert_eq!(vfs.show(&home.join("a/b")), "/Users/demo/a/b");
 	}

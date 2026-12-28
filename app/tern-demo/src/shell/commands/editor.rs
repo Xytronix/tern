@@ -54,7 +54,12 @@ enum Vim {
 /// Columns the start of `line` up to `at` takes.
 fn columns(line: &str, at: usize) -> usize {
 	xutf::graphemes_str(&line[..at]).fold(0, |width, cluster| {
-		width + if cluster == "\t" { TAB - width % TAB } else { xutf::width_str(cluster) }
+		width
+			+ if cluster == "\t" {
+				TAB - width % TAB
+			} else {
+				xutf::width_str(cluster)
+			}
 	})
 }
 
@@ -70,7 +75,11 @@ fn window(line: &str, left: usize, cols: usize) -> String {
 	let mut out = String::new();
 	let mut column = 0;
 	for cluster in xutf::graphemes_str(line) {
-		let width = if cluster == "\t" { TAB - column % TAB } else { xutf::width_str(cluster) };
+		let width = if cluster == "\t" {
+			TAB - column % TAB
+		} else {
+			xutf::width_str(cluster)
+		};
 		let start = column;
 		column += width;
 		if column <= left {
@@ -93,7 +102,12 @@ impl Editor {
 	/// The file `name` with `text` in it.
 	fn new(name: String, text: &str) -> Self {
 		let ends = text.ends_with('\n');
-		let lines = text.strip_suffix('\n').unwrap_or(text).split('\n').map(ToOwned::to_owned).collect();
+		let lines = text
+			.strip_suffix('\n')
+			.unwrap_or(text)
+			.split('\n')
+			.map(ToOwned::to_owned)
+			.collect();
 		Self {
 			name,
 			lines,
@@ -196,7 +210,9 @@ impl Editor {
 			let row = (self.row + step) % count;
 			let line = &self.lines[row];
 			let from = if step == 0 {
-				xutf::graphemes_str(&line[self.at..]).next().map_or(line.len(), |c| self.at + c.len())
+				xutf::graphemes_str(&line[self.at..])
+					.next()
+					.map_or(line.len(), |c| self.at + c.len())
 			} else {
 				0
 			};
@@ -205,7 +221,11 @@ impl Editor {
 				.char_indices()
 				.map(|(at, _)| from + at)
 				.find(|&at| {
-					line[at..].chars().flat_map(char::to_lowercase).take(wanted.chars().count()).eq(wanted.chars())
+					line[at..]
+						.chars()
+						.flat_map(char::to_lowercase)
+						.take(wanted.chars().count())
+						.eq(wanted.chars())
 				});
 			if let Some(at) = found {
 				self.row = row;
@@ -226,7 +246,12 @@ impl Editor {
 				self.at = match c {
 					'I' => start,
 					'A' => end,
-					_ => self.at + xutf::graphemes_str(&line[self.at..]).next().map_or(0, str::len),
+					_ => {
+						self.at
+							+ xutf::graphemes_str(&line[self.at..])
+								.next()
+								.map_or(0, str::len)
+					},
 				};
 				return Vim::Type;
 			},
@@ -268,7 +293,9 @@ impl Editor {
 			'p' if !self.cut.is_empty() => {
 				self.changed = true;
 				self.row += 1;
-				self.lines.splice(self.row..self.row, self.cut.iter().cloned());
+				self
+					.lines
+					.splice(self.row..self.row, self.cut.iter().cloned());
 				self.at = 0;
 			},
 			'/' | 'n' => {
@@ -292,23 +319,35 @@ impl Editor {
 		let (cols, height) = screen.size();
 		// A title above, the hint and the bar below.
 		let body = height.saturating_sub(3).max(1);
-		self.top = self.top.clamp((self.row + 1).saturating_sub(body), self.row);
+		self.top = self
+			.top
+			.clamp((self.row + 1).saturating_sub(body), self.row);
 		let column = columns(&self.lines[self.row], self.at);
 		if column < self.left || column >= self.left + cols {
-			self.left = if column < cols { 0 } else { column + 1 - cols / 2 };
+			self.left = if column < cols {
+				0
+			} else {
+				column + 1 - cols / 2
+			};
 		}
 		let title = format!(
 			" {}{}",
-			if self.name.is_empty() { "New file" } else { &self.name },
+			if self.name.is_empty() {
+				"New file"
+			} else {
+				&self.name
+			},
 			if self.changed { " (changed)" } else { "" }
 		);
 		let title = fit(&title, cols);
 		let pad = cols - xutf::width_str(title);
 		let mut rows = vec![format!("\x1b[7m{title}{:pad$}", "")];
-		rows.extend(
-			(self.top..self.top + body)
-				.map(|row| self.lines.get(row).map_or_else(String::new, |line| window(line, self.left, cols))),
-		);
+		rows.extend((self.top..self.top + body).map(|row| {
+			self
+				.lines
+				.get(row)
+				.map_or_else(String::new, |line| window(line, self.left, cols))
+		}));
 		rows.push(format!("\x1b[2m{}", fit(&self.message, cols)));
 		screen.draw(&rows, fit(hint, cols - 1), Some((column - self.left, 1 + self.row - self.top)));
 		self.message.clear();

@@ -9,7 +9,9 @@ use std::{
 use super::{
 	Cx, Die, OrDie as _, Res,
 	args::{Arg, Args},
-	error, fatal, git::Git, out, quiet,
+	error, fatal,
+	git::Git,
+	out, quiet,
 };
 
 /// How deep `include.path` may nest.
@@ -113,7 +115,10 @@ impl File {
 		let mut at = 0;
 		while at < file.lines.len() {
 			let start = at;
-			let mut rest = file.lines[at].trim_end_matches(['\n', '\r']).trim_start().to_owned();
+			let mut rest = file.lines[at]
+				.trim_end_matches(['\n', '\r'])
+				.trim_start()
+				.to_owned();
 			at += 1;
 			if rest.starts_with('[') {
 				let (name, after) = header(&rest).ok_or(at)?;
@@ -168,9 +173,8 @@ impl File {
 				return Err(fatal(format_args!("unable to access '{}': {error}", path.display())));
 			},
 		};
-		Self::parse(&text).map_err(|line| {
-			fatal(format_args!("bad config line {line} in file {}", path.display()))
-		})
+		Self::parse(&text)
+			.map_err(|line| fatal(format_args!("bad config line {line} in file {}", path.display())))
 	}
 
 	/// Writes the lines back to `path`, whole or not at all.
@@ -203,7 +207,8 @@ impl File {
 				let first = &self.lines[entry.lines.start];
 				format!("{}\n", &first[..first.len() - rest.len()])
 			});
-			self.lines
+			self
+				.lines
 				.splice(entry.lines, head.into_iter().chain([line]));
 		} else if let Some(end) = self.section_end(section) {
 			if let Some(last) = self.lines[..end].last_mut()
@@ -227,7 +232,11 @@ impl File {
 	/// The line after the last one that belongs to `section`'s last block:
 	/// its last entry's, else its header's.
 	fn section_end(&self, section: &str) -> Option<usize> {
-		let (at, _) = self.headers.iter().rev().find(|(_, name)| name == section)?;
+		let (at, _) = self
+			.headers
+			.iter()
+			.rev()
+			.find(|(_, name)| name == section)?;
 		let next = self
 			.headers
 			.iter()
@@ -263,8 +272,14 @@ impl File {
 			return;
 		};
 		let start = self.headers[at].0;
-		let end = self.headers.get(at + 1).map_or(self.lines.len(), |(line, _)| *line);
-		if self.lines[start + 1..end].iter().all(|line| line.trim().is_empty()) {
+		let end = self
+			.headers
+			.get(at + 1)
+			.map_or(self.lines.len(), |(line, _)| *line);
+		if self.lines[start + 1..end]
+			.iter()
+			.all(|line| line.trim().is_empty())
+		{
 			self.lines.drain(start..end);
 			self.reparse();
 		}
@@ -275,7 +290,10 @@ impl File {
 		let mut found = false;
 		while let Some(at) = self.headers.iter().position(|(_, name)| name == section) {
 			let start = self.headers[at].0;
-			let end = self.headers.get(at + 1).map_or(self.lines.len(), |(line, _)| *line);
+			let end = self
+				.headers
+				.get(at + 1)
+				.map_or(self.lines.len(), |(line, _)| *line);
 			self.lines.drain(start..end);
 			self.reparse();
 			found = true;
@@ -367,7 +385,8 @@ fn unquote(raw: &str) -> Option<Raw> {
 
 /// `value` as a file spells it.
 fn quote(value: &str) -> String {
-	let plain = !value.starts_with(' ') && !value.ends_with(' ') && !value.contains(['#', ';', '\r']);
+	let plain =
+		!value.starts_with(' ') && !value.ends_with(' ') && !value.contains(['#', ';', '\r']);
 	let mut text = String::with_capacity(value.len() + 2);
 	for c in value.chars() {
 		match c {
@@ -462,7 +481,8 @@ impl Config {
 			if let Some(value) = value.filter(|_| include) {
 				if depth == MAX_INCLUDES {
 					return Err(fatal(format_args!(
-						"exceeded maximum include depth ({MAX_INCLUDES}) while including\n\t{value}\nfrom\n\t{}\nThis might be due to circular includes.",
+						"exceeded maximum include depth ({MAX_INCLUDES}) while \
+						 including\n\t{value}\nfrom\n\t{}\nThis might be due to circular includes.",
 						path.display()
 					)));
 				}
@@ -761,7 +781,11 @@ pub fn command(cx: &Cx<'_>, args: &mut Args<'_>) -> Res {
 					out!(cx, "{}{}", typed(cx, kind, default)?, if nul { '\0' } else { '\n' });
 					return Ok(());
 				}
-				return if what == Do::List { Ok(()) } else { Err(quiet(1)) };
+				return if what == Do::List {
+					Ok(())
+				} else {
+					Err(quiet(1))
+				};
 			}
 			for var in vars {
 				let keyed = matches!(what, Do::List | Do::Regexp);
@@ -847,8 +871,8 @@ pub fn command(cx: &Cx<'_>, args: &mut Args<'_>) -> Res {
 							return Err(Die {
 								code: 5,
 								text: format!(
-									"warning: {name} has multiple values\nerror: cannot overwrite \
-									 multiple values with a single value\n       Use a regexp, --add or \
+									"warning: {name} has multiple values\nerror: cannot overwrite multiple \
+									 values with a single value\n       Use a regexp, --add or \
 									 --replace-all to change {}.\n",
 									values[0]
 								),
@@ -861,7 +885,11 @@ pub fn command(cx: &Cx<'_>, args: &mut Args<'_>) -> Res {
 						},
 						_ => {},
 					}
-					let replace = if what == Do::Add { None } else { at.first().copied() };
+					let replace = if what == Do::Add {
+						None
+					} else {
+						at.first().copied()
+					};
 					file.set(section, key, &value, replace);
 				},
 			}
@@ -911,7 +939,9 @@ fn typed(cx: &Cx<'_>, kind: Option<&str>, value: &str) -> Res<String> {
 			.or_else(|| int(value).map(|n| n != 0))
 			.map(|on| on.to_string())
 			.ok_or_else(|| bad("boolean")),
-		Some("int") => int(value).map(|n| n.to_string()).ok_or_else(|| bad("numeric")),
+		Some("int") => int(value)
+			.map(|n| n.to_string())
+			.ok_or_else(|| bad("numeric")),
 		Some("bool-or-int") => int(value)
 			.map(|n| n.to_string())
 			.or_else(|| flag(value).map(|on| on.to_string()))

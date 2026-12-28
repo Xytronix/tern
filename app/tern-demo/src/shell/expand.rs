@@ -31,13 +31,13 @@ impl From<Halt> for Failed {
 #[derive(Default)]
 struct Field {
 	/// The argument if it is no pattern.
-	text:    String,
+	text:       String,
 	/// It as a pattern, quoted parts standing for themselves.
-	pattern: String,
+	pattern:    String,
 	/// Whether an unquoted part holds a pattern.
 	is_pattern: bool,
 	/// Whether it stays an argument when it is empty.
-	kept:    bool,
+	kept:       bool,
 }
 
 impl Field {
@@ -171,8 +171,12 @@ impl Runner<'_> {
 		let kept = Arc::new(Mutex::new(Vec::new()));
 		// As in a shell of its own: what it changes ends with it.
 		let mut state = self.state.clone();
-		let mut inner =
-			Runner { state: &mut state, term: self.term, cancel: self.cancel, err: self.err.clone() };
+		let mut inner = Runner {
+			state:  &mut state,
+			term:   self.term,
+			cancel: self.cancel,
+			err:    self.err.clone(),
+		};
 		self.state.code = inner.line(source, &Sink::Kept(Arc::clone(&kept)))?;
 		let bytes = std::mem::take(&mut *kept.lock());
 		Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -180,7 +184,11 @@ impl Runner<'_> {
 
 	/// The value of the sum `text`, its variables taken first.
 	fn sum(&self, text: &str) -> Result<i64, String> {
-		let mut sum = Sum { text: text.chars().filter(|c| !c.is_whitespace()).collect(), at: 0, runner: self };
+		let mut sum = Sum {
+			text:   text.chars().filter(|c| !c.is_whitespace()).collect(),
+			at:     0,
+			runner: self,
+		};
 		let value = sum.level(0)?;
 		if sum.at == sum.text.len() {
 			Ok(value)
@@ -202,12 +210,8 @@ struct Sum<'a, 'r> {
 
 impl Sum<'_, '_> {
 	/// Operators from the loosest, by level.
-	const LEVELS: &'static [&'static [&'static str]] = &[
-		&["=="],
-		&["<=", ">=", "<", ">"],
-		&["+", "-"],
-		&["*", "/", "%"],
-	];
+	const LEVELS: &'static [&'static [&'static str]] =
+		&[&["=="], &["<=", ">=", "<", ">"], &["+", "-"], &["*", "/", "%"]];
 
 	/// What is left.
 	fn rest(&self) -> String {
@@ -267,22 +271,28 @@ impl Sum<'_, '_> {
 			_ => {
 				self.at += usize::from(c == Some('$'));
 				let start = self.at;
-				while self.text.get(self.at).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+				while self
+					.text
+					.get(self.at)
+					.is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+				{
 					self.at += 1;
 				}
 				let word: String = self.text[start..self.at].iter().collect();
 				if word.is_empty() {
-					return Err(format!(
-						"bad math expression: operand expected at `{}'",
-						self.rest()
-					));
+					return Err(format!("bad math expression: operand expected at `{}'", self.rest()));
 				}
 				if word.starts_with(|c: char| c.is_ascii_digit()) {
 					return word
 						.parse()
 						.map_err(|_| format!("bad math expression: `{word}' is no number"));
 				}
-				Ok(self.runner.state.value(&word).and_then(|value| value.parse().ok()).unwrap_or(0))
+				Ok(self
+					.runner
+					.state
+					.value(&word)
+					.and_then(|value| value.parse().ok())
+					.unwrap_or(0))
 			},
 		}
 	}

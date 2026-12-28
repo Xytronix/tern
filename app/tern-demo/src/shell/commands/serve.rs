@@ -31,12 +31,17 @@ fn listen(port: Option<u16>) -> io::Result<TcpListener> {
 	let bind = |port| TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
 	match port {
 		Some(port) => bind(port),
-		None => (PORT + 1..PORT + TRIES).fold(bind(PORT), |bound, port| bound.or_else(|_| bind(port))),
+		None => {
+			(PORT + 1..PORT + TRIES).fold(bind(PORT), |bound, port| bound.or_else(|_| bind(port)))
+		},
 	}
 }
 
 pub(super) fn serve(cx: &mut Cx<'_>) -> Done {
-	let named = cx.args.iter().find(|arg| arg.starts_with(|c: char| c.is_ascii_digit()));
+	let named = cx
+		.args
+		.iter()
+		.find(|arg| arg.starts_with(|c: char| c.is_ascii_digit()));
 	let port = match named.map(|port| port.parse::<u16>()) {
 		Some(Err(_)) => return cx.misused("the port must be a number below 65536"),
 		Some(Ok(port)) => Some(port),
@@ -62,14 +67,15 @@ pub(super) fn run(cx: &mut Cx<'_>, port: Option<u16>) -> Done {
 	let shown = cx.shell.state.vfs.tilde(&cx.shell.state.cwd);
 	write!(
 		cx.io,
-		"Serving {shown} at \x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\\nOnly this device can open it. ⌃C \
-		 stops it.\n"
+		"Serving {shown} at \x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\\nOnly this device can open it. \
+		 ⌃C stops it.\n"
 	)?;
 	let (say, said) = flume::unbounded();
 	loop {
 		cx.io.sleep(LOOK)?;
 		while let Ok((stream, _)) = listener.accept() {
-			let (vfs, root, say) = (cx.shell.state.vfs.clone(), cx.shell.state.cwd.clone(), say.clone());
+			let (vfs, root, say) =
+				(cx.shell.state.vfs.clone(), cx.shell.state.cwd.clone(), say.clone());
 			let started = stencil_thread::Builder::new("tern-demo-http", stencil_thread::Qos::User)
 				.spawn(move || {
 					if let Err(error) = answer(stream, &vfs, &root, &say) {
@@ -124,7 +130,11 @@ fn answer(stream: TcpStream, vfs: &Vfs, root: &Path, say: &Sender<String>) -> io
 	let mut reader = BufReader::new(stream);
 	let line = |reader: &mut BufReader<TcpStream>| {
 		let mut line = String::new();
-		reader.by_ref().take(LINE).read_line(&mut line).map(|_| line.trim_end().to_owned())
+		reader
+			.by_ref()
+			.take(LINE)
+			.read_line(&mut line)
+			.map(|_| line.trim_end().to_owned())
 	};
 	let request = line(&mut reader)?;
 	if request.is_empty() {
@@ -227,7 +237,10 @@ fn file(path: &PathBuf, range: Option<&str>) -> io::Result<Page> {
 /// The names in the directory at `real` as a page.
 fn listing(real: &Path, shown: &str) -> Page {
 	let escape = |text: &str| {
-		text.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
+		text
+			.replace('&', "&amp;")
+			.replace('<', "&lt;")
+			.replace('"', "&quot;")
 	};
 	let title = escape(shown);
 	let mut body = format!(
@@ -259,7 +272,11 @@ fn listing(real: &Path, shown: &str) -> Page {
 
 /// The kind of the file at `path`, by its name.
 fn kind(path: &Path) -> &'static str {
-	let end = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+	let end = path
+		.extension()
+		.unwrap_or_default()
+		.to_string_lossy()
+		.to_lowercase();
 	match end.as_str() {
 		"html" | "htm" => "text/html; charset=utf-8",
 		"css" => "text/css; charset=utf-8",

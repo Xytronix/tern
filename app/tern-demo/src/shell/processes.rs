@@ -37,7 +37,8 @@ struct Table {
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// The programs running now.
-static TABLE: Mutex<Table> = Mutex::new(Table { running: BTreeMap::new(), next: 101, place: 0 });
+static TABLE: Mutex<Table> =
+	Mutex::new(Table { running: BTreeMap::new(), next: 101, place: 0 });
 
 /// A program's place in the table, given back when dropped.
 pub(super) struct Entry(pub(super) u32);

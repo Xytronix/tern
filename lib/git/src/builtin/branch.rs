@@ -96,7 +96,9 @@ pub fn branch(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 				_ => {
 					return Err(Die {
 						code: 129,
-						text: String::from("usage: git branch [<options>] [-f] <branch-name> [<start-point>]\n"),
+						text: String::from(
+							"usage: git branch [<options>] [-f] <branch-name> [<start-point>]\n",
+						),
 					});
 				},
 			};
@@ -108,7 +110,8 @@ pub fn branch(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			let head = git.head()?;
 			let (from, to) = match names.as_slice() {
 				[to] => (
-					head.branch()
+					head
+						.branch()
 						.ok_or_else(|| fatal("cannot rename the current branch while not on any"))?,
 					*to,
 				),
@@ -121,9 +124,9 @@ pub fn branch(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			let head = git.head()?;
 			let name = match names.first() {
 				Some(name) => *name,
-				None => head
-					.branch()
-					.ok_or_else(|| fatal("could not set upstream of HEAD when it does not point to any branch"))?,
+				None => head.branch().ok_or_else(|| {
+					fatal("could not set upstream of HEAD when it does not point to any branch")
+				})?,
 			};
 			if git.lookup(&format!("refs/heads/{name}"))?.is_none() {
 				return Err(fatal(format_args!("branch '{name}' does not exist")));
@@ -196,8 +199,8 @@ fn list(
 	};
 	let away = |git: &Git<'_>, id: Id| -> String {
 		if git.dir.join("rebase-merge").is_dir() {
-			let name = std::fs::read_to_string(git.dir.join("rebase-merge/head-name"))
-				.unwrap_or_default();
+			let name =
+				std::fs::read_to_string(git.dir.join("rebase-merge/head-name")).unwrap_or_default();
 			return format!("(no branch, rebasing {})", short(name.trim()));
 		}
 		let (word, name) = detached_name(git, id);
@@ -233,7 +236,11 @@ fn list(
 		let code = if color { code } else { "" };
 		out!(git, "{mark}");
 		if verbose == 0 || r.is_some_and(|r| r.symref.is_some()) {
-			let pad = if verbose > 0 { width.saturating_sub(name.chars().count()) } else { 0 };
+			let pad = if verbose > 0 {
+				width.saturating_sub(name.chars().count())
+			} else {
+				0
+			};
 			out!(git, "{}{}", paint(code, &name), " ".repeat(pad));
 			if let Some(to) = r.and_then(|r| r.symref.as_deref()) {
 				out!(git, " -> {}", short(to));
@@ -302,7 +309,10 @@ pub fn detached_name(git: &Git<'_>, id: Id) -> (&'static str, String) {
 	let Some(name) = from else {
 		return ("at", git.short(id));
 	};
-	let there = git.rev(&name).and_then(|to| git.peel(to).ok()).map(|(_, to)| to);
+	let there = git
+		.rev(&name)
+		.and_then(|to| git.peel(to).ok())
+		.map(|(_, to)| to);
 	let named = matches!(git.full_name(&name), Ok(Some(full)) if full.starts_with("refs/"));
 	let shown = match there {
 		Some(to) if !named => git.short(to),
@@ -357,9 +367,9 @@ fn track_start(git: &Git<'_>, name: &str, from: Option<&str>, track: Option<bool
 		return Ok(());
 	};
 	let full = git.full_name(from)?;
-	let remote = full
-		.as_ref()
-		.filter(|full| full.starts_with("refs/remotes/") && git.config.bool("branch.autosetupmerge", true));
+	let remote = full.as_ref().filter(|full| {
+		full.starts_with("refs/remotes/") && git.config.bool("branch.autosetupmerge", true)
+	});
 	match (remote, full.as_ref().filter(|full| full.starts_with("refs/heads/")), track) {
 		(Some(full), ..) | (None, Some(full), Some(true)) => follow(git, name, full, false),
 		(None, None, Some(true)) => Err(fatal(format_args!(
@@ -374,8 +384,7 @@ pub fn follow(git: &Git<'_>, name: &str, full: &str, silent: bool) -> Res {
 	let (remote, merge) = if full.starts_with("refs/heads/") {
 		(String::from("."), full.to_owned())
 	} else {
-		git
-			.config
+		git.config
 			.subsections("remote", "fetch")
 			.into_iter()
 			.find_map(|remote| {
@@ -418,7 +427,11 @@ fn delete(git: &Git<'_>, names: &[&str], remotes: bool, force: bool, silent: boo
 	if names.is_empty() {
 		return Err(fatal("branch name required"));
 	}
-	let kind = if remotes { "refs/remotes/" } else { "refs/heads/" };
+	let kind = if remotes {
+		"refs/remotes/"
+	} else {
+		"refs/heads/"
+	};
 	let head = git.head()?;
 	let mut failed = false;
 	for name in names {
@@ -430,18 +443,31 @@ fn delete(git: &Git<'_>, names: &[&str], remotes: bool, force: bool, silent: boo
 		};
 		let full = format!("{kind}{name}");
 		if let Some(tree) = held(git, &full)? {
-			err!(git, "error: cannot delete branch '{name}' used by worktree at '{}'\n", tree.display());
+			err!(
+				git,
+				"error: cannot delete branch '{name}' used by worktree at '{}'\n",
+				tree.display()
+			);
 			failed = true;
 			continue;
 		}
 		let Some(id) = git.lookup(&full)? else {
-			let what = if remotes { "remote-tracking branch" } else { "branch" };
+			let what = if remotes {
+				"remote-tracking branch"
+			} else {
+				"branch"
+			};
 			err!(git, "error: {what} '{name}' not found\n");
 			failed = true;
 			continue;
 		};
 		if !remotes && !force {
-			let into = match git.upstream(&name).map(|up| git.lookup(&up.track)).transpose()?.flatten() {
+			let into = match git
+				.upstream(&name)
+				.map(|up| git.lookup(&up.track))
+				.transpose()?
+				.flatten()
+			{
 				Some(id) => Some(id),
 				None => head.id(),
 			};
@@ -453,8 +479,8 @@ fn delete(git: &Git<'_>, names: &[&str], remotes: bool, force: bool, silent: boo
 				err!(
 					git,
 					"error: the branch '{name}' is not fully merged\nhint: If you are sure you want to \
-					 delete it, run 'git branch -D {name}'\nhint: Disable this message with \"git config \
-					 set advice.forceDeleteBranch false\"\n"
+					 delete it, run 'git branch -D {name}'\nhint: Disable this message with \"git \
+					 config set advice.forceDeleteBranch false\"\n"
 				);
 				failed = true;
 				continue;
@@ -465,7 +491,11 @@ fn delete(git: &Git<'_>, names: &[&str], remotes: bool, force: bool, silent: boo
 			config::move_section(git, &format!("branch.{name}"), None)?;
 		}
 		if !silent {
-			let what = if remotes { "remote-tracking branch" } else { "branch" };
+			let what = if remotes {
+				"remote-tracking branch"
+			} else {
+				"branch"
+			};
 			out!(git, "Deleted {what} {name} (was {}).\n", git.short(id));
 		}
 	}
@@ -503,8 +533,7 @@ fn rename(git: &Git<'_>, from: &str, to: &str, force: bool, copy: bool) -> Res {
 	let verb = if copy { "copied" } else { "renamed" };
 	let why = format!("Branch: {verb} {old} to {new}");
 	// `a` and `a/b` cannot both be there: the old name goes first then.
-	let nested =
-		new.starts_with(&format!("{old}/")) || old.starts_with(&format!("{new}/"));
+	let nested = new.starts_with(&format!("{old}/")) || old.starts_with(&format!("{new}/"));
 	if nested && !copy {
 		if current {
 			git.detach(id, &why)?;
@@ -736,8 +765,8 @@ fn go(git: &Git<'_>, name: Option<&str>, request: &Request<'_>, strict: bool) ->
 					_ => "rebase",
 				};
 				return Err(fatal(format_args!(
-					"cannot switch branch while {what}\nConsider \"git {quit} --quit\" or \"git worktree \
-					 add\"."
+					"cannot switch branch while {what}\nConsider \"git {quit} --quit\" or \"git \
+					 worktree add\"."
 				)));
 			}
 		}
@@ -751,7 +780,10 @@ fn go(git: &Git<'_>, name: Option<&str>, request: &Request<'_>, strict: bool) ->
 		if strict {
 			// `switch --orphan` starts empty.
 			let mut index = git.lock_index()?;
-			let old = head.id().map(|id| git.tree(git.commit(id)?.tree)).transpose()?;
+			let old = head
+				.id()
+				.map(|id| git.tree(git.commit(id)?.tree))
+				.transpose()?;
 			work.shift(&mut index, &old.unwrap_or_default(), &Tree::new(), Move::Checkout)?;
 			index.save(git)?;
 		}
@@ -773,7 +805,9 @@ fn go(git: &Git<'_>, name: Option<&str>, request: &Request<'_>, strict: bool) ->
 			_ => None,
 		},
 	};
-	let tracked = target.branch.take_if(|full| full.starts_with("refs/remotes/"));
+	let tracked = target
+		.branch
+		.take_if(|full| full.starts_with("refs/remotes/"));
 	if let Some((full, new, _)) = &created {
 		if git.lookup(full)?.is_some() {
 			if !request.reset {
@@ -795,9 +829,21 @@ fn go(git: &Git<'_>, name: Option<&str>, request: &Request<'_>, strict: bool) ->
 		)));
 	}
 	// The files first: a refusal leaves everything as it was.
-	let old_tree = head.id().map(|id| git.commit(id)).transpose()?.map(|commit| commit.tree);
-	let new_tree = target.id.map(|id| git.commit(id)).transpose()?.map(|commit| commit.tree);
-	let load = |id: Option<Id>| id.map(|id| git.tree(id)).transpose().map(Option::unwrap_or_default);
+	let old_tree = head
+		.id()
+		.map(|id| git.commit(id))
+		.transpose()?
+		.map(|commit| commit.tree);
+	let new_tree = target
+		.id
+		.map(|id| git.commit(id))
+		.transpose()?
+		.map(|commit| commit.tree);
+	let load = |id: Option<Id>| {
+		id.map(|id| git.tree(id))
+			.transpose()
+			.map(Option::unwrap_or_default)
+	};
 	if request.force {
 		let mut index = git.lock_index()?;
 		work.force(&mut index, &load(new_tree)?)?;
@@ -837,7 +883,8 @@ fn go(git: &Git<'_>, name: Option<&str>, request: &Request<'_>, strict: bool) ->
 			track_start(git, new, *from, request.track)?;
 		}
 	}
-	let same = matches!((&head, &target.branch), (Head::Branch { name, .. }, Some(to)) if name == to);
+	let same =
+		matches!((&head, &target.branch), (Head::Branch { name, .. }, Some(to)) if name == to);
 	if let Head::Detached(old) = &head
 		&& !request.silent
 		&& target.id != Some(*old)
@@ -854,7 +901,15 @@ fn go(git: &Git<'_>, name: Option<&str>, request: &Request<'_>, strict: bool) ->
 				if created.is_some() && !request.reset {
 					err!(git, "Switched to a new branch '{to}'\n");
 				} else if same {
-					err!(git, "{} '{to}'\n", if created.is_some() { "Reset branch" } else { "Already on" });
+					err!(
+						git,
+						"{} '{to}'\n",
+						if created.is_some() {
+							"Reset branch"
+						} else {
+							"Already on"
+						}
+					);
 				} else if created.is_some() {
 					err!(git, "Switched to and reset branch '{to}'\n");
 				} else {
@@ -863,8 +918,14 @@ fn go(git: &Git<'_>, name: Option<&str>, request: &Request<'_>, strict: bool) ->
 			}
 		},
 		None => {
-			let id = target.id.ok_or_else(|| fatal("You are on a branch yet to be born"))?;
-			let name = if typed == "HEAD" { id.to_string() } else { target.name.to_owned() };
+			let id = target
+				.id
+				.ok_or_else(|| fatal("You are on a branch yet to be born"))?;
+			let name = if typed == "HEAD" {
+				id.to_string()
+			} else {
+				target.name.to_owned()
+			};
 			git.detach(id, &format!("checkout: moving from {from} to {name}"))?;
 			if !request.silent {
 				if matches!(head, Head::Branch { .. })
@@ -882,7 +943,9 @@ fn go(git: &Git<'_>, name: Option<&str>, request: &Request<'_>, strict: bool) ->
 		if !request.force {
 			changes(git, &work, target.id)?;
 		}
-		if tracked.is_none() && let Some(full) = &target.branch {
+		if tracked.is_none()
+			&& let Some(full) = &target.branch
+		{
 			let text = super::status::distance(git, short(full))?;
 			git.put(text.as_bytes());
 		}
@@ -948,8 +1011,8 @@ fn find<'a>(
 		return Err(Die {
 			code: 128,
 			text: format!(
-				"fatal: a branch is expected, got {kind} '{typed}'\nhint: If you want to detach HEAD at \
-				 the commit, try again with the --detach option.\n"
+				"fatal: a branch is expected, got {kind} '{typed}'\nhint: If you want to detach HEAD \
+				 at the commit, try again with the --detach option.\n"
 			),
 		});
 	}
@@ -996,18 +1059,18 @@ fn left_behind(git: &Git<'_>, old: Id, new: Option<Id>) -> Res {
 	}
 	let lost = git.walk(&walk)?;
 	if lost.is_empty() {
-		err!(
-			git,
-			"Previous HEAD position was {} {}\n",
-			git.short(old),
-			git.commit(old)?.subject()
-		);
+		err!(git, "Previous HEAD position was {} {}\n", git.short(old), git.commit(old)?.subject());
 		return Ok(());
 	}
 	let count = lost.len();
-	let (s, it) = if count == 1 { ("", "it") } else { ("s", "them") };
+	let (s, it) = if count == 1 {
+		("", "it")
+	} else {
+		("s", "them")
+	};
 	let mut text = format!(
-		"Warning: you are leaving {count} commit{s} behind, not connected to\nany of your branches:\n\n"
+		"Warning: you are leaving {count} commit{s} behind, not connected to\nany of your \
+		 branches:\n\n"
 	);
 	for shown in lost.iter().take(4) {
 		text += &format!("  {} {}\n", git.short(shown.commit.id), shown.commit.subject());
@@ -1027,11 +1090,12 @@ fn left_behind(git: &Git<'_>, old: Id, new: Option<Id>) -> Res {
 /// What git says to who detaches `HEAD`.
 fn advice(name: &str) -> String {
 	format!(
-		"Note: switching to '{name}'.\n\nYou are in 'detached HEAD' state. You can look around, make \
-		 experimental\nchanges and commit them, and you can discard any commits you make in this\nstate \
-		 without impacting any branches by switching back to a branch.\n\nIf you want to create a new \
-		 branch to retain commits you create, you may\ndo so (now or later) by using -c with the switch \
-		 command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo this operation with:\n\n  git \
-		 switch -\n\nTurn off this advice by setting config variable advice.detachedHead to false\n\n"
+		"Note: switching to '{name}'.\n\nYou are in 'detached HEAD' state. You can look around, \
+		 make experimental\nchanges and commit them, and you can discard any commits you make in \
+		 this\nstate without impacting any branches by switching back to a branch.\n\nIf you want \
+		 to create a new branch to retain commits you create, you may\ndo so (now or later) by \
+		 using -c with the switch command. Example:\n\n  git switch -c <new-branch-name>\n\nOr undo \
+		 this operation with:\n\n  git switch -\n\nTurn off this advice by setting config variable \
+		 advice.detachedHead to false\n\n"
 	)
 }

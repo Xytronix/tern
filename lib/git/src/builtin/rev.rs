@@ -85,8 +85,9 @@ pub struct Walk {
 /// The refusal of a word that is no revision.
 pub fn unknown(spec: &str) -> Die {
 	fatal(format_args!(
-		"ambiguous argument '{spec}': unknown revision or path not in the working tree.\nUse '--' to \
-		 separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+		"ambiguous argument '{spec}': unknown revision or path not in the working tree.\nUse '--' \
+		 to separate paths from revisions, like this:\n'git <command> [<revision>...] -- \
+		 [<file>...]'"
 	))
 }
 
@@ -133,7 +134,13 @@ impl Git<'_> {
 					None if back > 0 && back == log.len() => {
 						log.last().map(|line| line.old).filter(|id| !id.is_null())?
 					},
-					None => return if back == 0 { self.rev(&format!("{name}{rest}")) } else { None },
+					None => {
+						return if back == 0 {
+							self.rev(&format!("{name}{rest}"))
+						} else {
+							None
+						};
+					},
 				};
 				return self.rev(&format!("{id}{rest}"));
 			}
@@ -173,7 +180,10 @@ impl Git<'_> {
 				Some(below) => format!("{}{below}", self.prefix),
 				None => path.to_owned(),
 			};
-			return self.node_at(tree, path.trim_end_matches('/')).ok()?.map(|node| node.id);
+			return self
+				.node_at(tree, path.trim_end_matches('/'))
+				.ok()?
+				.map(|node| node.id);
 		}
 		self
 			.repo
@@ -189,7 +199,11 @@ impl Git<'_> {
 			if node.mode != super::git::DIR {
 				return Ok(None);
 			}
-			match self.entries(node.id)?.into_iter().find(|(name, _)| name == part) {
+			match self
+				.entries(node.id)?
+				.into_iter()
+				.find(|(name, _)| name == part)
+			{
 				Some((_, found)) => node = found,
 				None => return Ok(None),
 			}
@@ -265,7 +279,9 @@ impl Git<'_> {
 			if !self.has(id) {
 				return Err(fatal(format_args!("bad object {spec}")));
 			}
-			Ok(Some(self.peel(id)?).filter(|(kind, _)| *kind == Kind::Commit).map(|(_, id)| id))
+			Ok(Some(self.peel(id)?)
+				.filter(|(kind, _)| *kind == Kind::Commit)
+				.map(|(_, id)| id))
 		};
 		let (yes, no) = if not {
 			(&mut range.exclude, &mut range.include)
@@ -437,7 +453,8 @@ impl Git<'_> {
 				}
 				let mut unique = HashSet::default();
 				parents.retain(|parent| {
-					unique.insert(*parent) && !matches!(at.get(parent), Some((next, true)) if next.is_empty())
+					unique.insert(*parent)
+						&& !matches!(at.get(parent), Some((next, true)) if next.is_empty())
 				});
 				// A merge of lines that both show joins them.
 				if parents.len() > 1 {
@@ -464,7 +481,11 @@ impl Git<'_> {
 			}
 			let left = sides.as_ref().is_some_and(|left| left.contains(&commit.id));
 			let mark = if left { '<' } else { '>' };
-			let parents = if walk.rewrite { parents } else { commit.parents.clone() };
+			let parents = if walk.rewrite {
+				parents
+			} else {
+				commit.parents.clone()
+			};
 			shown.push(Shown { commit, parents, mark, paths: None });
 		}
 		if walk.reverse {
@@ -499,7 +520,11 @@ impl Git<'_> {
 		if commit.parents.len() > 1 {
 			return Ok(false);
 		}
-		let old = commit.parents.first().map(|id| self.tree_of(*id)).transpose()?;
+		let old = commit
+			.parents
+			.first()
+			.map(|id| self.tree_of(*id))
+			.transpose()?;
 		let (gone, came) = self.changed(old, Some(commit.tree))?;
 		let count = |node: Option<&super::git::Node>| -> Res<usize> {
 			match node {
@@ -523,7 +548,10 @@ impl Git<'_> {
 		let differs = |parent: Option<Id>| -> Res<bool> {
 			let old = parent.map(|id| self.tree_of(id)).transpose()?;
 			let (gone, came) = self.changed(old, Some(commit.tree))?;
-			Ok(gone.keys().chain(came.keys()).any(|path| paths.has(path.as_bstr())))
+			Ok(gone
+				.keys()
+				.chain(came.keys())
+				.any(|path| paths.has(path.as_bstr())))
 		};
 		if parents.is_empty() {
 			return Ok(!differs(None)?);
@@ -553,7 +581,11 @@ impl Git<'_> {
 			if commit.parents.len() > 1 {
 				continue;
 			}
-			let old = commit.parents.first().map(|id| self.tree_of(*id)).transpose()?;
+			let old = commit
+				.parents
+				.first()
+				.map(|id| self.tree_of(*id))
+				.transpose()?;
 			let (gone, came) = self.changed(old, Some(commit.tree))?;
 			if !gone.contains_key(&path) && !came.contains_key(&path) {
 				continue;
@@ -636,5 +668,8 @@ fn sorted(
 		}
 	}
 	let mut found: Vec<Option<_>> = found.into_iter().map(Some).collect();
-	order.into_iter().filter_map(|at| found[at].take()).collect()
+	order
+		.into_iter()
+		.filter_map(|at| found[at].take())
+		.collect()
 }

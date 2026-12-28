@@ -92,8 +92,8 @@ impl Git<'_> {
 		)
 		.map_err(|_| {
 			fatal(format_args!(
-				"Unable to create '{}.lock': File exists.\n\nAnother git process seems to be running in \
-				 this repository, or the lock file may be stale",
+				"Unable to create '{}.lock': File exists.\n\nAnother git process seems to be running \
+				 in this repository, or the lock file may be stale",
 				path.display()
 			))
 		})?;

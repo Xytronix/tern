@@ -87,7 +87,11 @@ impl<'a> Args<'a> {
 		}
 		let value = self.args.get(self.at).ok_or_else(|| {
 			let name = self.last.trim_start_matches('-');
-			let kind = if self.last.starts_with("--") { "option" } else { "switch" };
+			let kind = if self.last.starts_with("--") {
+				"option"
+			} else {
+				"switch"
+			};
 			Die { code: 129, text: format!("error: {kind} `{name}' requires a value\n") }
 		})?;
 		self.at += 1;
@@ -114,7 +118,10 @@ impl<'a> Args<'a> {
 
 	/// Whether `--` is among the arguments still to read.
 	pub fn dashes_ahead(&self) -> bool {
-		!self.dashed && self.args[self.at.min(self.args.len())..].iter().any(|arg| arg == "--")
+		!self.dashed
+			&& self.args[self.at.min(self.args.len())..]
+				.iter()
+				.any(|arg| arg == "--")
 	}
 
 	/// The refusal of the option just read.

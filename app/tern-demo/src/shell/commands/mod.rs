@@ -138,7 +138,11 @@ pub(super) fn run(mut cx: Cx<'_>) -> Done {
 	}
 	let done = (cx.command.run)(&mut cx);
 	// What it wrote before it was stopped still shows.
-	let flushed = if matches!(done, Err(super::io::Halt::Closed)) { Ok(()) } else { cx.io.flush() };
+	let flushed = if matches!(done, Err(super::io::Halt::Closed)) {
+		Ok(())
+	} else {
+		cx.io.flush()
+	};
 	let code = done?;
 	flushed?;
 	Ok(code)
@@ -222,15 +226,18 @@ impl Cx<'_> {
 				break;
 			}
 			if let Some(name) = arg.strip_prefix("--") {
-				let (name, value) =
-					name.split_once('=').map_or((name, None), |(name, value)| (name, Some(value)));
+				let (name, value) = name
+					.split_once('=')
+					.map_or((name, None), |(name, value)| (name, Some(value)));
 				let Some(&(_, flag)) = long.iter().find(|(known, _)| *known == name) else {
 					self.misused(&format!("unrecognized option `--{name}'"))?;
 					return Ok(None);
 				};
 				if !valued.contains(flag) {
 					options.flags.push(flag);
-				} else if let Some(value) = value.map(ToOwned::to_owned).or_else(|| args.next().cloned())
+				} else if let Some(value) = value
+					.map(ToOwned::to_owned)
+					.or_else(|| args.next().cloned())
 				{
 					options.values.push((flag, value));
 				} else {
@@ -246,7 +253,11 @@ impl Cx<'_> {
 			for (at, flag) in letters.char_indices() {
 				if valued.contains(flag) {
 					let rest = &letters[at + flag.len_utf8()..];
-					let value = if rest.is_empty() { args.next().cloned() } else { Some(rest.to_owned()) };
+					let value = if rest.is_empty() {
+						args.next().cloned()
+					} else {
+						Some(rest.to_owned())
+					};
 					let Some(value) = value else {
 						self.misused(&format!("option requires an argument -- {flag}"))?;
 						return Ok(None);
@@ -296,7 +307,11 @@ impl Cx<'_> {
 
 	/// As [`Cx::path`], a link itself rather than what it leads to.
 	pub(super) fn link_path(&self, name: &str) -> io::Result<PathBuf> {
-		self.shell.state.vfs.resolve_link(&self.shell.state.cwd, name)
+		self
+			.shell
+			.state
+			.vfs
+			.resolve_link(&self.shell.state.cwd, name)
 	}
 
 	/// The bytes of the file `name`, or of the input for `-`.
@@ -316,7 +331,9 @@ impl Cx<'_> {
 		} else {
 			super::io::Source::Empty
 		};
-		self.shell.start(words, source, self.io.out.clone(), self.io.err.clone())
+		self
+			.shell
+			.start(words, source, self.io.out.clone(), self.io.err.clone())
 	}
 }
 
@@ -349,7 +366,13 @@ impl Feed {
 		if names.is_empty() {
 			names.push("-".to_owned());
 		}
-		Self { names: names.into_iter(), name: String::new(), bytes: None, at: 0, failed: false }
+		Self {
+			names:  names.into_iter(),
+			name:   String::new(),
+			bytes:  None,
+			at:     0,
+			failed: false,
+		}
 	}
 
 	/// Goes to the next file that can be read; whether there is one.
@@ -384,7 +407,10 @@ impl Feed {
 		if rest.is_empty() {
 			return Ok(None);
 		}
-		let len = rest.iter().position(|&b| b == b'\n').map_or(rest.len(), |end| end + 1);
+		let len = rest
+			.iter()
+			.position(|&b| b == b'\n')
+			.map_or(rest.len(), |end| end + 1);
 		self.at += len;
 		Ok(Some(rest[..len].to_vec()))
 	}

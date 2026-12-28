@@ -1326,8 +1326,8 @@ mod tests {
 		let bitrate = NonZeroU32::new(96);
 		h.open(Open { audio: bitrate, ..Open::default() });
 
-		let mut decoder = etude::Decoder::new(proto::AUDIO_RATE, etude::Channels::Stereo)
-			.expect("Opus decoder");
+		let mut decoder =
+			etude::Decoder::new(proto::AUDIO_RATE, etude::Channels::Stereo).expect("Opus decoder");
 		let mut pcm = [0.0; proto::AUDIO_FRAME * proto::AUDIO_CHANNELS as usize];
 		let (mut frames, mut seq, mut packets, mut peak) = (0, 0, 0, 0.0_f32);
 		h.wait_for(|event| {

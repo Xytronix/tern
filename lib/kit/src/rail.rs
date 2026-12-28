@@ -911,7 +911,8 @@ mod tests {
 
 	#[test]
 	fn press_jump_centers_the_thumb_and_drags_from_there() {
-		// 500px track, 100/1000 view/total -> 50px thumb, 450px travel over 900 scrollable.
+		// 500px track, 100/1000 view/total -> 50px thumb, 450px travel over 900
+		// scrollable.
 		let mut r = rail(0.0, &[]);
 		let (hit, jumped) = r.press_jump_at(500.0, 250.0, 250.0).expect("track press");
 		assert_eq!(hit, Hit::Track(450.0));

@@ -33,7 +33,11 @@ pub const BOLD: &str = "\x1b[1m";
 
 /// `text` in `color`, plain when it is empty.
 pub fn paint(color: &str, text: impl std::fmt::Display) -> String {
-	if color.is_empty() { text.to_string() } else { format!("{color}{text}{RESET}") }
+	if color.is_empty() {
+		text.to_string()
+	} else {
+		format!("{color}{text}{RESET}")
+	}
 }
 
 /// Now, as a commit records it: seconds, and the zone as written.
@@ -53,15 +57,25 @@ fn zone_at(at: Timestamp) -> i32 {
 pub fn parse_date(text: &str) -> Option<(i64, i32)> {
 	let text = text.trim();
 	let raw = text.strip_prefix('@');
-	let (first, rest) = raw.unwrap_or(text).split_once(' ').unwrap_or((raw.unwrap_or(text), ""));
+	let (first, rest) = raw
+		.unwrap_or(text)
+		.split_once(' ')
+		.unwrap_or((raw.unwrap_or(text), ""));
 	if (raw.is_some() || first.len() >= 9)
 		&& let Ok(time) = first.parse::<i64>()
 	{
-		let zone = if rest.is_empty() { zone_at(Timestamp::from_second(time).ok()?) } else { rest.parse().ok()? };
+		let zone = if rest.is_empty() {
+			zone_at(Timestamp::from_second(time).ok()?)
+		} else {
+			rest.parse().ok()?
+		};
 		return Some((time, zone));
 	}
 	let here = |local: DateTime| -> Option<(i64, i32)> {
-		let at = local.to_zoned(stencil_time::clock::zone()).ok()?.timestamp();
+		let at = local
+			.to_zoned(stencil_time::clock::zone())
+			.ok()?
+			.timestamp();
 		Some((at.as_second(), zone_at(at)))
 	};
 	let words = text.to_ascii_lowercase().replace(['.', ','], " ");
@@ -185,9 +199,8 @@ impl DateMode {
 	fn at(&self, time: i64, offset: i32, local: bool) -> String {
 		let form = match self {
 			Self::Local(mode) => {
-				let offset = Timestamp::from_second(time).map_or(0, |at| {
-					stencil_time::clock::zone().to_offset(at).seconds()
-				});
+				let offset = Timestamp::from_second(time)
+					.map_or(0, |at| stencil_time::clock::zone().to_offset(at).seconds());
 				return mode.at(time, offset, true);
 			},
 			Self::Relative => return relative(time),
@@ -220,9 +233,8 @@ impl DateMode {
 
 /// How long ago `time` was, in git's words.
 fn relative(time: i64) -> String {
-	let ago = |count: i64, unit: &str| {
-		format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
-	};
+	let ago =
+		|count: i64, unit: &str| format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" });
 	let seconds = stencil_time::clock::now().as_second() - time;
 	if seconds < 0 {
 		return String::from("in the future");
@@ -389,13 +401,21 @@ impl Decorations {
 		let head = git.head()?;
 		let current = match &head {
 			Head::Branch { name, id: Some(id) } => {
-				let shown = if full { name } else { name.strip_prefix("refs/heads/").unwrap_or(name) };
-				at.entry(*id).or_default().push((Kind::Current, shown.to_owned()));
+				let shown = if full {
+					name
+				} else {
+					name.strip_prefix("refs/heads/").unwrap_or(name)
+				};
+				at.entry(*id)
+					.or_default()
+					.push((Kind::Current, shown.to_owned()));
 				Some(name.clone())
 			},
 			Head::Branch { .. } => None,
 			Head::Detached(id) => {
-				at.entry(*id).or_default().push((Kind::Head, String::from("HEAD")));
+				at.entry(*id)
+					.or_default()
+					.push((Kind::Head, String::from("HEAD")));
 				None
 			},
 		};
@@ -474,7 +494,10 @@ pub enum Pretty {
 	Mail,
 	/// `--format=<placeholders>`; `ends`: each ends in a newline
 	/// (`tformat:`) rather than standing between two.
-	User { form: String, ends: bool },
+	User {
+		form: String,
+		ends: bool,
+	},
 }
 
 impl Pretty {
@@ -508,18 +531,18 @@ impl Pretty {
 
 /// Everything a commit's text depends on besides the commit.
 pub struct Style<'g> {
-	pub git:    &'g Git<'g>,
-	pub pretty: Pretty,
+	pub git:     &'g Git<'g>,
+	pub pretty:  Pretty,
 	/// `None`: the format's own.
-	pub date:   Option<DateMode>,
+	pub date:    Option<DateMode>,
 	/// Ids in full, or at least so many digits.
-	pub abbrev: Option<usize>,
+	pub abbrev:  Option<usize>,
 	/// Whether ids are shortened where the format lets them be.
-	pub short:  bool,
-	pub refs:   Option<Decorations>,
-	pub color:  bool,
+	pub short:   bool,
+	pub refs:    Option<Decorations>,
+	pub color:   bool,
 	/// `<`, `>` and `=` before commits of a symmetric range.
-	pub marks:  bool,
+	pub marks:   bool,
 	/// Parents after the id (`--parents`).
 	pub parents: bool,
 }
@@ -542,7 +565,11 @@ impl<'g> Style<'g> {
 
 	/// `id` as the style prints ids.
 	fn id(&self, id: Id) -> String {
-		if self.short { self.git.short_to(id, self.abbrev) } else { id.to_string() }
+		if self.short {
+			self.git.short_to(id, self.abbrev)
+		} else {
+			id.to_string()
+		}
 	}
 
 	/// The id line's rest: mark, id, parents and refs.
@@ -592,7 +619,10 @@ impl<'g> Style<'g> {
 				text.extend_from_slice(
 					format!(
 						"{} ({subject}, {})\n",
-						paint(if self.color { YELLOW } else { "" }, self.git.short_to(commit.id, self.abbrev)),
+						paint(
+							if self.color { YELLOW } else { "" },
+							self.git.short_to(commit.id, self.abbrev)
+						),
 						mode(DateMode::Short).show(&commit.author)
 					)
 					.as_bytes(),
@@ -603,7 +633,8 @@ impl<'g> Style<'g> {
 				text.extend_from_slice(self.head(shown).as_bytes());
 				text.push(b' ');
 				if let Some(reflog) = reflog {
-					text.extend_from_slice(format!("{}: {}", reflog.selector, reflog.message).as_bytes());
+					text
+						.extend_from_slice(format!("{}: {}", reflog.selector, reflog.message).as_bytes());
 				} else {
 					text.extend_from_slice(&commit.subject());
 				}
@@ -611,7 +642,9 @@ impl<'g> Style<'g> {
 				return Ok(text);
 			},
 			Pretty::Mail => {
-				text.extend_from_slice(format!("From {} Mon Sep 17 00:00:00 2001\n", commit.id).as_bytes());
+				text.extend_from_slice(
+					format!("From {} Mon Sep 17 00:00:00 2001\n", commit.id).as_bytes(),
+				);
 				let name = mail_name(commit.author.name.as_bstr());
 				text.extend_from_slice(format!("From: {name} <{}>\n", commit.author.email).as_bytes());
 				text.extend_from_slice(
@@ -665,10 +698,9 @@ impl<'g> Style<'g> {
 			let (a, c) = (&commit.author, &commit.committer);
 			let lines = match self.pretty {
 				Pretty::Short => format!("Author: {} <{}>\n", a.name, a.email),
-				Pretty::Full => format!(
-					"Author: {} <{}>\nCommit: {} <{}>\n",
-					a.name, a.email, c.name, c.email
-				),
+				Pretty::Full => {
+					format!("Author: {} <{}>\nCommit: {} <{}>\n", a.name, a.email, c.name, c.email)
+				},
 				Pretty::Fuller => format!(
 					"Author:     {} <{}>\nAuthorDate: {}\nCommit:     {} <{}>\nCommitDate: {}\n",
 					a.name,
@@ -731,10 +763,13 @@ impl<'g> Style<'g> {
 				break;
 			};
 			if matches!(c, '<' | '>')
-				&& let Some((spec, after)) =
-					rest[1..].strip_prefix('(').and_then(|spec| spec.split_once(')'))
+				&& let Some((spec, after)) = rest[1..]
+					.strip_prefix('(')
+					.and_then(|spec| spec.split_once(')'))
 			{
-				let (count, cut) = spec.split_once(',').map_or((spec, None), |(n, cut)| (n, Some(cut)));
+				let (count, cut) = spec
+					.split_once(',')
+					.map_or((spec, None), |(n, cut)| (n, Some(cut)));
 				if let Ok(count) = count.trim().parse() {
 					pad = Some((c, count, cut));
 					rest = after;
@@ -776,14 +811,20 @@ impl<'g> Style<'g> {
 						"mtrunc" => format!(
 							"{}..{}",
 							chars[..keep / 2].iter().collect::<String>(),
-							chars[width - (keep - keep / 2)..].iter().collect::<String>()
+							chars[width - (keep - keep / 2)..]
+								.iter()
+								.collect::<String>()
 						),
 						_ => format!("{}..", chars[..keep].iter().collect::<String>()),
 					};
 					width = value.chars().count();
 				}
 				let blank = " ".repeat(count.saturating_sub(width));
-				value = if side == '<' { value + &blank } else { blank + &value };
+				value = if side == '<' {
+					value + &blank
+				} else {
+					blank + &value
+				};
 				filled = value.into_bytes();
 			}
 			text.extend_from_slice(&filled);
@@ -812,18 +853,31 @@ impl<'g> Style<'g> {
 		let mut add = |value: &[u8]| text.extend_from_slice(value);
 		let ids = |ids: &[Id], short: bool| -> String {
 			ids.iter()
-				.map(|id| if short { git.short_to(*id, self.abbrev) } else { id.to_string() })
+				.map(|id| {
+					if short {
+						git.short_to(*id, self.abbrev)
+					} else {
+						id.to_string()
+					}
+				})
 				.collect::<Vec<_>>()
 				.join(" ")
 		};
 		let autocolor = |auto: bool, color: &str, value: String| {
-			if auto && self.color { paint(color, value) } else { value }
+			if auto && self.color {
+				paint(color, value)
+			} else {
+				value
+			}
 		};
 		match first {
 			'%' => add(b"%"),
 			'n' => add(b"\n"),
 			'x' => {
-				let Some(byte) = name.get(1..3).and_then(|hex| u8::from_str_radix(hex, 16).ok()) else {
+				let Some(byte) = name
+					.get(1..3)
+					.and_then(|hex| u8::from_str_radix(hex, 16).ok())
+				else {
 					return Ok(0);
 				};
 				add(&[byte]);
@@ -854,19 +908,31 @@ impl<'g> Style<'g> {
 				let refs = Decorations { at: HashMap::default(), color: refs.color && *auto }
 					.with(refs, commit.id);
 				add(
-					if first == 'd' { refs.wrapped(commit.id) } else { refs.list(commit.id, "", "") }
-						.as_bytes(),
+					if first == 'd' {
+						refs.wrapped(commit.id)
+					} else {
+						refs.list(commit.id, "", "")
+					}
+					.as_bytes(),
 				);
 			},
 			'a' | 'c' => {
-				let sig = if first == 'a' { &commit.author } else { &commit.committer };
+				let sig = if first == 'a' {
+					&commit.author
+				} else {
+					&commit.committer
+				};
 				let default = || self.date.clone().unwrap_or(DateMode::Default);
 				let value = match second {
 					Some('n' | 'N') => sig.name.to_string(),
 					Some('e' | 'E') => sig.email.to_string(),
-					Some('l' | 'L') => {
-						sig.email.to_string().split('@').next().unwrap_or_default().to_owned()
-					},
+					Some('l' | 'L') => sig
+						.email
+						.to_string()
+						.split('@')
+						.next()
+						.unwrap_or_default()
+						.to_owned(),
 					Some('d') => default().show(sig),
 					Some('D') => DateMode::Rfc.show(sig),
 					Some('r') => DateMode::Relative.show(sig),
@@ -979,8 +1045,7 @@ pub struct ReflogName<'a> {
 /// The escape of a color as the configuration names it (`bold red`), `None`
 /// when it is none.
 pub fn color(words: &str) -> Option<String> {
-	const NAMES: [&str; 8] =
-		["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+	const NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
 	let mut codes: Vec<String> = Vec::new();
 	let mut colors = 0;
 	for word in words.split_whitespace() {
@@ -1023,7 +1088,11 @@ pub fn color(words: &str) -> Option<String> {
 		}
 		colors += 1;
 	}
-	Some(if codes.is_empty() { String::new() } else { format!("\x1b[{}m", codes.join(";")) })
+	Some(if codes.is_empty() {
+		String::new()
+	} else {
+		format!("\x1b[{}m", codes.join(";"))
+	})
 }
 
 /// Appends `line` with its tabs as spaces, eight to a stop.

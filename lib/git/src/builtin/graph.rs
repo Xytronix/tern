@@ -99,7 +99,14 @@ impl Graph {
 
 	/// Draws `shown` beside its `text` (whose lines end in newlines) and
 	/// `more` below it; `apart`: a blank line sets it off from the last one.
-	pub fn commit(&mut self, shown: &Shown, text: &[u8], more: &[u8], apart: bool, mark: char) -> Vec<u8> {
+	pub fn commit(
+		&mut self,
+		shown: &Shown,
+		text: &[u8],
+		more: &[u8],
+		apart: bool,
+		mark: char,
+	) -> Vec<u8> {
 		self.update(shown.commit.id, shown.parents.clone(), mark);
 		let mut out = Vec::new();
 		if apart {
@@ -171,7 +178,10 @@ impl Graph {
 	}
 
 	fn find_new(&self, id: Id) -> Option<usize> {
-		self.new_columns.iter().position(|column| column.commit == id)
+		self
+			.new_columns
+			.iter()
+			.position(|column| column.commit == id)
 	}
 
 	/// Leads a line to `id`; `at`: the merge's column, for its parents.
@@ -194,12 +204,14 @@ impl Graph {
 			let shift = if distance > 1 { 2 * distance - 3 } else { 1 };
 			self.merge_layout = Some(layout);
 			self.edges_added = (self.parents.len() + layout) as i32 - 2;
-			let place = if layout == 1 { self.width } else { self.width.saturating_sub(shift) };
+			let place = if layout == 1 {
+				self.width
+			} else {
+				self.width.saturating_sub(shift)
+			};
 			self.width += 2 * layout;
 			place
-		} else if self.edges_added > 0
-			&& self.width >= 2
-			&& self.mapping[self.width - 2] == Some(to)
+		} else if self.edges_added > 0 && self.width >= 2 && self.mapping[self.width - 2] == Some(to)
 		{
 			self.edges_added = -1;
 			self.width - 2
@@ -216,7 +228,9 @@ impl Graph {
 		let most = self.columns.len() + self.parents.len();
 		self.mapping.clear();
 		self.mapping.resize((2 * most).max(1), None);
-		self.old_mapping.resize(self.mapping.len().max(self.old_mapping.len()), None);
+		self
+			.old_mapping
+			.resize(self.mapping.len().max(self.old_mapping.len()), None);
 		self.width = 0;
 		self.prev_edges_added = self.edges_added;
 		self.edges_added = 0;
@@ -226,7 +240,11 @@ impl Graph {
 			if !known && seen {
 				break;
 			}
-			let id = self.columns.get(at).map(|column| column.commit).or(self.commit);
+			let id = self
+				.columns
+				.get(at)
+				.map(|column| column.commit)
+				.or(self.commit);
 			if id == self.commit {
 				seen = true;
 				self.commit_index = at;
@@ -290,7 +308,11 @@ impl Graph {
 			State::Skip => {
 				line.text.push_str("...");
 				line.width += 3;
-				let next = if self.needs_room() { State::PreCommit } else { State::Commit };
+				let next = if self.needs_room() {
+					State::PreCommit
+				} else {
+					State::Commit
+				};
 				self.set(next);
 			},
 			State::PreCommit => self.pre_commit(&mut line),
@@ -391,7 +413,12 @@ impl Graph {
 				} else if !(seen && self.edges_added > 0)
 					&& self.prev_state == State::Collapsing
 					&& self.old_mapping.get(2 * at + 1).copied().flatten() == Some(at)
-					&& self.mapping.get(2 * at).copied().flatten().is_none_or(|to| to < at)
+					&& self
+						.mapping
+						.get(2 * at)
+						.copied()
+						.flatten()
+						.is_none_or(|to| to < at)
 				{
 					'/'
 				} else {
@@ -456,7 +483,11 @@ impl Graph {
 				parent_column = column;
 			}
 		}
-		let next = if self.settled() { State::Padding } else { State::Collapsing };
+		let next = if self.settled() {
+			State::Padding
+		} else {
+			State::Collapsing
+		};
 		self.set(next);
 	}
 

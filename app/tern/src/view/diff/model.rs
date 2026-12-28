@@ -404,7 +404,6 @@ pub fn wrap_note(text: &str, cols: usize) -> Vec<String> {
 	out
 }
 
-
 #[cfg(test)]
 mod tests {
 	use stencil_diff::layout::{Expand, wrap};
@@ -716,8 +715,6 @@ mod tests {
 		assert!(find_ranges("abc", "").is_empty());
 		assert!(find_ranges("ab", "abc").is_empty());
 	}
-
-
 
 	#[test]
 	fn a_comment_goes_under_the_last_row_of_its_line_on_its_side() {

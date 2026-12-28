@@ -56,7 +56,9 @@ impl Program for Shell {
 		let args: Vec<String> = launch
 			.args
 			.iter()
-			.skip_while(|arg| is_shell && matches!(arg.as_str(), "-l" | "-i" | "-il" | "-li" | "--login"))
+			.skip_while(|arg| {
+				is_shell && matches!(arg.as_str(), "-l" | "-i" | "-il" | "-li" | "--login")
+			})
 			.cloned()
 			.collect();
 		let entry = processes::enter_shell(if is_shell { "-zsh" } else { name }.to_owned());
@@ -78,7 +80,8 @@ impl Program for Shell {
 fn interact(term: &Term<'_>, state: &mut State) -> i32 {
 	if let Ok(text) = fs::read_to_string(state.vfs.home().join(STARTUP)) {
 		let cancel = Arc::default();
-		let mut runner = Runner { state: &mut *state, term: Some(term), cancel: &cancel, err: Sink::Screen };
+		let mut runner =
+			Runner { state: &mut *state, term: Some(term), cancel: &cancel, err: Sink::Screen };
 		// A startup file that fails leaves a shell to fix it in.
 		let _ = runner.line(&text, &Sink::Screen);
 		state.code = 0;
@@ -113,8 +116,9 @@ fn interact(term: &Term<'_>, state: &mut State) -> i32 {
 		term.tty.write(started(&line, state).as_bytes());
 		let cancel = Arc::new(Cancel::default());
 		let entry = processes::enter(state.pid, line.clone(), Arc::clone(&cancel));
-		let done = Runner { state: &mut *state, term: Some(term), cancel: &cancel, err: Sink::Screen }
-			.steps(&steps, &Sink::Screen);
+		let done =
+			Runner { state: &mut *state, term: Some(term), cancel: &cancel, err: Sink::Screen }
+				.steps(&steps, &Sink::Screen);
 		drop(entry);
 		if term.tty.is_gone() {
 			return state.code;
@@ -191,8 +195,8 @@ fn first_prompt(term: &Term<'_>, state: &State) -> Prompt {
 	Prompt {
 		width: xutf::width_str(&leaf) + xutf::width_str(&branch) + " % ".len(),
 		text:  format!(
-			"\x1b]7;{}\x07\x1b]2;{}\x07\x1b[5 q\x1b]133;A\x07\x1b[34m{leaf}\x1b[35m{branch}\x1b[0m {sign}%\x1b[0m \
-			 \x1b]133;B\x07",
+			"\x1b]7;{}\x07\x1b]2;{}\x07\x1b[5 q\x1b]133;A\x07\x1b[34m{leaf}\x1b[35m{branch}\x1b[0m \
+			 {sign}%\x1b[0m \x1b]133;B\x07",
 			commands::file_url(&state.cwd),
 			printable(&shown),
 		),
@@ -214,7 +218,10 @@ fn started(line: &str, state: &State) -> String {
 
 /// `text` as an escape sequence can carry it.
 fn printable(text: &str) -> String {
-	text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+	text
+		.chars()
+		.map(|c| if c.is_control() { ' ' } else { c })
+		.collect()
 }
 
 /// The branch checked out in the repository `cwd` is in, or the start of a
@@ -231,7 +238,9 @@ fn branch(home: &Path, cwd: &Path) -> Option<String> {
 		// A worktree's names the place of its own.
 		let text = fs::read_to_string(&git).ok()?;
 		let dir = git.parent()?.join(text.strip_prefix("gitdir:")?.trim());
-		dir.canonicalize().ok().filter(|dir| dir.starts_with(home))?
+		dir.canonicalize()
+			.ok()
+			.filter(|dir| dir.starts_with(home))?
 	} else {
 		git
 	};

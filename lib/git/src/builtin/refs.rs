@@ -127,10 +127,13 @@ impl Git<'_> {
 	/// # Errors
 	/// Before the first commit.
 	pub fn head_id(&self) -> Res<Id> {
-		self
-			.head()?
-			.id()
-			.ok_or_else(|| fatal("ambiguous argument 'HEAD': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"))
+		self.head()?.id().ok_or_else(|| {
+			fatal(
+				"ambiguous argument 'HEAD': unknown revision or path not in the working tree.\nUse \
+				 '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- \
+				 [<file>...]'",
+			)
+		})
 	}
 
 	/// Every ref whose full name starts with `prefix`, by name; broken ones
@@ -189,7 +192,8 @@ impl Git<'_> {
 		}
 		for form in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
 			let full = format!("{form}{name}");
-			if (full.starts_with("refs/") || full.ends_with("_HEAD")) && self.lookup(&full)?.is_some() {
+			if (full.starts_with("refs/") || full.ends_with("_HEAD")) && self.lookup(&full)?.is_some()
+			{
 				return Ok(Some(full));
 			}
 		}
@@ -225,9 +229,9 @@ impl Git<'_> {
 		self.edit(vec![RefEdit {
 			change: Change::Update {
 				log: LogChange {
-					mode: RefLog::AndReference,
+					mode:                RefLog::AndReference,
 					force_create_reflog: name == "refs/stash",
-					message: why.lines().next().unwrap_or_default().into(),
+					message:             why.lines().next().unwrap_or_default().into(),
 				},
 				expected,
 				new: Target::Object(new),
@@ -262,7 +266,8 @@ impl Git<'_> {
 	/// Applies `edits` together or not at all.
 	pub fn edit(&self, edits: Vec<RefEdit>) -> Res {
 		let who = self.log_sig();
-		let time = format!("{} {}{:04}", who.time, if who.zone < 0 { '-' } else { '+' }, who.zone.abs());
+		let time =
+			format!("{} {}{:04}", who.time, if who.zone < 0 { '-' } else { '+' }, who.zone.abs());
 		self
 			.repo
 			.edit_references_as(
@@ -322,7 +327,11 @@ impl Git<'_> {
 		let old = self.head()?;
 		self.edit(vec![RefEdit {
 			change: Change::Update {
-				log:      LogChange { mode: RefLog::AndReference, force_create_reflog: false, message: why.into() },
+				log:      LogChange {
+					mode:                RefLog::AndReference,
+					force_create_reflog: false,
+					message:             why.into(),
+				},
 				expected: PreviousValue::Any,
 				new:      Target::Object(id),
 			},
@@ -361,7 +370,11 @@ impl Git<'_> {
 	}
 
 	fn log_path(&self, name: &str) -> std::path::PathBuf {
-		let dir = if name.starts_with("refs/") { &self.common } else { &self.dir };
+		let dir = if name.starts_with("refs/") {
+			&self.common
+		} else {
+			&self.dir
+		};
 		dir.join("logs").join(name)
 	}
 
@@ -410,7 +423,10 @@ impl Git<'_> {
 
 	/// What branch `name` (short) follows.
 	pub fn upstream(&self, name: &str) -> Option<Upstream> {
-		let remote = self.config.get(&format!("branch.{name}.remote"))?.to_owned();
+		let remote = self
+			.config
+			.get(&format!("branch.{name}.remote"))?
+			.to_owned();
 		let merge = self.config.get(&format!("branch.{name}.merge"))?.to_owned();
 		let track = if remote == "." {
 			merge.clone()
@@ -423,10 +439,7 @@ impl Git<'_> {
 	/// The ref here that follows `name` (full) of `remote`.
 	pub fn tracking(&self, remote: &str, name: &str) -> Option<String> {
 		let key = format!("remote.{remote}.fetch");
-		self
-			.config
-			.all(&key)
-			.find_map(|spec| map(spec, name))
+		self.config.all(&key).find_map(|spec| map(spec, name))
 	}
 
 	/// How many commits `ours` has that `theirs` lacks, and the reverse.
@@ -450,18 +463,17 @@ impl Git<'_> {
 			let text = std::fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
 			let text = text.trim();
 			match text.strip_prefix("ref: ") {
-				Some(name) => Head::Branch {
-					name: name.to_owned(),
-					id:   self.lookup(name).ok().flatten(),
+				Some(name) => {
+					Head::Branch { name: name.to_owned(), id: self.lookup(name).ok().flatten() }
 				},
 				None => Head::Detached(Id::from_hex(text.as_bytes()).unwrap_or_else(|_| self.null())),
 			}
 		};
 		let mut trees = vec![Worktree {
-			path:     main.unwrap_or_else(|| self.common.clone()),
-			head:     read(&self.common),
+			path: main.unwrap_or_else(|| self.common.clone()),
+			head: read(&self.common),
 			bare,
-			locked:   None,
+			locked: None,
 			prunable: false,
 		}];
 		let mut linked: Vec<_> = std::fs::read_dir(self.common.join("worktrees"))
@@ -570,11 +582,9 @@ pub fn show_ref(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			return Ok(());
 		}
 		match hash {
-			Some(len) => out!(
-				git,
-				"{}\n",
-				len.map_or_else(|| id.to_string(), |len| git.short_to(id, Some(len)))
-			),
+			Some(len) => {
+				out!(git, "{}\n", len.map_or_else(|| id.to_string(), |len| git.short_to(id, Some(len))))
+			},
 			None => out!(git, "{id} {name}\n"),
 		}
 		if deref && matches!(git.header(id), Some((gix::objs::Kind::Tag, _))) {
@@ -584,7 +594,9 @@ pub fn show_ref(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 	};
 	if verify {
 		for name in names {
-			let id = git.lookup(name)?.filter(|_| name.starts_with("refs/") || name == "HEAD");
+			let id = git
+				.lookup(name)?
+				.filter(|_| name.starts_with("refs/") || name == "HEAD");
 			match id {
 				Some(id) => show(name, id)?,
 				None if silent => return Err(quiet(1)),
@@ -695,9 +707,9 @@ pub fn update_ref(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			change: match new {
 				Some(new) => Change::Update {
 					log: LogChange {
-						mode: RefLog::AndReference,
+						mode:                RefLog::AndReference,
 						force_create_reflog: false,
-						message: why.into(),
+						message:             why.into(),
 					},
 					expected,
 					new: Target::Object(new),
@@ -806,10 +818,18 @@ impl Filter<'_> {
 			let mut ok = self.points_at.is_empty()
 				|| self.points_at.contains(&r.id)
 				|| self.points_at.contains(&id);
-			ok &= merged.as_ref().is_none_or(|set| commit && set.contains(&id));
-			ok &= unmerged.as_ref().is_none_or(|set| commit && !set.contains(&id));
+			ok &= merged
+				.as_ref()
+				.is_none_or(|set| commit && set.contains(&id));
+			ok &= unmerged
+				.as_ref()
+				.is_none_or(|set| commit && !set.contains(&id));
 			if ok && !(self.contains.is_empty() && self.lacks.is_empty()) {
-				let holds = if commit { git.ancestors([id])? } else { Default::default() };
+				let holds = if commit {
+					git.ancestors([id])?
+				} else {
+					Default::default()
+				};
 				ok = (self.contains.is_empty() || self.contains.iter().any(|id| holds.contains(id)))
 					&& !self.lacks.iter().any(|id| holds.contains(id));
 			}
@@ -917,7 +937,8 @@ pub fn for_each_ref(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			|| patterns.iter().any(|pattern| {
 				let pattern = pattern.trim_end_matches('/');
 				r.name == pattern
-					|| r.name
+					|| r
+						.name
 						.strip_prefix(pattern)
 						.is_some_and(|rest| rest.starts_with('/'))
 					|| pattern.contains(['*', '?', '['])
@@ -962,7 +983,10 @@ pub fn expand(git: &Git<'_>, r: &Ref, form: &str, color: Option<bool>) -> Res<BS
 			continue;
 		}
 		let Some((atom, after)) = rest.strip_prefix('(').and_then(|rest| rest.split_once(')')) else {
-			match rest.get(..2).and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+			match rest
+				.get(..2)
+				.and_then(|hex| u8::from_str_radix(hex, 16).ok())
+			{
 				Some(byte) => {
 					text.push(byte);
 					rest = &rest[2..];
@@ -972,7 +996,8 @@ pub fn expand(git: &Git<'_>, r: &Ref, form: &str, color: Option<bool>) -> Res<BS
 			continue;
 		};
 		rest = after;
-		let bad = |what: &str| fatal(format_args!("format: %({what}) atom used without a %(if) atom"));
+		let bad =
+			|what: &str| fatal(format_args!("format: %({what}) atom used without a %(if) atom"));
 		match atom {
 			"then" => {
 				let open = ifs.last_mut().ok_or_else(|| bad("then"))?;
@@ -994,7 +1019,11 @@ pub fn expand(git: &Git<'_>, r: &Ref, form: &str, color: Option<bool>) -> Res<BS
 			"end" => {
 				let open = ifs.pop().ok_or_else(|| bad("end"))?;
 				let said = std::mem::replace(&mut text, open.outer);
-				text.extend_from_slice(if open.taken == Some(true) { &said } else { &open.kept });
+				text.extend_from_slice(if open.taken == Some(true) {
+					&said
+				} else {
+					&open.kept
+				});
 			},
 			atom if atom == "if" || atom.starts_with("if:") => {
 				let test = atom.strip_prefix("if:").map(|test| {
@@ -1045,7 +1074,11 @@ fn atom_value(git: &Git<'_>, r: &Ref, atom: &str) -> Res<BString> {
 			None if option == "short" => git.shorten(full)?.to_owned(),
 			Some(("lstrip" | "strip", n)) => {
 				let n: usize = n.parse().unwrap_or(0);
-				full.splitn(n + 1, '/').nth(n).unwrap_or_default().to_owned()
+				full
+					.splitn(n + 1, '/')
+					.nth(n)
+					.unwrap_or_default()
+					.to_owned()
 			},
 			_ => return Err(fatal(format_args!("unrecognized %({name}) argument: {option}"))),
 		})
@@ -1055,7 +1088,11 @@ fn atom_value(git: &Git<'_>, r: &Ref, atom: &str) -> Res<BString> {
 		return Ok(BString::default());
 	}
 	let id = if deref { git.peel(r.id)?.1 } else { r.id };
-	let kind = if deref { git.header(id).map(|(kind, _)| kind) } else { kind };
+	let kind = if deref {
+		git.header(id).map(|(kind, _)| kind)
+	} else {
+		kind
+	};
 	let empty = BString::default();
 	match name {
 		"refname" => return Ok(named(&r.name)?.into()),
@@ -1075,7 +1112,10 @@ fn atom_value(git: &Git<'_>, r: &Ref, atom: &str) -> Res<BString> {
 		},
 		"objecttype" => return Ok(kind.map_or_default(|kind| kind.to_string()).into()),
 		"objectsize" => {
-			return Ok(git.header(id).map_or_default(|(_, size)| size.to_string()).into());
+			return Ok(git
+				.header(id)
+				.map_or_default(|(_, size)| size.to_string())
+				.into());
 		},
 		"HEAD" => {
 			let current = matches!(git.head()?, Head::Branch { name, .. } if name == r.name);
@@ -1118,7 +1158,12 @@ fn atom_value(git: &Git<'_>, r: &Ref, atom: &str) -> Res<BString> {
 					parts.push(format!("behind {behind}"));
 				}
 				let text = parts.join(", ");
-				return Ok(if bare || text.is_empty() { text } else { format!("[{text}]") }.into());
+				return Ok(if bare || text.is_empty() {
+					text
+				} else {
+					format!("[{text}]")
+				}
+				.into());
 			}
 			return Ok(match option {
 				"remotename" => up.remote,
@@ -1165,11 +1210,21 @@ fn atom_value(git: &Git<'_>, r: &Ref, atom: &str) -> Res<BString> {
 			"name" => sig.name,
 			"email" => match option {
 				"trim" => sig.email,
-				"localpart" => sig.email.to_string().split('@').next().unwrap_or_default().into(),
+				"localpart" => sig
+					.email
+					.to_string()
+					.split('@')
+					.next()
+					.unwrap_or_default()
+					.into(),
 				_ => format!("<{}>", sig.email).into(),
 			},
 			_ => {
-				let mode = if option.is_empty() { DateMode::Default } else { DateMode::parse(option)? };
+				let mode = if option.is_empty() {
+					DateMode::Default
+				} else {
+					DateMode::parse(option)?
+				};
 				mode.show(&sig).into()
 			},
 		})
@@ -1178,7 +1233,14 @@ fn atom_value(git: &Git<'_>, r: &Ref, atom: &str) -> Res<BString> {
 		("author", &author),
 		("committer", &committer),
 		("tagger", &tagger),
-		("creator", if tagger.is_some() { &tagger } else { &committer }),
+		(
+			"creator",
+			if tagger.is_some() {
+				&tagger
+			} else {
+				&committer
+			},
+		),
 	] {
 		if let Some(part) = name.strip_prefix(prefix)
 			&& matches!(part, "" | "name" | "email" | "date")

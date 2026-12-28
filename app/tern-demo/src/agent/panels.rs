@@ -104,7 +104,11 @@ fn actions(key: &str, buttons: &[Button]) -> Node<Msg> {
 				.on_click(Msg::Dialog(key.to_owned(), Act::Press(button.act.to_owned())))
 				.child(ui::text(button.label).key("label"))
 				.child(ui::kbd([button.key]).key("key"));
-			if button.primary { row.tone("accent") } else { row }
+			if button.primary {
+				row.tone("accent")
+			} else {
+				row
+			}
 		}))
 		.into()
 }
@@ -304,7 +308,9 @@ pub(super) struct Picker {
 impl Picker {
 	/// The models, `current` in use.
 	pub(super) fn models(current: &str) -> Self {
-		let rows = MODELS.iter().map(|model| (model.id, model.name, model.detail));
+		let rows = MODELS
+			.iter()
+			.map(|model| (model.id, model.name, model.detail));
 		Self::new(Picks::Model, rows, Some(current))
 	}
 
@@ -536,9 +542,7 @@ impl PlanReview {
 							.align("center")
 							.justify("end")
 							// The phone finds it by this name.
-							.child(
-								button("copyPlan", "Copy").actions(Actions::new().click("copyPlan")),
-							),
+							.child(button("copyPlan", "Copy").actions(Actions::new().click("copyPlan"))),
 					)
 					.child(
 						ui::row()
@@ -755,9 +759,7 @@ impl Completion {
 					if detail.is_empty() {
 						item.icon("file")
 					} else {
-						item
-							.icon("slash")
-							.detail(ui::span(*detail).style("dim"))
+						item.icon("slash").detail(ui::span(*detail).style("dim"))
 					}
 				}));
 			ui::overlay()

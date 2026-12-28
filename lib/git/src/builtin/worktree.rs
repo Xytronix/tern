@@ -45,9 +45,8 @@ impl Move {
 			Self::Merge => ("merge", "merge"),
 			Self::Reset => ("reset", "reset"),
 		};
-		let list = |paths: &[BString]| -> String {
-			paths.iter().map(|path| format!("\t{path}\n")).collect()
-		};
+		let list =
+			|paths: &[BString]| -> String { paths.iter().map(|path| format!("\t{path}\n")).collect() };
 		let mut text = String::new();
 		if !changed.is_empty() {
 			text += &format!(
@@ -201,10 +200,7 @@ impl<'g> Work<'g> {
 	}
 
 	/// The pipeline between stored and worktree content.
-	fn filtered<T>(
-		&self,
-		run: impl FnOnce(&mut gix::filter::Pipeline<'g>) -> Res<T>,
-	) -> Res<T> {
+	fn filtered<T>(&self, run: impl FnOnce(&mut gix::filter::Pipeline<'g>) -> Res<T>) -> Res<T> {
 		let mut filter = self.filter.borrow_mut();
 		let filter = match &mut *filter {
 			Some(filter) => filter,
@@ -274,7 +270,12 @@ impl<'g> Work<'g> {
 			}
 			// Its own `HEAD`, once it is checked out.
 			let head = super::git::at(&self.at(entry.path.as_bstr()))
-				.and_then(|dir| gix::open::Options::isolated().open_path_as_is(true).open(dir).ok())
+				.and_then(|dir| {
+					gix::open::Options::isolated()
+						.open_path_as_is(true)
+						.open(dir)
+						.ok()
+				})
 				.and_then(|repo| repo.to_thread_local().head_id().ok().map(gix::Id::detach));
 			return Ok(Some(Node { mode: MODULE, id: head.unwrap_or(entry.node.id) }));
 		}
@@ -441,7 +442,10 @@ impl<'g> Work<'g> {
 						continue;
 					},
 					// A directory of untracked files may stand where it was.
-					None if self.look(path.as_bstr()).is_some_and(|meta| meta.is_dir()) && to.is_some() => {
+					None
+						if self.look(path.as_bstr()).is_some_and(|meta| meta.is_dir())
+							&& to.is_some() =>
+					{
 						untracked.push(path.clone());
 						continue;
 					},
@@ -545,11 +549,18 @@ impl<'g> Work<'g> {
 			)
 			.die()?;
 		for (slash, _) in path.iter().enumerate().filter(|&(_, &b)| b == b'/') {
-			if ignores.at_entry(path[..slash].as_bstr(), Some(Mode::DIR)).die()?.is_excluded() {
+			if ignores
+				.at_entry(path[..slash].as_bstr(), Some(Mode::DIR))
+				.die()?
+				.is_excluded()
+			{
 				return Ok(true);
 			}
 		}
-		Ok(ignores.at_entry(path, Some(Mode::FILE)).die()?.is_excluded())
+		Ok(ignores
+			.at_entry(path, Some(Mode::FILE))
+			.die()?
+			.is_excluded())
 	}
 
 	/// Makes the index and every tracked file hold `new`, whatever changed;
@@ -596,7 +607,11 @@ fn checked(path: &BStr) -> Res {
 				|| part.eq_ignore_ascii_case(b".git")
 				|| cfg!(windows) && part.iter().any(|b| matches!(b, b'\\' | b':'))
 		});
-	if bad { Err(fatal(format_args!("invalid path '{path}'"))) } else { Ok(()) }
+	if bad {
+		Err(fatal(format_args!("invalid path '{path}'")))
+	} else {
+		Ok(())
+	}
 }
 
 /// A walk over the worktree for [`Work::others`].
@@ -635,7 +650,11 @@ impl Walk<'_, '_> {
 			}
 			let tracked = is_dir && !untracked && self.index.has_below(path.as_bstr());
 			let mode = if is_dir { Mode::DIR } else { Mode::FILE };
-			let ignored = self.ignores.at_entry(path.as_bstr(), Some(mode)).die()?.is_excluded();
+			let ignored = self
+				.ignores
+				.at_entry(path.as_bstr(), Some(mode))
+				.die()?
+				.is_excluded();
 			if is_dir {
 				path.push(b'/');
 			}
@@ -721,8 +740,8 @@ impl Paths {
 			.map(|&typed| {
 				if typed.is_empty() {
 					return Err(fatal(
-						"empty string is not a valid pathspec. please use . instead if you meant to match \
-						 all paths",
+						"empty string is not a valid pathspec. please use . instead if you meant to \
+						 match all paths",
 					));
 				}
 				let mut spec = Spec {
@@ -739,8 +758,9 @@ impl Paths {
 				if !git.literal
 					&& let Some(magic) = typed.strip_prefix(':')
 				{
-					if let Some((words, rest)) =
-						magic.strip_prefix('(').and_then(|magic| magic.split_once(')'))
+					if let Some((words, rest)) = magic
+						.strip_prefix('(')
+						.and_then(|magic| magic.split_once(')'))
 					{
 						for word in words.split(',') {
 							match word {
@@ -830,7 +850,11 @@ impl Paths {
 			return true;
 		}
 		let only_excludes = self.specs.iter().all(|spec| spec.exclude);
-		(only_excludes || self.specs.iter().any(|spec| !spec.exclude && spec.has(path)))
+		(only_excludes
+			|| self
+				.specs
+				.iter()
+				.any(|spec| !spec.exclude && spec.has(path)))
 			&& !self.specs.iter().any(|spec| spec.exclude && spec.has(path))
 	}
 
@@ -860,7 +884,13 @@ impl Spec {
 			return true;
 		}
 		let file = path.strip_suffix(b"/").unwrap_or(path);
-		let same = |a: &[u8], b: &[u8]| if self.icase { a.eq_ignore_ascii_case(b) } else { a == b };
+		let same = |a: &[u8], b: &[u8]| {
+			if self.icase {
+				a.eq_ignore_ascii_case(b)
+			} else {
+				a == b
+			}
+		};
 		if same(file, &self.path) {
 			return !self.dir || path.ends_with(b"/") || file.len() != path.len();
 		}
@@ -890,17 +920,21 @@ pub fn place(git: &Git<'_>, path: &str, top: bool) -> Option<String> {
 	let whole = if Path::new(path).is_absolute() {
 		let root = git.root().ok()?;
 		let at = Path::new(path);
-		let below = at.strip_prefix(root).ok().map(Path::to_path_buf).or_else(|| {
-			// Through a symlink (`/tmp`), or in another spelling.
-			let mut rest = PathBuf::new();
-			for dir in at.ancestors() {
-				if let Ok(real) = dir.canonicalize() {
-					return Some(real.join(rest).strip_prefix(root).ok()?.to_path_buf());
+		let below = at
+			.strip_prefix(root)
+			.ok()
+			.map(Path::to_path_buf)
+			.or_else(|| {
+				// Through a symlink (`/tmp`), or in another spelling.
+				let mut rest = PathBuf::new();
+				for dir in at.ancestors() {
+					if let Ok(real) = dir.canonicalize() {
+						return Some(real.join(rest).strip_prefix(root).ok()?.to_path_buf());
+					}
+					rest = Path::new(dir.file_name()?).join(rest);
 				}
-				rest = Path::new(dir.file_name()?).join(rest);
-			}
-			None
-		})?;
+				None
+			})?;
 		below.to_string_lossy().into_owned()
 	} else if top {
 		path.to_owned()

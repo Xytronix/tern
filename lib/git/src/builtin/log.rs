@@ -52,8 +52,16 @@ impl<'a> Revs<'a> {
 	fn refs(&mut self, git: &Git<'_>, kind: &str, glob: Option<&str>) -> Res {
 		self.named = true;
 		let glob = glob.map(|glob| {
-			let whole = if glob.starts_with("refs/") { glob.to_owned() } else { format!("{kind}{glob}") };
-			if whole.contains(['*', '?', '[']) { whole } else { format!("{whole}/*") }
+			let whole = if glob.starts_with("refs/") {
+				glob.to_owned()
+			} else {
+				format!("{kind}{glob}")
+			};
+			if whole.contains(['*', '?', '[']) {
+				whole
+			} else {
+				format!("{whole}/*")
+			}
 		});
 		let matches = |pattern: &str, name: &str| {
 			gix::glob::wildmatch(
@@ -74,7 +82,12 @@ impl<'a> Revs<'a> {
 			}
 			if let (Kind::Commit, id) = git.peel(r.id)? {
 				let range = &mut self.walk.range;
-				if self.not { &mut range.exclude } else { &mut range.include }.push(id);
+				if self.not {
+					&mut range.exclude
+				} else {
+					&mut range.include
+				}
+				.push(id);
 			}
 		}
 		Ok(())
@@ -146,7 +159,12 @@ impl<'a> Revs<'a> {
 				self.refs(git, "refs/", None)?;
 				if let Some(id) = git.head()?.id() {
 					let range = &mut self.walk.range;
-					if self.not { &mut range.exclude } else { &mut range.include }.push(id);
+					if self.not {
+						&mut range.exclude
+					} else {
+						&mut range.include
+					}
+					.push(id);
 				}
 			},
 			Arg::Long("branches") => self.refs(git, "refs/heads/", args.attached())?,
@@ -381,7 +399,8 @@ impl Looks {
 			Arg::Long("parents") => self.parents = true,
 			Arg::Short('g') | Arg::Long("walk-reflogs") => self.reflog = true,
 			Arg::Long(
-				"no-show-signature" | "no-notes" | "no-mailmap" | "use-mailmap" | "mailmap" | "no-expand-tabs",
+				"no-show-signature" | "no-notes" | "no-mailmap" | "use-mailmap" | "mailmap"
+				| "no-expand-tabs",
 			) => {},
 			Arg::Long("show-signature") => {
 				return Err(args.refused("this git checks no signatures"));
@@ -524,27 +543,33 @@ pub fn log(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 }
 
 /// Shows the log of ref `name` (`-g`).
-fn walk_log(
-	git: &Git<'_>,
-	name: &str,
-	walk: &Walk,
-	style: Style<'_>,
-	options: Options,
-) -> Res {
+fn walk_log(git: &Git<'_>, name: &str, walk: &Walk, style: Style<'_>, options: Options) -> Res {
 	let full = git
 		.full_name(name)?
 		.ok_or_else(|| super::rev::unknown(name))?;
-	let mut show =
-		Show { style, options, graph: None, any: false, root: true };
+	let mut show = Show { style, options, graph: None, any: false, root: true };
 	let max = walk.max.unwrap_or(usize::MAX);
-	for (at, line) in git.log_of(&full)?.iter().enumerate().skip(walk.skip).take(max) {
+	for (at, line) in git
+		.log_of(&full)?
+		.iter()
+		.enumerate()
+		.skip(walk.skip)
+		.take(max)
+	{
 		if line.new.is_null() {
 			continue;
 		}
 		let commit = git.commit(line.new)?;
 		let shown = Shown { parents: commit.parents.clone(), commit, mark: '>', paths: None };
 		let reflog = ReflogName {
-			selector: format!("{}@{{{at}}}", if name == full { refs::short(name) } else { name }),
+			selector: format!(
+				"{}@{{{at}}}",
+				if name == full {
+					refs::short(name)
+				} else {
+					name
+				}
+			),
 			full:     format!("{full}@{{{at}}}"),
 			message:  &line.message,
 			who:      &line.who,
@@ -562,10 +587,7 @@ pub fn list_log(git: &Git<'_>, name: &str, form: &str, args: &mut Args<'_>) -> R
 	looks.pretty = Some(form.to_owned());
 	let mut revs = Revs::new();
 	while let Some(arg) = args.next() {
-		if !looks.option(arg, args)?
-			&& !revs.option(git, arg, args)?
-			&& !options.option(arg, args)?
-		{
+		if !looks.option(arg, args)? && !revs.option(git, arg, args)? && !options.option(arg, args)? {
 			return Err(args.unknown());
 		}
 	}
@@ -590,7 +612,9 @@ pub fn reflog(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 	while let Some(arg) = args.next() {
 		match arg {
 			Arg::Value("show") if names.is_empty() => {},
-			Arg::Value(verb @ ("expire" | "delete" | "drop" | "exists" | "list")) if names.is_empty() => {
+			Arg::Value(verb @ ("expire" | "delete" | "drop" | "exists" | "list"))
+				if names.is_empty() =>
+			{
 				return Err(fatal(format_args!("this git only shows reflogs, not 'reflog {verb}'")));
 			},
 			Arg::Value(name) => names.push(name),
@@ -677,7 +701,8 @@ pub fn show(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 			match kind {
 				Kind::Commit => {
 					let commit = git.commit(id)?;
-					let shown = Shown { parents: commit.parents.clone(), commit, mark: '>', paths: None };
+					let shown =
+						Shown { parents: commit.parents.clone(), commit, mark: '>', paths: None };
 					show.commit(&shown, &paths, None)?;
 				},
 				Kind::Tag => {
@@ -711,7 +736,11 @@ pub fn show(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 					out!(git, "{}\n\n", format::paint(yellow, format_args!("tree {spec}")));
 					for (name, node) in git.entries(id)? {
 						git.put(&name);
-						git.put(if node.mode == super::git::DIR { b"/\n" } else { b"\n" });
+						git.put(if node.mode == super::git::DIR {
+							b"/\n"
+						} else {
+							b"\n"
+						});
 					}
 					show.any = true;
 				},
@@ -800,7 +829,13 @@ pub fn rev_list(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		return Ok(());
 	}
 	for shown in shown {
-		let id = |id: Id| if looks.short == Some(true) { git.short(id) } else { id.to_string() };
+		let id = |id: Id| {
+			if looks.short == Some(true) {
+				git.short(id)
+			} else {
+				id.to_string()
+			}
+		};
 		let mut line = String::new();
 		if looks.marks {
 			line.push(shown.mark);
@@ -935,7 +970,11 @@ pub fn format_patch(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 	for (at, shown) in shown.iter().enumerate() {
 		let commit = &shown.commit;
 		let sides = Sides::stored(git);
-		let old = commit.parents.first().map(|id| git.tree_of(*id)).transpose()?;
+		let old = commit
+			.parents
+			.first()
+			.map(|id| git.tree_of(*id))
+			.transpose()?;
 		let (mut gone, mut came) = git.changed(old, Some(commit.tree))?;
 		gone.retain(|path, _| paths.has(path.as_bstr()));
 		came.retain(|path, _| paths.has(path.as_bstr()));
@@ -953,7 +992,11 @@ pub fn format_patch(git: &Git<'_>, args: &mut Args<'_>) -> Res {
 		} else {
 			let subject = format::slug(commit.subject().as_bstr());
 			let name = format!("{:04}-{:.52}.patch", at + 1, subject);
-			let shown = if into == "." { name } else { format!("{}/{name}", into.trim_end_matches('/')) };
+			let shown = if into == "." {
+				name
+			} else {
+				format!("{}/{name}", into.trim_end_matches('/'))
+			};
 			let path = git.path(&shown);
 			if let Some(dir) = path.parent() {
 				std::fs::create_dir_all(dir).map_err(fatal)?;

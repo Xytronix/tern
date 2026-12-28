@@ -69,8 +69,14 @@ impl Daemon {
 	pub(super) fn demo_gone(&mut self, client: u64) {
 		// A kernel that is dropped stops what it runs; a sampler ends with its
 		// requests.
-		self.demo_blocks.kernels.retain(|(from, _), _| *from != client);
-		self.demo_blocks.procs.retain(|(from, _), _| *from != client);
+		self
+			.demo_blocks
+			.kernels
+			.retain(|(from, _), _| *from != client);
+		self
+			.demo_blocks
+			.procs
+			.retain(|(from, _), _| *from != client);
 	}
 
 	fn demo_notebook(&mut self, key: (u64, u64), tx: Outbox, request: NotebookRequest) {
@@ -89,7 +95,11 @@ impl Daemon {
 					return;
 				}
 				let dir = PathBuf::from(dir);
-				let dir = if dir.is_dir() { dir } else { machine.home().to_path_buf() };
+				let dir = if dir.is_dir() {
+					dir
+				} else {
+					machine.home().to_path_buf()
+				};
 				say(&NotebookReply::Started(Ok(Running {
 					python:      String::from(PYTHON),
 					info:        None,
@@ -338,7 +348,10 @@ impl Session {
 					self.execute(id, &code, options.silent, options.allow_stdin, options.stop_on_error);
 				},
 				KernelRequest::Complete { id, code, cursor } => {
-					let at = code.char_indices().nth(cursor).map_or(code.len(), |(at, _)| at);
+					let at = code
+						.char_indices()
+						.nth(cursor)
+						.map_or(code.len(), |(at, _)| at);
 					let (start, matches) = self.python.complete(&code, at);
 					let completions = Completions {
 						matches: matches
@@ -352,10 +365,15 @@ impl Session {
 						start:   code[..start].chars().count(),
 						end:     cursor,
 					};
-					self.events.send(Event::Completions { request: id, completions });
+					self
+						.events
+						.send(Event::Completions { request: id, completions });
 				},
 				KernelRequest::Inspect { id, code, cursor, detail } => {
-					let at = code.char_indices().nth(cursor).map_or(code.len(), |(at, _)| at);
+					let at = code
+						.char_indices()
+						.nth(cursor)
+						.map_or(code.len(), |(at, _)| at);
 					let help = self.python.inspect(&code, at, detail > 0);
 					self.events.send(Event::Inspection {
 						request: id,
@@ -375,7 +393,9 @@ impl Session {
 							summary: variable.summary,
 						})
 						.collect();
-					self.events.send(Event::Variables { request: id, variables });
+					self
+						.events
+						.send(Event::Variables { request: id, variables });
 				},
 				// Nothing asks.
 				KernelRequest::InputReply { .. } => {},
@@ -488,7 +508,11 @@ impl Cell<'_> {
 		self.events.send(Event::Output {
 			request: self.request,
 			output:  Output::Stream {
-				name: if self.error { Stream::Stderr } else { Stream::Stdout },
+				name: if self.error {
+					Stream::Stderr
+				} else {
+					Stream::Stdout
+				},
 				text: std::mem::take(&mut self.text),
 			},
 		});
@@ -602,7 +626,10 @@ fn end_process(
 		let more: Vec<u32> = table
 			.procs
 			.iter()
-			.filter(|p| p.parent.is_some_and(|parent| parent != 1 && ended.contains(&parent)))
+			.filter(|p| {
+				p.parent
+					.is_some_and(|parent| parent != 1 && ended.contains(&parent))
+			})
 			.map(|p| p.pid)
 			.filter(|pid| !ended.contains(pid))
 			.collect();
@@ -624,7 +651,12 @@ fn processes(seq: u64, ended: &Mutex<HashSet<u32>>) -> stencil_procs::Snapshot {
 		.unwrap_or_default()
 		.as_secs();
 	// The table's times count from its own day.
-	let since = table.procs.iter().map(|process| process.started).max().unwrap_or(now);
+	let since = table
+		.procs
+		.iter()
+		.map(|process| process.started)
+		.max()
+		.unwrap_or(now);
 	let own = |path: &Path| match path.strip_prefix("/Users/ada") {
 		Ok(rest) => Path::new("/Users/demo").join(rest),
 		Err(_) => path.to_path_buf(),
@@ -637,7 +669,9 @@ fn processes(seq: u64, ended: &Mutex<HashSet<u32>>) -> stencil_procs::Snapshot {
 		process.exe = process.exe.as_deref().map(own);
 		process.cwd = process.cwd.as_deref().map(own);
 		for part in &mut process.cmd {
-			*part = part.replace("/Users/ada", "/Users/demo").replace("ada@", "demo@");
+			*part = part
+				.replace("/Users/ada", "/Users/demo")
+				.replace("ada@", "demo@");
 		}
 	}
 	table
@@ -656,9 +690,10 @@ fn sample(
 	loop {
 		seq += 1;
 		let (json, every) = match &wanted {
-			ProcsRequest::Vitals { on, every_ms } => {
-				(serde_json::to_string(&ProcsReply::Vitals(stencil_procs::synthetic_vitals(seq))), on.then_some(*every_ms))
-			},
+			ProcsRequest::Vitals { on, every_ms } => (
+				serde_json::to_string(&ProcsReply::Vitals(stencil_procs::synthetic_vitals(seq))),
+				on.then_some(*every_ms),
+			),
 			// The panes' programs are Tern's own threads: no process to
 			// measure.
 			ProcsRequest::Load { on, every_ms, .. } => {

@@ -53,7 +53,11 @@ fn numbers(a: &Value, b: &Value) -> Option<Pair> {
 
 /// The float a plain number is.
 fn number(value: &Value) -> Option<f64> {
-	if matches!(value, Value::Instance(_)) { None } else { value.as_f64() }
+	if matches!(value, Value::Instance(_)) {
+		None
+	} else {
+		value.as_f64()
+	}
 }
 
 fn zero_division() -> super::value::Exc {
@@ -63,25 +67,38 @@ fn zero_division() -> super::value::Exc {
 /// `a // b` and `a % b`.
 fn div_mod(a: i64, b: i64) -> Option<(i64, i64)> {
 	let (q, r) = (a.checked_div(b)?, a.checked_rem(b)?);
-	Some(if r != 0 && (r < 0) != (b < 0) { (q - 1, r + b) } else { (q, r) })
+	Some(if r != 0 && (r < 0) != (b < 0) {
+		(q - 1, r + b)
+	} else {
+		(q, r)
+	})
 }
 
 fn big_div_mod(a: &BigInt, b: &BigInt) -> (BigInt, BigInt) {
 	let (q, r) = (a / b, a % b);
-	if !r.is_zero() && r.is_negative() != b.is_negative() { (q - 1, r + b) } else { (q, r) }
+	if !r.is_zero() && r.is_negative() != b.is_negative() {
+		(q - 1, r + b)
+	} else {
+		(q, r)
+	}
 }
 
 /// `a % b` of floats.
 pub(super) fn float_mod(a: f64, b: f64) -> f64 {
 	let r = a % b;
-	if r != 0.0 && (r < 0.0) != (b < 0.0) { r + b } else { r }
+	if r != 0.0 && (r < 0.0) != (b < 0.0) {
+		r + b
+	} else {
+		r
+	}
 }
 
 /// `a ** b` of integers, `b` not negative.
 pub(super) fn int_pow(a: &BigInt, b: &BigInt) -> R<Value> {
-	let Some(exponent) = b.to_u32().filter(|&e| {
-		a.magnitude().bits() <= 1 || a.bits().saturating_mul(u64::from(e)) <= MAX_BITS
-	}) else {
+	let Some(exponent) = b
+		.to_u32()
+		.filter(|&e| a.magnitude().bits() <= 1 || a.bits().saturating_mul(u64::from(e)) <= MAX_BITS)
+	else {
 		if a.is_zero() || a == &BigInt::from(1) {
 			return Ok(Value::int(a.clone()));
 		}
@@ -114,7 +131,10 @@ pub(super) fn slice(parts: &[Value; 3], len: usize) -> R<(i64, i64, usize)> {
 
 /// `items` so many times over.
 fn repeated(items: &[Value], times: usize) -> Vec<Value> {
-	std::iter::repeat_n(items, times).flatten().cloned().collect()
+	std::iter::repeat_n(items, times)
+		.flatten()
+		.cloned()
+		.collect()
 }
 
 /// The items a slice selects.
@@ -141,7 +161,11 @@ pub(super) fn float_repr(n: f64) -> String {
 	let exponent: i32 = exponent.parse().unwrap_or(0);
 	if (-4..16).contains(&exponent) {
 		let text = format!("{n}");
-		return if text.contains('.') { text } else { text + ".0" };
+		return if text.contains('.') {
+			text
+		} else {
+			text + ".0"
+		};
 	}
 	let sign = if exponent < 0 { '-' } else { '+' };
 	format!("{digits}e{sign}{:02}", exponent.abs())
@@ -149,7 +173,11 @@ pub(super) fn float_repr(n: f64) -> String {
 
 /// How a string reads in source.
 pub(super) fn str_repr(text: &str) -> String {
-	let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+	let quote = if text.contains('\'') && !text.contains('"') {
+		'"'
+	} else {
+		'\''
+	};
 	let mut out = String::with_capacity(text.len() + 2);
 	out.push(quote);
 	for c in text.chars() {
@@ -215,7 +243,11 @@ fn quick_eq(a: &Value, b: &Value) -> Option<bool> {
 		Some(Pair::Bigs(a, b)) => a == b,
 		Some(Pair::Floats(x, y)) => {
 			// Past 2^53 the float of an integer is another number.
-			if x.abs() < 9e15 { x == y } else { exact(a) == exact(b) && !x.is_nan() }
+			if x.abs() < 9e15 {
+				x == y
+			} else {
+				exact(a) == exact(b) && !x.is_nan()
+			}
 		},
 		None => a.same(b),
 	})
@@ -353,7 +385,11 @@ impl Vm<'_> {
 				Value::tuple(a.iter().chain(b.iter()).cloned().collect())
 			},
 			(Binary::Mod, Value::Str(text), _) => Value::from(self.percent(text, b)?),
-			(Binary::Mul, Value::Int(_) | Value::Bool(_), Value::Str(_) | Value::List(_) | Value::Tuple(_) | Value::Bytes(_)) => {
+			(
+				Binary::Mul,
+				Value::Int(_) | Value::Bool(_),
+				Value::Str(_) | Value::List(_) | Value::Tuple(_) | Value::Bytes(_),
+			) => {
 				return self.plain_binary(op, b, a);
 			},
 			(Binary::Mul, _, Value::Int(_) | Value::Bool(_)) => {
@@ -468,7 +504,11 @@ impl Vm<'_> {
 				list.borrow_mut().extend(items);
 				return Ok(left.clone());
 			},
-			(Binary::Or | Binary::And | Binary::Sub | Binary::Xor, Value::Set(set), Value::Set(_) | Value::Frozen(_)) => {
+			(
+				Binary::Or | Binary::And | Binary::Sub | Binary::Xor,
+				Value::Set(set),
+				Value::Set(_) | Value::Frozen(_),
+			) => {
 				let other = self.as_set(right)?;
 				let made = self.set_op(op, set, &other)?;
 				*set.borrow_mut() = made;
@@ -550,10 +590,16 @@ impl Vm<'_> {
 				}
 				return Ok(Value::Bool(is(a.len().cmp(&b.len()))));
 			},
-			(Value::Set(_) | Value::Frozen(_) | Value::View(..), Value::Set(_) | Value::Frozen(_) | Value::View(..)) => {
+			(
+				Value::Set(_) | Value::Frozen(_) | Value::View(..),
+				Value::Set(_) | Value::Frozen(_) | Value::View(..),
+			) => {
 				let (a, b) = (self.as_set(&a)?, self.as_set(&b)?);
-				let (small, large) =
-					if matches!(op, Compare::Lt | Compare::Le) { (&a, &b) } else { (&b, &a) };
+				let (small, large) = if matches!(op, Compare::Lt | Compare::Le) {
+					(&a, &b)
+				} else {
+					(&b, &a)
+				};
 				let strict = matches!(op, Compare::Lt | Compare::Gt);
 				let fits = small.borrow().len() < large.borrow().len()
 					|| (!strict && small.borrow().len() == large.borrow().len());
@@ -569,7 +615,11 @@ impl Vm<'_> {
 	}
 
 	/// Whether every key of `small` is in `large`.
-	pub(super) fn subset(&mut self, small: &Rc<RefCell<Dict>>, large: &Rc<RefCell<Dict>>) -> R<bool> {
+	pub(super) fn subset(
+		&mut self,
+		small: &Rc<RefCell<Dict>>,
+		large: &Rc<RefCell<Dict>>,
+	) -> R<bool> {
 		let keys: Vec<_> = small.borrow().iter().cloned().collect();
 		for entry in keys {
 			if self.dict_find(large, &entry.key, entry.hash)?.is_none() {
@@ -675,23 +725,30 @@ impl Vm<'_> {
 			(Value::Bytes(bytes), Value::Bytes(part)) => {
 				return Ok(part.is_empty() || bytes.windows(part.len()).any(|w| w == part.as_slice()));
 			},
-			(Value::Dict(dict) | Value::Set(dict) | Value::Frozen(dict) | Value::View(dict, Part::Keys), _) => {
+			(
+				Value::Dict(dict)
+				| Value::Set(dict)
+				| Value::Frozen(dict)
+				| Value::View(dict, Part::Keys),
+				_,
+			) => {
 				return Ok(self.dict_get(dict, item)?.is_some());
 			},
 			(Value::Range(range), Value::Int(n)) => {
 				let (n, step) = (i128::from(*n), i128::from(range.step));
 				let (start, stop) = (i128::from(range.start), i128::from(range.stop));
-				let inside = if step > 0 { n >= start && n < stop } else { n <= start && n > stop };
+				let inside = if step > 0 {
+					n >= start && n < stop
+				} else {
+					n <= start && n > stop
+				};
 				return Ok(inside && (n - start) % step == 0);
 			},
 			_ => {},
 		}
 		let iter = self.iter(container).map_err(|error| {
 			if error.is("TypeError") {
-				type_error(format!(
-					"argument of type '{}' is not iterable",
-					types::name_of(container)
-				))
+				type_error(format!("argument of type '{}' is not iterable", types::name_of(container)))
 			} else {
 				error
 			}
@@ -845,7 +902,12 @@ impl Vm<'_> {
 	}
 
 	/// Puts `value` under `key`; what was there.
-	pub(super) fn dict_set(&mut self, dict: &RefCell<Dict>, key: Value, value: Value) -> R<Option<Value>> {
+	pub(super) fn dict_set(
+		&mut self,
+		dict: &RefCell<Dict>,
+		key: Value,
+		value: Value,
+	) -> R<Option<Value>> {
 		let hash = self.hash(&key)?;
 		if let Some(at) = self.dict_find(dict, &key, hash)? {
 			return Ok(dict.borrow_mut().replace(at, value));
@@ -858,7 +920,9 @@ impl Vm<'_> {
 	pub(super) fn dict_take(&mut self, dict: &RefCell<Dict>, key: &Value) -> R<Option<Value>> {
 		let hash = self.hash(key)?;
 		let at = self.dict_find(dict, key, hash)?;
-		Ok(at.and_then(|at| dict.borrow_mut().remove(at)).map(|entry| entry.value))
+		Ok(at
+			.and_then(|at| dict.borrow_mut().remove(at))
+			.map(|entry| entry.value))
 	}
 
 	/// A set of `items`.
@@ -924,7 +988,11 @@ impl Vm<'_> {
 				},
 			},
 		};
-		let at = if number < 0 { number + len as i64 } else { number };
+		let at = if number < 0 {
+			number + len as i64
+		} else {
+			number
+		};
 		usize::try_from(at)
 			.ok()
 			.filter(|&at| at < len)
@@ -1097,7 +1165,10 @@ impl Vm<'_> {
 	pub(super) fn del_index(&mut self, object: &Value, index: &Value) -> R<()> {
 		match object {
 			Value::Instance(_) => {
-				if self.custom(object, sym::DELITEM, vec![index.clone()])?.is_some() {
+				if self
+					.custom(object, sym::DELITEM, vec![index.clone()])?
+					.is_some()
+				{
 					return Ok(());
 				}
 				match object.plain() {
@@ -1115,8 +1186,9 @@ impl Vm<'_> {
 				let len = list.borrow().len();
 				if let Value::Slice(parts) = index {
 					let (start, step, count) = slice(parts, len)?;
-					let gone: Vec<usize> =
-						(0..count as i64).map(|at| (start + at * step) as usize).collect();
+					let gone: Vec<usize> = (0..count as i64)
+						.map(|at| (start + at * step) as usize)
+						.collect();
 					let mut at = 0;
 					list.borrow_mut().retain(|_| {
 						at += 1;
@@ -1242,7 +1314,12 @@ impl Vm<'_> {
 			Value::Float(n) => float_repr(*n),
 			Value::Str(text) => str_repr(text),
 			Value::Bytes(bytes) => bytes_repr(bytes),
-			Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(_) | Value::Frozen(_) | Value::View(..) => {
+			Value::List(_)
+			| Value::Tuple(_)
+			| Value::Dict(_)
+			| Value::Set(_)
+			| Value::Frozen(_)
+			| Value::View(..) => {
 				return self.container_repr(value);
 			},
 			Value::Range(range) => {
@@ -1546,10 +1623,9 @@ fn arithmetic(op: Binary, pair: Pair) -> R<Option<Value>> {
 fn text_of(value: &Value, method: &str) -> R<String> {
 	match value.plain() {
 		Value::Str(text) => Ok((**text).to_owned()),
-		_ => Err(type_error(format!(
-			"{method} returned non-string (type {})",
-			types::name_of(value)
-		))),
+		_ => {
+			Err(type_error(format!("{method} returned non-string (type {})", types::name_of(value))))
+		},
 	}
 }
 
