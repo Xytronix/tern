@@ -30,6 +30,7 @@ use crate::{
 	icons,
 	kinds::{
 		chips,
+		choice::Choice,
 		effort::{self, Glyph},
 		picker::{disabled, level_of},
 	},
@@ -63,7 +64,9 @@ pub struct Level {
 	steps:  Vec<(String, String)>,
 	/// The step the program set.
 	value:  usize,
-	/// The step shown: the program's, or the one under a drag.
+	/// The step the user set since, which the program's next `level` drops.
+	chosen: Choice<usize>,
+	/// The step shown: the one set last, or the one under a drag.
 	shown:  usize,
 	/// A press is dragging across the steps.
 	drag:   bool,
@@ -133,20 +136,23 @@ pub fn mount(cx: &mut Cx<'_>, sheet: NodeId, before: NodeId, picker: &str) -> Le
 	for kind in [EventKind::PointerUp, EventKind::PointerCancel, EventKind::LostPointerCapture] {
 		let id = picker.to_owned();
 		cx.on(track, kind, move |st: &mut State, ui, ev| {
+			let taken = st.taken;
 			let Some(lv) = level_of(st, &id).filter(|lv| lv.drag) else {
 				return;
 			};
 			lv.drag = false;
 			ui.remove_class(lv.el, "drag");
-			// A canceled press puts the program's step back.
-			if ev.kind == EventKind::PointerCancel || lv.shown == lv.value {
-				lv.show(ui, lv.value);
+			// A canceled press puts the step set before it back.
+			let set = lv.set();
+			if ev.kind == EventKind::PointerCancel || lv.shown == set {
+				lv.show(ui, set);
 				return;
 			}
 			// The steps are the program's: never trust the index to fit them.
 			let Some(step) = lv.steps.get(lv.shown).map(|(id, _)| id.clone()) else {
 				return;
 			};
+			lv.chosen.make(lv.shown, taken);
 			st.event(json!({ "ev": "action", "id": id, "act": "level", "value": step }));
 			st.dirty = true;
 		});
@@ -167,6 +173,7 @@ pub fn mount(cx: &mut Cx<'_>, sheet: NodeId, before: NodeId, picker: &str) -> Le
 		note,
 		steps: Vec::new(),
 		value: 0,
+		chosen: Choice::default(),
 		shown: 0,
 		drag: false,
 		frozen: false,
@@ -186,6 +193,24 @@ impl Level {
 		} else {
 			0.0
 		}
+	}
+
+	/// The step set last: the user's, or else the program's.
+	fn set(&self) -> usize {
+		self.chosen.get().copied().unwrap_or(self.value)
+	}
+
+	/// The program never heard of `step`: the slider goes back to the one it
+	/// heard last. Whether `step` was set.
+	pub fn undo(&mut self, ui: &mut Document, step: &str) -> bool {
+		let steps = &self.steps;
+		let undone = self
+			.chosen
+			.undo(|&at| steps.get(at).is_some_and(|(id, _)| id == step));
+		if undone && !self.drag {
+			self.show(ui, self.set());
+		}
+		undone
 	}
 
 	/// The last step's index (0 for one step).
@@ -262,6 +287,7 @@ pub fn draw(ui: &mut Document, lv: &mut Level, p: Option<Props<'_>>) {
 			Some((id.to_owned(), s.str("label").unwrap_or(id).to_owned()))
 		})
 		.collect();
+	lv.chosen.clear();
 	// A drag picks among the steps it started on. Others (the highlight moved
 	// to another model under the held pointer) end it, so its release neither
 	// sends nor indexes a step of the old ones.

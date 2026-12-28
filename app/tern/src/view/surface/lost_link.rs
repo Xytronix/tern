@@ -27,7 +27,7 @@ use crate::{
 		Tern,
 		commands::Command,
 		phone,
-		stage::tests::{captured_events, chat_screen, deliver, frame_at},
+		stage::tests::{captured_events, chat_screen, deliver, frame_at, surface_screen},
 	},
 };
 
@@ -970,5 +970,169 @@ fn a_control_whose_change_was_dropped_shows_the_programs_value() {
 		}
 		assert_eq!(chat.click(selector, 0, 0).1, ["change"], "{selector}");
 		assert_ne!(look(&chat), was, "{selector}: the link is up");
+	}
+}
+
+/// Attribute `name` of the elements matching `selector`.
+fn attrs(chat: &Chat, selector: &str, name: &str) -> Vec<String> {
+	let ui = &chat.app.ui;
+	let nodes = ui.query_all(selector).expect("a selector");
+	nodes
+		.into_iter()
+		.filter_map(|n| Some(ui.attr(n, name)?.text()?.into_owned()))
+		.collect()
+}
+
+/// The program draws `ops`.
+fn draws(chat: &mut Chat, ops: &Value) {
+	let frame = json!({"sf": "s1", "s": 3, "ops": ops});
+	let pane = chat.app.session.focus_id().expect("a pane");
+	let pane = chat.app.session.pane_mut(pane).expect("the pane");
+	let term = pane.term.as_mut().expect("its terminal");
+	term
+		.screen_mut()
+		.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	(0..3).for_each(|_| chat.frame());
+}
+
+/// Clicks across a loss leave what `shown` reads at the program's `was`, then
+/// at `heard` once a click on `hear` reached it as `ev`, then at `now` once
+/// the program drew `ops` itself. `other` is what they click.
+fn shows_what_was_heard(
+	chat: &mut Chat,
+	shown: impl Fn(&Chat) -> Vec<String>,
+	[hear, other]: [&str; 2],
+	ev: &str,
+	[was, heard, now]: [&str; 3],
+	ops: &Value,
+) {
+	let dropped = |chat: &mut Chat, want: &str| {
+		for (before, during) in STALE {
+			assert_eq!(chat.click(other, before, during).1, [""; 0], "{other}");
+			chat.frame();
+			assert_eq!(shown(chat), [want], "{other}: {before}, {during}");
+		}
+	};
+	assert_eq!(shown(chat), [was]);
+	dropped(chat, was);
+	assert_eq!(chat.click(hear, 0, 0).1, [ev]);
+	assert_eq!(shown(chat), [heard]);
+	dropped(chat, heard);
+	draws(chat, ops);
+	assert_eq!(shown(chat), [now]);
+	dropped(chat, now);
+}
+
+/// The model switcher's thinking slider goes back to the step heard last.
+#[test]
+fn a_dropped_level_goes_back_to_the_step_heard_last() {
+	let level = |value: &str| {
+		let step = |id: &str| json!({"id": id, "label": id});
+		json!({"label": "Thinking", "value": value,
+			"steps": [step("low"), step("medium"), step("high"), step("max")]})
+	};
+	let ops = json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+	["add", "pk", "layer", null, {"id": "pk", "k": "picker", "p": {
+		"title": "Models", "noun": "models", "size": "lg", "layout": "rows", "state": "ready",
+		"items": [{"id": "a", "label": "Alpha"}], "order": ["a"], "selected": "a",
+		"level": level("low"),
+	}}]]);
+	shows_what_was_heard(
+		&mut Chat::new(false, &ops),
+		|chat| attrs(chat, ".pk-lv-track", "aria-valuetext"),
+		[".pk-lv-tick:nth-child(2)", ".pk-lv-tick:nth-child(1)"],
+		"action",
+		["low", "high", "max"],
+		&json!([["set", "pk", {"level": level("max")}]]),
+	);
+}
+
+/// The thinking stops of the phone's model sheet, which act through the
+/// composer's effort chip, light the level heard last.
+#[test]
+fn a_dropped_thinking_stop_gives_way_to_the_level_heard_last() {
+	let ops = json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col"}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "k", "k": "col", "p": {"role": "omp.editor"}, "c": [
+				{"id": "bar", "k": "row", "p": {"role": "omp.composer.bar"}, "c": [
+					{"id": "fx", "k": "row", "p": {
+						"role": "omp.composer.effort", "actions": {"click": "thinking.cycle"},
+					}, "c": [{"id": "fx/g", "k": "effort", "p": {"level": "high"}}]},
+				]},
+			]},
+		]}],
+	]);
+	let sheet = json!([
+		["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+		["add", "pk", "layer", null, {"id": "pk", "k": "picker", "p": {
+			"title": "Models", "noun": "models", "size": "lg", "layout": "rows", "state": "ready",
+			"items": [{"id": "a", "label": "Alpha"}], "order": ["a"], "selected": "a",
+		}}],
+	]);
+	let open = json!({"id": "s1", "mode": "inline", "role": "omp.session"});
+	let mut screen = surface_screen();
+	screen.feed(format!("\x1b_tsp;o;{open}\x1b\\").as_bytes());
+	for (seq, ops) in [(1, ops), (2, sheet)] {
+		let frame = json!({"sf": "s1", "s": seq, "ops": ops});
+		screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	}
+	shows_what_was_heard(
+		&mut Chat::showing(true, screen),
+		|chat| attrs(chat, ".pk-stop[aria-checked='true']", "data-v"),
+		[".pk-stop[data-v='low']", ".pk-stop[data-v='medium']"],
+		"action",
+		["high", "low", "off"],
+		&json!([["set", "fx/g", {"level": "off"}]]),
+	);
+}
+
+/// A navigation bar marks the item heard last, whether an item was picked
+/// across the loss or a row of an item's menu.
+#[test]
+fn a_dropped_nav_pick_gives_way_to_the_item_heard_last() {
+	let item = |id: &str| json!({"id": id, "label": id});
+	let ops = json!([["add", "it", "main", null, {"id": "it", "k": "nav", "p": {
+		"active": "home", "items": [item("home"), item("docs"), item("blog"), item("shop"),
+			{"id": "more", "label": "more", "items": [item("team")]}],
+	}}]]);
+	let shown = |chat: &Chat| attrs(chat, ".sf-nav-item.on", "data-item");
+	let mut chat = Chat::new(false, &ops);
+	for (before, during) in STALE {
+		chat.click("[data-item='more']", 0, 0);
+		(0..3).for_each(|_| chat.frame());
+		let got = chat.click("[data-id='it'] [data-act='team']", before, during);
+		assert_eq!(got.1, [""; 0], "{before}, {during}");
+		chat.frame();
+		assert_eq!(shown(&chat), ["home"], "{before}, {during}");
+	}
+	shows_what_was_heard(
+		&mut chat,
+		shown,
+		["[data-item='docs']", "[data-item='blog']"],
+		"select",
+		["home", "docs", "shop"],
+		&json!([["set", "it", {"active": "shop"}]]),
+	);
+}
+
+/// A click on a picker's row that was dropped is not the first of two: the
+/// next one selects. One the program heard still is.
+#[test]
+fn a_dropped_row_click_does_not_make_the_next_one_activate() {
+	let ops = json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}],
+	["add", "pk", "layer", null, {"id": "pk", "k": "picker", "p": {
+		"title": "Models", "noun": "models", "size": "lg", "layout": "rows", "state": "ready",
+		"items": [{"id": "a", "label": "Alpha"}, {"id": "b", "label": "Beta"},
+			{"id": "c", "label": "Gamma"}],
+		"order": ["a", "b", "c"], "selected": "a",
+	}}]]);
+	let [b, c] = ["[data-id='pk'] [data-v='b']", "[data-id='pk'] [data-v='c']"];
+	for (before, during) in STALE {
+		let mut chat = Chat::new(false, &ops);
+		assert_eq!(chat.click(b, before, during).1, [""; 0]);
+		assert_eq!(chat.click(b, 0, 0).1, ["select"], "{before}, {during}");
+		assert_eq!(chat.click(c, before, during).1, [""; 0]);
+		assert_eq!(chat.click(b, 0, 0).1, ["activate"], "{before}, {during}");
 	}
 }

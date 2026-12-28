@@ -44,6 +44,7 @@ use std::hash::{Hash, Hasher};
 use serde_json::{Value, json};
 use stencil_hash::HashMap;
 use stencil_i18n::tr;
+use stencil_term::{Kind, Node};
 use stencil_ui::{
 	Document, Event, EventKind, NodeId, PointerButton, Tag,
 	css::{Length, Property as P},
@@ -52,7 +53,7 @@ use tern_icons::Icon;
 
 use crate::{
 	Haptic,
-	kinds::{chips, effort, phone_sheet, picker},
+	kinds::{chips, choice::Choice, effort, phone_sheet, picker},
 	props::Props,
 	text::{self, Span},
 	view::{self, Cx, Output, State},
@@ -165,7 +166,7 @@ pub(crate) struct Phone {
 	/// The composer's effort node and the session's level ([`fit`]).
 	effort:         Option<effort::Session>,
 	/// The stop tapped, until the session's level follows.
-	chosen:         Option<String>,
+	chosen:         Choice<&'static str>,
 	/// The stop under a press sliding across the stops.
 	stop_at:        Option<usize>,
 	drag:           Option<Drag>,
@@ -495,7 +496,7 @@ pub(super) fn build(cx: &mut Cx<'_>, id: &str, f: Frame) -> Phone {
 		fb_rows: Vec::new(),
 		peeked: None,
 		effort: None,
-		chosen: None,
+		chosen: Choice::default(),
 		stop_at: None,
 		drag: None,
 		grip: None,
@@ -699,7 +700,7 @@ fn draw_think(ui: &mut Document, ph: &mut Phone, drawn: &HashMap<&'static str, V
 	ui.toggle_class(ph.think, "sf-hidden", session.is_none());
 	ui.toggle_class(ph.f.root, "ph-think", session.is_some());
 	let Some(session) = session else { return };
-	let level = ph.chosen.as_deref().unwrap_or(&session.level);
+	let level = ph.chosen.get().copied().unwrap_or(&session.level);
 	let lit = ph
 		.stop_at
 		.or_else(|| effort::LEVELS.iter().position(|(l, _)| *l == level));
@@ -1292,7 +1293,7 @@ pub(super) fn fit(
 	if effort == ph.effort {
 		return false;
 	}
-	ph.chosen = None;
+	ph.chosen.clear();
 	ph.stop_at = None;
 	ph.effort = effort;
 	draw_think(ui, ph, drawn);
@@ -1424,6 +1425,7 @@ fn menu_pick(st: &mut State, ui: &mut Document, _ev: &Event, id: &str, act: &str
 fn pointer(st: &mut State, ui: &mut Document, ev: &mut Event, id: &str) {
 	let zoom = st.zoom.max(0.01);
 	let now = ui.now;
+	let taken = st.taken;
 	let Some((ph, drawn)) = picker::phone_of(st, id) else {
 		return;
 	};
@@ -1592,7 +1594,7 @@ fn pointer(st: &mut State, ui: &mut Document, ev: &mut Event, id: &str) {
 					return;
 				}
 				let level = effort::LEVELS[at].0;
-				ph.chosen = Some(level.to_owned());
+				ph.chosen.make(level, taken);
 				draw_think(ui, ph, drawn);
 				let node = ph.effort.as_ref().map(|session| session.node.clone());
 				st.out.push(Output::Haptic(Haptic::Selection));
@@ -1623,6 +1625,33 @@ fn pointer(st: &mut State, ui: &mut Document, ev: &mut Event, id: &str) {
 			}
 		},
 		_ => {},
+	}
+}
+
+/// The program never heard of the thinking level `event` set through the
+/// composer's `node`: the stops show the one it heard last ([`super::undo`]).
+pub(super) fn undo(st: &mut State, ui: &mut Document, node: &Node, event: &Value) {
+	let get = |name: &str| event.get(name).and_then(Value::as_str);
+	let (Some("thinking.set"), Some(level)) = (get("act"), get("value")) else {
+		return;
+	};
+	let pickers: Vec<String> = st
+		.nodes
+		.entries_of_kind(Kind::Picker)
+		.map(|(id, _)| id.clone())
+		.collect();
+	for id in pickers {
+		let Some((ph, drawn)) = picker::phone_of(st, &id) else {
+			continue;
+		};
+		if ph.effort.as_ref().is_some_and(|s| s.node == node.id())
+			&& ph.chosen.undo(|chosen| *chosen == level)
+		{
+			draw_think(ui, ph, drawn);
+			st.dirty = true;
+			let now = ui.now;
+			ui.wake_at(now);
+		}
 	}
 }
 

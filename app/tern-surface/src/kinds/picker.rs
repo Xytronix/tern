@@ -107,7 +107,7 @@ use crate::{
 	Haptic,
 	clock::{Format, Timer},
 	icons,
-	kinds::{chips, list, picker_level, picker_phone},
+	kinds::{chips, choice::Choice, list, picker_level, picker_phone},
 	props::Props,
 	text::{self, Span},
 	view::{self, Cx, FitWhen, MenuItem, Mounted, Output, Pass, State},
@@ -935,7 +935,7 @@ struct PickerState {
 	selbar_at:    Option<(f32, f32)>,
 	/// The row clicked last (a second click activates before the program
 	/// answers with `selected`).
-	clicked:      Option<String>,
+	clicked:      Choice<String>,
 	current:      HashSet<String>,
 	confirm:      bool,
 	generation:   u64,
@@ -2282,9 +2282,7 @@ fn build(cx: &mut Cx<'_>, node: &Node, root: NodeId) -> Dom {
 		}
 		e.stop();
 		// DblClick follows Click. A phone already handled both taps.
-		if picker_state(st, &id)
-			.is_some_and(|ps| ps.handles_taps() || ps.clicked.as_deref() == Some(v.as_str()))
-		{
+		if picker_state(st, &id).is_some_and(|ps| ps.handles_taps() || ps.clicked.get() == Some(&v)) {
 			return;
 		}
 		st.event(json!({ "ev": "activate", "id": id, "item": v }));
@@ -2352,6 +2350,24 @@ pub(crate) fn level_of<'a>(st: &'a mut State, id: &str) -> Option<&'a mut picker
 	picker_state(st, id)?.level.as_mut()
 }
 
+/// The program never heard of `event`: the level slider shows the step it heard
+/// last, and a row's click no longer counts as the first of two
+/// ([`super::undo`]).
+pub fn undo(st: &mut State, ui: &mut Document, node: &Node, event: &Value) -> bool {
+	let Some(ps) = picker_state(st, node.id()) else {
+		return false;
+	};
+	let get = |name: &str| event.get(name).and_then(Value::as_str);
+	if let Some(item) = get("item") {
+		ps.clicked.undo(|clicked| clicked == item);
+		return false;
+	}
+	match (get("act"), get("value"), &mut ps.level) {
+		(Some("level"), Some(step), Some(level)) => level.undo(ui, step),
+		_ => false,
+	}
+}
+
 /// The phone parts of picker `id` and the props it drew; `None` off a
 /// phone.
 pub(super) fn phone_of<'a>(
@@ -2397,6 +2413,7 @@ fn click(st: &mut State, ui: &mut Document, e: &mut Event, id: &str, root: NodeI
 	}
 	match kind.as_str() {
 		"row" => {
+			let taken = st.taken;
 			let Some(ps) = picker_state(st, id) else {
 				return;
 			};
@@ -2418,10 +2435,9 @@ fn click(st: &mut State, ui: &mut Document, e: &mut Event, id: &str, root: NodeI
 			}
 			// A disabled row still selects (the program may offer a way to
 			// enable it) but never activates.
-			let again = !off
-				&& (ps.selected.as_deref() == Some(v.as_str())
-					|| ps.clicked.as_deref() == Some(v.as_str()));
-			ps.clicked = Some(v.clone());
+			let again =
+				!off && (ps.selected.as_deref() == Some(v.as_str()) || ps.clicked.get() == Some(&v));
+			ps.clicked.make(v.clone(), taken);
 			let ev = if again { "activate" } else { "select" };
 			st.event(json!({ "ev": ev, "id": id, "item": v }));
 		},

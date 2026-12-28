@@ -33,7 +33,7 @@ use tern_icons::Icon;
 
 use crate::{
 	icons,
-	kinds::{chips::append_icon, menu},
+	kinds::{chips::append_icon, choice::Choice, menu},
 	props::Props,
 	view::{Cx, FitWhen, Mounted, Pass, State},
 };
@@ -73,7 +73,7 @@ struct Nav {
 	active:    Option<String>,
 	open:      Option<String>,
 	/// The user's pick since, which the program's change of `active` drops.
-	picked:    Option<String>,
+	picked:    Choice<String>,
 	/// The user's open/close since, likewise.
 	opened:    Opened,
 	/// A `pills` menu waits for the next props pass to open (the menu
@@ -90,7 +90,11 @@ struct Nav {
 impl Nav {
 	/// The active item or sub-item id.
 	fn active(&self) -> Option<&str> {
-		self.picked.as_deref().or(self.active.as_deref())
+		self
+			.picked
+			.get()
+			.map(String::as_str)
+			.or(self.active.as_deref())
 	}
 
 	/// The item whose menu shows.
@@ -189,7 +193,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	let ui = &mut *cx.ui;
 	ui.set_attr(el, "data-variant", if links { "links" } else { "pills" });
 	if nav.active != active {
-		nav.picked = None;
+		nav.picked.clear();
 		nav.active = active;
 	}
 	if nav.open != open {
@@ -460,7 +464,7 @@ fn click(st: &mut State, ui: &mut Document, id: &str, ev: &mut Event) {
 		};
 		None
 	} else {
-		nav.picked = Some(target.clone());
+		nav.picked.make(target.clone(), st.taken);
 		nav.opened = Opened::Closed;
 		Some(target)
 	};
@@ -485,12 +489,23 @@ fn pick(st: &mut State, ui: &mut Document, id: &str, sub: &str) {
 	};
 	let el = m.el;
 	let nav = m.state::<Nav>();
-	nav.picked = Some(sub.to_owned());
+	nav.picked.make(sub.to_owned(), st.taken);
 	nav.opened = Opened::Closed;
 	draw(ui, el, nav);
 	st.event(json!({ "ev": "select", "id": id, "item": sub }));
 	st.refit.push(id.to_owned());
 	st.dirty = true;
+}
+
+/// The program never heard of a pick in `node`: the item it heard last is
+/// active again ([`super::undo`]).
+pub fn undo(st: &mut State, node: &Node, event: &Value) -> bool {
+	let (Some(item), Some(m)) =
+		(event.get("item").and_then(Value::as_str), st.nodes.get_mut(node.id()))
+	else {
+		return false;
+	};
+	m.state::<Nav>().picked.undo(|picked| picked == item)
 }
 
 /// Places the underline under the active item and the open menu under its

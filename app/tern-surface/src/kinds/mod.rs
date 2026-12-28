@@ -40,6 +40,7 @@ pub mod calendar;
 pub mod carousel;
 pub mod chart;
 pub mod chips;
+pub mod choice;
 pub mod chrome;
 pub mod code;
 pub mod data;
@@ -98,7 +99,13 @@ pub mod work;
 ///
 /// An open selection (a table's picks, a calendar's range, a form's answers)
 /// stays the user's.
-pub fn undo(st: &mut State, doc: &stencil_term::Document, node: &Node, event: &Value) -> bool {
+pub fn undo(
+	st: &mut State,
+	ui: &mut Document,
+	doc: &stencil_term::Document,
+	node: &Node,
+	event: &Value,
+) -> bool {
 	match (event.get("ev").and_then(Value::as_str), node.kind()) {
 		(Some("change"), Kind::El) => el::undo(st, doc, node, event),
 		(Some("change"), Kind::Switch) => switch::undo(st, node, event),
@@ -110,6 +117,13 @@ pub fn undo(st: &mut State, doc: &stencil_term::Document, node: &Node, event: &V
 		// A check or radio row picked.
 		(Some("action"), Kind::Menu) => menu::undo(st, node, event),
 		(Some("action"), Kind::Menubar) => menubar::undo(st, node, event),
+		(Some("select"), Kind::Nav) => nav::undo(st, node, event),
+		(Some("action" | "select" | "activate"), Kind::Picker) => picker::undo(st, ui, node, event),
+		// A stop of the phone's model sheet acts through the composer's chip.
+		(Some("action"), _) => {
+			picker_phone::undo(st, ui, node, event);
+			false
+		},
 		_ => false,
 	}
 }

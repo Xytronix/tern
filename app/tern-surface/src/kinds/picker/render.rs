@@ -735,8 +735,8 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 	// Selection.
 	let selected = p.str("selected").map(str::to_owned);
 	if selected != ps.selected {
-		if ps.clicked.as_deref() != selected.as_deref() {
-			ps.clicked = None;
+		if ps.clicked.get() != selected.as_ref() {
+			ps.clicked.clear();
 		}
 		ps.selected = selected;
 		ps.reveal = true;

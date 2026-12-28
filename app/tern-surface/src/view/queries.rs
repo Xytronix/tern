@@ -251,7 +251,7 @@ impl View {
 		else {
 			return;
 		};
-		if kinds::undo(&mut st, doc, node, event) {
+		if kinds::undo(&mut st, ui, doc, node, event) {
 			if let Some(m) = st.nodes.get_mut(node.id()) {
 				m.version = None;
 			}
