@@ -16491,6 +16491,87 @@ fn a_link_led_to_a_longer_path_keeps_its_position() {
 	}
 }
 
+/// A pane whose link `short` (`view/peek.rs`) was led to `/w/a/view/peek.rs`,
+/// and the stat of that file.
+fn led_link() -> (Pane, tern_surface::ReadId) {
+	let full = "/w/a/view/peek.rs";
+	let mut pane = Pane::new();
+	pane.main(&[
+		json!({"id": "read", "k": "text", "p": {"spans": [{"t": "read", "href": full}]}}),
+		json!({"id": "a", "k": "md", "p": {"text": "[short](view/peek.rs)"}}),
+	]);
+	let mut led = None;
+	for (id, path) in stats(&mut pane) {
+		let kind = if path == full {
+			led = Some(id);
+			tern_surface::FileKind::File
+		} else {
+			tern_surface::FileKind::Missing
+		};
+		pane.view.file_stat(id, kind);
+	}
+	pane.sync();
+	assert_eq!(short_link(&pane), (full.into(), false));
+	(pane, led.expect("asked about"))
+}
+
+/// What a click on link `short` opens, and whether it is dimmed.
+fn short_link(pane: &Pane) -> (String, bool) {
+	let link = link_text(pane, "short");
+	let opens = stencil_termview::link_at(&pane.app.ui, link).expect("a click opens it");
+	(opens, pane.app.ui.has_class(link, "sf-dead"))
+}
+
+/// Adds a link to `path`, drawn last, and returns its stat.
+fn add_newer_link(pane: &mut Pane, id: &str, path: &str) -> tern_surface::ReadId {
+	pane.frame(json!([["add", id, "main", null,
+		{"id": id, "k": "text", "p": {"spans": [{"t": id, "href": path}]}}]]));
+	pane.sync();
+	let [(stat, asked)]: [_; 1] = stats(pane).try_into().expect("one new path");
+	assert_eq!(asked, path);
+	stat
+}
+
+#[test]
+fn a_led_link_is_not_dimmed_by_a_newer_missing_path() {
+	let (mut pane, _) = led_link();
+	let newer = add_newer_link(&mut pane, "newer", "/w/b/view/peek.rs");
+	assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), false), "the answer is out");
+	pane.view.file_stat(newer, tern_surface::FileKind::Missing);
+	pane.sync();
+	assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), false));
+	assert_eq!(icon_of(&pane, link_text(&pane, "short")), Some("file"), "keeps its preview");
+	pane.view.file_stat(newer, tern_surface::FileKind::File);
+	pane.sync();
+	assert_eq!(short_link(&pane), ("/w/b/view/peek.rs".into(), false), "the newer one came");
+}
+
+#[test]
+fn a_led_link_is_dimmed_only_while_the_file_it_opens_is_gone() {
+	use tern_surface::FileKind::{File, Missing, Unknown};
+	for newer in [Missing, Unknown] {
+		let (mut pane, led) = led_link();
+		let stat = add_newer_link(&mut pane, "newer", "/w/b/view/peek.rs");
+		pane.view.file_stat(stat, newer);
+		pane.sync();
+		pane.view.file_stat(led, Missing);
+		pane.sync();
+		assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), true), "{newer:?}: it went");
+		// Its file comes back before the host tells of a still newer path.
+		let newest = add_newer_link(&mut pane, "newest", "/w/c/view/peek.rs");
+		pane.view.file_stat(led, File);
+		pane.sync();
+		assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), false), "{newer:?}: it is back");
+		// Followed still, though only the link that leads there names it.
+		pane.frame(json!([["del", "read"]]));
+		pane.sync();
+		pane.view.file_stat(newest, newer);
+		pane.view.file_stat(led, Missing);
+		pane.sync();
+		assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), true), "{newer:?}: it went again");
+	}
+}
+
 #[test]
 fn a_link_to_a_missing_workspace_document_is_dimmed() {
 	for cwd in [None, Some("/work")] {

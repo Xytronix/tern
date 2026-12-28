@@ -13,9 +13,10 @@
 //!
 //! A partial path the host does not find (`view/peek.rs`, written short
 //! for a path the agent read in full) leads to the path in the history that
-//! it ends: the last link in the document naming one, else a path the host
-//! found for another link ([`alias`]). The link then opens, previews and
-//! wears the icon of that file, as if written in full.
+//! it ends: the last link in the document naming one that is there, else a
+//! path the host found for another link ([`alias`]). The link then opens,
+//! previews and wears the icon of that file, as if written in full, and keeps
+//! leading there until another is found.
 //!
 //! A link to nothing is dimmed (`.sf-dead`; only its ink changes) and still
 //! opens: the host then looks for the file. It is dimmed only on the host's
@@ -261,8 +262,8 @@ struct FileLink {
 	el:       NodeId,
 	/// The path it was written with.
 	path:     String,
-	/// The paths from the history it was led through since ([`alias`]), the
-	/// one it leads to last.
+	/// The paths it was last looked for at after its own: those from the
+	/// history ([`alias`]), then the one it already led to.
 	longer:   Vec<String>,
 	/// It was drawn without an icon once nothing was found: it gets none
 	/// later, which would push the text after it.
@@ -412,36 +413,54 @@ fn ask(st: &mut State, path: &str) {
 /// Gives `link` the icon of what its path is, or dims it when nothing is
 /// there: at once when the host answered, else once it does (asked the first
 /// time). A partial path the host does not find is looked up in the history
-/// ([`alias`]), and the link leads to the path found there; one to a workspace
-/// document (`.ilink`) keeps its own. True when the DOM changed.
+/// ([`alias`]), and the link leads to the first path there that the host
+/// finds; one to a workspace document (`.ilink`) keeps its own. With none
+/// found, what a click opens by now decides. True when the DOM changed.
 fn resolve(ui: &mut UiDocument, st: &mut State, doc: &Document, link: &mut FileLink) -> bool {
+	let Some((opens, _)) = href(ui, link.el).and_then(|href| target(&href)) else {
+		return false;
+	};
 	link.longer.clear();
+	let mut waits = false;
+	// Another path each time: the lookup ends.
 	loop {
 		let path = link.longer.last().unwrap_or(&link.path);
 		ask(st, path);
 		let files = &mut st.resources.files;
-		match files.kinds.get(path).copied() {
-			// Asked again after a turn: as it was until the answer.
-			None => return false,
-			Some(FileKind::Unknown) => return set_gone(ui, link.el, false),
-			// A longer path each time: the lookup ends.
-			Some(FileKind::Missing) => {
-				let found = if ui.has_class(link.el, "ilink") {
-					None
-				} else {
-					alias(files, doc, path)
-				};
-				let Some(found) = found else {
-					link.missed = true;
-					let working = files.turn.is_some_and(|(_, working)| working);
-					return !working && set_gone(ui, link.el, true);
-				};
-				link.longer.push(found);
+		let next = match files.kinds.get(path).copied() {
+			None => {
+				waits = true;
+				None
 			},
-			Some(kind) => {
+			Some(kind @ (FileKind::File | FileKind::Dir)) => {
 				return set_gone(ui, link.el, false) | decorate(ui, link, path, kind);
 			},
-		}
+			Some(FileKind::Missing) if !waits && !ui.has_class(link.el, "ilink") => {
+				alias(files, doc, &link.path, &link.longer)
+			},
+			Some(FileKind::Missing | FileKind::Unknown) => None,
+		};
+		// Last the one an earlier lookup led to: a click opens it until then.
+		let next = next
+			.or_else(|| (opens != link.path && !link.longer.contains(&opens)).then(|| opens.clone()));
+		let Some(next) = next else {
+			break;
+		};
+		link.longer.push(next);
+	}
+	let files = &st.resources.files;
+	match files.kinds.get(&opens).copied() {
+		None => false,
+		Some(FileKind::Missing) => {
+			// Asked again after a turn: as it was until the answer.
+			if waits {
+				return false;
+			}
+			link.missed = true;
+			let working = files.turn.is_some_and(|(_, working)| working);
+			!working && set_gone(ui, link.el, true)
+		},
+		Some(kind) => set_gone(ui, link.el, false) | decorate(ui, link, &opens, kind),
 	}
 }
 
@@ -482,8 +501,9 @@ fn ends_in(full: &str, part: &str) -> bool {
 
 /// The path that partial path `path` ([`partial`]) is the end of, as the
 /// history names it: the last link in the document whose path ends in it,
-/// else a path the host found for another link. `None` when none does.
-fn alias(files: &mut Files, doc: &Document, path: &str) -> Option<String> {
+/// else a path the host found for another link. Passes over those `tried`;
+/// `None` when no other does.
+fn alias(files: &mut Files, doc: &Document, path: &str, tried: &[String]) -> Option<String> {
 	if !partial(path) {
 		return None;
 	}
@@ -500,7 +520,8 @@ fn alias(files: &mut Files, doc: &Document, path: &str) -> Option<String> {
 		.known
 		.as_ref()
 		.map_or(&[][..], |(_, paths)| paths.as_slice());
-	let ends = |candidate: &&String| ends_in(&readable(candidate), path);
+	let ends =
+		|candidate: &&String| ends_in(&readable(candidate), path) && !tried.contains(candidate);
 	known.iter().rev().find(ends).cloned().or_else(|| {
 		files
 			.kinds
