@@ -409,6 +409,17 @@ check(
 	v2Question.ask?.id == "ask-db" && v2Question.ask?.kind == .question
 		&& v2Question.ask?.options == ["SQLite", "Postgres"],
 	"v2 question ask is answerable with kind and options")
+let v2QuestionStale = scene(sealV2(v2QuestionJSON, state: "waiting", working: 1, waiting: 1), stale: true)
+check(
+	v2QuestionStale.ask != nil && v2QuestionStale.shownDetail == v2Question.questionDetail
+		&& v2Question.shownDetail == v2Question.questionDetail,
+	"a stale question shows its detail for as long as its buttons")
+let v2QuestionStaleExpired = scene(
+	sealV2(v2QuestionJSON, state: "waiting", working: 1, waiting: 1),
+	at: Date(timeIntervalSince1970: 1_794_330_600), stale: true)
+check(
+	v2QuestionStaleExpired.ask == nil && v2QuestionStaleExpired.shownDetail == nil,
+	"the detail of a stale question goes with its buttons")
 let v2QuestionExpired = scene(
 	sealV2(v2QuestionJSON, state: "waiting", working: 1, waiting: 1),
 	at: Date(timeIntervalSince1970: 1_794_330_600))

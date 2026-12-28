@@ -52,6 +52,7 @@ public final class LiveUpdateStateTest {
         nonce = hex(vector.getString("nonce_hex"));
         grant = vector.getString("grant");
         PushStore keys = keyed(new File(args[1], "live-keys"));
+        aPressTakesDownOnlyThePostItWasMadeOn();
         ownsOnlyItsGrantsUpdate();
         opensTheKnownAnswer(vector);
         showsTheTextNotTheClearMembers(vector, keys);
@@ -97,6 +98,22 @@ public final class LiveUpdateStateTest {
         LiveUpdateState state = LiveUpdateState.read(keys, grant, json, NOW, french);
         check(state.title.equals("2 agents au travail") && state.text.equals("Keep this exact text"),
                 "French count fallback did not preserve the remote message: " + state.title);
+    }
+
+    /** A press can arrive after a newer notification took the pressed one's place. */
+    private static void aPressTakesDownOnlyThePostItWasMadeOn() {
+        ShownButtons shown = new ShownButtons();
+        check(!shown.has("pane:7", "allow-once:1"), "an earlier process posted it: it stays");
+        shown.posted("pane:7", new String[] {"allow-once:1", "deny:1", "open"});
+        check(shown.has("pane:7", "deny:1"), "the pressed one goes");
+        check(!shown.has("pane:8", "deny:1"), "another pane's stays");
+        shown.posted("pane:7", new String[] {"allow-once:2", "deny:2", "open"});
+        check(!shown.has("pane:7", "allow-once:1"), "the newer request stays");
+        check(shown.has("pane:7", "allow-once:2"), "its own button takes it down");
+        shown.posted("pane:7", new String[0]);
+        check(!shown.has("pane:7", "allow-once:2"), "one without buttons stays");
+        shown.removed("pane:7");
+        check(!shown.has("pane:7", "allow-once:2"), "nothing is left to take down");
     }
 
     private static void ownsOnlyItsGrantsUpdate() {
@@ -468,6 +485,17 @@ public final class LiveUpdateStateTest {
         check("Opus 4.5 \u00b7 SQLite keeps one file; Postgres scales out".equals(state.text),
                 "unexpected waiting context text: " + state.text);
 
+        check(!state.fitsHeadsUp(1f, 411, english), "a heads-up line would cut the question");
+
+        // Two answers of twelve columns share a line at the usual size only.
+        LiveUpdateState logs = read(keys, question.replace("\"seq\":210", "\"seq\":214")
+                .replace("Which database should sessions use?", "Keep it?")
+                .replace("SQLite keeps one file; Postgres scales out", "")
+                .replace("\"SQLite\",\"Postgres\"", "\"keep the log\",\"drop the log\""));
+        check(logs != null && logs.fitsHeadsUp(1f, 360, english), "short answers show whole");
+        check(!logs.fitsHeadsUp(1.5f, 360, english), "larger text cuts the answers");
+        check(!logs.fitsHeadsUp(2f, 411, english), "the largest text cuts the answers");
+
         // Permission ask with scopes=true and no options falls back cleanly.
         String scoped = "{\"v\":2,\"host\":\"devbox\",\"label\":\"omp \u00b7 api\","
                 + "\"state\":\"waiting\",\"working\":0,\"waiting\":1,"
@@ -483,6 +511,115 @@ public final class LiveUpdateStateTest {
         check("Run cargo test?".equals(perm.title), "unexpected perm title: " + perm.title);
         check("omp \u00b7 api on devbox".equals(perm.text),
                 "unexpected perm fallback text: " + perm.text);
+
+        check(perm.fitsHeadsUp(1f, 360, english), "a short question has its buttons");
+        check(perm.fitsHeadsUp(0.85f, 411, english), "also with small text");
+        check(!perm.fitsHeadsUp(1.5f, 360, english), "larger text cuts it");
+        check(!perm.fitsHeadsUp(1f, 240, english), "a narrow screen cuts it");
+        LiveUpdateState ls = read(keys, scoped.replace("\"seq\":211", "\"seq\":215")
+                .replace("Run cargo test?", "Bash ls?"));
+        check(ls != null && ls.fitsHeadsUp(1f, 360, english), "Allow session shows whole");
+        check(!ls.fitsHeadsUp(1.5f, 360, english), "larger text cuts Allow session");
+        // A notification the app posts itself is measured the same way.
+        boolean[] approval = {true, false, false};
+        String[] words = {"Allow once", "Deny", "Open in Tern"};
+        check(HeadsUp.offers(approval, words, "Bash ls?", 1f, 411), "a short request has them");
+        check(HeadsUp.offers(new boolean[] {true, true, false, false},
+                new String[] {"Allow once", "Session", "Deny", "Open in Tern"}, "Bash ls?", 1f, 411),
+                "also with scopes");
+        String test = "Bash cargo test -p a?";
+        check(HeadsUp.offers(approval, words, test, 1f, 360), "a request that fills the line has them");
+        check(!HeadsUp.offers(approval, words, test, 1.5f, 360), "larger text cuts it");
+        check(!HeadsUp.offers(approval, words, test, 1f, 300), "a narrow screen cuts it");
+        check(!HeadsUp.offers(approval, words, "Bash cargo test --workspace?", 1f, 411),
+                "a long body is cut");
+        for (String wide : new String[] {"\u2e3a", "\u2e3b", "\ufdfd", "\ud808\udc00",
+                "\ud83d\ude00", "\u038b", "\u03a2", "\u0e3b"}) {
+            check(!HeadsUp.offers(approval, words, "ls " + wide, 1f, 411),
+                    "a character of unknown width may be cut");
+            check(!HeadsUp.offers(approval, new String[] {wide, "Deny", "Open"}, "ls", 1f, 411),
+                    "also in a label");
+        }
+        for (String known : new String[] {"gr\u00f6\u00dfe", "\u043e\u0442\u0447\u0451\u0442",
+                "\u5831\u544a\u66f8", "\u062a\u0642\u0631\u064a\u0631"}) {
+            check(HeadsUp.offers(approval, words, "cat " + known, 1f, 411),
+                    "a short name in another script shows whole");
+        }
+        for (String hidden : new String[] {"a\u00adb", "a\u200cb", "\u0645\u06cc\u200c\u062e"}) {
+            check(!HeadsUp.offers(approval, words, "rm " + hidden, 1f, 411),
+                    "a command with a character that draws nothing opens Tern");
+        }
+        String spelled = "\u0645\u06cc\u200c\u062f\u0647\u0645";
+        check(HeadsUp.offers(approval, new String[] {spelled, "Deny", "Open"}, "ls", 1f, 411),
+                "a Persian label keeps its non-joiner");
+        for (String hides : new String[] {"a\u200cb", "\u200cab", "\u0645\u06cc\u200c", "a\u00adb"}) {
+            check(!HeadsUp.offers(approval, new String[] {hides, "Deny", "Open"}, "ls", 1f, 411),
+                    "any other label that hides a character does not");
+        }
+        check(!HeadsUp.offers(new boolean[] {true, true},
+                new String[] {spelled, spelled.replace("\u200c", "")}, "ls", 1f, 411),
+                "two answers that look the same");
+        check(!HeadsUp.offers(approval, words, "omp:\nls?", 1f, 411), "a second line is cut");
+        check(!HeadsUp.offers(new boolean[] {true, true, false},
+                new String[] {"Allow once", "Allow for this session", "Deny"},
+                "Bash ls?", 1f, 360), "a long label is cut");
+        // Deny and Open in Tern take their share of the line.
+        for (String[] cut : new String[][] {
+                {"Payagan nang isang beses", "Huwag payagan", "Buksan sa Tern"},
+                {"Consentire una sola volta", "Negare", "Aprire in Tern"},
+                {"Enged\u00e9lyez\u00e9s egyszer", "Elutas\u00edt\u00e1s", "Megnyit\u00e1s a Ternben"}}) {
+            check(!HeadsUp.offers(approval, cut, "Bash ls?", 1f, 360), cut[0] + " is cut");
+        }
+        check(HeadsUp.offers(approval, words, "Bash ls?", 1f, 360), "Allow once shows whole");
+        check(HeadsUp.offers(new boolean[] {true, false},
+                new String[] {"Allow once", "Open this request in the app"}, "ls", 1f, 360),
+                "a longer neighbour is cut first");
+        check(HeadsUp.offers(new boolean[] {false}, new String[] {"Open"},
+                "Bash cargo test --workspace?", 1f, 360), "a button without consequences stays");
+        // A tap opens Tern too, so its button leaves first where the line is too narrow.
+        String[] ids = {"allow-once", "deny", "open"};
+        String[] italian = {"Consentire una sola volta", "Negare", "Aprire in Tern"};
+        String[] filipino = {"Payagan nang isang beses", "Huwag payagan", "Buksan sa Tern"};
+        check(HeadsUp.count(ids, approval, words, "omp", "Bash ls?", 1f, 360) == 3, "all fit");
+        check(HeadsUp.count(ids, approval, italian, "omp", "Bash ls?", 1f, 360) == 2,
+                "Allow is whole without Open in Tern");
+        check(HeadsUp.count(ids, approval, filipino, "omp", "Bash ls?", 1f, 360) == 0,
+                "Allow is cut beside Deny alone");
+        check(HeadsUp.count(new String[] {"allow-once", "deny", "other"}, approval, italian,
+                "omp", "Bash ls?", 1f, 360) == 0, "no other button leaves");
+        check(HeadsUp.count(ids, approval, words, "omp", "Bash cargo test --workspace?", 1f,
+                360) == 0, "a long body is cut without it too");
+        // With Session the line has no room for a fourth button anyway.
+        String[] scopedIds = {"allow-once", "allow-session", "deny", "open"};
+        boolean[] both = {true, true, false, false};
+        check(HeadsUp.count(scopedIds, both,
+                new String[] {"Allow once", "Session", "Deny", "Open in Tern"}, "omp",
+                "Bash ls?", 1f, 360) == 4, "all fit with Session");
+        check(HeadsUp.count(scopedIds, both, new String[] {"Einmal erlauben", "Sitzung",
+                "Ablehnen", "In Tern \u00f6ffnen"}, "omp", "Bash ls?", 1f, 360) == 0,
+                "a label is cut beside Session");
+        // The title has a line of its own, which larger text and a narrow screen shorten too.
+        String title = "release build check";
+        check(HeadsUp.count(ids, approval, words, title, "Bash ls?", 1f, 360) == 3,
+                "a title that fits its line has them");
+        check(HeadsUp.count(ids, approval, words, "omp", "Bash ls?", 1.5f, 360) == 2,
+                "a short title has them in larger text");
+        check(HeadsUp.count(ids, approval, words, title, "Bash ls?", 1.5f, 360) == 0,
+                "larger text cuts the title");
+        check(HeadsUp.count(ids, approval, words, "omp", "Bash ls?", 1f, 320) > 0,
+                "a short title has them on a narrow screen");
+        check(HeadsUp.count(ids, approval, words, title, "Bash ls?", 1f, 320) == 0,
+                "a narrow screen cuts the title");
+        check(HeadsUp.count(new String[] {"open"}, new boolean[] {false}, new String[] {"Open"},
+                title, "Bash ls?", 1.5f, 320) == 1,
+                "a button without consequences stays under a cut title");
+        String detailed = scoped.replace("\"seq\":211", "\"seq\":213");
+        LiveUpdateState facts = read(keys, detailed.replace("\"scopes\"",
+                "\"detail\":\"+8 \u22121\",\"scopes\""));
+        check(facts != null && facts.fitsHeadsUp(1f, 360, english), "a short detail shows whole");
+        facts = read(keys, detailed.replace("\"scopes\"",
+                "\"detail\":\"Deletes the staging host\",\"scopes\""));
+        check(facts != null && !facts.fitsHeadsUp(1f, 360, english), "a heads-up line would cut the detail");
 
         // Display-only ask (no id, no expires): shows headline + shortChip, NOT answerable!
         String displayOnly = "{\"v\":2,\"host\":\"devbox\",\"label\":\"omp \u00b7 api\","

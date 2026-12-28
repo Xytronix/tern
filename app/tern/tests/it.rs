@@ -28,6 +28,7 @@ mod math_input;
 mod mission_blocks;
 mod monochrome;
 mod notebook_touch;
+mod notice_buttons;
 mod pane_resize;
 mod park_blocks;
 mod park_dodge;

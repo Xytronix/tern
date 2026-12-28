@@ -472,7 +472,17 @@ impl State {
 	#[cfg(feature = "notifications")]
 	fn notify(&mut self, conn: &Connection, window: u64, notification: &Notification) {
 		let replaces = self.server_id(&notification.id).unwrap_or(0);
-		let body = notify_body(app_identity(), replaces, notification);
+		// Asked each time: another server may have taken over.
+		let capabilities = wait(conn.call_method(
+			Some(NOTIFICATIONS),
+			NOTIFICATIONS_PATH,
+			Some(NOTIFICATIONS),
+			"GetCapabilities",
+			&(),
+		))
+		.and_then(|reply| reply.body().deserialize::<Vec<String>>())
+		.unwrap_or_default();
+		let body = notify_body(app_identity(), replaces, notification, &capabilities);
 		let posted = wait(conn.call_method(
 			Some(NOTIFICATIONS),
 			NOTIFICATIONS_PATH,
@@ -524,7 +534,7 @@ type NotifyBody<'a> = (
 	u32,
 	&'a str,
 	String,
-	&'a str,
+	Cow<'a, str>,
 	Vec<Cow<'a, str>>,
 	HashMap<&'static str, Variant<'a>>,
 	i32,
@@ -536,12 +546,19 @@ type NotifyBody<'a> = (
 /// The `desktop-entry` hint links the notification to `<app.id>.desktop`, and
 /// `app_icon` names the themed icon installed under `app.id` when `app` ships
 /// an installable theme-size PNG; expiry is left to the server (`-1`).
+///
+/// The body is plain text: a server whose `capabilities` say it reads markup
+/// (`body-markup`) gets it escaped. One that does not say it shows a body gets
+/// no button that has consequences ([`crate::NotificationAction::unlock`]), nor
+/// those beside it.
 #[cfg(feature = "notifications")]
 fn notify_body<'a>(
 	app: &'a AppIdentity,
 	replaces: u32,
 	notification: &'a Notification,
+	capabilities: &[String],
 ) -> NotifyBody<'a> {
+	let can = |capability: &str| capabilities.iter().any(|c| c == capability);
 	let summary = match &notification.subtitle {
 		Some(subtitle) => format!("{} — {subtitle}", notification.title),
 		None => notification.title.clone(),
@@ -550,7 +567,9 @@ fn notify_body<'a>(
 	let mut actions = Vec::with_capacity(2 + notification.actions.len() * 2);
 	actions.push(Cow::Borrowed("default"));
 	actions.push(open);
-	for action in &notification.actions {
+	let buttons = notification.actions.as_slice();
+	let answers = can("body") || !buttons.iter().any(|action| action.unlock);
+	for action in buttons.iter().filter(|_| answers) {
 		actions.push(Cow::Borrowed(action.id.as_str()));
 		actions.push(Cow::Borrowed(action.label.as_str()));
 	}
@@ -572,7 +591,22 @@ fn notify_body<'a>(
 	} else {
 		""
 	};
-	(app.name.as_str(), replaces, icon, summary, notification.body.as_str(), actions, hints, -1_i32)
+	let body = if can("body-markup") {
+		escaped(&notification.body)
+	} else {
+		Cow::Borrowed(notification.body.as_str())
+	};
+	(app.name.as_str(), replaces, icon, summary, body, actions, hints, -1_i32)
+}
+
+/// `text` as markup that reads as `text`.
+#[cfg(feature = "notifications")]
+fn escaped(text: &str) -> Cow<'_, str> {
+	if !text.contains(['&', '<', '>']) {
+		return Cow::Borrowed(text);
+	}
+	let text = text.replace('&', "&amp;");
+	Cow::Owned(text.replace('<', "&lt;").replace('>', "&gt;"))
 }
 
 /// Applies one portal setting's `value` (inside as many variants as the
@@ -676,6 +710,10 @@ mod tests {
 			}
 		}
 
+		fn capabilities(names: &[&str]) -> Vec<String> {
+			names.iter().map(|&name| name.to_owned()).collect()
+		}
+
 		fn round_trip(body: &NotifyBody<'_>) -> WireNotify {
 			let msg = BusMessage::method_call(NOTIFICATIONS_PATH, "Notify")
 				.interface(NOTIFICATIONS)
@@ -704,7 +742,7 @@ mod tests {
 				channel:  None,
 			};
 			let (app_name, replaces, app_icon, summary, text, actions, hints, expiry) =
-				round_trip(&notify_body(&app, 7, &notification));
+				round_trip(&notify_body(&app, 7, &notification, &capabilities(&["body"])));
 			assert_eq!(app_name, "Example");
 			assert_eq!(replaces, 7);
 			assert_eq!(app_icon, "com.example.app");
@@ -737,6 +775,50 @@ mod tests {
 		}
 
 		#[test]
+		fn a_body_reads_as_written_on_every_server() {
+			let app = identity("com.example.app", None);
+			let sent = |body: &str, names: &[&str]| {
+				let notification = Notification { body: body.to_owned(), ..Notification::default() };
+				round_trip(&notify_body(&app, 0, &notification, &capabilities(names))).4
+			};
+			for (said, markup) in [
+				("Exit code 1", "Exit code 1"),
+				("R&D: 1 < 2", "R&amp;D: 1 &lt; 2"),
+				("Bash a<U+00AD>;sort <in>out?", "Bash a&lt;U+00AD&gt;;sort &lt;in&gt;out?"),
+				("echo &amp; <b>ls</b>", "echo &amp;amp; &lt;b&gt;ls&lt;/b&gt;"),
+			] {
+				assert_eq!(sent(said, &["actions", "body", "body-markup"]), markup);
+				assert_eq!(sent(said, &["actions", "body"]), said, "it would show the escapes");
+				assert_eq!(sent(said, &[]), said);
+			}
+		}
+
+		#[test]
+		fn a_server_that_shows_no_body_gets_no_button_with_consequences() {
+			let app = identity("com.example.app", None);
+			let sent = |unlock: bool, names: &[&str]| {
+				let action = |id: &str, unlock| NotificationAction {
+					id: id.to_owned(),
+					label: id.to_owned(),
+					unlock,
+				};
+				let notification = Notification {
+					body: "ls?".to_owned(),
+					actions: vec![action("allow", unlock), action("deny", false)],
+					..Notification::default()
+				};
+				round_trip(&notify_body(&app, 0, &notification, &capabilities(names)))
+					.5
+					.len()
+					/ 2
+			};
+			assert_eq!(sent(true, &["actions", "body"]), 3);
+			assert_eq!(sent(true, &["actions"]), 1, "a click still opens it");
+			assert_eq!(sent(true, &[]), 1, "nor one that does not say");
+			assert_eq!(sent(false, &["actions"]), 3);
+		}
+
+		#[test]
 		fn notify_omits_icon_without_installable_png_and_desktop_entry_without_id() {
 			const EMPTY_ICON: AppIcon = AppIcon { png: &[], icns: &[], ico: &[] };
 			const UNINSTALLABLE_ICON: AppIcon =
@@ -752,7 +834,7 @@ mod tests {
 			for icon in [None, Some(&EMPTY_ICON), Some(&UNINSTALLABLE_ICON)] {
 				let app = identity("com.example.tool", icon);
 				let (_, _, app_icon, summary, _, _, hints, _) =
-					round_trip(&notify_body(&app, 0, &notification));
+					round_trip(&notify_body(&app, 0, &notification, &[]));
 				assert_eq!(app_icon, "");
 				assert_eq!(summary, "Done");
 				assert_eq!(
@@ -766,7 +848,7 @@ mod tests {
 
 			let no_id = identity("", Some(&ICON));
 			let (_, _, app_icon, _, _, _, hints, _) =
-				round_trip(&notify_body(&no_id, 0, &notification));
+				round_trip(&notify_body(&no_id, 0, &notification, &[]));
 			assert_eq!(app_icon, "");
 			assert!(!hints.contains_key("desktop-entry"));
 		}

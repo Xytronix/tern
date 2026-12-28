@@ -880,26 +880,88 @@ mod tests {
 			.collect()
 	}
 
-	#[test]
-	fn a_card_follows_its_surface_question_as_it_changes() {
-		let (mut s, fed) = session();
+	/// Pane `pane` runs a program that draws the surface [`OPEN`] opens, fed
+	/// through the inbox returned.
+	fn surfaced(s: &mut Session, pane: u64) -> (u64, Inbox) {
 		let feed = Inbox::new();
 		let screen = Screen::with_config(80, 24, stencil_term::Config {
 			surfaces: true,
 			..stencil_term::Config::default()
 		});
-		s.pane_mut(fed[3].0).expect("a pane").term = Some(Terminal::remote(screen, Played, &feed));
-		let pane = (fed[3].0, feed);
-		let frame = |seq: u64, ops: serde_json::Value| {
-			format!("\x1b_tsp;f;{}\x1b\\", serde_json::json!({"sf": "s1", "s": seq, "ops": ops}))
-		};
-		let open = format!(
-			"\x1b_tsp;o;{}\x1b\\",
-			serde_json::json!({"id": "s1", "mode": "inline", "role": "omp.session"})
-		);
+		s.pane_mut(pane).expect("a pane").term = Some(Terminal::remote(screen, Played, &feed));
+		(pane, feed)
+	}
+
+	const OPEN: &[u8] =
+		b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\",\"role\":\"omp.session\"}\x1b\\";
+
+	/// Frame `seq` of that surface, doing `ops`.
+	fn frame(seq: u64, ops: &serde_json::Value) -> String {
+		format!("\x1b_tsp;f;{}\x1b\\", serde_json::json!({"sf": "s1", "s": seq, "ops": ops}))
+	}
+
+	/// Pane `pane`'s program waits to run `ls`, in frame 1.
+	fn asking(s: &mut Session, pane: u64) -> (u64, Inbox) {
+		let fed = surfaced(s, pane);
 		let ask = frame(
 			1,
-			serde_json::json!([[
+			&serde_json::json!([[
+				"add", "ask", "s1", null,
+				{"id": "ask", "k": "tool", "p": {
+					"title": "Bash", "target": "ls", "status": "ask", "ask": {"always": false}
+				}}
+			]]),
+		);
+		play(s, &fed, &[PERMISSION, OPEN, ask.as_bytes()].concat());
+		fed
+	}
+
+	/// Frame 2: the asking tool draws more, which only Tern shows.
+	fn detailed() -> String {
+		frame(
+			2,
+			&serde_json::json!([[
+				"add", "body", "ask", null,
+				{"id": "body", "k": "text", "p": {"text": "in /srv/www"}}
+			]]),
+		)
+	}
+
+	#[test]
+	fn a_card_put_off_stays_off_while_its_tool_asks_the_same() {
+		let (mut s, fed) = session();
+		let pane = asking(&mut s, fed[0].0);
+		let mut needs = Needs::default();
+		needs.sync(&s, 0.0);
+		let stage = [(Group::Approvals, vec![vec![pane.0]])];
+		assert_eq!(shows(&needs, Shelf::Stage), stage);
+		assert!(needs.later(Key::Waits(pane.0)));
+		play(&mut s, &pane, detailed().as_bytes());
+		needs.sync(&s, 1.0);
+		assert!(shows(&needs, Shelf::Stage).is_empty(), "still Bash ls?");
+		let other = frame(3, &serde_json::json!([["set", "ask", {"target": "rm -rf www"}]]));
+		play(&mut s, &pane, other.as_bytes());
+		needs.sync(&s, 2.0);
+		assert_eq!(shows(&needs, Shelf::Stage), stage, "another command");
+	}
+
+	#[test]
+	fn a_card_answers_a_tool_that_draws_more_since_and_asks_the_same() {
+		let (mut s, fed) = session();
+		let pane = asking(&mut s, fed[0].0);
+		let mut needs = Needs::default();
+		needs.sync(&s, 0.0);
+		play(&mut s, &pane, detailed().as_bytes());
+		assert!(needs.answer(&mut s, Key::Waits(pane.0), Answer::Once, 1.0));
+	}
+
+	#[test]
+	fn a_card_follows_its_surface_question_as_it_changes() {
+		let (mut s, fed) = session();
+		let pane = surfaced(&mut s, fed[3].0);
+		let ask = frame(
+			1,
+			&serde_json::json!([[
 				"add", "layer", "s1", null,
 				{"id": "layer", "k": "col", "c": [
 					{"id": "ask", "k": "overlay", "p": {"role": "omp.overlay.ask"}, "c": [
@@ -908,14 +970,14 @@ mod tests {
 				]}
 			]]),
 		);
-		play(&mut s, &pane, &[QUESTION, open.as_bytes(), ask.as_bytes()].concat());
+		play(&mut s, &pane, &[QUESTION, OPEN, ask.as_bytes()].concat());
 		let mut needs = Needs::default();
 		let title = |needs: &Needs| needs.item(Key::Waits(pane.0)).map(|i| i.title.clone());
 		needs.sync(&s, 0.0);
 		assert_eq!(title(&needs).as_deref(), Some("Which database?"));
 		needs.sync(&s, 1.0);
 		assert_eq!(title(&needs).as_deref(), Some("Which database?"));
-		let reworded = frame(2, serde_json::json!([["set", "ask.q", {"md": "Which cache?"}]]));
+		let reworded = frame(2, &serde_json::json!([["set", "ask.q", {"md": "Which cache?"}]]));
 		play(&mut s, &pane, reworded.as_bytes());
 		needs.sync(&s, 2.0);
 		assert_eq!(title(&needs).as_deref(), Some("Which cache?"));

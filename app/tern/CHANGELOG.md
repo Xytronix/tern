@@ -38,6 +38,7 @@ versions (`src/changelog.rs`).
 - Browser automation allowlists now restrict navigation to HTTP and HTTPS and enforce host restrictions on network loads more strictly.
 - A third block in a tab now stacks below the right one and leaves the left one at full height, instead of taking a row across the bottom
 - In many themes, running dots, timers and progress are blue or cyan instead of orange, so they no longer look like warnings
+- Notifications with approval buttons say just the request, without "Waiting for you", and their button for the whole session reads Session
 
 #### iOS & Android
 
@@ -70,6 +71,8 @@ versions (`src/changelog.rs`).
 - A malformed TIFF image could crash Tern by running it out of memory
 - Emails with a stray slash inside a link or image tag never finished opening
 - A program in the terminal offering a drag with a malformed preview picture could crash Tern by running it out of memory
+- Lock Screen and notification buttons could answer a request not shown whole there, one with further answers, or one that changed or came up since; they now open Tern, or on a phone show the current request again
+- A notification of a program waiting for you could hide or reorder characters in its message; they now show as markers such as `<U+200B>`
 
 #### Browser blocks
 
@@ -78,6 +81,11 @@ versions (`src/changelog.rs`).
 #### iOS & Android
 
 - A program's title and message in the phone's Needs You list could hide or reorder characters; they now show as markers such as `<U+200B>`
+- Open in Tern on a phone's notification did not open Tern
+
+#### Linux
+
+- Notifications could lose or change text with `<`, `>` or `&`; it now shows as written
 
 #### macOS
 
