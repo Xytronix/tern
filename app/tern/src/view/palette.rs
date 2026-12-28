@@ -3001,7 +3001,7 @@ pub fn poll(app: &mut Tern) {
 /// How well `query` (`path[:line[:col]]`) matches a file path: the file
 /// name counts most, then the path.
 fn file_score(query: &str, path: &str) -> f64 {
-	let (q, ..) = stencil_editor::file::split_position(query);
+	let (q, ..) = stencil_markdown::split_position(query);
 	if q.is_empty() {
 		return 0.0;
 	}
@@ -3014,7 +3014,7 @@ fn file_score(query: &str, path: &str) -> f64 {
 /// The Files scope's rows: recently opened files first, then the walk's
 /// best matches for the query (its `:line[:col]` kept for the open).
 fn file_items(app: &Tern, query: &str) -> Vec<Item> {
-	let (q, line, col) = stencil_editor::file::split_position(query);
+	let (q, line, col) = stencil_markdown::split_position(query);
 	let Some((root, _)) = &app.palette.walk else {
 		return Vec::new();
 	};
@@ -3176,7 +3176,7 @@ pub(super) fn missing_changed(app: &mut Tern) {
 /// "Open …" rows for a query naming a file: `/…`, `~/…`, `./…`, or a path
 /// that exists relative to the focused pane's directory (this machine).
 fn path_items(app: &Tern, query: &str) -> Vec<Item> {
-	let (path, line, col) = stencil_editor::file::split_position(query);
+	let (path, line, col) = stencil_markdown::split_position(query);
 	let explicit = path.starts_with('/')
 		|| path.starts_with("~/")
 		|| path.starts_with("./")

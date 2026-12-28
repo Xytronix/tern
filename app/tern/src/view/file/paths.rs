@@ -93,7 +93,7 @@ pub(super) fn file_url_text(
 			path = format!(r"\\{authority}{}", path.replace('/', "\\"));
 		}
 	}
-	let (line, col) = fragment.map_or_default(stencil_editor::file::fragment_position);
+	let (line, col) = fragment.map_or_default(stencil_markdown::fragment_position);
 	Some((path, line, col))
 }
 

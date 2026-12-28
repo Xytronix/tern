@@ -523,10 +523,10 @@ pub fn up(into: &mut PathBuf) {
 /// `mailto:`), an in-document `#anchor` or nothing; resolve the path with
 /// [`resolve`].
 pub fn linked(target: &str) -> Option<(String, Option<u32>, Option<u32>)> {
-	if target.is_empty() || target.starts_with('#') || stencil_editor::file::has_scheme(target) {
+	if target.is_empty() || target.starts_with('#') || stencil_markdown::has_scheme(target) {
 		return None;
 	}
-	let (path, line, col) = stencil_editor::file::path_link(target);
+	let (path, line, col) = stencil_markdown::path_link(target);
 	(!path.is_empty()).then_some((path, line, col))
 }
 

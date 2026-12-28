@@ -16194,14 +16194,16 @@ fn stats(pane: &mut Pane) -> Vec<(tern_surface::ReadId, String)> {
 		.collect()
 }
 
-/// The link elements (`a`, `.sf-link`) whose text is `text`.
+/// The link elements (`a`, `.sf-link`, `.ilink`) whose text is `text`.
 fn link_text(pane: &Pane, text: &str) -> NodeId {
 	let ui = &pane.app.ui;
 	ui.nodes
 		.iter()
 		.find_map(|(id, node)| {
 			(ui.is_attached(id)
-				&& (node.tag() == Some(Tag::A) || ui.has_class(id, "sf-link"))
+				&& (node.tag() == Some(Tag::A)
+					|| ui.has_class(id, "sf-link")
+					|| ui.has_class(id, "ilink"))
 				&& ui.text_content(id) == text)
 				.then_some(id)
 		})
@@ -16427,6 +16429,98 @@ fn a_link_to_nothing_is_dimmed_until_its_file_is_there() {
 		.file_stat(id("src/gone.rs"), tern_surface::FileKind::Missing);
 	pane.sync();
 	assert!(dimmed(&pane, "gone"), "and went again");
+}
+
+#[test]
+fn a_link_to_a_line_is_dimmed_only_when_its_file_is_missing() {
+	let mut pane = Pane::new();
+	pane.main(&[
+		json!({"id": "a", "k": "md", "p": {"text":
+			"[line](src/here.rs:3), [col](src/here.rs:3:7), [range](/w/here.rs:3-9), [gone](src/gone.rs:3)."}}),
+		json!({"id": "b", "k": "text", "p": {"spans": [{"t": "span", "href": "src/here.rs:5"}]}}),
+	]);
+	let mut asked = stats(&mut pane);
+	asked.sort_by(|a, b| a.1.cmp(&b.1));
+	let paths: Vec<&str> = asked.iter().map(|(_, path)| path.as_str()).collect();
+	assert_eq!(paths, ["/w/here.rs", "src/gone.rs", "src/here.rs"]);
+	for (id, path) in &asked {
+		pane.view.file_stat(
+			*id,
+			if path == "src/gone.rs" {
+				tern_surface::FileKind::Missing
+			} else {
+				tern_surface::FileKind::File
+			},
+		);
+	}
+	pane.sync();
+	for text in ["line", "col", "range", "span"] {
+		let link = link_text(&pane, text);
+		assert!(!pane.app.ui.has_class(link, "sf-dead"), "{text} is there");
+		assert_eq!(icon_of(&pane, link), Some("file"), "{text}");
+	}
+	assert!(pane.app.ui.has_class(link_text(&pane, "gone"), "sf-dead"));
+}
+
+#[test]
+fn a_link_led_to_a_longer_path_keeps_its_position() {
+	for full in ["file:///work/x/src/view/peek.rs", "/work/x/src/view/peek.rs"] {
+		let mut pane = Pane::new();
+		pane.main(&[
+			json!({"id": "t", "k": "text", "p": {"spans": [{"t": "read", "href": full}]}}),
+			json!({"id": "a", "k": "md", "p": {"text":
+				"[line](view/peek.rs:5) [col](view/peek.rs:5:2) [range](view/peek.rs:5-9) [part](view/peek.rs#L5-L9)"}}),
+		]);
+		for (id, path) in stats(&mut pane) {
+			pane.view.file_stat(
+				id,
+				if path == full {
+					tern_surface::FileKind::File
+				} else {
+					tern_surface::FileKind::Missing
+				},
+			);
+		}
+		pane.sync();
+		for (text, at) in [("line", "#L5"), ("col", "#L5C2"), ("range", "#L5"), ("part", "#L5-L9")] {
+			let link = link_text(&pane, text);
+			let opens = stencil_termview::link_at(&pane.app.ui, link);
+			assert_eq!(opens, Some(format!("{full}{at}")), "{text}");
+			assert!(!pane.app.ui.has_class(link, "sf-dead"), "{text}");
+		}
+	}
+}
+
+#[test]
+fn a_link_to_a_missing_workspace_document_is_dimmed() {
+	for cwd in [None, Some("/work")] {
+		let mut pane = Pane::new();
+		pane.main(&[
+			json!({"id": "t", "k": "text", "p": {"spans": [{"t": "read", "href": "/else/docs/gone.md"}]}}),
+			json!({"id": "a", "k": "md", "p": {
+				"text": "[gone](docs/gone.md), [here](docs/here.md), [chart](diagrams/gone.mmd)",
+				"cwd": cwd,
+			}}),
+		]);
+		let asked = stats(&mut pane);
+		for (text, there) in [("gone", false), ("here", true), ("chart", false)] {
+			let link = link_text(&pane, text);
+			let opens = stencil_termview::link_at(&pane.app.ui, link).expect("a click opens it");
+			let (id, _) = asked
+				.iter()
+				.find(|(_, path)| *path == opens)
+				.expect("asked about what a click opens");
+			let kind = if there {
+				tern_surface::FileKind::File
+			} else {
+				tern_surface::FileKind::Missing
+			};
+			pane.view.file_stat(*id, kind);
+			pane.sync();
+			assert_eq!(pane.app.ui.has_class(link, "sf-dead"), !there, "{text} in {cwd:?}");
+			assert_eq!(stencil_termview::link_at(&pane.app.ui, link), Some(opens), "opens as before");
+		}
+	}
 }
 
 #[test]

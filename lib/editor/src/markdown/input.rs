@@ -529,10 +529,10 @@ pub fn target_of(href: &str) -> OpenTarget {
 	if let Some(slug) = href.strip_prefix('#') {
 		return OpenTarget::Anchor(slug.to_owned());
 	}
-	if crate::file::has_scheme(href) {
+	if stencil_markdown::has_scheme(href) {
 		return OpenTarget::Url(href.to_owned());
 	}
-	let (path, line, col) = crate::file::path_link(href);
+	let (path, line, col) = stencil_markdown::path_link(href);
 	let fragment = href
 		.split_once('#')
 		.map(|(_, f)| f)

@@ -89,6 +89,18 @@ fn file_of(app: &Tern, pane: u64, path: &str) -> Result<file::HubPath, String> {
 	Ok(file::HubPath::at(host, path, cwd))
 }
 
+/// `path`, what link target `written` names, as a click on the link reads it:
+/// `..` leaves the folder as written, also where that is a symlink
+/// ([`crate::pathlink::resolve`]). A `file://` URL's is the system's to follow.
+fn as_clicked(path: file::HubPath, written: &str) -> file::HubPath {
+	match path {
+		file::HubPath::Resolve(path) if !written.starts_with("file://") => {
+			file::HubPath::Resolve(file::normalize(&path))
+		},
+		path => path,
+	}
+}
+
 /// Most names go straight to the hub. If local resolution must run first,
 /// keep the original pane's directory and request id, not its later focus.
 fn submit(
@@ -161,6 +173,7 @@ pub fn stat(app: &mut Tern, pane: u64, surface: SurfaceId, id: ReadId, path: &st
 	app.surface_reads
 		.stats
 		.push(Stated { pane, surface, id, file: None, follow: None, told: None });
+	let file = as_clicked(file, path);
 	// `file::poll` already runs one coalesced `app.render()` after draining all
 	// stat replies in the batch; avoid triggering a full `view_render` per
 	// reply.
@@ -420,6 +433,32 @@ mod tests {
 			assert_eq!(file.host, 3);
 			assert_eq!(file.path, Path::new(expected));
 		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_link_out_of_a_symlink_is_looked_up_where_a_click_opens_it() {
+		let dir = tempfile::tempdir().expect("a folder");
+		let root = dir.path().canonicalize().expect("its path");
+		std::fs::create_dir_all(root.join("far/deep")).expect("folders");
+		std::os::unix::fs::symlink(root.join("far/deep"), root.join("near")).expect("a symlink");
+		std::fs::write(root.join("a.rs"), "").expect("the file a click opens");
+		std::fs::write(root.join("far/a.rs"), "").expect("the file behind the symlink");
+		let local = crate::session::hosts::LOCAL;
+		let asked = |written: &str| {
+			let path = HubPath::at(local, written, root.clone());
+			let HubPath::Resolve(path) = super::as_clicked(path, written) else {
+				panic!("`..` is resolved off the main thread");
+			};
+			HubPath::resolve(&path).path
+		};
+		let mut clicked = std::path::PathBuf::new();
+		crate::pathlink::resolve(&mut clicked, "near/../a.rs", &root, Path::new("/home/me"));
+		assert_eq!(clicked, root.join("a.rs"));
+		assert_eq!(asked("near/../a.rs"), clicked);
+		let url = format!("file://{}/near/../a.rs", root.display());
+		let (clicked, ..) = super::file::file_url(&url, local, &root).expect("a file");
+		assert_eq!(asked(&url), clicked.canonicalize().expect("it is there"));
 	}
 
 	/// The chat standing in for the session's becomes a page of its own when

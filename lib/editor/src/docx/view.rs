@@ -62,7 +62,7 @@ impl DocxView {
 			if let Some(slug) = href.strip_prefix('#') {
 				ev.stop();
 				crate::markup::scroll_to_anchor(ui, scroller, col, slug);
-			} else if crate::file::has_scheme(&href) {
+			} else if stencil_markdown::has_scheme(&href) {
 				ev.stop();
 				ui.emit(scroller, EditorAction::Open {
 					target: OpenTarget::Url(href),

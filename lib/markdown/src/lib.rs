@@ -85,6 +85,7 @@ mod location;
 mod map;
 pub mod markup;
 mod math;
+mod position;
 mod tag;
 pub mod tsv;
 
@@ -100,6 +101,7 @@ pub use self::{
 	location::{Location, in_app_target, location},
 	map::{AtomKind, BlockKind, BlockSpan, Marks, Pair, Pos, Run, RunKind, SourceMap},
 	math::{Math, Span as MathSpan},
+	position::{fragment_position, has_scheme, path_link, split_position},
 	tag::{HtmlToken, TagKind, html_tag, html_tokens, is_void, needs_closing, open_elements},
 };
 

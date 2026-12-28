@@ -48,9 +48,7 @@ use std::{borrow::Cow, path::Path, rc::Rc, sync::Arc};
 
 pub use data::source_at;
 use location::{close_location, location_key};
-pub use location::{
-	drive_path, fragment_position, has_scheme, location_target, path_link, split_position,
-};
+pub use location::{drive_path, location_target};
 use stencil_code::{
 	Anchor, BlameEntry, CodeHandle, CodeView, Document, Kind, Layout as CodeLayout, LineNumberMode,
 	MenuContext, Mode, OpenTarget, WhitespaceMode, WrapMode, git, work,

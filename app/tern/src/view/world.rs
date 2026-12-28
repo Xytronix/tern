@@ -2039,7 +2039,7 @@ impl Launch {
 				flag if flag.starts_with('-') => {},
 				path => {
 					if launch.target.is_none() {
-						let (bare, line, col) = stencil_editor::file::split_position(path);
+						let (bare, line, col) = stencil_markdown::split_position(path);
 						let candidate = base.join(bare);
 						if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
 							let parent = candidate

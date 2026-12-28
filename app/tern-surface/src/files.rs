@@ -36,7 +36,7 @@
 //! [`Output::Unstat`]: crate::Output::Unstat
 //! [`Output::ReadFile`]: crate::Output::ReadFile
 
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, fmt::Write as _, rc::Rc};
 
 use serde_json::Value;
 use stencil_hash::{HashMap, HashSet};
@@ -64,8 +64,8 @@ const LINE_CHARS: usize = 240;
 /// Texts read for previews a view keeps.
 const KEEP: usize = 8;
 
-/// Links drawn since their views last swept, and whether each has an icon of
-/// its own ([`note`]).
+/// Links drawn since their views last swept, and whether each is only dimmed
+/// ([`note`], [`note_links`]).
 #[derive(Default)]
 struct Noted(Vec<(NodeId, bool)>);
 
@@ -75,8 +75,9 @@ pub(crate) fn note(ui: &mut UiDocument, el: NodeId, own_icon: bool) {
 	ui.ext::<Noted>().0.push((el, own_icon));
 }
 
-/// Notes the Markdown links (`a[href]`) under `root`, a chunk just drawn,
-/// but those the program claims (`a[data-claimed]`), which name no file.
+/// Notes the Markdown links (`a[href]`, `.ilink[data-go]`) under `root`, a
+/// chunk just drawn, but those the program claims (`a[data-claimed]`), which
+/// name no file. One to a workspace document (`.ilink`) is only dimmed.
 pub(crate) fn note_links(ui: &mut UiDocument, root: NodeId) {
 	let mut stack = vec![root];
 	let mut links = Vec::new();
@@ -86,6 +87,8 @@ pub(crate) fn note_links(ui: &mut UiDocument, root: NodeId) {
 			&& ui.attr(n, "data-claimed").is_none()
 		{
 			links.push((n, false));
+		} else if ui.has_class(n, "ilink") {
+			links.push((n, true));
 		}
 		stack.extend_from_slice(ui.children(n));
 	}
@@ -95,12 +98,15 @@ pub(crate) fn note_links(ui: &mut UiDocument, root: NodeId) {
 }
 
 /// The target of link `el`: an `a`'s `href`, an `href` span's
-/// (`.sf-link`) `data-href`.
+/// (`.sf-link`) `data-href`, a workspace document link's (`.ilink`)
+/// `data-go`.
 pub(crate) fn href(ui: &UiDocument, el: NodeId) -> Option<Cow<'_, str>> {
 	let attr = if ui.node(el).tag() == Some(Tag::A) {
 		"href"
 	} else if ui.has_class(el, "sf-link") {
 		"data-href"
+	} else if ui.has_class(el, "ilink") {
+		"data-go"
 	} else {
 		return None;
 	};
@@ -109,35 +115,29 @@ pub(crate) fn href(ui: &UiDocument, el: NodeId) -> Option<Cow<'_, str>> {
 
 /// Whether link target `href` names a path ([`target`]).
 pub(crate) fn names_path(href: &str) -> bool {
-	let path = href.split('#').next().unwrap_or(href);
-	!path.is_empty() && (path.starts_with("file:") || !scheme(path))
+	!href.is_empty()
+		&& !href.starts_with('#')
+		&& (href.starts_with("file://") || !stencil_markdown::has_scheme(href))
 }
 
-/// Link target `href` as the host is asked about it: the path (a
-/// `file://` URL as written, any other path percent-decoded) and the line
-/// its `#L12` position names. `None` for an address (`https:`, `mailto:`),
-/// an in-page `#anchor` or nothing.
+/// Link target `href` as the host is asked about it: the path a click opens
+/// (a `file://` URL as written, any other as [`stencil_markdown::path_link`]
+/// reads it) and the line its position names. `None` for an address
+/// (`https:`, `mailto:`), an in-page `#anchor` or nothing.
 pub(crate) fn target(href: &str) -> Option<(String, Option<u32>)> {
 	if !names_path(href) {
 		return None;
 	}
-	let (path, fragment) = href
-		.split_once('#')
-		.map_or((href, None), |(path, fragment)| (path, Some(fragment)));
-	let path = if path.starts_with("file:") {
-		path.to_owned()
+	let (path, line) = if href.starts_with("file://") {
+		let (url, fragment) = href.split_once('#').unwrap_or((href, ""));
+		// The host cannot name it: a click leaves it to the system.
+		stencil_encoding::percent::decode_str(url)?;
+		(url.to_owned(), stencil_markdown::fragment_position(fragment).0)
 	} else {
-		stencil_encoding::percent::decode_str_lossy(path).into_owned()
+		let (path, line, _) = stencil_markdown::path_link(href);
+		(path, line)
 	};
-	let line = fragment
-		.and_then(|f| f.strip_prefix('L'))
-		.and_then(|f| {
-			f[..f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len())]
-				.parse()
-				.ok()
-		})
-		.filter(|&line| line > 0);
-	Some((path, line))
+	(!path.is_empty()).then_some((path, line.filter(|&line| line > 0)))
 }
 
 /// Link or image target `href` against directory `base` (an `md` node's
@@ -147,8 +147,7 @@ pub(crate) fn target(href: &str) -> Option<(String, Option<u32>)> {
 pub(crate) fn rebased(href: &str, base: &str) -> Option<String> {
 	let bytes = href.as_bytes();
 	let drive = bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-	if !names_path(href) || href.starts_with("file:") || href.starts_with(['/', '~', '\\']) || drive
-	{
+	if href.is_empty() || scheme(href) || href.starts_with(['#', '/', '~', '\\']) || drive {
 		return None;
 	}
 	let rel = href.strip_prefix("./").unwrap_or(href);
@@ -159,7 +158,9 @@ pub(crate) fn rebased(href: &str, base: &str) -> Option<String> {
 /// `.sf-link[data-href]`) to directory `base` ([`rebased`]), so opening,
 /// [`sweep`]'s icons and previews read them from there; their text stays as
 /// written. A link the program claims (`a[data-claimed]`) stays as written: a
-/// scheme with a `.` (`com.example:open`) reads as a relative path here.
+/// scheme with a `.` (`com.example:open`) reads as a relative path here. One
+/// to a workspace document (`.ilink`) stays too: it opens from the pane's
+/// folder.
 pub(crate) fn rebase_links(ui: &mut UiDocument, root: NodeId, base: &str) {
 	let mut stack = vec![root];
 	while let Some(n) = stack.pop() {
@@ -185,7 +186,7 @@ pub(crate) fn rebase_links(ui: &mut UiDocument, root: NodeId, base: &str) {
 }
 
 /// Whether `text` starts with a URL scheme (`https:`, `mailto:`), which a
-/// Windows drive (`C:`) or a path does not.
+/// Windows drive (`C:`) or a path does not. One with a `.` is a file's name.
 fn scheme(text: &str) -> bool {
 	text.split_once(':').is_some_and(|(scheme, _)| {
 		scheme.len() > 1
@@ -266,8 +267,8 @@ struct FileLink {
 	/// It was drawn without an icon once nothing was found: it gets none
 	/// later, which would push the text after it.
 	missed:   bool,
-	/// It has an icon of its own ([`note`]).
-	own_icon: bool,
+	/// It is only dimmed: it gets neither an icon nor a preview ([`note`]).
+	dim_only: bool,
 }
 
 /// A preview's text ([`head`]).
@@ -319,7 +320,7 @@ pub(crate) fn sweep(cx: &mut Cx<'_>) -> bool {
 	// on what was known until then.
 	follow_turn(cx.st, doc);
 	let mut others = Vec::new();
-	for (el, own_icon) in noted {
+	for (el, dim_only) in noted {
 		if !cx.ui.contains(el) {
 			continue;
 		}
@@ -329,13 +330,13 @@ pub(crate) fn sweep(cx: &mut Cx<'_>) -> bool {
 			.any(|a| cx.st.regions.contains(&a))
 		{
 			if let Some((path, _)) = href(cx.ui, el).and_then(|href| target(&href)) {
-				let mut link = FileLink { el, path, longer: Vec::new(), missed: false, own_icon };
+				let mut link = FileLink { el, path, longer: Vec::new(), missed: false, dim_only };
 				changed |= resolve(cx.ui, cx.st, doc, &mut link);
 				cx.st.resources.files.links.push(link);
 			}
 		} else if cx.ui.is_attached(el) {
 			// Another view's: its own sweep takes it.
-			others.push((el, own_icon));
+			others.push((el, dim_only));
 		}
 	}
 	if !others.is_empty() {
@@ -411,8 +412,8 @@ fn ask(st: &mut State, path: &str) {
 /// Gives `link` the icon of what its path is, or dims it when nothing is
 /// there: at once when the host answered, else once it does (asked the first
 /// time). A partial path the host does not find is looked up in the history
-/// ([`alias`]), and the link leads to the path found there. True when the DOM
-/// changed.
+/// ([`alias`]), and the link leads to the path found there; one to a workspace
+/// document (`.ilink`) keeps its own. True when the DOM changed.
 fn resolve(ui: &mut UiDocument, st: &mut State, doc: &Document, link: &mut FileLink) -> bool {
 	link.longer.clear();
 	loop {
@@ -423,7 +424,12 @@ fn resolve(ui: &mut UiDocument, st: &mut State, doc: &Document, link: &mut FileL
 			None | Some(FileKind::Unknown) => return false,
 			// A longer path each time: the lookup ends.
 			Some(FileKind::Missing) => {
-				let Some(found) = alias(files, doc, path) else {
+				let found = if ui.has_class(link.el, "ilink") {
+					None
+				} else {
+					alias(files, doc, path)
+				};
+				let Some(found) = found else {
 					link.missed = true;
 					let working = files.turn.is_some_and(|(_, working)| working);
 					return !working && set_gone(ui, link.el, true);
@@ -547,8 +553,17 @@ fn retarget(ui: &mut UiDocument, el: NodeId, path: &str) {
 	if target(&href).is_some_and(|(own, _)| own == path) {
 		return;
 	}
-	let fragment = href.find('#').map_or("", |at| &href[at..]);
-	let to = format!("{}{fragment}", href_of(path));
+	let (own, fragment) = href.split_at(href.find('#').unwrap_or(href.len()));
+	let mut to = href_of(path).into_owned();
+	// As a fragment, which a `file://` URL reads too.
+	if let (_, Some(line), col) = stencil_markdown::path_link(own) {
+		let _ = write!(to, "#L{line}");
+		if let Some(col) = col {
+			let _ = write!(to, "C{col}");
+		}
+	} else {
+		to.push_str(fragment);
+	}
 	if ui.node(el).tag() == Some(Tag::A) {
 		ui.set_attr(el, "title", to.clone());
 		ui.set_attr(el, "href", to);
@@ -567,7 +582,7 @@ fn decorate(ui: &mut UiDocument, link: &FileLink, path: &str, kind: FileKind) ->
 		return false;
 	};
 	retarget(ui, el, path);
-	if link.own_icon {
+	if link.dim_only {
 		return false;
 	}
 	let class = if kind == FileKind::Dir {
@@ -635,8 +650,6 @@ pub(crate) fn excerpt(text: &str, line: Option<u32>) -> Option<(u32, Vec<String>
 
 #[cfg(test)]
 mod tests {
-	use std::fmt::Write as _;
-
 	use serde_json::json;
 	use stencil_term::{Config, Screen};
 
@@ -824,6 +837,25 @@ mod tests {
 		assert_eq!(target("mailto:me@x.dev"), None);
 		assert_eq!(target("#usage"), None);
 		assert_eq!(target("a.rs#L0"), Some(("a.rs".into(), None)));
+		assert_eq!(target("a.rs#12"), Some(("a.rs".into(), Some(12))));
+	}
+
+	#[test]
+	fn a_target_is_the_path_a_click_opens() {
+		let at = |path: &str, line| Some((path.to_owned(), line));
+		for href in ["src/a.rs:3", "src/a.rs:3:7", "src/a.rs:3-9", "src/a.rs:3#L8", "src/a.rs%3A3"] {
+			assert_eq!(target(href), at("src/a.rs", Some(3)), "{href}");
+		}
+		assert_eq!(target("notes.md:3"), at("notes.md", Some(3)), "no scheme");
+		assert_eq!(target(r"C:\x\a.rs:3"), at(r"C:\x\a.rs", Some(3)));
+		assert_eq!(target("src/a.rs:0"), at("src/a.rs", None));
+		assert_eq!(target("src/a.rs:x"), at("src/a.rs:x", None));
+		assert_eq!(target("src/%FF.rs"), at("src/%FF.rs", None), "no text once decoded");
+		assert_eq!(target("file:///w/a.rs:3"), at("file:///w/a.rs:3", None), "a URL's own name");
+		assert_eq!(target("file:///w/a.rs:3#L4"), at("file:///w/a.rs:3", Some(4)));
+		for none in [":3", "com.example.app:open", "file:/w/a.rs", "file:///w/%FF.rs"] {
+			assert_eq!(target(none), None, "{none} opens no file");
+		}
 	}
 
 	#[test]
