@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use stencil_math::Vec2;
 use stencil_ui::{
-	NodeId, TextPos,
+	EditCommand, InputEvent, Key, NodeId, TextPos,
 	css::{self, Property},
 	input::selection_text,
 };
@@ -2797,6 +2797,89 @@ fn a_console_keeps_its_blank_cells_where_a_question_marks_them() {
 		}, "c": [{"id": "out", "k": "ansi", "p": {"text": graph}}]}));
 		assert!(marks(&pane, ".sf-picker"), "a picker's own text, phone {phone}");
 		assert!(!marks(&pane, ".tv-mini-rows"), "the output it previews, phone {phone}");
+	}
+}
+
+impl Pane {
+	/// A pane, a phone's or a desktop's, reviewing plan `text`.
+	fn reviewing(phone: bool, text: &str) -> Self {
+		let mut pane = if phone {
+			Self::consent(390.0, 844.0)
+		} else {
+			let mut pane = Self::new();
+			pane.frame(json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}]]));
+			pane
+		};
+		pane.layered(&json!({"id": "sheet", "k": "overlay", "p": {
+			"role": "omp.overlay.planReview", "size": "lg", "modal": true, "aria": "Plan"
+		}, "c": [{"id": "body", "k": "col", "p": {"role": "omp.plan.body"}, "c": [
+			{"id": "doc", "k": "doc", "p": {"role": "omp.plan.doc", "text": text, "edit": true}}
+		]}]}));
+		pane
+	}
+
+	/// How many zero-width spaces of the plan draw as markers.
+	fn plan_markers(&self) -> usize {
+		let drawn = self.drawn(self.only(".sf-doc-text"));
+		drawn
+			.iter()
+			.filter(|(c, _, w)| c == "\u{200b}" && *w > 1.0)
+			.count()
+	}
+}
+
+/// The editor ends an empty line, and one ending in an image, in a zero-width
+/// space of its own. A plan does not hold it, so it shows no marker; those the
+/// plan holds do.
+#[test]
+fn a_plan_marks_its_own_hidden_text_and_not_the_editors() {
+	let plan = "# Plan\n\n| Step | Owner |\n| --- | --- |\n| Build |  |\n\n- one\n-\n- \
+	            three\n\nSee ![shot](shot.png)\n\nDone";
+	for phone in [false, true] {
+		let pane = Pane::reviewing(phone, plan);
+		let text = pane.app.ui.text_content(pane.only(".sf-doc-text"));
+		assert!(text.matches('\u{200b}').count() >= 3, "a cell, an item, an image: {text:?}");
+		assert_eq!(pane.plan_markers(), 0, "phone {phone}");
+		let pane = Pane::reviewing(phone, &plan.replace("Done", "Do\u{200b}ne"));
+		assert_eq!(pane.plan_markers(), 1, "the plan's own, phone {phone}");
+	}
+}
+
+/// Enter at the end of a paragraph of a plan opens an empty line without a
+/// marker, the caret at its start.
+#[test]
+fn a_new_line_in_a_plan_shows_no_marker_and_takes_the_caret() {
+	for phone in [false, true] {
+		let mut pane = Pane::reviewing(phone, "Hello world");
+		let text = pane.only(".sf-doc-text");
+		let at = pane.app.ui.rect(text).raw().origin() + Vec2::new(2.0, 6.0);
+		for clicks in [1, 2] {
+			pane.press(at, clicks);
+			pane.release(at);
+		}
+		let to_end = EditCommand::MoveDocEnd { extend: false };
+		pane.app.ui.handle_input(InputEvent::Command(to_end));
+		pane.key(Key::Enter);
+		pane.sync();
+		pane.pass(100.0);
+		assert_eq!(pane.plan_markers(), 0, "phone {phone}");
+		let lines = pane.app.ui.query_all(".sf-doc-text p").expect("a selector");
+		let [first, new] = lines[..] else {
+			panic!("two paragraphs, phone {phone}: {lines:?}");
+		};
+		let caret = pane.app.ui.rect(pane.only(".sf-doc-caret")).raw();
+		let (first, new) = (pane.app.ui.rect(first).raw(), pane.app.ui.rect(new).raw());
+		assert!((caret.x - new.x).abs() < 2.0, "phone {phone}: {caret:?} in {new:?}");
+		assert!(caret.y >= first.bottom(), "phone {phone}: {caret:?} under {first:?}");
+		assert!(caret.bottom() <= new.bottom() + 2.0, "phone {phone}: {caret:?} in {new:?}");
+		pane
+			.app
+			.ui
+			.handle_input(InputEvent::Text("Next".to_owned()));
+		pane.sync();
+		pane.pass(100.0);
+		let new = pane.app.ui.query_all(".sf-doc-text p").expect("a selector")[1];
+		assert_eq!(pane.app.ui.text_content(new), "Next", "phone {phone}");
 	}
 }
 

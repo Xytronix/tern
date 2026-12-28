@@ -1140,14 +1140,19 @@ impl Updater {
 			self.index += 1;
 			return;
 		}
-		let dom = r.ui.create_text(HACK_TEXT);
+		// In a span of its own: where hidden characters draw as markers
+		// (`-stencil-hidden-text`) the document's do, not this one.
+		let dom = r.ui.create(Tag::Span);
+		r.ui.style(dom).set(P::StencilHiddenText, Keyword::Normal);
+		let text = r.ui.create_text(HACK_TEXT);
+		r.ui.append(dom, text);
 		let hack = r.tree.add(Desc {
 			kind: Kind::Hack,
 			parent: Some(self.top),
 			children: Vec::new(),
 			dom,
 			content_dom: None,
-			node_dom: dom,
+			node_dom: text,
 			dirty: Dirty::Not,
 		});
 		r.tree.get_mut(self.top).children.insert(self.index, hack);

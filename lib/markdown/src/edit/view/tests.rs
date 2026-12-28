@@ -1141,3 +1141,52 @@ fn selection_rects_cover_text_atoms_and_empty_blocks() {
 	assert!(out.iter().any(|r| (r.right() - last.x).abs() < 0.5));
 	assert!(out.iter().all(|r| r.w > 0.0 && r.h > 0.0));
 }
+
+/// Where hidden characters draw as markers, the zero-width text ending an
+/// empty block or one ending in an image stays unseen: carets, selections and
+/// clicks are where they are without markers. The document's own shows.
+#[test]
+fn hidden_text_markers_leave_the_trailing_hack_alone() {
+	let doc = doc_![
+		p!["one"],
+		p![],
+		h1![],
+		ul![li![p!["a"]], li![p![]]],
+		table(&[&["Name", "Value"], &["a", ""], &["", "b"]]),
+		p!["ends in ", img()],
+		p![strong![img()]],
+		p!["ends in a break", br()],
+		p!["last"]
+	]
+	.node()
+	.clone();
+	let geometry = |css: &str| {
+		let (mut ui, mut view) = mount();
+		let errors = ui.add_sheet("m.css", css);
+		assert!(errors.is_empty(), "{errors:?}");
+		view.update(&mut ui, &doc, &mut PlainViews);
+		ui.update(0.0);
+		let size = doc.content().size();
+		let mut carets = Vec::new();
+		for pos in 0..=size {
+			for side in [-1, 1] {
+				let at = view.coords_at_pos(&ui, pos, side);
+				let hit = at.and_then(|c| view.pos_at_coords(&ui, c.x + 3.0, c.y + 1.0));
+				carets.push((pos, side, at, hit));
+			}
+		}
+		let mut selected = Vec::new();
+		view.selection_rects(&ui, 0, size, &mut selected);
+		(carets, selected)
+	};
+	assert_eq!(geometry(".md { -stencil-hidden-text: mark }"), geometry(""));
+
+	let own = doc_![p!["a\u{200b}b"]].node().clone();
+	let (mut ui, mut view) = mount();
+	let errors = ui.add_sheet("m.css", ".md { -stencil-hidden-text: mark }");
+	assert!(errors.is_empty(), "{errors:?}");
+	view.update(&mut ui, &own, &mut PlainViews);
+	ui.update(0.0);
+	let x = |pos| view.coords_at_pos(&ui, pos, 1).expect("laid out").x;
+	assert!(x(5) - x(2) > 20.0, "the document's own shows a marker");
+}

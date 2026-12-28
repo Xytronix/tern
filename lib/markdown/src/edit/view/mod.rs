@@ -16,8 +16,8 @@
 //! `span.br`, `span.md-img`, `span.math`, `div.math-display`,
 //! `div.md-html` (an HTML block, its text) and `span.md-ihtml` (html-marked
 //! text), raw HTML's markup in `span.tk-*` pieces. A textblock whose last
-//! child is not text ends in a zero-width text node, so an empty block's
-//! caret has the block's own line box (an empty heading's caret is
+//! child is not text ends in a zero-width text in a `span`, so an empty
+//! block's caret has the block's own line box (an empty heading's caret is
 //! heading-sized). Top-level blocks are grouped into `section.mde-chunk`s
 //! with `content-visibility: auto`, so only the sections near the viewport
 //! lay out.

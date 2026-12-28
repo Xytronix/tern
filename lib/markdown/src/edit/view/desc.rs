@@ -6,8 +6,8 @@
 //! text node) that draws it and, for nodes with content, the element its
 //! children draw into. Marks are descriptions too, wrapping the inline
 //! descriptions they cover; a textblock whose last child is not text ends
-//! with a zero-width text node (the trailing `<br>` hack of
-//! `prosemirror-view`). The position mapping (`posFromDOM`, `domFromPos`,
+//! with a zero-width text in a `span` of its own (the trailing `<br>` hack
+//! of `prosemirror-view`). The position mapping (`posFromDOM`, `domFromPos`,
 //! `descAt`) walks this tree.
 
 use std::rc::Rc;
@@ -84,7 +84,8 @@ pub(super) struct Desc {
 	pub dom:         NodeId,
 	/// Where its children draw (none for leaves and atoms).
 	pub content_dom: Option<NodeId>,
-	/// The text node of text (inside `dom` when highlighted), else `dom`.
+	/// The text node of text and of the hack (inside `dom` when that is an
+	/// element), else `dom`.
 	pub node_dom:    NodeId,
 	/// How stale it is.
 	pub dirty:       Dirty,
