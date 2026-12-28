@@ -107,7 +107,7 @@ use super::{
 	reactive::{self, Change, Phase, Reaction},
 	stage, zoom,
 };
-use crate::settings::Settings;
+use crate::{daemon::identity::one_line, settings::Settings};
 
 const PREFS: Sheet = sheet!("tern-prefs.css", "../../../styles/prefs.css");
 const PHONE_SETTINGS: Sheet = sheet!("../../../styles/phone-settings.css");
@@ -1037,7 +1037,7 @@ impl PrefsModel for TernPrefsModel {
 			.hosts
 			.iter()
 			.find(|h| h.id == id)
-			.map(|h| h.name.clone())
+			.map(|h| one_line(&h.name).into_owned())
 	}
 
 	fn leave_subpage(&mut self, _doc: &mut Document) {

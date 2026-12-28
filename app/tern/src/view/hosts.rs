@@ -1114,9 +1114,9 @@ pub(crate) fn forget_saved(app: &mut Tern, spec: &crate::daemon::remote::HostSpe
 	let address = spec.to_string();
 	let shown = marked_name(name);
 	let who = if name == address {
-		address
+		shown.clone()
 	} else {
-		format!("{shown} ({address})")
+		format!("{shown} ({})", marked_name(&address)).into()
 	};
 	let question = MessageBox {
 		kind:     MessageKind::Warning,

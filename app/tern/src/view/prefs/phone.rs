@@ -25,6 +25,7 @@ use tern_icons::Icon;
 
 use super::{Page, TernPrefsModel};
 use crate::{
+	daemon::identity::one_line,
 	session::hosts::HostState,
 	view::{
 		Tern,
@@ -156,10 +157,10 @@ pub(super) fn nav_row(doc: &mut Document, model: &TernPrefsModel, page: Page, ro
 		return;
 	}
 	let hosts = &model.hosts;
-	let connected: Vec<&str> = hosts
+	let connected: Vec<_> = hosts
 		.iter()
 		.filter(|h| h.state == HostState::Connected && !(h.local && cfg!(not(hosts))))
-		.map(|h| h.name.as_str())
+		.map(|h| one_line(&h.name))
 		.collect();
 	let verify = hosts
 		.iter()

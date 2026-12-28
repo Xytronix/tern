@@ -1153,7 +1153,8 @@ mod tests {
 		let id = app.session.stage_host("me@studio").expect("host");
 		let name = "\u{2028}stu\u{a0}dio";
 		app.session.rename_host(id, name);
-		let spec: crate::daemon::remote::HostSpec = "me@studio".parse().expect("a spec");
+		let parse = |spec: &str| -> crate::daemon::remote::HostSpec { spec.parse().expect("a spec") };
+		let spec = parse("m\u{202e}e@studio");
 		let mut asks = |ask: &dyn Fn(&mut Tern), parts: &[&str]| {
 			ask(&mut app);
 			for part in parts {
@@ -1177,10 +1178,16 @@ mod tests {
 		hostview::forget_saved(&mut app, &spec, name);
 		let asked = app.system.json().to_string();
 		assert_eq!(asked.matches("<U+2028>stu<U+00A0>dio").count(), 3, "{asked}");
+		assert!(asked.contains("(m<U+202E>e@studio)"), "the account too: {asked}");
+		// Without a name of its own a host goes by its address.
+		let bare = parse("stu\u{200b}dio");
+		hostview::forget_saved(&mut app, &bare, &bare.name());
+		let asked = app.system.json().to_string();
+		assert!(asked.contains("Removes stu<U+200B>dio from"), "{asked}");
 	}
 
 	/// A line separator in a computer's name is a marker in the lists of
-	/// computers too, whose rows stay one line tall.
+	/// computers and over its own page too, which stay one line tall.
 	#[test]
 	fn a_line_separator_in_a_name_keeps_its_row_one_line() {
 		let rows = |name: &str| {
@@ -1191,6 +1198,7 @@ mod tests {
 				.expect("the phone shell");
 			let id = app.session.stage_host("me@studio").expect("host");
 			app.session.rename_host(id, name);
+			app.session.set_host_state(id, HostState::Connected);
 			let row = |app: &mut Tern, selector: &str| {
 				app.render();
 				app.ui.update(app.ui.now + 1000.0);
@@ -1198,10 +1206,19 @@ mod tests {
 				let last = *names.last().expect("the host's name");
 				(app.ui.text_content(last), app.ui.rect(last).raw().h)
 			};
+			prefs::open(&mut app, None);
+			app.render();
+			let subs = app.ui.query_all(".pf-sub").expect("selector");
+			let list: Vec<String> = subs.iter().map(|&n| app.ui.text_content(n)).collect();
+			let shown = one_line(name);
+			assert!(list.iter().any(|sub| sub.contains(&*shown)), "who is connected: {list:?}");
 			prefs::open(&mut app, Some(prefs::Page::Hosts));
 			let settings = row(&mut app, ".tn-hr-nm");
+			prefs::push_host(&mut app.ui, app.prefs.kit, id);
+			app.drain_deferred();
+			let header = row(&mut app, ".pf-name");
 			crate::view::phone_hosts::open(&mut app);
-			[settings, row(&mut app, ".hp-name")]
+			[settings, header, row(&mut app, ".hp-name")]
 		};
 		// Emoji and scripts spelled with joiners read as ever.
 		let joined = "👩\u{200d}💻 می\u{200c}خواهم";
@@ -1214,17 +1231,35 @@ mod tests {
 		}
 	}
 
-	/// So it is in the phone's drawer, on its host card and Files row, in the
-	/// Hosts page's heading and in what a disconnect says.
+	/// So it is in the phone's drawer, on its host card and Files row, on the
+	/// Files page's chip, in the Hosts page's heading and in what a disconnect
+	/// says.
 	#[test]
 	fn a_line_separator_in_a_name_keeps_the_drawer_one_line() {
+		use crate::daemon::{client, identity::Identity, wire};
+
 		let drawn = |name: &str| {
 			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
 			app.ui.set_viewport(390.0, 844.0, 3.0);
 			crate::view::phone::Script::Phone(None)
 				.run(&mut app)
 				.expect("the phone shell");
-			let id = app.session.stage_host("me@studio").expect("host");
+			// The Files page shows a folder only of a host that is connected.
+			let welcome = client::Welcome {
+				ids:      1 << 20,
+				layout:   None,
+				identity: Identity::local(),
+				conn:     1,
+				build:    None,
+				version:  wire::EVERY_LEVEL,
+				plugins:  None,
+				window:   None,
+			};
+			let link = client::Client::replaying(wire::EVERY_LEVEL);
+			let id = app
+				.session
+				.attach_client("me@studio", link, welcome)
+				.expect("host");
 			app.session.rename_host(id, name);
 			app.session.new_space_on(id, None);
 			let folder = crate::filetree::RootKey { host: id, path: PathBuf::from("/srv/app") };
@@ -1237,7 +1272,11 @@ mod tests {
 				let el = app.ui.query_all(selector).expect("selector")[0];
 				(app.ui.text_content(el), app.ui.rect(el).raw().h)
 			};
-			let rows = ["#tn-dw-host", "#tn-dw-files", "#tn-dw-card"].map(|part| row(&mut app, part));
+			let [host, files, card] =
+				["#tn-dw-host", "#tn-dw-files", "#tn-dw-card"].map(|part| row(&mut app, part));
+			crate::view::files::phone::open_at(&mut app, id, std::path::Path::new("/srv/app"));
+			app.ui.update(app.ui.now + 1000.0);
+			let rows = [host, files, card, row(&mut app, ".fb-host")];
 			crate::view::phone_hosts::open(&mut app);
 			app.render();
 			let page = app.ui.text_content(app.ui.body());
@@ -1250,6 +1289,7 @@ mod tests {
 		let marked = "stu<U+2028>dio<U+2028>x";
 		assert_eq!(broken[0].0, marked);
 		assert!(broken[1].0.starts_with(&format!("{marked}:")), "{:?}", broken[1].0);
+		assert_eq!(broken[3].0, marked);
 		for (plain, broken) in plain.iter().zip(&broken) {
 			assert!(plain.1 > 0.0, "{plain:?} is drawn");
 			assert_eq!(plain.1, broken.1, "{broken:?} is as tall as {plain:?}");

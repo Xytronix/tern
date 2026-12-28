@@ -1427,7 +1427,7 @@ fn loc_props(app: &Tern) -> LocProps {
 	let host_name = app
 		.session
 		.host(host)
-		.map(|h| h.name.clone())
+		.map(|h| one_line(&h.name).into_owned())
 		.filter(|n| !n.is_empty());
 	let root = root_name(app);
 	if p.dir.is_empty() && p.over == Over::Folder {
