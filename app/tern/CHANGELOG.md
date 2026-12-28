@@ -15,8 +15,8 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- Links to missing files opened an empty new file; they are now dimmed, and clicking one lists files with that name or its last version in git
-- Folder links on remote hosts showed an error instead of opening the folder
+- Links to missing files in terminals and agent chats opened an empty new file; chats now dim them, and clicking one lists files with that name or its last git version
+- Folder links in terminals and agent chats on remote hosts showed an error instead of opening the folder
 
 ## 1.0.6
 
