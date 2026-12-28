@@ -152,11 +152,24 @@ above the front one; click one to bring it forward. While you type, a new one
 waits for a pause first. Turn it off under Settings › Agents › Notifications
 › Bring to the middle.
 
+## Session changes
+
+Click **Session changes** in the tab bar, or run it from the palette, to see
+everything the focused omp chat's session changed. On a phone, tap ⋯, then
+**Changes**. omp opens the view in the chat; what you were typing stays as it
+is, and omp can be working meanwhile. Chats on a remote host have it too.
+
+The button is disabled while a full view of omp's covers the chat, the chat
+sleeps or has lost its connection, or what you typed as it slept, started or
+was disconnected has yet to reach it. It shows only over an omp that offers the
+view. If it is missing, update omp and restart the chat.
+
 ## Agent Inspector
 
 Turn on **Agent Inspector** under Settings › Appearance › Programs or run
 **Show Agent Inspector** in the palette. The inspector follows the focused
-omp chat; while it is on, a button in the tab bar hides it. It needs
+omp chat; while it is on, a button in the tab bar hides it (disabled while a
+full view of omp's covers the chat or the chat sleeps). It needs
 **Agents tray** on the same settings page.
 
 - Each row shows the agent's name, current activity, model and thinking

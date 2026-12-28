@@ -268,23 +268,42 @@
 		html:is(.lay-tiles, .lay-float) & {
 			--tb-grp: 12px;
 		}
+		/* the two buttons only an omp chat offers (Agent Inspector, Session changes) move the ones after them by a pitch
+	   each while they show (.insp-offered, .changes-offered) */
+		.tb-in {
+			--hp-insp: 0px;
+			--hp-changes: 0px;
+			--hp-opt: calc(var(--hp-insp) + var(--hp-changes));
+			&.insp-offered {
+				--hp-insp: var(--hp-d);
+			}
+			&.changes-offered {
+				--hp-changes: var(--hp-d);
+			}
+		}
 		.tb-tools > .icon-btn {
 			&:nth-child(2) {
 				--hp-x: var(--hp-d);
 			}
 			&:nth-child(3) {
-				--hp-x: calc(2 * var(--hp-d));
+				--hp-x: calc(var(--hp-d) + var(--hp-insp));
 			}
 			&:nth-child(4) {
-				--hp-x: calc(3 * var(--hp-d) + var(--tb-grp));
+				--hp-x: calc(var(--hp-d) + var(--hp-opt));
+			}
+			&:nth-child(5) {
+				--hp-x: calc(2 * var(--hp-d) + var(--hp-opt));
+			}
+			&:nth-child(6) {
+				--hp-x: calc(3 * var(--hp-d) + var(--hp-opt) + var(--tb-grp));
 				--hp-lead: var(--tb-grp);
 				margin-left: var(--tb-grp);
 			}
-			&:nth-child(5) {
-				--hp-x: calc(4 * var(--hp-d) + var(--tb-grp));
+			&:nth-child(7) {
+				--hp-x: calc(4 * var(--hp-d) + var(--hp-opt) + var(--tb-grp));
 			}
-			&:nth-child(6) {
-				--hp-x: calc(5 * var(--hp-d) + 2 * var(--tb-grp));
+			&:nth-child(8) {
+				--hp-x: calc(5 * var(--hp-d) + var(--hp-opt) + 2 * var(--tb-grp));
 				--hp-lead: var(--tb-grp);
 				margin-left: var(--tb-grp);
 			}
@@ -292,7 +311,7 @@
 		/* the bell stands 2px further off the tools than they do off each other (inbox.css) */
 		.tb-in > .tn-ib-badge {
 			--hp-lead: 2px;
-			--hp-x: calc(6 * var(--hp-d) + var(--hp-lead) + 2 * var(--tb-grp));
+			--hp-x: calc(6 * var(--hp-d) + var(--hp-opt) + var(--hp-lead) + 2 * var(--tb-grp));
 		}
 		.tb-in:has(> .tb-tools > .icon-btn:hover) {
 			--hp-out: 0s;
@@ -301,23 +320,29 @@
 				--hp-to: var(--hp-d);
 			}
 			&:has(> .tb-tools > .icon-btn:nth-child(3):hover) {
-				--hp-to: calc(2 * var(--hp-d));
+				--hp-to: calc(var(--hp-d) + var(--hp-insp));
 			}
 			&:has(> .tb-tools > .icon-btn:nth-child(4):hover) {
-				--hp-to: calc(3 * var(--hp-d) + var(--tb-grp));
+				--hp-to: calc(var(--hp-d) + var(--hp-opt));
 			}
 			&:has(> .tb-tools > .icon-btn:nth-child(5):hover) {
-				--hp-to: calc(4 * var(--hp-d) + var(--tb-grp));
+				--hp-to: calc(2 * var(--hp-d) + var(--hp-opt));
 			}
 			&:has(> .tb-tools > .icon-btn:nth-child(6):hover) {
-				--hp-to: calc(5 * var(--hp-d) + 2 * var(--tb-grp));
+				--hp-to: calc(3 * var(--hp-d) + var(--hp-opt) + var(--tb-grp));
+			}
+			&:has(> .tb-tools > .icon-btn:nth-child(7):hover) {
+				--hp-to: calc(4 * var(--hp-d) + var(--hp-opt) + var(--tb-grp));
+			}
+			&:has(> .tb-tools > .icon-btn:nth-child(8):hover) {
+				--hp-to: calc(5 * var(--hp-d) + var(--hp-opt) + 2 * var(--tb-grp));
 			}
 		}
 		html:is(.lay-tiles, .lay-float):not(.tn-update, .tn-cloud)
 			&
 			.tb-in:has(> .tn-ib-badge:hover) {
 			--hp-out: 0s;
-			--hp-to: calc(6 * var(--hp-d) + 2px + 2 * var(--tb-grp));
+			--hp-to: calc(6 * var(--hp-d) + var(--hp-opt) + 2px + 2 * var(--tb-grp));
 		}
 	}
 	/* a pane header's buttons (stage.css), 24px and 8px apart: float, zoom and
@@ -1209,12 +1234,33 @@
 	}
 }
 
-/* the Agent Inspector's hide button among the tab bar's tools (view/inspector_dock.rs): there only while the setting is
-   on and the focused pane is an omp chat the column can stand beside (.offered) */
+/* the Agent Inspector's hide button among the tab bar's tools (view/inspector_dock.rs): there only while the toggle is
+   on and the focused pane is an omp chat the column can stand beside (.offered), [disabled] while something covers
+   that chat */
 #tabbar .tn-insp-t {
 	color: var(--accent-ink);
 	background: var(--accent-tint);
 	&:not(.offered) {
 		display: none;
+	}
+}
+
+/* Session changes among the tab bar's tools (view/session_changes.rs): there only over a chat that offers it,
+   [disabled] while something covers that chat */
+#tabbar .tn-changes-t:not(.offered) {
+	display: none;
+}
+
+/* a disabled tool stays as it is under the pointer: no plate, tint or dip (each tool's own tint in the dock layout too,
+   dock.css, hence .offered) */
+#tabbar .tb-tools > .icon-btn.offered[disabled] {
+	opacity: 0.35;
+	transform: none;
+	&::before {
+		display: none;
+	}
+	&:not([aria-pressed='true']) {
+		color: var(--t3);
+		background: none;
 	}
 }

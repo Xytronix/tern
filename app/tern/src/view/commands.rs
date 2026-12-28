@@ -927,6 +927,14 @@ pub enum Command {
 		keywords = "core.command_keywords.agent_inspector",
 	)]
 	AgentInspector,
+	/// Open omp's view of what its session changed
+	/// ([`super::session_changes`]).
+	#[key(
+		label = "core.commands.session_changes",
+		icon = Icon::Diff,
+		keywords = "core.command_keywords.session_changes",
+	)]
+	SessionChanges,
 	/// Focus the Files pane (showing it), or back to the focused block.
 	#[key(label = "core.commands.focus_files", icon = Icon::Files)]
 	FocusFiles,
@@ -1957,6 +1965,7 @@ impl Command {
 			// A column to hide: tabs down the side.
 			Self::Sidebar => vtabs::vertical(app),
 			Self::AgentInspector => super::inspector_dock::supported(app),
+			Self::SessionChanges => super::session_changes::available(app),
 			// The focused pane shows a chat with a prompt.
 			Self::ReplyStart => app
 				.session
@@ -2698,6 +2707,11 @@ impl Command {
 			Self::AgentInspector => {
 				palette::close(app);
 				super::inspector_dock::toggle(app);
+				return;
+			},
+			Self::SessionChanges => {
+				palette::close(app);
+				super::session_changes::open(app);
 				return;
 			},
 			Self::FocusFiles => {

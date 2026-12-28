@@ -229,6 +229,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | --- | --- | --- | --- | --- |
 | `files` | Show/hide files | ⌃⌘E | Ctrl+Shift+E | |
 | `agent_inspector` | Show/hide Agent Inspector | | | |
+| `session_changes` | Session changes | | | Opens omp's view of what the focused chat's session changed. Listed only over an omp that has it |
 | `focus_files` | Focus Files | ⇧⌘E | Ctrl+0 | |
 | `reveal_active_file` | Files: Reveal active file | | | |
 | `reveal_cwd` | Files: Reveal directory | | | |

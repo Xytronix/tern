@@ -5,7 +5,8 @@
 //! that is named otherwise, and its directory, left-aligned out to Done),
 //! it starts with a search field (the palette, for when you know the name but
 //! not the place) and four quick tiles: Files and Git at the pane's folder,
-//! Find, and the pane's Note. Then **This pane**: Watch in corner (picture in
+//! Find, and the pane's Note, and a fifth over an omp that can show what its
+//! session changed. Then **This pane**: Watch in corner (picture in
 //! picture), Park pane (with an Undo toast), Move to… (a page: another tab or
 //! another session), Restart shell (red, asking first while a program runs), a
 //! Text size stepper, and Close pane in a split tab. Then **This tab**:
@@ -135,8 +136,10 @@ fn quick_tiles(app: &mut Tern, page: NodeId) {
 	);
 	let has_pane = s.focus_id().is_some();
 	let git_ok = Command::NewGitBlock.available(app);
+	let changes = Command::SessionChanges.available(app);
 	let ui = &mut app.ui;
 	let tiles = phone_sheet::tiles(ui, page);
+	ui.toggle_class(tiles, "by-three", changes);
 	Tile::new(tr!("phone.actions.files"), Icon::Files)
 		.meta(folder)
 		.key("files")
@@ -160,6 +163,13 @@ fn quick_tiles(app: &mut Tern, page: NodeId) {
 		.disabled(!has_pane)
 		.on_click(|doc| crate::view::defer(doc, |app| run(app, Command::PaneNote)))
 		.mount(ui, tiles);
+	if changes {
+		Tile::new(tr!("git.mod.changes"), Icon::Diff)
+			.meta(tr!("phone.actions.this_session_2"))
+			.key("session-changes")
+			.on_click(|doc| crate::view::defer(doc, |app| run(app, Command::SessionChanges)))
+			.mount(ui, tiles);
+	}
 }
 
 /// This pane: Watch, Park, Move to…, Restart shell, Text size, Close pane.

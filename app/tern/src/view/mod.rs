@@ -198,6 +198,7 @@ pub mod screenshot;
 pub mod search;
 pub mod secure;
 pub(crate) mod services;
+mod session_changes;
 #[cfg(desktop)]
 pub mod session_link;
 pub mod sessions;
@@ -1058,6 +1059,7 @@ impl Tern {
 		summon::install(&mut app);
 		stage::install(&mut app);
 		inspector_dock::install(&mut app);
+		session_changes::install(&mut app);
 		secure::install(&mut app);
 		csd::install(&mut app);
 		tabbar::install(&mut app);

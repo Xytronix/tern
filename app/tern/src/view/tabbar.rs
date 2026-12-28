@@ -941,7 +941,11 @@ pub fn mount(app: &mut Tern) {
 						on:click={|doc, _| super::defer(doc, |app| Command::Files.run(app))}><i:files/></button>
 					<button class="icon-btn tn-insp-t" title={stencil_i18n::tr!("core.inspector_dock.hide")}
 						aria-label={stencil_i18n::tr!("core.inspector_dock.hide")} aria-pressed="true"
-						on:click={|doc, _| super::defer(doc, |app| Command::AgentInspector.run(app))}><i:dock-right/></button>
+						on:pointerdown={|doc, ev| press_tool(doc, ev)}
+						on:click={|doc, ev| super::inspector_dock::clicked(doc, ev)}><i:dock-right/></button>
+					<button class="icon-btn tn-changes-t" title={Command::SessionChanges.title()} aria-label={Command::SessionChanges.label()}
+						on:pointerdown={|doc, ev| press_tool(doc, ev)}
+						on:click={|doc, ev| super::session_changes::clicked(doc, ev)}><i:diff/></button>
 					<button class="icon-btn" title={Command::SplitRight.title()} aria-label={stencil_i18n::tr!("core.tabbar.split_right")}
 						on:click={|doc, _| super::defer(doc, |app| Command::SplitRight.run(app))}><i:split/></button>
 					<button class="icon-btn" title={Command::SplitDown.title()} aria-label={stencil_i18n::tr!("core.tabbar.split_down")}
@@ -1008,6 +1012,13 @@ pub fn mount(app: &mut Tern) {
 	});
 	app.tabbar = Tabbar { bar, tabs, add, ..Tabbar::default() };
 	super::inbox::badge(app, inner, None);
+}
+
+/// A press on a disabled tool leaves the keys where they are.
+fn press_tool(doc: &Document, ev: &mut Event) {
+	if doc.attr(ev.current, "disabled").is_some() {
+		ev.prevent();
+	}
 }
 
 /// Keeps the strip a fragment root, except under the dock layout: its tools

@@ -13,7 +13,8 @@
 //! **When it shows.** The window's Agent Inspector toggle turns it on
 //! (off by default: Settings › Appearance › Programs, the palette). While
 //! on, it shows if the focused pane is an omp chat with the tray
-//! ([`super::inspector::available`], where the tab bar offers to hide it)
+//! ([`super::inspector::available`]; the tab bar offers to hide it there,
+//! its button disabled while a full view covers that chat or it sleeps)
 //! and the chat keeps at least [`MIN_INSPECTOR_CHAT`] beside the narrowest
 //! inspector ([`fit`]). Folded anywhere else (the phone shell, an embedded
 //! or quick terminal, a block that is no omp chat, a narrow window), the
@@ -28,10 +29,11 @@
 //! did not change. Folding never takes the keys from the grid; it gives
 //! them back when they were in the column.
 
-use stencil_ui::{EventKind, Key, NodeId, PointerButton, css::Property as P, ui};
+use stencil_ui::{Document, Event, EventKind, Key, NodeId, PointerButton, css::Property as P, ui};
 
 use super::{
 	Tern,
+	commands::Command,
 	reactive::{self, Change, Phase, Reaction},
 };
 use crate::settings::{DEFAULT_INSPECTOR_WIDTH, INSPECTOR_WIDTH_RANGE, MIN_INSPECTOR_CHAT};
@@ -311,18 +313,28 @@ fn place(app: &mut Tern, want: Option<(u64, u16)>) {
 	}
 }
 
-/// Shows the tab bar's hide button while the setting is on and the focused
-/// pane is an omp chat the column can stand beside.
+/// A click on the tab bar's hide button.
+pub(super) fn clicked(doc: &mut Document, ev: &Event) {
+	if doc.attr(ev.current, "disabled").is_none() {
+		super::defer(doc, |app| Command::AgentInspector.run(app));
+	}
+}
+
+/// Shows the tab bar's hide button while the toggle is on and the focused
+/// pane is an omp chat the column can stand beside. Under a full view it
+/// stays, disabled: the tools after it don't move under the pointer.
 fn sync_toggles(app: &mut Tern) {
-	let offered = app.session.window_chrome().agent_inspector
-		&& supported(app)
-		&& app
-			.session
-			.focus_id()
-			.is_some_and(|pane| super::inspector::available(app, pane));
+	let pane = app
+		.session
+		.focus_id()
+		.filter(|_| app.session.window_chrome().agent_inspector && supported(app));
+	let enabled = pane.is_some_and(|pane| super::inspector::available(app, pane));
+	let offered = enabled || pane.is_some_and(|pane| super::inspector::offered(app, pane));
 	let bar = super::tabbar::bar(app);
+	let strip = super::tabbar::strip(app);
 	app.ui
-		.memo::<Dock, _>(bar, (offered, stencil_i18n::revision()), |doc, bar| {
+		.memo::<Dock, _>(bar, (offered, enabled, stencil_i18n::revision()), |doc, bar| {
+			doc.toggle_class(strip, "insp-offered", offered);
 			let label = stencil_i18n::tr!("core.inspector_dock.hide");
 			for button in doc
 				.query_all_in(bar, ".tn-insp-t")
@@ -330,7 +342,7 @@ fn sync_toggles(app: &mut Tern) {
 			{
 				doc.toggle_class(button, "offered", offered);
 				ui!(patch doc, button =>
-					<button title={label.as_ref()} aria-label={label.as_ref()}/>
+					<button title={label.as_ref()} aria-label={label.as_ref()} disabled={!enabled}/>
 				);
 			}
 		});

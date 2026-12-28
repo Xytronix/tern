@@ -37,6 +37,18 @@ pub(super) fn available(app: &Tern, pane: u64) -> bool {
 	live(app, pane).is_some_and(|s| model::tray(s.doc()).is_some())
 }
 
+/// Whether `pane`'s chat has the tray, be it covered by a full view or asleep.
+pub(super) fn offered(app: &Tern, pane: u64) -> bool {
+	let term = app.session.pane(pane).and_then(|p| p.term.as_ref());
+	term.is_some_and(|term| {
+		let surfaces = term.screen().surfaces();
+		[surfaces.live(), surfaces.active_inline()]
+			.into_iter()
+			.flatten()
+			.any(|s| model::tray(s.doc()).is_some())
+	})
+}
+
 pub(super) fn hide(ui: &mut Document, host: NodeId) {
 	clocks::hide(ui, host);
 }

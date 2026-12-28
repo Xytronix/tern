@@ -13,6 +13,22 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+#### omp & agent chats
+
+- **Session changes**: a tab bar button, palette command and phone ⋯ tile that open omp's view of what its session changed (needs an omp that has it)
+
+### Changed
+
+#### omp & agent chats
+
+- The tab bar's Agent Inspector button stays, disabled, while a full view of omp covers the chat or the chat sleeps
+
+### Fixed
+
+- The gap between groups of tab bar buttons fell between the two split buttons
+
 ## 1.0.6
 
 ### Added

@@ -39,6 +39,15 @@ for a composer. Boolean `folded` on the container folds the composer to its
 compact row while it is set, whatever the pane's focus: set it while the keys
 are elsewhere in your document, such as on a question above the composer.
 
+Boolean `changes` on the container says you can show what the session changed.
+While it is true, Tern offers **Session changes** in the tab bar, the palette
+and the phone's ⋯ sheet; choosing it sends the container an `action` with
+`act: "changes.open"`. Open your view and leave the draft as it is. While a
+`screen` surface covers the chat, its surface is suspended, its link is lost,
+or input typed as the chat slept or started waits for the composer
+(`sendable`), or a draft typed as the link was lost for you to show it, the tab
+bar's button stays, disabled. Take the prop away when you can't open it.
+
 Mark direct composer children `composerPart: "fold-row"` or `"attachments"`
 to fold them on blur; the attachments row also supplies the empty-draft
 caption count. Bar children may use `"model"`, `"rate"`, `"effort"`,

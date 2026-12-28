@@ -505,6 +505,10 @@
 	.ps-actions .ps-page > .ps-group + .ps-group {
 		margin-top: 12px;
 	}
+	/* with Session changes there are five: three over two, not one alone on a row */
+	.ps-actions .ps-tiles.by-three {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
 	.ps-search {
 		display: flex;
 		align-items: center;
