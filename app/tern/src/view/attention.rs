@@ -405,9 +405,14 @@ fn list(app: &Tern) -> List {
 			.filter(|&id| id != s.space)
 			.and_then(|id| s.space_of(id))
 			.map_or_default(|sp| sp.name.clone());
-		let face = s
-			.pane(e.pane)
-			.map(|p| Card { mark: None, ..Card::of(s, p) });
+		let face = s.pane(e.pane).map(|p| {
+			let card = Card::of(s, p);
+			// An icon that hides something stays in the label, which marks it.
+			let glyph = card
+				.glyph
+				.filter(|g| marked(g.as_str(), HiddenText::Mark) == g.as_str());
+			Card { mark: None, glyph, ..card }
+		});
 		let group = Group::of(e.alert);
 		let item = Item { row, session, face };
 		match groups.iter_mut().find(|(g, _)| *g == group) {
@@ -880,7 +885,8 @@ fn open_pane(app: &mut Tern, pane: u64) {
 	app.render();
 	stage::focus_grid(app);
 	if !taken.is_empty() {
-		restore_toast(app, &tr!("phone.attention.cleared_item", label = &label), taken);
+		let label = &*marked(&label, HiddenText::Mark);
+		restore_toast(app, &tr!("phone.attention.cleared_item", label = label), taken);
 	}
 }
 
@@ -940,8 +946,10 @@ fn push_entry(app: &mut Tern, seq: u64) {
 	else {
 		return;
 	};
-	let sub = sub_of(s, row.pane);
-	let label = row.label.clone();
+	// A program can name the pane and its directory: the header is heard as
+	// it is drawn.
+	let sub = sub_of(s, row.pane).map(|sub| marked(&sub, HiddenText::Mark).into_owned());
+	let label = marked(&row.label, HiddenText::Mark).into_owned();
 	if let Some(sheet) = app.phone_ui.attention.sheet.as_mut() {
 		sheet.entry = Some(row.clone());
 	}
@@ -1370,6 +1378,14 @@ mod tests {
 		// The header may cut it short between its buttons.
 		let title = drawn(&app.ui, "#ps-title");
 		assert!(!title.is_empty() && title.is_sorted_by(|a, b| a.x < b.x), "{title:?}");
+		// The sheet and its heading are heard as they are drawn.
+		let tree = app.ui.accessibility_tree(None);
+		for selector in [".ps-sheet", "#ps-title"] {
+			let node = app.ui.query_all(selector).expect("a selector")[0];
+			let id = stencil_ui::a11y::node_id(node);
+			let (_, node) = tree.nodes.iter().find(|(n, _)| *n == id).expect(selector);
+			assert_eq!(node.label(), Some(shown), "{selector}");
+		}
 
 		// Back from Carly's page over it is heard as it is drawn.
 		push_carly(&mut app);
@@ -1379,6 +1395,72 @@ mod tests {
 		assert!(spoken.as_deref().is_some_and(|name| name.contains(shown)), "{spoken:?}");
 		let label = app.ui.get_element_by_id("ps-back-t").expect("its label");
 		assert_eq!(app.ui.text_content(label), shown);
+	}
+
+	/// The Undo toast of Open pane names the pane as its row did.
+	#[test]
+	fn the_toast_of_an_opened_pane_marks_what_hides_in_its_name() {
+		let (mut app, _) = waiting("\x1b]2;# \u{202e}gnp.exe\x07\x1b]9;Deploy?\x07");
+		let pane = app.session.inbox.entries()[0].pane;
+		open_pane(&mut app, pane);
+		let toast = app.ui.query_all(".toast").expect("a selector")[0];
+		let said = app.ui.text_content(toast);
+		let want = tr!("phone.attention.cleared_item", label = "# <U+202E>gnp.exe");
+		assert!(said.contains(&*want), "{said:?}");
+	}
+
+	/// A card-form title's icon moves to the row's tile only when all of it
+	/// shows there; one that hides something stays in the title, marked.
+	#[test]
+	fn an_icon_that_hides_stays_in_the_title() {
+		for (title, label, spoken, tiled) in [
+			("\u{200b} FLAKY: deploy", "\u{200b} FLAKY: deploy", "<U+200B> FLAKY: deploy", false),
+			("\u{1f5c4}\u{fe0f} FLAKY: deploy", "FLAKY: deploy", "FLAKY: deploy", true),
+		] {
+			let (app, _) = waiting(&format!("\x1b]2;{title}\x07\x1b]9;Deploy?\x07"));
+			let heading = app.ui.query_all(".at-t").expect("a selector")[0];
+			assert_eq!(app.ui.text_content(heading), label);
+			let face = app.ui.query_all(".at-face").expect("a selector")[0];
+			let name = app.ui.attr(face, "aria-label").and_then(|v| v.text());
+			assert!(name.as_deref().is_some_and(|name| name.contains(spoken)), "{name:?}");
+			let icons = app.ui.query_all(".at-ic .tn-dk-g").expect("a selector");
+			assert_eq!(!icons.is_empty(), tiled, "{title:?}");
+		}
+	}
+
+	/// Run in on Carly's code cards names its pane with its hidden characters
+	/// as markers, and leaves Copy its place.
+	#[cfg(desktop)]
+	#[test]
+	fn run_in_marks_what_hides_in_its_panes_name() {
+		use carly::world::Script;
+
+		// Longer than the button has room for, all of it hidden.
+		let hides = "\u{202e}".repeat(15);
+		let (mut app, _) = waiting(&format!("\x1b]2;{hides}g\x07\x1b]9;Deploy?\x07"));
+		let pane = app.session.inbox.entries()[0].pane;
+		phone_sheet::close(&mut app);
+		app.session.focus(pane);
+		open(&mut app, false);
+		app.render();
+		let shown = format!("{}g", "<U+202E>".repeat(15));
+		for step in [Script::Ask(String::from("How?")), Script::Reply(String::from("```sh\nls\n```"))]
+		{
+			step.run(&mut app).expect("her answer");
+		}
+		app.drain_deferred();
+		app.render();
+		app.ui.update(3000.0);
+		let run = app.ui.query_all(".cy-run").expect("a selector")[0];
+		let label = app.ui.text_content(run);
+		assert!(label.contains(&shown), "{label:?}");
+		let title = app.ui.attr(run, "title").and_then(|v| v.text());
+		assert!(title.as_deref().is_some_and(|title| title.contains(&shown)), "{title:?}");
+		// Copy, after it, keeps its place on the card.
+		let head = app.ui.parent(run).expect("the card's head");
+		let copy = *app.ui.children(head).last().expect("Copy");
+		let (head, copy) = (app.ui.rect(head).raw(), app.ui.rect(copy).raw());
+		assert!(copy.w > 0.0 && copy.right() <= head.right() + 0.5, "{copy:?} leaves {head:?}");
 	}
 
 	/// A finished command's page draws what hides in the command, its output

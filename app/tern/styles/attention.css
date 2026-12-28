@@ -846,11 +846,6 @@
 				--tc: var(--accent-ink);
 			}
 		}
-		/* a program can name the pane that titles an entry's page, and the
-		   directory under it */
-		.at-sheet.at-entry-page :is(.ps-title, .ps-sub) {
-			-stencil-hidden-text: mark;
-		}
 		.at-msg {
 			-stencil-hidden-text: mark;
 			margin: 8px 16px;
@@ -987,8 +982,10 @@
 				margin-top: -8px;
 				margin-bottom: -8px;
 			}
+			/* a long name gives way to Copy */
 			.code-head > .cy-run {
 				margin-left: auto;
+				overflow: hidden;
 			}
 		}
 

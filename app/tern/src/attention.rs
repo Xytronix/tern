@@ -2337,7 +2337,7 @@ mod tests {
 		assert!(asked.answers_on_lock_screen());
 		let allow =
 			json!({"ev": "action", "sf": "s1", "id": "acts.0", "act": "allow", "value": "once"});
-		assert_eq!(asked.events(Answer::Option(0)), [allow.clone()]);
+		assert_eq!(asked.events(Answer::Option(0)), std::slice::from_ref(&allow));
 		assert_eq!(asked.events(Answer::Once), [allow]);
 		assert_eq!(asked.events(Answer::Deny), [
 			json!({"ev": "action", "sf": "s1", "id": "acts.deny", "act": "reject"})

@@ -81,7 +81,7 @@ versions (`src/changelog.rs`).
 #### iOS & Android
 
 - A finished command opened from the phone's Needs You list could hide or reorder characters, also in its output and directory; they now show as markers
-- A program's title and message in the phone's Needs You list could hide or reorder characters; they now show as markers such as `<U+200B>`
+- A program's title and message in the phone's Needs You list could hide or reorder characters, also on Carly's Run in button; they now show as markers such as `<U+200B>`
 - Open in Tern on a phone's notification did not open Tern
 - VoiceOver left out the detail shown under a question on the Lock Screen and in the expanded Dynamic Island
 
