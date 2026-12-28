@@ -2342,6 +2342,845 @@ fn app_left(app: &Tern, block: u64) -> bool {
 	app.session.pane(block).and_then(Pane::file).is_none()
 }
 
+/// Whether block `id`'s document loaded.
+fn block_loaded(app: &Tern, id: u64) -> bool {
+	app.files
+		.doc_of_block(id)
+		.is_some_and(|doc| doc.load == Load::Ready)
+}
+
+/// Opens `file` in a block of its own and waits for its text.
+fn open_loaded(app: &mut Tern, file: &FileRef) -> u64 {
+	let block = open(app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+	until(app, "the load", |app| block_loaded(app, block));
+	block
+}
+
+/// Types `what` at the start of block `id`'s code.
+fn type_in(app: &mut Tern, id: u64, what: &str) {
+	until(app, "the code view", |app| {
+		block_loaded(app, id)
+			&& super::views::code_handle(app, id)
+				.and_then(|code| code.view(&app.ui))
+				.is_some()
+	});
+	let code = super::views::code_handle(app, id).expect("code view");
+	code.type_text(&mut app.ui, what);
+	deliver(app);
+	assert!(loses_text(app, id));
+}
+
+/// Another window that typed `mine ` at the start of `file`, `len` long.
+fn other_window_typing(
+	hub: &Arc<crate::files::hub::Hub>,
+	file: &FileRef,
+	len: usize,
+) -> (client::Files, u64) {
+	let mut other = client::Files::new();
+	other.in_process(LOCAL, hub);
+	let doc = other.open(file, true);
+	hear(&mut other, "the load", |e| matches!(e, FileEvent::Loaded { .. }));
+	other.edit(doc, &ChangeSet::insert(len, 0, "mine "));
+	hear(&mut other, "the edit", |e| matches!(e, FileEvent::Edited { ack: true, .. }));
+	(other, doc)
+}
+
+/// Answers the one question on screen with `button`.
+fn answer_question(app: &mut Tern, button: usize) {
+	let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+		panic!("one question");
+	};
+	stencil_window::system::answer_dialog(app, question, DialogResult::Message {
+		button,
+		checked: false,
+	});
+}
+
+/// What a window opening `file` now finds in it.
+fn found_in(hub: &Arc<crate::files::hub::Hub>, file: &FileRef) -> String {
+	let mut fresh = client::Files::new();
+	fresh.in_process(LOCAL, hub);
+	let doc = fresh.open(file, true);
+	let deadline = Instant::now() + Duration::from_secs(10);
+	let mut found = String::new();
+	let mut loaded = false;
+	while !loaded {
+		assert!(Instant::now() < deadline, "gave up waiting for the text");
+		thread::sleep(Duration::from_millis(5));
+		for event in fresh.poll() {
+			match event {
+				FileEvent::Chunk { text, .. } => found.push_str(&text.to_string()),
+				FileEvent::Loaded { .. } => loaded = true,
+				_ => {},
+			}
+		}
+	}
+	fresh.close(doc);
+	found
+}
+
+/// A hub that found `mine ` before the text of `file` (nine bytes) in the
+/// journal of one that crashed.
+fn hub_after_a_crash(dir: &Path, file: &FileRef) -> Arc<crate::files::hub::Hub> {
+	let journals = dir.join("buffers");
+	let start = || Arc::new(crate::files::hub::Hub::start(Some(journals.clone())).expect("hub"));
+	let crashed = start();
+	let (writer, _) = other_window_typing(&crashed, file, 9);
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while journals_in(&journals) == 0 {
+		assert!(Instant::now() < deadline, "no journal written");
+		thread::sleep(Duration::from_millis(5));
+	}
+	// A crash: nothing flushes, nothing cleans up.
+	std::mem::forget(writer);
+	std::mem::forget(crashed);
+	start()
+}
+
+/// How many journals `dir` holds.
+fn journals_in(dir: &Path) -> usize {
+	std::fs::read_dir(dir).map_or(0, |entries| {
+		entries
+			.filter_map(Result::ok)
+			.filter(|e| e.path().extension().is_some_and(|x| x == "journal"))
+			.count()
+	})
+}
+
+/// A block opened on a document edited before shows its unsaved text: once
+/// it is the last one, closing it asks.
+#[test]
+fn a_block_opened_on_an_edited_document_asks_before_it_closes() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	let file = file_in(dir.path(), "sum.rs", "let total = 1;\n");
+	let first = open(&mut app, Open::new(file.clone(), Where::Beside)).expect("a file block");
+	type_in(&mut app, first, "x");
+
+	let second = open(&mut app, Open::new(file, Where::Beside)).expect("a second block");
+	until(&mut app, "the second block's document", |app| app.files.doc_of_block(second).is_some());
+	assert!(close_pane(&mut app, first), "the second block keeps the text");
+	assert!(!close_pane(&mut app, second), "closed the last block without asking");
+	assert!(app.session.pane(second).is_some());
+}
+
+/// A window opening a file another window edited knows its text is unsaved.
+#[test]
+fn a_block_opened_on_another_windows_unsaved_text_asks_before_it_closes() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	let file = file_in(dir.path(), "note.md", "original\n");
+	let (mut other, doc) = other_window_typing(&hub, &file, 9);
+	let block = open_loaded(&mut app, &file);
+	other.close(doc);
+	assert!(!close_pane(&mut app, block), "closed the last block without asking");
+}
+
+/// Text recovered after a crash is unsaved in the block that shows it; Don't
+/// Save drops it with its journal.
+#[test]
+fn a_block_on_recovered_text_asks_before_it_closes() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let file = file_in(dir.path(), "note.md", "original\n");
+	let hub = hub_after_a_crash(dir.path(), &file);
+	let (mut app, _) = window_on(&hub, dir.path());
+	let block = open_loaded(&mut app, &file);
+	assert_eq!(text(&app, block).as_deref(), Some("mine original\n"));
+	assert!(!close_pane(&mut app, block), "closed the recovered text without asking");
+
+	answer_question(&mut app, 1);
+	assert!(app.session.pane(block).is_none());
+	assert_eq!(found_in(&hub, &file), "original\n");
+	assert_eq!(journals_in(&dir.path().join("buffers")), 0);
+}
+
+/// A hover card on the file in another window keeps no text: the last block
+/// asks, and Don't Save drops the text.
+#[test]
+fn a_hover_card_in_another_window_does_not_keep_the_text() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let file = file_in(dir.path(), "note.md", "original\n");
+	let hub = hub_after_a_crash(dir.path(), &file);
+	let (mut app, _) = window_on(&hub, dir.path());
+	let block = open_loaded(&mut app, &file);
+	let (mut hovering, _) = window_on(&hub, dir.path());
+	assert!(hold_peek(&mut hovering, Some(&file)));
+	until(&mut hovering, "the card's text", |app| {
+		app.files
+			.doc_of(&file)
+			.is_some_and(|d| d.load == Load::Ready)
+	});
+
+	assert!(!close_pane(&mut app, block), "took the card for a window keeping the text");
+	answer_question(&mut app, 1);
+	assert!(!hold_peek(&mut hovering, None));
+	hovering.render();
+	assert_eq!(found_in(&hub, &file), "original\n");
+}
+
+/// Don't Save in one window closes its block or tab and leaves the text to a
+/// window that still shows it, whether it was typed before or after the
+/// first opened the file. That window asks in turn, and its Don't Save drops
+/// the text.
+#[test]
+fn dont_save_leaves_the_text_to_the_window_that_typed_it_typed_first_block() {
+	dont_save_leaves_the_text_to_the_window_that_typed_it(true, false);
+}
+
+#[test]
+fn dont_save_leaves_the_text_to_the_window_that_typed_it_typed_first_tab() {
+	dont_save_leaves_the_text_to_the_window_that_typed_it(true, true);
+}
+
+#[test]
+fn dont_save_leaves_the_text_to_the_window_that_typed_it_typed_later_block() {
+	dont_save_leaves_the_text_to_the_window_that_typed_it(false, false);
+}
+
+#[test]
+fn dont_save_leaves_the_text_to_the_window_that_typed_it_typed_later_tab() {
+	dont_save_leaves_the_text_to_the_window_that_typed_it(false, true);
+}
+
+fn dont_save_leaves_the_text_to_the_window_that_typed_it(typed_first: bool, tab: bool) {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let file = file_in(dir.path(), "sum.rs", "let total = 1;\n");
+	let (mut a, _) = window_on(&hub, dir.path());
+	let (mut b, _) = window_on(&hub, dir.path());
+	let typed = open_loaded(&mut a, &file);
+	if typed_first {
+		type_in(&mut a, typed, "x");
+		let doc = a.files.doc_of_block(typed).expect("a document").id;
+		until(&mut a, "the hub to have it", |a| a.files.client.lsp_synced(doc));
+	}
+	let how = if tab { Where::Tab } else { Where::Beside };
+	let look = open(&mut b, Open::new(file.clone(), how)).expect("a file block");
+	until(&mut b, "the load", |b| block_loaded(b, look));
+	if !typed_first {
+		type_in(&mut a, typed, "x");
+	}
+	until(&mut b, "the unsaved text", |b| loses_text(b, look));
+
+	let target = if tab {
+		let at = b.session.tab_of(look).expect("its tab");
+		guard::Target::Tab(b.session.tabs[at].id)
+	} else {
+		guard::Target::Pane(look)
+	};
+	assert_eq!(guard::close(&mut b, target), guard::Closing::Asking);
+	answer_question(&mut b, 1);
+	assert!(b.session.pane(look).is_none());
+
+	// The hub answers in order: once this window has loaded the file,
+	// whatever the close did has reached the others.
+	assert_eq!(found_in(&hub, &file), "xlet total = 1;\n", "typed first {typed_first}, tab {tab}");
+	poll(&mut a);
+	assert_eq!(text(&a, typed).as_deref(), Some("xlet total = 1;\n"));
+	assert!(!close_pane(&mut a, typed), "the window that typed asks");
+	answer_question(&mut a, 1);
+	assert_eq!(found_in(&hub, &file), "let total = 1;\n");
+}
+
+/// Text typed here goes with Don't Save, unless another window shows it.
+#[test]
+fn dont_save_drops_text_typed_here_unless_another_window_shows_it_alone() {
+	dont_save_drops_text_typed_here_unless_another_window_shows_it(false);
+}
+
+#[test]
+fn dont_save_drops_text_typed_here_unless_another_window_shows_it_shown() {
+	dont_save_drops_text_typed_here_unless_another_window_shows_it(true);
+}
+
+fn dont_save_drops_text_typed_here_unless_another_window_shows_it(shown: bool) {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let file = file_in(dir.path(), "sum.rs", "let total = 1;\n");
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (mut other, _) = window_on(&hub, dir.path());
+	let block = open_loaded(&mut app, &file);
+	let look = shown.then(|| open_loaded(&mut other, &file));
+	type_in(&mut app, block, "x");
+	if let Some(look) = look {
+		until(&mut other, "the text", |other| loses_text(other, look));
+	}
+	let doc = app.files.doc_of_block(block).expect("a document").id;
+	assert!(!close_pane(&mut app, block));
+	answer_question(&mut app, 1);
+	until(&mut app, "the close to go out", |app| !app.files.client.dirty(doc));
+	let left = if shown {
+		"xlet total = 1;\n"
+	} else {
+		"let total = 1;\n"
+	};
+	assert_eq!(found_in(&hub, &file), left);
+}
+
+/// Don't Save drops the text for good, also when a window that showed it is
+/// away; back again, that window has its own text to put back.
+#[test]
+fn dont_save_drops_text_only_a_window_that_is_away_had() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	let file = file_in(dir.path(), "note.md", "original\n");
+	let (mut other, _) = other_window_typing(&hub, &file, 9);
+	other.disconnect(LOCAL);
+	let block = open_loaded(&mut app, &file);
+	assert!(!close_pane(&mut app, block));
+	answer_question(&mut app, 1);
+	assert_eq!(found_in(&hub, &file), "original\n");
+	other.in_process(LOCAL, &hub);
+	hear(&mut other, "its text to put back", |e| {
+		matches!(e, FileEvent::Reopened { dirty: true, .. })
+	});
+}
+
+/// Don't Save while the host is away reaches it when it is back.
+#[test]
+fn dont_save_without_a_link_drops_the_text_once_it_is_back() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	let file = file_in(dir.path(), "sum.rs", "let total = 1;\n");
+	let block = open_loaded(&mut app, &file);
+	type_in(&mut app, block, "x");
+	let doc = app.files.doc_of_block(block).expect("a document").id;
+	until(&mut app, "the hub to have it", |app| app.files.client.lsp_synced(doc));
+	app.files.client.disconnect(LOCAL);
+	assert!(!close_pane(&mut app, block));
+	answer_question(&mut app, 1);
+	assert!(app.session.pane(block).is_none());
+
+	app.files.client.in_process(LOCAL, &hub);
+	until(&mut app, "the close to go out", |app| !app.files.client.dirty(doc));
+	assert_eq!(found_in(&hub, &file), "let total = 1;\n");
+}
+
+/// A save asked without a link still runs after Don't Save, and a block opened
+/// on the file meanwhile shows what it wrote and can be edited.
+#[test]
+fn a_file_reopened_before_its_last_save_reaches_the_host_can_be_edited() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	let file = file_in(dir.path(), "sum.rs", "let total = 1;\n");
+	let block = open_loaded(&mut app, &file);
+	let doc = app.files.doc_of_block(block).expect("a document").id;
+	app.files.client.disconnect(LOCAL);
+	type_in(&mut app, block, "x");
+	save_block(&mut app, block).expect("a document");
+	assert!(!close_pane(&mut app, block));
+	answer_question(&mut app, 1);
+	until(&mut app, "the document to close", |app| app.files.doc(doc).is_none());
+
+	app.files.client.in_process(LOCAL, &hub);
+	let again = open_loaded(&mut app, &file);
+	assert_eq!(text(&app, again).as_deref(), Some("xlet total = 1;\n"));
+	type_in(&mut app, again, "y");
+	save_block(&mut app, again).expect("a document");
+	until(&mut app, "the save", |app| !loses_text(app, again));
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "yxlet total = 1;\n");
+}
+
+/// The host's hub was replaced before Don't Save reached it: the text the new
+/// one took from the journal goes all the same.
+#[test]
+fn dont_save_without_a_link_reaches_the_hub_that_took_the_journal() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let file = file_in(dir.path(), "note.md", "original\n");
+	let hub = hub_after_a_crash(dir.path(), &file);
+	let (mut app, _) = window_on(&hub, dir.path());
+	let block = open_loaded(&mut app, &file);
+	let doc = app.files.doc_of_block(block).expect("a document").id;
+	app.files.client.disconnect(LOCAL);
+	assert!(!close_pane(&mut app, block));
+	answer_question(&mut app, 1);
+	until(&mut app, "the document to close", |app| app.files.doc(doc).is_none());
+	std::mem::forget(hub);
+
+	let journals = dir.path().join("buffers");
+	let hub = Arc::new(crate::files::hub::Hub::start(Some(journals.clone())).expect("hub"));
+	app.files.client.in_process(LOCAL, &hub);
+	let again = open_loaded(&mut app, &file);
+	assert_eq!(text(&app, again).as_deref(), Some("original\n"));
+	assert!(!loses_text(&app, again));
+	assert_eq!(journals_in(&journals), 0);
+}
+
+/// Text typed without a link and given up there reaches no other window.
+#[test]
+fn text_typed_and_given_up_without_a_link_stays_out_of_other_windows() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let file = file_in(dir.path(), "sum.rs", "let total = 1;\n");
+	let (mut a, _) = window_on(&hub, dir.path());
+	let (mut b, _) = window_on(&hub, dir.path());
+	let block = open_loaded(&mut a, &file);
+	let look = open_loaded(&mut b, &file);
+	let doc = a.files.doc_of_block(block).expect("a document").id;
+	a.files.client.disconnect(LOCAL);
+	type_in(&mut a, block, "x");
+	assert!(!close_pane(&mut a, block));
+	answer_question(&mut a, 1);
+
+	a.files.client.in_process(LOCAL, &hub);
+	until(&mut a, "the close to go out", |a| !a.files.client.dirty(doc));
+	let again = open_loaded(&mut a, &file);
+	assert_eq!(text(&a, again).as_deref(), Some("let total = 1;\n"));
+	poll(&mut b);
+	assert_eq!(text(&b, look).as_deref(), Some("let total = 1;\n"));
+	assert!(!loses_text(&b, look));
+}
+
+/// A file block on `file` whose text is `text`, not saved.
+fn block_holding(app: &mut Tern, file: &FileRef, text: &str) -> u64 {
+	let block = open_loaded(app, file);
+	let h = open_document(app, block, file, true);
+	replace_document(app, h, text);
+	assert!(loses_text(app, block));
+	let doc = app.files.doc_of_block(block).expect("a document").id;
+	until(app, "the hub to have it", |app| app.files.client.lsp_synced(doc));
+	block
+}
+
+/// Opens `file` in a board block and waits until it shows `card`.
+#[cfg(desktop)]
+fn board_showing(app: &mut Tern, file: &FileRef, card: &str) -> u64 {
+	let board = crate::view::board::open_path(app, file, Where::Beside).expect("a board block");
+	until(app, "the card", |app| shows_card(app, board, card));
+	board
+}
+
+/// Whether board block `id` shows `card`.
+#[cfg(desktop)]
+fn shows_card(app: &Tern, id: u64, card: &str) -> bool {
+	crate::view::board::read(app, id, &crate::view::read::Caps::default())
+		.to_string()
+		.contains(card)
+}
+
+/// Adds card `text` to board block `id`'s lane Todo and waits for its save.
+#[cfg(desktop)]
+fn add_card(app: &mut Tern, id: u64, text: &str) {
+	let args = serde_json::json!({ "lane": "Todo", "text": text });
+	crate::view::board::api::live(app, id, "add", &args).expect("the card");
+	until(app, "the board's save", |app| crate::view::board::api::saved(app, id).is_some());
+}
+
+/// A board asks nothing about unsaved text, so it keeps none: Don't Save in
+/// the file block takes the text from boards in either window, and their next
+/// change does not write it.
+#[cfg(desktop)]
+#[test]
+fn dont_save_takes_the_text_from_a_board_on_the_file_here() {
+	dont_save_takes_the_text_from_a_board_on_the_file(false);
+}
+
+#[cfg(desktop)]
+#[test]
+fn dont_save_takes_the_text_from_a_board_on_the_file_elsewhere() {
+	dont_save_takes_the_text_from_a_board_on_the_file(true);
+}
+
+#[cfg(desktop)]
+fn dont_save_takes_the_text_from_a_board_on_the_file(elsewhere: bool) {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let file = file_in(dir.path(), "todo.md", "## Todo\n- [ ] Saved\n");
+	let (mut a, _) = window_on(&hub, dir.path());
+	let (mut b, _) = window_on(&hub, dir.path());
+	let block = block_holding(&mut a, &file, "## Todo\n- [ ] Saved\n- [ ] Typed\n");
+	let boards = if elsewhere { &mut b } else { &mut a };
+	let board = board_showing(boards, &file, "Typed");
+	assert!(!close_pane(&mut a, block));
+	answer_question(&mut a, 1);
+
+	let boards = if elsewhere { &mut b } else { &mut a };
+	until(boards, "the saved text on the board", |app| !shows_card(app, board, "Typed"));
+	add_card(boards, board, "Added");
+	assert_eq!(
+		std::fs::read_to_string(&file.path).expect("the file"),
+		"## Todo\n- [ ] Saved\n- [ ] Added\n",
+		"elsewhere {elsewhere}"
+	);
+}
+
+/// A board beside the block does not take the text from a window whose block
+/// asks about it; once that one gives it up too, the board lets go of it.
+#[cfg(desktop)]
+#[test]
+fn a_board_beside_the_block_leaves_the_text_to_a_window_that_asks() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let file = file_in(dir.path(), "todo.md", "## Todo\n- [ ] Saved\n");
+	let (mut a, _) = window_on(&hub, dir.path());
+	let (mut b, _) = window_on(&hub, dir.path());
+	let block = block_holding(&mut a, &file, "## Todo\n- [ ] Saved\n- [ ] Typed\n");
+	let board = board_showing(&mut a, &file, "Typed");
+	let look = open_loaded(&mut b, &file);
+	assert!(!close_pane(&mut a, block));
+	answer_question(&mut a, 1);
+	assert_eq!(found_in(&hub, &file), "## Todo\n- [ ] Saved\n- [ ] Typed\n");
+	poll(&mut b);
+
+	assert!(!close_pane(&mut b, look), "the other window asks");
+	answer_question(&mut b, 1);
+	until(&mut a, "the saved text on the board", |a| !shows_card(a, board, "Typed"));
+	assert_eq!(found_in(&hub, &file), "## Todo\n- [ ] Saved\n");
+}
+
+/// Back on the phone with auto-save on saves what was typed there. Text
+/// another window typed it asks about, and Discard leaves it to that window.
+#[test]
+fn back_on_the_phone_saves_only_text_typed_there() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let (mut app, _) = window_on(&hub, dir.path());
+	app.session.settings.files.auto_save = AutoSave::AfterDelay(60_000);
+	app.ui.set_viewport(390.0, 844.0, 3.0);
+	crate::view::phone::Script::Phone(None)
+		.run(&mut app)
+		.expect("the phone shell");
+	let page = |app: &mut Tern, file: &FileRef| {
+		let page = open(app, Open::new(file.clone(), Where::Default)).expect("a page");
+		until(app, "the load", |app| block_loaded(app, page));
+		page
+	};
+	let file = file_in(dir.path(), "a.rs", "let a = 1;\n");
+	let (mut other, doc) = other_window_typing(&hub, &file, 11);
+	let look = page(&mut app, &file);
+	phone::phone_pop(&mut app, look, 1);
+	assert!(app.session.pane(look).is_some());
+	assert!(crate::view::phone_sheet::is_open(&app), "Back asks");
+	let discard = app
+		.ui
+		.query_all("[data-key='leave-discard']")
+		.expect("a selector")[0];
+	assert!(app.ui.click(discard));
+	deliver(&mut app);
+	assert!(app.session.pane(look).is_none());
+	assert_eq!(found_in(&hub, &file), "mine let a = 1;\n");
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "let a = 1;\n");
+	other.save(doc, None, None);
+	hear(&mut other, "the save", |e| matches!(e, FileEvent::Saved { .. }));
+
+	let own = file_in(dir.path(), "b.rs", "let b = 1;\n");
+	let typed = page(&mut app, &own);
+	type_in(&mut app, typed, "x");
+	phone::phone_pop(&mut app, typed, 1);
+	until(&mut app, "the save", |app| app.session.pane(typed).is_none());
+	assert_eq!(std::fs::read_to_string(&own.path).expect("the file"), "xlet b = 1;\n");
+}
+
+/// Two windows on one layout show the same block, so closing it in either
+/// takes it from both: the one that did not type asks too.
+#[cfg(all(desktop, unix))]
+#[test]
+fn a_block_two_windows_share_asks_in_the_one_that_did_not_type() {
+	let tmp = tempfile::tempdir().expect("tmp");
+	let dir = tmp.path().canonicalize().expect("a real path");
+	let (mut a, pane) = window_on_a_host(&dir);
+	let host = crate::session::hosts::host_of(pane);
+	let path = file_in(&dir, "sum.rs", "let total = 1;\n").path;
+	let file = FileRef { host, path };
+	let block = open_loaded(&mut a, &file);
+	let (mut m, _) = window_joining_the_host(&dir);
+	let both = |a: &mut Tern, m: &mut Tern, what: &str, done: &dyn Fn(&Tern, &Tern) -> bool| {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !done(a, m) {
+			assert!(Instant::now() < deadline, "gave up waiting for {what}");
+			for app in [&mut *a, &mut *m] {
+				app.session.poll();
+				poll(app);
+				app.render();
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+	};
+	both(&mut a, &mut m, "the shared block", &|_, m| block_loaded(m, block));
+	type_in(&mut a, block, "x");
+	both(&mut a, &mut m, "the text in both", &|_, m| loses_text(m, block));
+
+	assert!(!close_pane(&mut m, block), "closed a block the other window typed in");
+	answer_question(&mut m, 2);
+	assert!(!close_pane(&mut m, block), "asks again after Cancel");
+	assert_eq!(text(&a, block).as_deref(), Some("xlet total = 1;\n"));
+	answer_question(&mut m, 1);
+	both(&mut a, &mut m, "the block to go from both", &|a, m| {
+		a.session.pane(block).is_none() && m.session.pane(block).is_none()
+	});
+	let again = open_loaded(&mut a, &file);
+	assert_eq!(text(&a, again).as_deref(), Some("let total = 1;\n"));
+}
+
+/// Text given up beside a board without a link, looked at only once the link
+/// is back and all has settled: the board takes no card before that, and its next
+/// one does not write the text.
+#[cfg(desktop)]
+#[test]
+fn text_given_up_offline_is_not_written_by_a_board_later_known() {
+	given_up_offline_then_a_card(true, false);
+}
+
+/// As above, the text never having reached the hub.
+#[cfg(desktop)]
+#[test]
+fn text_given_up_offline_is_not_written_by_a_board_later_typed_offline() {
+	given_up_offline_then_a_card(false, false);
+}
+
+/// As above, another window showing the file: it gets the card alone.
+#[cfg(desktop)]
+#[test]
+fn text_given_up_offline_is_not_written_by_a_board_later_typed_offline_shown() {
+	given_up_offline_then_a_card(false, true);
+}
+
+#[cfg(desktop)]
+fn given_up_offline_then_a_card(acknowledged: bool, shown: bool) {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let file = file_in(dir.path(), "todo.md", "## Todo\n- [ ] Saved\n");
+	let (mut a, _) = window_on(&hub, dir.path());
+	let (mut b, _) = window_on(&hub, dir.path());
+	let look = shown.then(|| open_loaded(&mut b, &file));
+	let block = open_loaded(&mut a, &file);
+	let board = board_showing(&mut a, &file, "Saved");
+	let doc = a.files.doc_of_block(block).expect("a document").id;
+	if !acknowledged {
+		a.files.client.disconnect(LOCAL);
+	}
+	let h = open_document(&mut a, block, &file, true);
+	replace_document(&mut a, h, "## Todo\n- [ ] Saved\n- [ ] Typed\n");
+	if acknowledged {
+		until(&mut a, "the hub to have it", |a| a.files.client.lsp_synced(doc));
+		a.files.client.disconnect(LOCAL);
+	}
+	until(&mut a, "the card", |a| shows_card(a, board, "Typed"));
+	assert!(!close_pane(&mut a, block));
+	answer_question(&mut a, 1);
+	// Taken now, a card would go with the text.
+	let args = serde_json::json!({ "lane": "Todo", "text": "Early" });
+	assert!(crate::view::board::api::live(&mut a, board, "add", &args).is_err());
+	a.files.client.in_process(LOCAL, &hub);
+	settle_for(&mut [&mut a], 2);
+	until(&mut a, "the board", |a| shows_card(a, board, "Saved"));
+	add_card(&mut a, board, "Added");
+	let kept = "## Todo\n- [ ] Saved\n- [ ] Added\n";
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), kept);
+	if let Some(look) = look {
+		until(&mut b, "the card", |b| text(b, look).is_some_and(|text| text.contains("Added")));
+		assert_eq!(text(&b, look).as_deref(), Some(kept));
+	}
+}
+
+/// Runs `apps` for `secs` seconds, as they run on their own.
+fn settle_for(apps: &mut [&mut Tern], secs: u64) {
+	let end = Instant::now() + Duration::from_secs(secs);
+	while Instant::now() < end {
+		for app in &mut *apps {
+			poll(app);
+			app.render();
+		}
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
+/// Don't Save beside a board in another window, looked at only once all has
+/// settled: the board's next change does not write the text.
+#[cfg(desktop)]
+#[test]
+fn text_given_up_is_not_written_by_a_board_later_elsewhere() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let file = file_in(dir.path(), "todo.md", "## Todo\n- [ ] Saved\n");
+	let (mut a, _) = window_on(&hub, dir.path());
+	let (mut b, _) = window_on(&hub, dir.path());
+	let block = block_holding(&mut a, &file, "## Todo\n- [ ] Saved\n- [ ] Typed\n");
+	let board = board_showing(&mut b, &file, "Typed");
+	assert!(!close_pane(&mut a, block));
+	answer_question(&mut a, 1);
+	settle_for(&mut [&mut a, &mut b], 2);
+	add_card(&mut b, board, "Added");
+	assert_eq!(
+		std::fs::read_to_string(&file.path).expect("the file"),
+		"## Todo\n- [ ] Saved\n- [ ] Added\n"
+	);
+}
+
+/// Text typed without a link and given up there, looked at only once all has
+/// settled: another window showing the file does not have it.
+#[test]
+fn text_given_up_offline_is_not_in_other_windows_later() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let hub = hub();
+	let file = file_in(dir.path(), "sum.rs", "let total = 1;\n");
+	let (mut a, _) = window_on(&hub, dir.path());
+	let (mut b, _) = window_on(&hub, dir.path());
+	let block = open_loaded(&mut a, &file);
+	let look = open_loaded(&mut b, &file);
+	a.files.client.disconnect(LOCAL);
+	type_in(&mut a, block, "x");
+	assert!(!close_pane(&mut a, block));
+	answer_question(&mut a, 1);
+	a.files.client.in_process(LOCAL, &hub);
+	settle_for(&mut [&mut a, &mut b], 2);
+	assert_eq!(text(&b, look).as_deref(), Some("let total = 1;\n"));
+}
+
+/// Two windows on one session, a file block and a board on the file in it.
+/// Don't Save in either window takes the text from both boards, and their
+/// next change does not write it.
+#[cfg(all(desktop, unix))]
+#[test]
+fn dont_save_on_a_shared_session_takes_the_text_from_its_board() {
+	shared_session_with_a_board(false, false);
+}
+
+/// As above, answered in the window that did not type.
+#[cfg(all(desktop, unix))]
+#[test]
+fn dont_save_in_the_other_window_takes_the_text_from_the_shared_board() {
+	shared_session_with_a_board(true, false);
+}
+
+/// As above without a board: the text goes with the shared block.
+#[cfg(all(desktop, unix))]
+#[test]
+fn dont_save_on_a_shared_session_without_a_board_drops_the_text() {
+	shared_session_with_a_board(false, true);
+}
+
+#[cfg(all(desktop, unix))]
+fn shared_session_with_a_board(answered_by_other: bool, no_board: bool) {
+	let tmp = tempfile::tempdir().expect("tmp");
+	let dir = tmp.path().canonicalize().expect("a real path");
+	let (mut a, pane) = window_on_a_host(&dir);
+	let host = crate::session::hosts::host_of(pane);
+	let path = file_in(&dir, "todo.md", "## Todo\n- [ ] Saved\n").path;
+	let file = FileRef { host, path };
+	let block = open_loaded(&mut a, &file);
+	let board = (!no_board).then(|| board_showing(&mut a, &file, "Saved"));
+	let (mut m, _) = window_joining_the_host(&dir);
+	let pump = |a: &mut Tern, m: &mut Tern, secs: u64, done: &dyn Fn(&Tern, &Tern) -> bool| {
+		let deadline = Instant::now() + Duration::from_secs(secs);
+		while !done(a, m) {
+			if Instant::now() >= deadline {
+				return false;
+			}
+			for app in [&mut *a, &mut *m] {
+				app.session.poll();
+				poll(app);
+				app.render();
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+		true
+	};
+	assert!(pump(&mut a, &mut m, 10, &|_, m| {
+		block_loaded(m, block) && board.is_none_or(|board| shows_card(m, board, "Saved"))
+	}));
+	let h = open_document(&mut a, block, &file, true);
+	replace_document(&mut a, h, "## Todo\n- [ ] Saved\n- [ ] Typed\n");
+	assert!(pump(&mut a, &mut m, 10, &|a, m| {
+		loses_text(a, block)
+			&& text(m, block).is_some_and(|text| text.contains("Typed"))
+			&& board.is_none_or(|board| shows_card(a, board, "Typed") && shows_card(m, board, "Typed"))
+	}));
+
+	let closing = if answered_by_other { &mut m } else { &mut a };
+	assert!(!close_pane(closing, block), "closed without asking");
+	answer_question(closing, 1);
+	assert!(
+		pump(&mut a, &mut m, 10, &|a, m| {
+			a.session.pane(block).is_none() && m.session.pane(block).is_none()
+		}),
+		"the block goes from both"
+	);
+	let Some(board) = board else {
+		let again = open_loaded(&mut a, &file);
+		assert_eq!(text(&a, again).as_deref(), Some("## Todo\n- [ ] Saved\n"));
+		return;
+	};
+	// Not asserted before the write: what lands on disk is the harm.
+	let gone = pump(&mut a, &mut m, 3, &|a, m| {
+		!shows_card(a, board, "Typed") && !shows_card(m, board, "Typed")
+	});
+	let args = serde_json::json!({ "lane": "Todo", "text": "Added" });
+	crate::view::board::api::live(&mut a, board, "add", &args).expect("the card");
+	assert!(pump(&mut a, &mut m, 10, &|a, _| {
+		crate::view::board::api::saved(a, board).is_some()
+	}));
+	assert_eq!(
+		(
+			gone,
+			std::fs::read_to_string(&file.path)
+				.expect("the file")
+				.as_str()
+		),
+		(true, "## Todo\n- [ ] Saved\n- [ ] Added\n"),
+		"(typed line gone from both boards, file on disk)"
+	);
+}
+
+/// Don't Save drops text recovered after a crash also when its session closes
+/// or its table takes its place.
+#[test]
+fn recovered_text_is_asked_about_when_its_session_or_view_goes_session() {
+	recovered_text_is_asked_about_when_its_session_or_view_goes(false);
+}
+
+#[test]
+fn recovered_text_is_asked_about_when_its_session_or_view_goes_table() {
+	recovered_text_is_asked_about_when_its_session_or_view_goes(true);
+}
+
+fn recovered_text_is_asked_about_when_its_session_or_view_goes(table: bool) {
+	let dir = tempfile::tempdir().expect("tmp");
+	let file = file_in(dir.path(), if table { "data.csv" } else { "note.md" }, "original\n");
+	let hub = hub_after_a_crash(dir.path(), &file);
+	let (mut app, _) = window_on(&hub, dir.path());
+	let mut how = Open::new(file.clone(), Where::Beside);
+	how.line = Some(1);
+	let block = open(&mut app, how).expect("a file block");
+	until(&mut app, "the load", |app| block_loaded(app, block));
+	assert_eq!(text(&app, block).as_deref(), Some("mine original\n"));
+	if table {
+		super::close::show_table(&mut app, block);
+	} else {
+		// Another session on screen: closing the one shown holds the drawing for
+		// a capture no test takes.
+		let space = app.session.space;
+		app.session.new_space(None);
+		assert_ne!(app.session.space, space);
+		assert_eq!(guard::close(&mut app, guard::Target::Space(space)), guard::Closing::Asking);
+	}
+	answer_question(&mut app, 1);
+	until(&mut app, "the block to go", |app| app.session.pane(block).and_then(Pane::file).is_none());
+	// The close goes to the hub as the app draws; a window that opens the file
+	// before the hub dropped the text may keep it.
+	settle_for(&mut [&mut app], 2);
+	assert_eq!(found_in(&hub, &file), "original\n", "table {table}");
+}
+
+/// Save on the question about recovered text writes it, then closes.
+#[test]
+fn saving_recovered_text_as_its_last_block_closes_writes_it() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let file = file_in(dir.path(), "note.md", "original\n");
+	let hub = hub_after_a_crash(dir.path(), &file);
+	let (mut app, _) = window_on(&hub, dir.path());
+	let block = open_loaded(&mut app, &file);
+	assert!(!close_pane(&mut app, block), "closed the recovered text without asking");
+	answer_question(&mut app, 0);
+	until(&mut app, "the block to go", |app| app.session.pane(block).is_none());
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "mine original\n");
+}
+
 /// Closing an unsaved block again while it asks opens no second question;
 /// another block has its own, though its file has the same name. Once
 /// cancelled, closing asks again, and closing the tab instead takes over
@@ -2942,12 +3781,19 @@ fn ghost_preserving_edits_keep_the_suggestion_past_the_pause() {
 /// and the host's shell pane, the focused one.
 #[cfg(all(desktop, unix))]
 fn window_on_a_host(dir: &Path) -> (Tern, u64) {
-	use crate::daemon::client::Client;
-	let socket = crate::daemon::private_socket(dir);
-	let path = socket.clone();
+	let path = crate::daemon::private_socket(dir);
 	stencil_thread::Builder::new("tern-daemon", stencil_thread::Qos::User)
 		.spawn(move || crate::daemon::serve(&path))
 		.expect("spawn");
+	window_joining_the_host(dir)
+}
+
+/// A window on the daemon [`window_on_a_host`] started for `dir`, showing the
+/// sessions its other windows show.
+#[cfg(all(desktop, unix))]
+fn window_joining_the_host(dir: &Path) -> (Tern, u64) {
+	use crate::daemon::client::Client;
+	let socket = crate::daemon::private_socket(dir);
 	let deadline = Instant::now() + Duration::from_secs(5);
 	let (client, welcome) = loop {
 		match Client::connect_to(&socket) {

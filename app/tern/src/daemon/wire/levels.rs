@@ -228,8 +228,8 @@ use super::*;
 /// 103: a live screen carries the chunked message its program is in the
 /// middle of ([`SURFACE_CHUNKS_LEVEL`]).
 /// 104: the file hub runs every save asked and says which it answers, keeps
-/// text another window shows when one leaves it unsaved, and takes back any
-/// file's text, not only a note's ([`SAVE_ANSWERS_LEVEL`]).
+/// text another window shows and asks about when one leaves it unsaved, and
+/// takes back any file's text, not only a note's ([`SAVE_ANSWERS_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
@@ -341,8 +341,9 @@ pub const THUMBNAIL_LEVEL: u32 = 79;
 
 /// First level whose file hub says which save it answers.
 ///
-/// It also reads [`crate::files::wire::Request::Revert`]'s `leaving`, weighs
-/// any file's text a window gives back
+/// It also reads [`crate::files::wire::Request::Revert`]'s `leaving` and
+/// [`crate::files::wire::Request::Asks`], weighs any file's text a window
+/// gives back
 /// ([`crate::files::wire::Request::Recover`]) and tells a returning window
 /// what was last saved ([`crate::files::wire::Reply::Resumed`]).
 pub const SAVE_ANSWERS_LEVEL: u32 = 104;

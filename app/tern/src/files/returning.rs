@@ -70,6 +70,21 @@ fn dont_save_spares_a_window_that_was_away() {
 	assert!(a.files.dirty(a.doc) && drafts(&a).is_empty());
 }
 
+/// Text given up without a link, in a buffer whose unsaved text others dropped
+/// and typed in since: what is there now is not what was given up.
+#[test]
+fn text_given_up_while_away_leaves_what_was_typed_since() {
+	let (_dir, path, hub, mut a) = dropped_while_away();
+	let mut b = Window::open(&hub, &path);
+	type_known(&mut b, "theirs ");
+	b.files.disconnect(LOCAL);
+	dont_save(&mut a);
+	let doc = a.doc;
+	a.files.in_process(LOCAL, &hub);
+	a.until(|w| !w.files.dirty(doc));
+	assert_eq!(Window::open(&hub, &path).text(), "theirs base\n");
+}
+
 /// A window that quit holds no text: Don't Save in the last one drops it.
 #[test]
 fn dont_save_after_a_window_quit_drops_the_text() {

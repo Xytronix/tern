@@ -433,8 +433,22 @@ pub enum Request {
 		/// The file.
 		handle:  u64,
 		/// The window is about to close it: the changes stay while another
-		/// window shows them.
+		/// window that asks about them ([`Request::Asks`]) shows them.
 		leaving: bool,
+	},
+	/// Whether the window asks before `handle`'s unsaved text goes. Every
+	/// window counts as one that does until it says otherwise; one showing the
+	/// file in no file block (a board) does not, and holds no text given up
+	/// elsewhere. Sent to hubs from [`SAVE_ANSWERS_LEVEL`] on.
+	///
+	/// [`SAVE_ANSWERS_LEVEL`]: crate::daemon::wire::SAVE_ANSWERS_LEVEL
+	Asks {
+		/// The file.
+		handle:  u64,
+		/// The window's replica id.
+		replica: u64,
+		/// It asks.
+		asks:    bool,
 	},
 	/// Read `handle`'s file again in another encoding (a label
 	/// `encoding_rs` knows), dropping unsaved changes.
@@ -887,6 +901,9 @@ impl From<&Request> for pb::Request {
 			Request::Revert { handle, leaving } => {
 				Kind::Revert(w::Revert { handle: *handle, leaving: *leaving })
 			},
+			Request::Asks { handle, replica, asks } => {
+				Kind::Asks(w::Asks { handle: *handle, replica: *replica, asks: *asks })
+			},
 			Request::Reopen { handle, encoding } => {
 				Kind::Reopen(w::Reopen { handle: *handle, encoding: encoding.clone() })
 			},
@@ -1004,6 +1021,7 @@ impl TryFrom<pb::Request> for Request {
 			},
 			Kind::Revert(m) => Self::Revert { handle: m.handle, leaving: m.leaving },
 			Kind::Reopen(m) => Self::Reopen { handle: m.handle, encoding: m.encoding },
+			Kind::Asks(m) => Self::Asks { handle: m.handle, replica: m.replica, asks: m.asks },
 			Kind::Close(m) => Self::Close { handle: m.handle },
 			Kind::Stat(m) => Self::Stat { id: m.id, path: m.path },
 			Kind::DeleteNote(m) => Self::DeleteNote { path: m.path },
@@ -1870,6 +1888,7 @@ mod tests {
 			},
 			Request::Revert { handle: 15, leaving: false },
 			Request::Revert { handle: 15, leaving: true },
+			Request::Asks { handle: 15, replica: 4, asks: true },
 			Request::Reopen { handle: 16, encoding: String::from("windows-1252") },
 			Request::Close { handle: 17 },
 			Request::Stat { id: 18, path: String::from("/d") },

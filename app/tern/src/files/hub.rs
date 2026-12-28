@@ -952,6 +952,8 @@ enum Msg {
 		version: u64,
 		/// The path the window was told.
 		path:    String,
+		/// It was told the buffer had no unsaved text.
+		clean:   bool,
 	},
 	/// A save finished.
 	Saved {
@@ -1178,8 +1180,17 @@ struct Replica {
 	conn:    Option<u64>,
 	/// The connection its text is on the way to ([`State::attach`]).
 	opening: Option<u64>,
+	/// Its window asks before the unsaved text goes ([`Request::Asks`]).
+	asks:    bool,
 	/// The last sequence number applied.
 	seq:     u64,
+}
+
+impl Replica {
+	/// The connection that shows it or is about to.
+	fn on(&self) -> Option<u64> {
+		self.conn.or(self.opening)
+	}
 }
 
 /// A logged change.
@@ -1431,6 +1442,11 @@ struct Entry {
 	/// The version its unsaved text was last dropped at (Revert, Don't Save):
 	/// a window that saw only what came before may hold text it lacks.
 	dropped:     u64,
+	/// The version a window last gave up the unsaved text at, and its
+	/// connection until another window that asks about the text keeps it
+	/// ([`AUTO`] from then on). The text goes after the saves asked before and
+	/// those windows, unless it changed since ([`State::drop_given_up`]).
+	given_up:    Option<(u64, u64)>,
 	/// Whose the last changes are, all in a row, and the version before them:
 	/// nobody else changed it since.
 	tail:        (u64, u64),
@@ -1525,6 +1541,7 @@ impl Entry {
 			early: Vec::new(),
 			was: None,
 			dropped: 0,
+			given_up: None,
 			tail: (0, 0),
 			closing: false,
 			delete: false,
@@ -1779,6 +1796,24 @@ impl Entry {
 	/// Whether a window shows it.
 	fn shown(&self) -> bool {
 		self.replicas.iter().any(|r| r.conn.is_some())
+	}
+
+	/// Whether its text was given up and nothing changed or wrote it since.
+	fn is_given_up(&self) -> bool {
+		!self.is_clean()
+			&& self
+				.given_up
+				.is_some_and(|(version, _)| version == self.version())
+	}
+
+	/// Whether a window that asks before unsaved text goes shows it, or is about
+	/// to. Not the one that gave the text up, though it opened the file again.
+	fn asked(&self) -> bool {
+		let gave = self.given_up.map(|(_, conn)| conn);
+		self
+			.replicas
+			.iter()
+			.any(|r| r.asks && r.on().is_some() && r.on() != gave)
 	}
 
 	/// Applies and logs the sequenced edit, keeping the language server in
@@ -2178,11 +2213,11 @@ impl State {
 				self.loaded(handle, result);
 				self.next_rename();
 			},
-			Msg::Attached { handle, conn, replica, version, path } => {
+			Msg::Attached { handle, conn, replica, version, path, clean } => {
 				if let Some(entry) = self.files.get_mut(&handle) {
 					entry.attaching -= 1;
 				}
-				self.attached(handle, conn, replica, version, &path);
+				self.attached(handle, conn, replica, version, &path, clean);
 				self.next_rename();
 			},
 			Msg::Saved { handle, version, conn, saves, own, to, result } => {
@@ -2242,11 +2277,13 @@ impl State {
 				self.tell_stat(conn, id, &path);
 			},
 			Msg::Checked { handle, version, path, kind, check } => {
-				// Another window came for the text its last one left.
-				let kept = matches!(kind, CheckKind::Leave(conn) if self.shown_elsewhere(conn, handle));
 				if let Some(entry) = self.files.get_mut(&handle) {
+					// Another window came for the text its last one left, or it
+					// changed. What a save under way leaves is looked at after it.
+					let kept = matches!(kind, CheckKind::Leave)
+						&& (!entry.is_given_up() || entry.asked() || entry.saving);
 					// Only a buffer with unsaved text has any to drop.
-					let asked = matches!(kind, CheckKind::Revert(_) | CheckKind::Leave(_)) && !kept;
+					let asked = matches!(kind, CheckKind::Revert(_) | CheckKind::Leave) && !kept;
 					let unsaved = !entry.is_clean();
 					if kept {
 						self.checked(handle, version, Check::Unchanged);
@@ -2306,13 +2343,20 @@ impl State {
 		}
 		let now = Instant::now();
 		for entry in self.files.values_mut() {
+			let mut went = false;
 			for replica in &mut entry.replicas {
-				if replica.conn == Some(conn) {
-					replica.conn = None;
+				if replica.on() == Some(conn) {
+					(replica.conn, replica.opening) = (None, None);
+					went = true;
 				}
-				if replica.opening == Some(conn) {
-					replica.opening = None;
-				}
+			}
+			// The last window that kept the text went without giving it up: it is
+			// there for the next one.
+			if went
+				&& entry.given_up.is_some_and(|(_, gave)| gave == AUTO)
+				&& entry.replicas.iter().all(|r| r.on().is_none())
+			{
+				entry.given_up = None;
 			}
 			entry.early.retain(|given| given.conn != conn);
 			if let Some(waiters) = &mut entry.loading {
@@ -2321,6 +2365,17 @@ impl State {
 			if !entry.shown() && entry.idle_since.is_none() {
 				entry.idle_since = Some(now);
 			}
+		}
+		// Text nobody shows waits for the window that went; what is left to one
+		// that does not ask about it does not.
+		let given_up: Vec<u64> = self
+			.files
+			.iter()
+			.filter(|(_, e)| e.is_given_up() && e.replicas.iter().any(|r| r.on().is_some()))
+			.map(|(&h, _)| h)
+			.collect();
+		for handle in given_up {
+			self.drop_given_up(handle);
 		}
 	}
 
@@ -2358,15 +2413,6 @@ impl State {
 	/// Sends `reply` to every window showing `handle`.
 	fn broadcast(&self, handle: u64, reply: &Reply) {
 		self.broadcast_but(handle, &[], reply);
-	}
-
-	/// Whether a window other than `conn`'s shows `handle` or is about to.
-	fn shown_elsewhere(&self, conn: u64, handle: u64) -> bool {
-		self.files.get(&handle).is_some_and(|e| {
-			e.replicas
-				.iter()
-				.any(|r| r.conn.or(r.opening).is_some_and(|c| c != conn))
-		})
 	}
 
 	/// Sends `reply` to every window showing `handle` but the ones that
@@ -2525,20 +2571,30 @@ impl State {
 				}
 			},
 			Request::Revert { handle, leaving: true } => {
-				if self.shown_elsewhere(conn, handle) || !self.may_edit(conn, handle) {
+				if !self.may_edit(conn, handle) {
 					return;
 				}
-				if let Some(entry) = self.files.get_mut(&handle)
-					&& !entry.is_clean()
-				{
-					// A window that is away does not hold the text up: one that
-					// comes back opens the file again and gives back its own
-					// ([`Request::Recover`]).
-					entry
-						.replicas
-						.retain(|r| r.conn.is_some() || r.opening.is_some());
+				if let Some(entry) = self.files.get_mut(&handle) {
+					// It asked about the text, and had its answer.
+					if let Some(own) = entry.replicas.iter_mut().find(|r| r.on() == Some(conn)) {
+						own.asks = false;
+					}
+					if !entry.is_clean() {
+						entry.given_up = Some((entry.version(), conn));
+						self.drop_given_up(handle);
+					}
 				}
-				self.check(handle, CheckKind::Leave(conn));
+			},
+			Request::Asks { handle, replica, asks } => {
+				if let Some(entry) = self.files.get_mut(&handle)
+					&& let Some(own) = entry
+						.replicas
+						.iter_mut()
+						.find(|r| r.id == replica && r.on() == Some(conn))
+				{
+					own.asks = asks;
+					self.drop_given_up(handle);
+				}
 			},
 			Request::Reopen { handle, encoding } => {
 				if !self.may_edit(conn, handle) {
@@ -3122,6 +3178,7 @@ impl State {
 				id:      replica,
 				conn:    None,
 				opening: Some(conn),
+				asks:    true,
 				seq:     0,
 			});
 			entry.idle_since = None;
@@ -3149,6 +3206,7 @@ impl State {
 				id:      replica,
 				conn:    Some(conn),
 				opening: None,
+				asks:    true,
 				seq:     0,
 			});
 			let meta = entry.meta(access);
@@ -3172,6 +3230,7 @@ impl State {
 			id:      replica,
 			conn:    Some(conn),
 			opening: None,
+			asks:    true,
 			seq:     0,
 		});
 		let public = entry.public();
@@ -3363,7 +3422,7 @@ impl State {
 		// Told before the text: a window that lost its link right after it
 		// must not take a note in conflict for one its file is behind on.
 		let outside = entry.seen.filter(|_| entry.disputed());
-		let path = meta.path.clone();
+		let (path, clean) = (meta.path.clone(), meta.clean);
 		self.pool.run(move || {
 			let size = rope.len() as u64;
 			sink.send(Reply::Meta { id, handle, replica, meta, version, size });
@@ -3371,13 +3430,21 @@ impl State {
 				sink.send(outside.reply(handle, version));
 			}
 			stream(&rope, handle, &sink);
-			let _ = tx.send(Msg::Attached { handle, conn, replica, version, path });
+			let _ = tx.send(Msg::Attached { handle, conn, replica, version, path, clean });
 		});
 	}
 
 	/// Connection `conn` has the snapshot at `version`, of the buffer as
-	/// `path`: the changes since, then it is live.
-	fn attached(&mut self, handle: u64, conn: u64, replica: u64, version: u64, path: &str) {
+	/// `path` and as `clean` or not: the changes since, then it is live.
+	fn attached(
+		&mut self,
+		handle: u64,
+		conn: u64,
+		replica: u64,
+		version: u64,
+		path: &str,
+		clean: bool,
+	) {
 		if !self.conns.contains_key(&conn) {
 			// It left meanwhile: the replica waits for it detached.
 			return;
@@ -3390,18 +3457,23 @@ impl State {
 			self.attach(handle, conn, 0, replica);
 			return;
 		}
-		if let Some(r) = entry.replicas.iter_mut().find(|r| r.id == replica) {
+		// Not once its window took it over on another connection.
+		let coming = |r: &&mut Replica| r.id == replica && r.opening == Some(conn);
+		if let Some(r) = entry.replicas.iter_mut().find(coming) {
 			r.conn = Some(conn);
 			r.opening = None;
 		} else {
 			return;
 		}
+		// Another window's close may have found nobody showing it.
+		entry.idle_since = None;
 		let entry = &self.files[&handle];
 		for logged in entry.log.iter().filter(|l| l.version > version) {
 			self.send(conn, edited(handle, logged));
 		}
-		// Renamed while the text went out.
-		if entry.public() != path
+		// Renamed, or its unsaved text written or dropped, while the text went
+		// out.
+		if (entry.public() != path || !clean && entry.is_clean())
 			&& let Some(replica) = entry.replicas.iter().find(|r| r.id == replica)
 		{
 			self.tell_meta(handle, entry, replica);
@@ -3434,6 +3506,22 @@ impl State {
 	/// Picks up `handle` for `conn` from `version`, or opens `path` afresh
 	/// when that history is gone.
 	fn resume(&mut self, conn: u64, id: u64, path: &str, handle: u64, replica: u64, version: u64) {
+		// A window that is back before its old connection was found dead: that
+		// one shows nothing any more.
+		let edits = |c: &Conn| c.access == Access::Edit;
+		if handle >> HUB_BITS != 0
+			&& self.conns.get(&conn).is_some_and(edits)
+			&& let Some(entry) = self.files.get_mut(&handle)
+			&& let Some(own) = entry
+				.replicas
+				.iter_mut()
+				.find(|r| r.id == replica && r.on().is_some_and(|c| c != conn))
+		{
+			(own.conn, own.opening) = (None, None);
+			if !entry.shown() && entry.idle_since.is_none() {
+				entry.idle_since = Some(Instant::now());
+			}
+		}
 		let live = self.files.get(&handle).is_some_and(|e| {
 			e.loading.is_none()
 				// A handle of this hub's names the buffer whatever its path is by
@@ -3805,6 +3893,7 @@ impl State {
 				entry.restored = false;
 				entry.seen = None;
 				if entry.is_clean() {
+					entry.given_up = None;
 					entry.journal_at = None;
 					if let Some(dir) = &self.journals {
 						journal::remove(dir, &journal);
@@ -3913,6 +4002,8 @@ impl State {
 				.and_then(|e| e.save_next.pop_front())
 		{
 			self.start_save(handle, save);
+		} else {
+			self.drop_given_up(handle);
 		}
 	}
 
@@ -4571,6 +4662,34 @@ impl State {
 		});
 	}
 
+	/// Has the text of `handle` a window gave up ([`Entry::given_up`]) go, from
+	/// the windows that still show it too, once no save asked before runs and no
+	/// window asks about it.
+	fn drop_given_up(&mut self, handle: u64) {
+		let Some(entry) = self.files.get_mut(&handle) else {
+			return;
+		};
+		if !entry.is_given_up() {
+			return;
+		}
+		if entry.asked() {
+			// Kept: the window that gave it up may come back for it too.
+			entry.given_up = Some((entry.version(), AUTO));
+			return;
+		}
+		if entry.saving || !entry.save_next.is_empty() {
+			return;
+		}
+		// A window that is away does not hold the text up: one that comes back
+		// opens the file again and gives back its own ([`Request::Recover`]).
+		entry.replicas.retain(|r| r.on().is_some());
+		if entry.replicas.is_empty() && entry.note.is_none() {
+			self.drop_entry(handle);
+		} else {
+			self.check(handle, CheckKind::Leave);
+		}
+	}
+
 	/// Connection `conn` closed `handle`: the last window closing it drops
 	/// the buffer.
 	fn close(&mut self, conn: u64, handle: u64) {
@@ -4602,8 +4721,11 @@ impl State {
 			}
 		} else if last && !entry.saving {
 			self.drop_entry(handle);
-		} else if !entry.shown() && entry.idle_since.is_none() {
-			entry.idle_since = Some(Instant::now());
+		} else {
+			if !entry.shown() && entry.idle_since.is_none() {
+				entry.idle_since = Some(Instant::now());
+			}
+			self.drop_given_up(handle);
 		}
 	}
 
@@ -5193,9 +5315,9 @@ enum CheckKind {
 	/// Revert (or reopen in this encoding): follow the file whatever the
 	/// buffer holds.
 	Revert(Option<&'static Encoding>),
-	/// This connection leaves the file without saving: a revert, unless
-	/// another window shows the file by the time it is compared.
-	Leave(u64),
+	/// Its unsaved text was given up ([`State::drop_given_up`]): a revert,
+	/// unless a window asks about the text by the time it is compared.
+	Leave,
 }
 
 /// A comparison to run on a worker.
@@ -5227,7 +5349,7 @@ impl CheckJob {
 		};
 		match self.kind {
 			CheckKind::Revert(encoding) => self.reload(encoding.unwrap_or(self.text.encoding)),
-			CheckKind::Leave(_) => self.reload(self.text.encoding),
+			CheckKind::Leave => self.reload(self.text.encoding),
 			CheckKind::Restore => {
 				let (stat, hash) = match disk::hash(&self.path) {
 					Ok(value) => value,
@@ -5368,9 +5490,13 @@ mod tests {
 		entry.clean = Some(0);
 		entry.saved_since = true;
 		entry.unsaid = vec![(1, 3)];
-		entry
-			.replicas
-			.push(Replica { id: 7, conn: Some(1), opening: None, seq: 0 });
+		entry.replicas.push(Replica {
+			id:      7,
+			conn:    Some(1),
+			opening: None,
+			asks:    true,
+			seq:     0,
+		});
 		state.files.insert(42, entry);
 		state.paths.insert(path.clone(), 42);
 		state.renames.push_back(Rename {
@@ -5490,7 +5616,7 @@ mod tests {
 		for (id, conn) in [(7, 1), (8, 2)] {
 			entry
 				.replicas
-				.push(Replica { id, conn: Some(conn), opening: None, seq: 0 });
+				.push(Replica { id, conn: Some(conn), opening: None, asks: true, seq: 0 });
 		}
 		state.files.insert(HANDLE, entry);
 		state.paths.insert(path, HANDLE);
@@ -5515,7 +5641,8 @@ mod tests {
 		for compared in [false, true] {
 			let (mut state, _replies) = shared();
 			types(&mut state, 1, 1, "mine ");
-			let opening = Replica { id: 9, conn: None, opening: Some(2), seq: 0 };
+			let opening =
+				Replica { id: 9, conn: None, opening: Some(2), asks: true, seq: 0 };
 			state.files.get_mut(&HANDLE).unwrap().replicas.pop();
 			if compared {
 				state.request(1, Request::Revert { handle: HANDLE, leaving: true });
@@ -5529,7 +5656,7 @@ mod tests {
 					handle: HANDLE,
 					version,
 					path,
-					kind: CheckKind::Leave(1),
+					kind: CheckKind::Leave,
 					check: Check::Reload {
 						changes,
 						disk: at(1),
@@ -5887,5 +6014,193 @@ mod tests {
 			resolve(&missing, false).expect_err("missing").kind(),
 			std::io::ErrorKind::NotFound
 		);
+	}
+
+	/// Buffer `SHOWN`, clean, of a file no window shows yet, with windows 1 and
+	/// 2 there; and what its own workers tell the hub.
+	fn unshown() -> (State, flume::Receiver<Msg>, PathBuf) {
+		let (tx, told) = flume::unbounded();
+		let mut state = State::new(tx, Pool::start(1).unwrap(), None, None, Notes::new(None));
+		for conn in [1, 2] {
+			state.handle(Msg::Join(conn, Access::Edit, Sink::Values(Arc::new(|_| {}))));
+		}
+		let path = PathBuf::from("/gone/shown.txt");
+		let mut entry = Entry::new(path.clone(), Rope::from("base"), TextMeta::default());
+		entry.disk = Some(at(1));
+		state.files.insert(SHOWN, entry);
+		state.paths.insert(path.clone(), SHOWN);
+		(state, told, path)
+	}
+
+	const SHOWN: u64 = 5 << 32 | 0x2b;
+
+	/// The text one window asked for has arrived there.
+	fn arrives(state: &mut State, told: &flume::Receiver<Msg>) {
+		let msg = told
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.expect("the text went out");
+		assert!(matches!(msg, Msg::Attached { .. }));
+		state.handle(msg);
+	}
+
+	/// One window closes the file while its text is on the way to another: the
+	/// buffer that one then shows is not dropped as idle.
+	#[test]
+	fn a_buffer_opened_as_another_window_closes_it_is_not_idle() {
+		let (mut state, told, path) = unshown();
+		state.resolved(1, 1, Ok((path.clone(), true)), None, None);
+		arrives(&mut state, &told);
+		state.resolved(2, 2, Ok((path, true)), None, None);
+		state.request(1, Request::Close { handle: SHOWN });
+		arrives(&mut state, &told);
+		let entry = state.files.get_mut(&SHOWN).expect("window 2 shows it");
+		assert!(entry.replicas.iter().any(|r| r.conn == Some(2)));
+		// Two minutes on.
+		if let Some(at) = &mut entry.idle_since {
+			*at -= super::LINGER;
+		}
+		state.timers();
+		assert!(state.files.contains_key(&SHOWN), "dropped under the window showing it");
+	}
+
+	/// A window that opened the file twice closes one of the two: the other
+	/// stays.
+	#[test]
+	fn closing_one_copy_leaves_the_other_of_the_same_window() {
+		let (mut state, told, path) = unshown();
+		for id in [1, 2] {
+			state.resolved(1, id, Ok((path.clone(), true)), None, None);
+			arrives(&mut state, &told);
+		}
+		let later = state.files[&SHOWN].replicas[1].id;
+		state.request(1, Request::Close { handle: SHOWN });
+		let left: Option<Vec<u64>> = state
+			.files
+			.get(&SHOWN)
+			.map(|e| e.replicas.iter().map(|r| r.id).collect());
+		assert_eq!(left, Some(vec![later]));
+	}
+
+	/// Text one window gave up and another kept is there for the next window
+	/// once that one went away, though the next one asks nothing about it.
+	#[test]
+	fn text_kept_by_a_window_that_went_is_not_dropped_by_a_board() {
+		let (mut state, told, path) = unshown();
+		for (id, conn) in [(7, 1), (8, 2)] {
+			let replica = Replica { id, conn: Some(conn), opening: None, asks: true, seq: 0 };
+			state.files.get_mut(&SHOWN).unwrap().replicas.push(replica);
+		}
+		let changes = stencil_textbuf::ChangeSet::insert(4, 0, "mine ");
+		state.request(2, Request::Edit { handle: SHOWN, base: 0, seq: 1, changes });
+		state.request(1, Request::Revert { handle: SHOWN, leaving: true });
+		state.request(1, Request::Close { handle: SHOWN });
+		state.leave(2);
+
+		state.resolved(1, 1, Ok((path, true)), None, None);
+		let replica = state.files[&SHOWN].replicas[1].id;
+		state.request(1, Request::Asks { handle: SHOWN, replica, asks: false });
+		arrives(&mut state, &told);
+		let entry = &state.files[&SHOWN];
+		assert!(!entry.checking, "about to be dropped");
+		assert_eq!(entry.rope.to_string(), "mine base");
+	}
+
+	/// Text given up while a save runs goes with it, though the save failed.
+	#[test]
+	fn text_discarded_during_a_save_goes_when_the_save_ends() {
+		discarded_during_a_failing_save(true);
+	}
+
+	/// As above, asking only what the next window finds: no unsaved text.
+	#[test]
+	fn text_discarded_during_a_failing_save_is_not_found_again() {
+		discarded_during_a_failing_save(false);
+	}
+
+	fn discarded_during_a_failing_save(gone: bool) {
+		let (mut state, told, _) = unshown();
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("a.txt");
+		std::fs::write(&path, "base").unwrap();
+		let entry = state.files.get_mut(&SHOWN).unwrap();
+		entry.path = path;
+		for (id, conn) in [(7, Some(1)), (8, None)] {
+			entry
+				.replicas
+				.push(Replica { id, conn, opening: None, asks: true, seq: 0 });
+		}
+		let changes = stencil_textbuf::ChangeSet::insert(4, 0, "mine ");
+		state.request(1, Request::Edit { handle: SHOWN, base: 0, seq: 1, changes });
+		let entry = state.files.get_mut(&SHOWN).unwrap();
+		assert_eq!((entry.rope.to_string().as_str(), entry.is_clean()), ("mine base", false));
+		entry.saving = true;
+		state.request(1, Request::Revert { handle: SHOWN, leaving: true });
+		state.request(1, Request::Close { handle: SHOWN });
+		assert!(state.files.contains_key(&SHOWN), "the save still needs it");
+		state.handle(Msg::Saved {
+			handle:  SHOWN,
+			version: 1,
+			conn:    1,
+			saves:   vec![1],
+			own:     true,
+			to:      None,
+			result:  Err(SaveFailure::Error(Error::NotFound)),
+		});
+		while let Ok(msg) = told.recv_timeout(std::time::Duration::from_millis(500)) {
+			state.handle(msg);
+		}
+		let left = state
+			.files
+			.get(&SHOWN)
+			.map(|e| (e.rope.to_string(), e.is_clean()));
+		if gone {
+			assert_eq!(left, None);
+		} else {
+			assert!(left.is_none() || left == Some((String::from("base"), true)), "{left:?}");
+		}
+	}
+
+	/// A window back on a new connection before the hub dropped its old one:
+	/// its own old copy does not keep the text it gives up.
+	#[test]
+	fn dont_save_after_a_quick_reconnect_drops_the_text() {
+		let (mut state, told, _) = unshown();
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().canonicalize().unwrap().join("a.txt");
+		std::fs::write(&path, "base").unwrap();
+		let was = state.paths.drain().next().unwrap().0;
+		assert_eq!(was, PathBuf::from("/gone/shown.txt"));
+		state.paths.insert(path.clone(), SHOWN);
+		let entry = state.files.get_mut(&SHOWN).unwrap();
+		entry.path = path.clone();
+		entry.replicas.push(Replica {
+			id:      7,
+			conn:    Some(1),
+			opening: None,
+			asks:    true,
+			seq:     0,
+		});
+		let changes = stencil_textbuf::ChangeSet::insert(4, 0, "mine ");
+		state.request(1, Request::Edit { handle: SHOWN, base: 0, seq: 1, changes });
+		let entry = &state.files[&SHOWN];
+		assert_eq!((entry.rope.to_string().as_str(), entry.is_clean()), ("mine base", false));
+		// The same window, as connection 2; 1 still counts as there.
+		let (id, path) = (1, path.to_str().unwrap().to_owned());
+		state.request(2, Request::Resume { id, path, handle: SHOWN, replica: 7, version: 1 });
+		let settle = |state: &mut State| {
+			while let Ok(msg) = told.recv_timeout(std::time::Duration::from_millis(500)) {
+				state.handle(msg);
+			}
+		};
+		settle(&mut state);
+		state.request(2, Request::Revert { handle: SHOWN, leaving: true });
+		state.request(2, Request::Close { handle: SHOWN });
+		settle(&mut state);
+		state.leave(1);
+		let left = state
+			.files
+			.get(&SHOWN)
+			.map(|e| (e.rope.to_string(), e.is_clean()));
+		assert!(left.is_none() || left == Some((String::from("base"), true)), "{left:?}");
 	}
 }

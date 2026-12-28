@@ -289,8 +289,18 @@ message Request {
   message Revert {
     uint64 handle = 1;
     // The window is about to close the file: the changes stay while another
-    // window shows it.
+    // window that asks about them (`Asks`) shows it.
     bool leaving = 2;
+  }
+  // Whether the window asks before a file's unsaved text goes: one with a file
+  // block on it does, as every window counts until it says otherwise. One with
+  // only another block (a board) does not, and holds no text given up
+  // elsewhere. From level 104.
+  message Asks {
+    uint64 handle = 1;
+    // The window's replica id.
+    uint64 replica = 2;
+    bool asks = 3;
   }
   // Read a file again in another encoding, dropping unsaved changes.
   message Reopen {
@@ -431,6 +441,7 @@ message Request {
     Thumbnail thumbnail = 23;
     Recover recover = 24;
     Moved moved = 25;
+    Asks asks = 26;
   }
 }
 

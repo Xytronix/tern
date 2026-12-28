@@ -43,7 +43,7 @@ pub(super) fn state_of(doc: &Doc, client: &client::Files) -> DocState {
 		disk_seq:  doc.disk_seq,
 		clean:     !client.dirty(doc.id),
 		missing:   doc.text.is_some() && doc.disk.is_none(),
-		read_only: doc.read_only.clone(),
+		read_only: doc.read_only.clone().or_else(|| client.leaving(doc.id)),
 		lossy:     text.as_ref().is_some_and(|t| t.meta.lossy),
 		failed:    doc.error.clone(),
 	}
@@ -236,7 +236,10 @@ pub(super) fn flush_handles(app: &mut Tern) -> bool {
 			Load::Ready if doc.text.is_none() => {
 				Some(stencil_i18n::tr!("files_carly.file_handles.the_file_is_not_text").into_owned())
 			},
-			Load::Ready => doc.read_only.clone(),
+			Load::Ready => doc
+				.read_only
+				.clone()
+				.or_else(|| app.files.client.leaving(id)),
 		};
 		let text = doc.text.clone();
 		if let Some(why) = refused {

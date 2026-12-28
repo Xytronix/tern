@@ -753,6 +753,16 @@ struct Doc {
 	resuming: Option<u64>,
 	/// The hub refused its changes.
 	refused:  bool,
+	/// The window asks before its unsaved text goes ([`Files::set_asks`]).
+	asks:     bool,
+	/// The user gave up the unsaved text ([`Files::discard`]), and nothing
+	/// changed since: the window does not ask about it once more.
+	given_up: bool,
+	/// What its hub knows of that (`None`: maybe not what it was last told).
+	told:     Option<bool>,
+	/// Its open waits for the window's copy of the file that is closing
+	/// ([`Files::letting_go`]).
+	waiting:  bool,
 }
 
 /// The window's file contents on every host (see the [module docs](self)).
@@ -966,7 +976,7 @@ impl Files {
 		let path = path_string(&file.path);
 		self.docs.insert(doc, Doc {
 			host: file.host,
-			path: path.clone(),
+			path,
 			handle: None,
 			replica: 0,
 			sync: ot::Client::new(0),
@@ -987,9 +997,13 @@ impl Files {
 			settling: false,
 			resuming: None,
 			refused: false,
+			asks: true,
+			given_up: false,
+			told: None,
+			waiting: false,
 		});
 		self.tickets.insert(doc, Ticket::Open);
-		self.ask(file.host, doc, Request::Open { id: doc, path, create });
+		self.ask_open(doc);
 		doc
 	}
 
@@ -1379,13 +1393,46 @@ impl Files {
 		}
 	}
 
-	/// Drops document `doc`'s state.
+	/// Drops document `doc`'s state. The same file opened again meanwhile is
+	/// asked for once nothing of this one is in its way.
 	fn forget(&mut self, doc: u64) {
 		if let Some(d) = self.docs.remove(&doc)
 			&& let Some(handle) = d.handle
 		{
-			self.by_handle.remove(&(d.host, handle));
+			self.unname(d.host, handle, doc);
 		}
+		let waiting: Vec<u64> = self
+			.docs
+			.iter()
+			.filter(|(_, d)| d.waiting)
+			.map(|(&id, _)| id)
+			.collect();
+		for doc in waiting {
+			self.ask_open(doc);
+		}
+	}
+
+	/// `handle` names `doc` no more; another document may have it by now.
+	fn unname(&mut self, host: HostId, handle: u64, doc: u64) {
+		if self.by_handle.get(&(host, handle)) == Some(&doc) {
+			self.by_handle.remove(&(host, handle));
+		}
+	}
+
+	/// Whether the window still has to let go of a closed copy of `doc`'s file.
+	/// The hub tells the copies of one connection apart by their order alone:
+	/// it would take what is typed in `doc` for the closed one's.
+	fn letting_go(&self, doc: u64) -> bool {
+		self.docs.get(&doc).is_some_and(|d| {
+			self.links.get(&d.host).is_some_and(Link::answers_saves)
+				&& self.docs.iter().any(|(&id, other)| {
+					id != doc
+						&& other.host == d.host
+						&& other.handle.is_some()
+						&& other.closing()
+						&& same_path(&other.path, &d.path)
+				})
+		})
 	}
 
 	/// The window changed `doc`'s replica by `changes` (against the text
@@ -1397,6 +1444,46 @@ impl Files {
 		};
 		d.sync.local(changes);
 		self.pump(doc);
+		self.changed(doc);
+	}
+
+	/// `doc`'s text is not the one the user gave up any more.
+	fn changed(&mut self, doc: u64) {
+		if let Some(d) = self.docs.get_mut(&doc)
+			&& std::mem::take(&mut d.given_up)
+		{
+			self.tell_asks(doc);
+		}
+	}
+
+	/// Whether the window asks its user before `doc`'s unsaved text goes: a file
+	/// block shows it. A board asks nothing, so it holds no text given up
+	/// elsewhere.
+	pub fn set_asks(&mut self, doc: u64, asks: bool) {
+		if let Some(d) = self.docs.get_mut(&doc)
+			&& d.asks != asks
+		{
+			d.asks = asks;
+			d.given_up &= !asks;
+			self.tell_asks(doc);
+		}
+	}
+
+	/// Tells `doc`'s hub whether the window asks about it, unless it knows.
+	fn tell_asks(&mut self, doc: u64) {
+		let Some(d) = self.docs.get_mut(&doc) else {
+			return;
+		};
+		let asks = d.asks && !d.given_up;
+		if d.told != Some(asks)
+			&& d.resuming.is_none()
+			&& let (Some(handle), Some(link)) = (d.handle, self.links.get(&d.host))
+			&& link.up()
+			&& link.answers_saves()
+		{
+			d.told = Some(asks);
+			link.send(Request::Asks { handle, replica: d.replica, asks });
+		}
 	}
 
 	/// Reads `doc` again from its hub once its replica is out of step with
@@ -1430,20 +1517,26 @@ impl Files {
 			self.tickets.remove(&before);
 		}
 		self.tickets.insert(ticket, Ticket::Resume(doc));
-		let old = d.handle.take();
+		let (host, old) = (d.host, d.handle.take());
 		if let Some(handle) = old {
-			self.by_handle.remove(&(d.host, handle));
 			d.was = handle >> HUB_BITS << HUB_BITS;
+			self.unname(host, handle, doc);
 		}
 		old
 	}
 
 	/// Asks for `doc`, which has no buffer, by its path: under the ticket it
-	/// is read again with, else its own.
+	/// is read again with, else its own, and then not before the window let go
+	/// of the copy it closed.
 	fn ask_open(&mut self, doc: u64) {
+		let waiting = self.letting_go(doc);
 		let Some(d) = self.docs.get_mut(&doc) else {
 			return;
 		};
+		d.waiting = waiting && d.resuming.is_none();
+		if d.waiting {
+			return;
+		}
 		d.astray = false;
 		let (host, id) = (d.host, d.resuming.unwrap_or(doc));
 		let request = Request::Open { id, path: d.path.clone(), create: d.create };
@@ -1805,12 +1898,26 @@ impl Files {
 	}
 
 	/// The window leaves `doc` without saving: its unsaved changes go, unless
-	/// another window shows them, which then asks about them itself. An older
-	/// hub cannot tell and is asked nothing ([`Files::pump`]): it drops the text
-	/// once the last window closes the file.
+	/// another window shows them and asks about them itself
+	/// ([`Files::set_asks`]). What the hub does not have yet stays here, unless
+	/// a save asked before needs it. An older hub cannot tell and is asked
+	/// nothing ([`Files::pump`]): it drops the text once the last window closes
+	/// the file.
 	pub fn discard(&mut self, doc: u64) {
 		self.forsake(doc);
+		if let Some(d) = self.docs.get_mut(&doc) {
+			d.given_up = true;
+		}
 		self.hold(doc, Held::Revert { leaving: true });
+	}
+
+	/// Why `doc` takes no change from a view that asks nothing about unsaved text
+	/// (a board): its hub has yet to hear that the text here was given up, and
+	/// what goes in before that goes with it.
+	pub fn leaving(&self, doc: u64) -> Option<String> {
+		let d = self.docs.get(&doc)?;
+		let link = self.links.get(&d.host);
+		(d.leaves() && link.is_none_or(Link::answers_saves)).then(|| link_down().to_string())
 	}
 
 	/// The user drops file `doc`'s unsaved text: what waits to go back to its
@@ -1946,6 +2053,9 @@ impl Files {
 		if !link.up() || d.resuming.is_some() || d.refused || d.sync.inflight_seq().is_some() {
 			return;
 		}
+		if link.answers_saves() && d.closing() && d.leaves() {
+			d.sync = ot::Client::new(d.sync.version());
+		}
 		if let Some(out) = d.sync.send() {
 			link.send(Request::Edit {
 				handle,
@@ -1977,6 +2087,9 @@ impl Files {
 				continue;
 			}
 			closed |= matches!(held, Held::Close);
+			if matches!(held, Held::Revert { leaving: true }) {
+				d.told = Some(false);
+			}
 			link.send(match held {
 				Held::Save { save, to, over, create_dirs, late } => {
 					let version = d.sync.version();
@@ -2205,10 +2318,16 @@ impl Files {
 				let was = old.unwrap_or_else(|| if d.is_note() { 0 } else { d.was });
 				let recovers = link.is_some_and(|l| l.recovers(d.is_note()));
 				// The buffer whose text the user dropped is gone: this one has only
-				// what others typed, unless it is as its journal left it.
+				// what others typed, unless it is as its journal left it. So may
+				// the very one, changed since this window's copy of it went.
 				let other = d.forsaken()
-					&& old.is_some_and(|old| old != handle)
-					&& !(meta.restored && version == 0);
+					&& old.is_some_and(|old| {
+						if old == handle {
+							d.closing() && version != d.sync.version()
+						} else {
+							!(meta.restored && version == 0)
+						}
+					});
 				let dirty = d.restart(was, &meta, version, recovers);
 				d.replica = replica;
 				if follows && resumed.is_some() && d.path != meta.path && !d.is_note() {
@@ -2221,7 +2340,10 @@ impl Files {
 				d.total = size;
 				d.resuming = None;
 				d.refused = false;
+				d.told = Some(true);
 				self.by_handle.insert((host, handle), doc);
+				self.tell_asks(doc);
+				let d = self.docs.get_mut(&doc).expect("looked up above");
 				if resumed.is_none() {
 					self
 						.events
@@ -2405,6 +2527,7 @@ impl Files {
 				self
 					.events
 					.push(FileEvent::Edited { doc, changes, origin, ack: false });
+				self.changed(doc);
 			},
 			Reply::Saved { handle, version, disk, save } => {
 				let Some(doc) = self.doc_of(host, handle) else {
@@ -2509,11 +2632,16 @@ impl Files {
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
 				d.refused = true;
 				self.fail_saves(doc, true, Error::Io(reason.clone()));
+				let mut closed = false;
 				if let Some(d) = self.docs.get_mut(&doc) {
+					closed = d.closing();
 					d.held.clear();
 				}
 				self.draft_lost(doc);
 				self.events.push(FileEvent::Refused { doc, reason });
+				if closed {
+					self.close(doc);
+				}
 			},
 			Reply::Failed { id, error } => {
 				if let Some(at) = self.renames.iter().position(|r| r.id == id) {
@@ -2669,6 +2797,7 @@ impl Files {
 					return;
 				};
 				d.resuming = None;
+				d.told = None;
 				if let Some(to) = d.asked.take()
 					&& !d.is_note()
 				{
@@ -2686,11 +2815,21 @@ impl Files {
 						.events
 						.push(FileEvent::Saved { doc, disk, clean, saves: Vec::new() });
 				}
-				let Some(link) = self.links.get(&host) else {
+				// The catch-up acknowledged what the hub had. Of text given up, the
+				// rest stays here.
+				let known = self.links.get(&host).is_some_and(Link::answers_saves);
+				if known && !d.sync.is_synced() && d.leaves() {
+					d.sync = ot::Client::new(d.sync.version());
+					if !d.closing() {
+						// A board still shows it.
+						return self.read_again(doc);
+					}
+				}
+				self.tell_asks(doc);
+				let (Some(d), Some(link)) = (self.docs.get(&doc), self.links.get(&host)) else {
 					return;
 				};
-				// The catch-up acknowledged what the hub had; the rest goes
-				// again, under the same sequence numbers.
+				// The rest goes again, under the same sequence numbers.
 				if let Some(out) = d.sync.resend_from_acked() {
 					link.send(Request::Edit {
 						handle,
@@ -2810,6 +2949,16 @@ impl Doc {
 		!self.is_note() && matches!(first, Some(Held::Revert { .. } | Held::Reopen(_)))
 	}
 
+	/// Whether that is because the window leaves the file ([`Files::discard`]).
+	fn leaves(&self) -> bool {
+		self.forsaken() && matches!(self.held.first(), Some(Held::Revert { leaving: true }))
+	}
+
+	/// Whether the window closed it, which its hub has not heard yet.
+	fn closing(&self) -> bool {
+		self.held.iter().any(|h| matches!(h, Held::Close))
+	}
+
 	/// Leaves the text of others in a buffer this window never saw alone, after
 	/// [`Self::forsaken`]: what was asked of the one before is not asked of it.
 	/// A `clean` one may still be read again or saved. The saves dropped.
@@ -2826,15 +2975,24 @@ impl Doc {
 	/// Has what is held wait for the app to put its text back; the saves
 	/// dropped instead.
 	fn hold_back(&mut self) -> Vec<u64> {
-		let close = self.held.iter().any(|h| matches!(h, Held::Close));
+		let close = self.closing();
 		if !close && !self.is_note() {
 			self.settling = true;
 			return Vec::new();
 		}
-		// Closed: no block shows it any more, and only that is left to do. A
-		// note saves itself, and the rest was asked of the text before.
+		// Closed: no block shows it any more, and only that is left to do, and
+		// to give up its text. A note saves itself, and the rest was asked of the
+		// text before.
+		let leaves = self.leaves();
 		let dropped = self.held.iter().filter_map(Held::save).collect();
-		self.held.retain(|h| close && matches!(h, Held::Close));
+		self.held.retain(|h| {
+			close
+				&& match h {
+					Held::Close => true,
+					Held::Revert { leaving } => leaves && *leaving,
+					_ => false,
+				}
+		});
 		dropped
 	}
 

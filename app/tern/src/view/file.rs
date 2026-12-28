@@ -1283,17 +1283,19 @@ impl Files {
 		}
 	}
 
-	/// Closes the documents no block shows and no handle binds.
+	/// Closes the documents no block shows and no handle binds. Only a file
+	/// block asks before unsaved text goes, not a handle's or a hover card.
 	fn close_unused(&mut self) {
 		let Self {
 			client, lsp, blocks, handles, docs, doc_index, peeked, blame, editorconfigs, ..
 		} = self;
 		let before = docs.len();
 		docs.retain(|d| {
-			let used = blocks.iter().any(|s| s.doc == d.id)
-				|| handles.iter().any(|b| b.doc == Some(d.id))
-				|| *peeked == Some(d.id);
-			if !used {
+			let asks = blocks.iter().any(|s| s.doc == d.id);
+			let used = asks || handles.iter().any(|b| b.doc == Some(d.id)) || *peeked == Some(d.id);
+			if used {
+				client.set_asks(d.id, asks);
+			} else {
 				client.close(d.id);
 				lsp.forget_doc(d.id);
 			}
