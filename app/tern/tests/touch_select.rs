@@ -7,8 +7,13 @@
 
 use serde_json::json;
 use stencil_harness::{Session, Viewport};
+use stencil_image::{Format, Limits, decode};
 use stencil_math::{Rect, Vec2};
-use stencil_ui::{InputEvent, Modifiers, Pointer, PointerButton, PointerType};
+use stencil_ui::{
+	InputEvent, Modifiers, Pointer, PointerButton, PointerType, Tag,
+	color::{Rgb8, Rgba},
+	css::{Keyword, Property},
+};
 use stencil_window::{Doc, Json};
 use tern::{session, settings::Settings, view::Tern};
 use tern_surface::Chat;
@@ -451,10 +456,7 @@ fn a_phone_chat_can_return_from_less_than_a_screen_back_and_follow_output() {
 #[test]
 fn a_phone_chats_latest_button_fades_out_above_the_composer() {
 	let dir = tempfile::tempdir().expect("shots");
-	let mut session = phone(&dir);
-	run(&mut session, "surface-play \"goldens/fixtures/omp-scrollback.jsonl\" until s:1#134");
-	run(&mut session, "scroll 10");
-	run(&mut session, "wait 500");
+	let mut session = scrolled_back(&dir);
 	let rect = |s: &mut Session<Tern>, selector: &str| {
 		let ui = &s.app().ui;
 		ui.rect_now(ui.query_all(selector).unwrap()[0]).raw()
@@ -463,9 +465,7 @@ fn a_phone_chats_latest_button_fades_out_above_the_composer() {
 		let ui = &s.app().ui;
 		let button = ui.query_all(".tv-back").unwrap()[0];
 		let style = &ui.node(button).style().computed;
-		style
-			.number(stencil_ui::css::Property::Opacity)
-			.unwrap_or(1.0)
+		style.number(Property::Opacity).unwrap_or(1.0)
 	};
 	let button = rect(&mut session, ".tv-back");
 	let dock = rect(&mut session, ".tv-dock");
@@ -491,6 +491,69 @@ fn a_phone_chats_latest_button_fades_out_above_the_composer() {
 	let ui = &session.app().ui;
 	let hit = ui.hit_test(at.x, at.y).expect("the transcript");
 	assert!(ui.closest(hit, ".tv-back").is_none(), "nothing unseen takes the tap");
+}
+
+/// A phone chat scrolled back, so its button to the newest message shows.
+fn scrolled_back(dir: &tempfile::TempDir) -> Session<Tern> {
+	let mut session = phone(dir);
+	run(&mut session, "surface-play \"goldens/fixtures/omp-scrollback.jsonl\" until s:1#134");
+	run(&mut session, "scroll 10");
+	run(&mut session, "wait 500");
+	session
+}
+
+/// The button's face and its arrow's ink, as drawn while content of `color`
+/// fills the transcript behind it.
+fn latest_over(session: &mut Session<Tern>, color: Rgba) -> (Rgb8, Rgb8) {
+	let ui = &mut session.app().ui;
+	let button = ui.query_all(".tv-back.scrolled").unwrap()[0];
+	let view = ui.parent(button).expect("the chat's view");
+	let content = ui.create(Tag::Div);
+	ui.style(content)
+		.set(Property::Position, Keyword::Absolute)
+		.set(Property::Left, 0.0)
+		.set(Property::Top, 0.0)
+		.text(Property::Width, "100%")
+		.text(Property::Height, "100%")
+		.set(Property::ZIndex, 3)
+		.set(Property::BackgroundColor, color);
+	ui.append(view, content);
+	let shot = run(session, "shot latest").expect("shot replies");
+	let png = std::fs::read(shot["png"].as_str().expect("png path")).expect("the shot");
+	let image = decode(Format::Png, &png, Limits::NONE).expect("a PNG");
+	let ui = &mut session.app().ui;
+	let icon = ui.query_all(".tv-back.scrolled .ico").unwrap()[0];
+	let at = ui.rect_now(icon).raw();
+	ui.remove(content);
+	let px = |v: f32| (v * 3.0).round() as u32;
+	// The arrow leaves the corners of its box to the face.
+	let face = image.pixel(px(at.x), px(at.y)).rgb();
+	let ink = (px(at.y)..px(at.bottom()))
+		.flat_map(|y| (px(at.x)..px(at.right())).map(move |x| (x, y)))
+		.map(|(x, y)| image.pixel(x, y).rgb())
+		.max_by(|a, b| a.contrast(face).total_cmp(&b.contrast(face)))
+		.expect("the arrow's box");
+	(face, ink)
+}
+
+/// The arrow reads on its face over a dark screenshot in a light theme and
+/// over a light one in a dark theme.
+#[test]
+fn a_phone_chats_latest_arrow_reads_over_content_of_the_other_tone() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = scrolled_back(&dir);
+	for (appearance, content) in [("light", Rgba::BLACK), ("dark", Rgba::WHITE)] {
+		run(&mut session, &format!("appearance {appearance}"));
+		for increased in ["off", "on"] {
+			run(&mut session, &format!("increase-contrast {increased}"));
+			let (face, ink) = latest_over(&mut session, content);
+			let contrast = ink.contrast(face);
+			assert!(
+				contrast >= 3.0,
+				"{appearance}, increased contrast {increased}: {ink:?} on {face:?} is {contrast:.2}:1"
+			);
+		}
+	}
 }
 
 /// "Latest" on a phone is the arrow alone, named for a screen reader. Beside it

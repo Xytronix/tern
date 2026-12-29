@@ -579,6 +579,8 @@ html.tn-phone .tv .tv-back {
 	padding: 0;
 	background: none;
 	backdrop-filter: none;
+	/* the disc is the theme's own opaque face, so its ink stays the theme's */
+	-stencil-backdrop-sense: none;
 	justify-content: center;
 	clip-path: none;
 	box-shadow: none;
