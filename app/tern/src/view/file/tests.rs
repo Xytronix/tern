@@ -1976,6 +1976,7 @@ fn a_file_link_to_nothing_opens_no_empty_file() {
 	);
 	let url = stencil_os::path::file_url(&file.path).expect("url");
 	crate::view::follow_link(&mut app, block, &url, stencil_ui::Modifiers::default(), true);
+	until(&mut app, "the hub's answer", |app| !crate::view::lost::waiting(app));
 	assert!(app.session.blocks_showing(&file).is_empty());
 }
 

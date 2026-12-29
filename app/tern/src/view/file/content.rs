@@ -135,6 +135,16 @@ pub(in crate::view) fn open_text(app: &Tern, file: &FileRef) -> Option<(Rope, Fi
 	Some((text.text.clone(), text.meta.clone()))
 }
 
+/// Whether this window has text of `file` open. Its hub says so too
+/// ([`Looked::held`]), unless it is too old to.
+pub(in crate::view) fn holds_text(app: &Tern, file: &FileRef) -> bool {
+	app.files
+		.doc_of(file)
+		.filter(|d| d.load == Load::Ready)
+		.and_then(|d| d.text.as_ref())
+		.is_some_and(|text| !text.borrow().text.is_empty())
+}
+
 /// The pane showing `file`, including while its document is still loading.
 #[cfg(desktop)]
 pub fn document_pane(app: &Tern, file: &FileRef) -> Option<u64> {

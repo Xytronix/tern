@@ -747,10 +747,13 @@ pub enum Reply {
 	Stat {
 		/// The request.
 		id:   u64,
-		/// The path, canonical when it exists.
+		/// The path, canonical when it exists or text is held for it.
 		path: String,
 		/// Its metadata.
 		stat: Result<Stat, Error>,
+		/// Nothing is there, but the hub holds text for it, which
+		/// [`Request::Open`] shows. An older hub never says so.
+		held: bool,
 	},
 	/// The hub will not take this window's changes to `handle` (the host
 	/// lets it only view): the block goes read-only.
@@ -1172,13 +1175,14 @@ impl From<&Reply> for pb::Reply {
 				disk:    disk.map(pb::Disk::from),
 				kind:    w::DiskChange::from(*kind) as i32,
 			}),
-			Reply::Stat { id, path, stat } => Kind::Stat(w::Stat {
+			Reply::Stat { id, path, stat, held } => Kind::Stat(w::Stat {
 				id:     *id,
 				path:   path.clone(),
 				result: Some(match stat {
 					Ok(stat) => w::stat::Result::Stat(stat.into()),
 					Err(error) => w::stat::Result::Error(error.into()),
 				}),
+				held:   *held,
 			}),
 			Reply::Refused { handle, reason } => {
 				Kind::Refused(w::Refused { handle: *handle, reason: reason.clone() })
@@ -1341,6 +1345,7 @@ impl TryFrom<pb::Reply> for Reply {
 					w::stat::Result::Stat(stat) => Ok(Stat::try_from(stat)?),
 					w::stat::Result::Error(error) => Err(Error::try_from(error)?),
 				},
+				held: m.held,
 			},
 			Kind::Refused(m) => Self::Refused { handle: m.handle, reason: m.reason },
 			Kind::Failed(m) => Self::Failed {
@@ -2088,12 +2093,15 @@ mod tests {
 					mtime:     -21,
 					read_only: true,
 				}),
+				held: false,
 			},
 			Reply::Stat {
 				id:   19,
 				path: String::from("/e"),
 				stat: Err(Error::Io(String::from("boom"))),
+				held: false,
 			},
+			Reply::Stat { id: 19, path: String::from("/e"), stat: Err(Error::NotFound), held: true },
 			Reply::Refused { handle: 22, reason: String::from("view only") },
 			Reply::Failed { id: 23, error: Error::Binary(24) },
 			Reply::Failed { id: 23, error: Error::TooLarge(25) },

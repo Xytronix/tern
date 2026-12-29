@@ -1085,7 +1085,7 @@ fn a_watched_binary_hears_every_rewrite_until_it_closes() {
 		.collect();
 	let told = |doc: u64, size: Option<usize>| {
 		move |e: &FileEvent| match e {
-			FileEvent::Watched { doc: d, stat } if *d == doc => {
+			FileEvent::Watched { doc: d, stat, .. } if *d == doc => {
 				stat.as_ref().ok().map(|s| s.size) == size.map(|n| n as u64)
 			},
 			_ => false,
@@ -1106,7 +1106,7 @@ fn a_watched_binary_hears_every_rewrite_until_it_closes() {
 		wait(
 			files,
 			heard,
-			|e| matches!(e, FileEvent::Watched { doc: d, stat: Err(Error::NotFound) } if *d == doc),
+			|e| matches!(e, FileEvent::Watched { doc: d, stat: Err(Error::NotFound), .. } if *d == doc),
 		);
 	}
 	std::fs::write(&path, pdf(2)).unwrap();

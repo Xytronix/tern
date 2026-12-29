@@ -915,6 +915,26 @@ enum Msg {
 		/// A missing file opens as a new one.
 		create: bool,
 	},
+	/// Nothing is where a [`Request::Stat`] looked.
+	Missing {
+		/// The connection.
+		conn: u64,
+		/// Its request id.
+		id:   u64,
+		/// Where an open would look for a buffer of it.
+		path: PathBuf,
+	},
+	/// What the file a [`Request::Watch`] follows is now.
+	Looked {
+		/// The connection.
+		conn: u64,
+		/// The watch.
+		id:   u64,
+		/// The path looked at.
+		path: PathBuf,
+		/// Its metadata.
+		stat: Result<super::wire::Stat, Error>,
+	},
 	/// The first rename waiting names these paths, their folders canonical.
 	Placed {
 		/// The old path.
@@ -1620,7 +1640,8 @@ struct State {
 	renames:        VecDeque<Rename>,
 	/// A worker looks at the first of them.
 	probing:        bool,
-	/// Opens resolved meanwhile ([`Msg::Resolved`]).
+	/// Opens resolved and missing files looked at meanwhile
+	/// ([`Msg::Resolved`], [`Msg::Missing`]).
 	waiting:        Vec<Msg>,
 	/// The last [`RENAMES`] renames taken, oldest first, and the handle the
 	/// next buffer got then.
@@ -1908,6 +1929,26 @@ impl State {
 			Msg::Resolved { conn, id, result, note, was, create } => {
 				self.resolved(conn, id, result, note, was, create);
 			},
+			// A rename under way may take the buffer elsewhere, or bring one.
+			missing @ Msg::Missing { .. } if !self.renames.is_empty() => self.waiting.push(missing),
+			Msg::Missing { conn, id, path } => self.send(conn, Reply::Stat {
+				id,
+				held: self.holds(&path),
+				path: path.to_string_lossy().into_owned(),
+				stat: Err(Error::NotFound),
+			}),
+			// Told as the buffers are now: what came of an earlier look must not
+			// be the last word on them.
+			Msg::Looked { conn, id, path, stat } => {
+				if self.watched.get(&(conn, id)) == Some(&path) {
+					self.send(conn, Reply::Stat {
+						id,
+						held: stat == Err(Error::NotFound) && self.holds(&path),
+						path: path.to_string_lossy().into_owned(),
+						stat,
+					});
+				}
+			},
 			Msg::Placed { from, to } => {
 				self.probing = false;
 				if let Some(rename) = self.renames.front_mut() {
@@ -2071,16 +2112,33 @@ impl State {
 	}
 
 	/// Tells connection `conn` what `path`, the file its watch `id`
-	/// follows, is now ([`Reply::Stat`], from a worker).
+	/// follows, is now ([`Reply::Stat`], once a worker looked).
 	fn tell_stat(&self, conn: u64, id: u64, path: &Path) {
-		let Some(sink) = self.conns.get(&conn).map(|c| c.sink.clone()) else {
-			return;
-		};
-		let path = path.to_owned();
+		let (path, tx) = (path.to_owned(), self.tx.clone());
 		self.pool.run(move || {
 			let stat = disk::stat(&path).map(|s| s.wire()).map_err(Error::of_stat);
-			sink.send(Reply::Stat { id, path: path.to_string_lossy().into_owned(), stat });
+			let _ = tx.send(Msg::Looked { conn, id, path, stat });
 		});
+	}
+
+	/// Tells every watch of `path` what is there now: whether text is held for
+	/// it changed.
+	fn tell_watches(&self, path: &Path) {
+		for (&(conn, id), watched) in &self.watched {
+			if watched == path {
+				self.tell_stat(conn, id, path);
+			}
+		}
+	}
+
+	/// Whether a buffer has text for `path`, or loads it: with the file gone,
+	/// that may be nowhere else.
+	fn holds(&self, path: &Path) -> bool {
+		self
+			.paths
+			.get(path)
+			.and_then(|handle| self.files.get(handle))
+			.is_some_and(|e| e.loading.is_some() || !e.rope.is_empty())
 	}
 
 	/// Sends `reply` to connection `conn`.
@@ -2195,6 +2253,7 @@ impl State {
 				});
 			},
 			Request::Stat { id, path } => {
+				let tx = self.tx.clone();
 				self.pool.run(move || {
 					let full = expand_home(&path);
 					let (path, stat) = match dunce::canonicalize(&full) {
@@ -2206,7 +2265,13 @@ impl State {
 						},
 						Err(error) => (full.to_string_lossy().into_owned(), Err(Error::of_stat(error))),
 					};
-					sink.send(Reply::Stat { id, path, stat });
+					if stat == Err(Error::NotFound)
+						&& let Ok((path, _)) = resolve(&full, true)
+					{
+						let _ = tx.send(Msg::Missing { conn, id, path });
+						return;
+					}
+					sink.send(Reply::Stat { id, path, stat, held: false });
 				});
 			},
 			Request::Edit { handle, base, seq, changes } => {
@@ -2273,8 +2338,9 @@ impl State {
 				self.watched.insert((conn, id), full.clone());
 				let tx = self.tx.clone();
 				self.pool.run(move || {
-					// A missing file is watched for its creation.
-					let path = dunce::canonicalize(&full).unwrap_or(full);
+					// A missing file is watched for its creation, where a buffer of
+					// it is.
+					let path = resolve(&full, true).map_or(full, |(path, _)| path);
 					let _ = tx.send(Msg::Watching { conn, id, path });
 				});
 			},
@@ -2816,12 +2882,9 @@ impl State {
 				return self.send(conn, Reply::Failed { id, error });
 			},
 		};
-		if !exists && !create {
-			let held = self.paths.get(&path).and_then(|h| self.files.get(h));
-			if held.is_none_or(|e| e.loading.is_none() && e.rope.is_empty()) {
-				tracing::warn!(id, path = %path.display(), "no such file to open");
-				return self.send(conn, Reply::Failed { id, error: Error::NotFound });
-			}
+		if !exists && !create && !self.holds(&path) {
+			tracing::warn!(id, path = %path.display(), "no such file to open");
+			return self.send(conn, Reply::Failed { id, error: Error::NotFound });
 		}
 		let replica = self.replica();
 		if let Some(&handle) = self.paths.get(&path) {
@@ -3280,6 +3343,14 @@ impl State {
 		} else {
 			Some(Instant::now() + JOURNAL_AFTER)
 		};
+		// It got its first text, or lost its last.
+		let turned = entry
+			.log
+			.back()
+			.is_some_and(|l| l.changes.base_len() == 0 || l.changes.new_len() == 0);
+		if turned {
+			self.tell_watches(&self.files[&handle].path);
+		}
 	}
 
 	/// Writes `handle`'s journal on a worker.
@@ -3455,6 +3526,7 @@ impl State {
 					// Another buffer of the new path follows the disk as its
 					// watch tells it.
 					self.paths.insert(to, handle);
+					self.tell_watches(&from);
 					self.broadcast_meta(handle);
 					// Another path: maybe another repository.
 					self.read_git([handle]);
@@ -4190,6 +4262,7 @@ impl State {
 				self.paths.remove(&entry.path);
 			}
 			self.unwatch(&entry.path);
+			self.tell_watches(&entry.path);
 			self.watch_git(&[], &entry.probes);
 			if entry.note.is_none() {
 				self.lsp.did_close(&entry.path);

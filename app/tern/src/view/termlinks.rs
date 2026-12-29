@@ -1636,6 +1636,11 @@ mod tests {
 			let pane = app.session.focused().expect("a pane").id;
 			let written = String::from("src/a.rs");
 			follow(&mut app, pane, Destination { file: file.clone(), written, line: None, col: None });
+			while super::super::lost::waiting(&app) {
+				assert!(Instant::now() < deadline, "no answer");
+				super::super::file::poll(&mut app);
+				std::thread::sleep(Duration::from_millis(1));
+			}
 			assert!(app.session.blocks_showing(&file).is_empty(), "no new file in its place");
 			let looked = app.lost.link.as_ref().map(|link| link.written.as_str());
 			assert_eq!(looked, Some("src/a.rs"));

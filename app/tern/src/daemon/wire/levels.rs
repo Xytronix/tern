@@ -230,7 +230,8 @@ use super::*;
 /// 104: git sessions name the github.com repository of a directory's
 /// checkout (`daemon::git::GitRequest::GitHub`, [`GITHUB_REPO_LEVEL`]).
 /// 105: the file hub looks for a file a link names that is not there
-/// (`crate::files::wire::Request::Locate`, [`LOCATE_LEVEL`]).
+/// (`crate::files::wire::Request::Locate`, [`LOCATE_LEVEL`]), and says when it
+/// holds text for one (`crate::files::wire::Reply::Stat`).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve

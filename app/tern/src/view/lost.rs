@@ -3,10 +3,11 @@
 //! A clicked link's file is looked at first ([`follow`]): on this machine's
 //! disk, else through its host's file hub. One that is there opens; one that
 //! could not be looked at opens too, as a file that must exist, so its block
-//! says what is wrong. One that is not there never opens as a new, empty
-//! file: the hub looks for it ([`Files::locate`]) and the palette lists what
-//! it found ([`Scope::Missing`]), nothing opening by itself. A deleted file's
-//! last version shows in a git block, which is read-only.
+//! says what is wrong. So does one that is gone while its hub, or a block here,
+//! still has text of it. Any other that is not there never opens as a new,
+//! empty file: the hub looks for it ([`Files::locate`]) and the palette lists
+//! what it found ([`Scope::Missing`]), nothing opening by itself. A deleted
+//! file's last version shows in a git block, which is read-only.
 //!
 //! [`Files::locate`]: crate::files::client::Files::locate
 //! [`Scope::Missing`]: super::palette::Scope::Missing
@@ -90,8 +91,9 @@ impl Lost {
 /// (`routes`: when the plugins' `tern.route.open` handlers decide first), shows
 /// a folder in the Files pane, or looks for a file that is not there.
 ///
-/// Another machine's answer may take a while: it is dropped once the user went
-/// on ([`cancel`], or another block took the focus).
+/// The hub is asked about another machine's file, and whether it holds text for
+/// one missing here. Its answer may take a while: it is dropped once the user
+/// went on ([`cancel`], or another block took the focus).
 pub(super) fn follow(app: &mut Tern, pane: u64, mut link: Link, how: Where, routes: Routes) {
 	cancel(app);
 	#[cfg(native)]
@@ -99,7 +101,7 @@ pub(super) fn follow(app: &mut Tern, pane: u64, mut link: Link, how: Where, rout
 	// The Files pane shows a folder under the name the link gives it.
 	#[cfg(native)]
 	if here && link.file.path.is_dir() {
-		go(app, pane, link, how, routes, Ok(EntryKind::Dir));
+		go(app, pane, link, how, routes, Ok(EntryKind::Dir), false);
 		return;
 	}
 	// The path looked at is the one that opens: a `file://` URL's may still
@@ -113,13 +115,15 @@ pub(super) fn follow(app: &mut Tern, pane: u64, mut link: Link, how: Where, rout
 			Ok(_) => Ok(EntryKind::File),
 			Err(error) => Err(Error::of_stat(error)),
 		};
-		go(app, pane, link, how, routes, kind);
-		return;
+		if kind != Err(Error::NotFound) {
+			go(app, pane, link, how, routes, kind, false);
+			return;
+		}
 	}
 	let file = link.file.clone();
 	let click = Rc::new(Click { pane, focus: app.session.focus_id() });
 	app.lost.click = Some(Rc::clone(&click));
-	file::stat_path(app, &file, move |app, stat| {
+	file::stat_path(app, &file, move |app, looked| {
 		if app
 			.lost
 			.click
@@ -130,14 +134,26 @@ pub(super) fn follow(app: &mut Tern, pane: u64, mut link: Link, how: Where, rout
 		}
 		let focus = app.session.focus_id();
 		if app.session.pane(pane).is_some() && (focus == click.focus || focus == Some(click.pane)) {
-			let kind = stat.map(|(path, stat)| {
-				// The Files pane reads no `~`, which only the host can expand.
-				if stat.kind == EntryKind::Dir && link.file.path.starts_with("~") {
-					link.file.path = PathBuf::from(path);
-				}
-				stat.kind
-			});
-			go(app, pane, link, how, routes, kind);
+			// A block here is known by its file's canonical path.
+			if looked.held && crate::session::hosts::on_this_machine(link.file.host) {
+				link.file.path = PathBuf::from(&looked.path);
+			}
+			let kind = match looked.stat {
+				Ok(stat) => {
+					// The Files pane reads no `~`, which only the host can expand.
+					if stat.kind == EntryKind::Dir && link.file.path.starts_with("~") {
+						link.file.path = PathBuf::from(looked.path);
+					}
+					Ok(stat.kind)
+				},
+				// Only files missing here are asked about: without the hub's word
+				// they still are.
+				Err(_) if crate::session::hosts::on_this_machine(link.file.host) => {
+					Err(Error::NotFound)
+				},
+				Err(error) => Err(error),
+			};
+			go(app, pane, link, how, routes, kind, looked.held);
 		}
 	});
 }
@@ -153,7 +169,8 @@ pub(super) const fn waiting(app: &Tern) -> bool {
 	app.lost.click.is_some()
 }
 
-/// Follows `link` now that its file was looked at.
+/// Follows `link` now that its file was looked at (`held`: it is missing, but
+/// its hub holds text for it).
 fn go(
 	app: &mut Tern,
 	pane: u64,
@@ -161,13 +178,14 @@ fn go(
 	how: Where,
 	routes: Routes,
 	kind: Result<EntryKind, Error>,
+	held: bool,
 ) {
 	app.session.focus(pane);
 	// A plugin may handle the open without rendering the focus change.
 	app.edited();
 	let open = Open { file: link.file.clone(), line: link.line, col: link.col, how };
 	match kind {
-		Err(Error::NotFound) => {
+		Err(Error::NotFound) if !held && !file::holds_text(app, &link.file) => {
 			if !(routes.missing && file::link_routed(app, open)) {
 				look(app, pane, link);
 			}
@@ -300,11 +318,15 @@ pub(super) mod tests {
 
 	use stencil_editor::Load;
 	use stencil_platform::Event;
+	use stencil_textbuf::ChangeSet;
 
 	use super::*;
 	use crate::{
 		daemon::{client::Client, wire},
-		files::hub::Hub,
+		files::{
+			client::{FileEvent, Files},
+			hub::Hub,
+		},
 		session::{
 			Session,
 			hosts::{HostId, LOCAL},
@@ -390,7 +412,35 @@ pub(super) mod tests {
 		let file = FileRef { host: LOCAL, path: path.to_path_buf() };
 		let link = Link { file, written: String::new(), line: None, col: None };
 		let down = Err(Error::Io(String::from("the link is down")));
-		go(app, pane, link, Where::Default, NO_ROUTES, down);
+		go(app, pane, link, Where::Default, NO_ROUTES, down, false);
+	}
+
+	/// Types into `path` on `host` in another window, `files`, unsaved.
+	fn type_elsewhere(files: &mut Files, host: HostId, path: &Path) {
+		let doc = files.open(&FileRef { host, path: path.to_path_buf() }, false);
+		let deadline = Instant::now() + Duration::from_secs(10);
+		let hear = |files: &mut Files, what: &str, done: fn(&FileEvent) -> bool| {
+			while !files.poll().collect::<Vec<_>>().iter().any(done) {
+				assert!(Instant::now() < deadline, "waited for {what}");
+				std::thread::sleep(Duration::from_millis(2));
+			}
+		};
+		hear(files, "the text", |e| matches!(e, FileEvent::Loaded { .. }));
+		files.edit(doc, &ChangeSet::insert(14, 0, "unsaved "));
+		hear(files, "the edit", |e| matches!(e, FileEvent::Edited { ack: true, .. }));
+	}
+
+	/// Clicks a link to deleted `path` on `host`, whose unsaved text shows.
+	fn shows_unsaved(app: &mut Tern, host: HostId, path: &Path) {
+		click(app, host, path);
+		until(app, "the hub's answer", |app| !waiting(app));
+		assert!(!palette::is_open(app), "the text is not lost");
+		let file = FileRef { host, path: path.to_path_buf() };
+		until(app, "its text", |app| file::open_text(app, &file).is_some());
+		let (text, _) = file::open_text(app, &file).expect("loaded");
+		assert_eq!(text.to_string(), "unsaved one\ntwo\nthree\n");
+		let focus = app.session.focus_id().expect("a block");
+		assert_eq!(app.session.blocks_showing(&file), [focus]);
 	}
 
 	/// Opens `path` on this machine on purpose; its block.
@@ -485,6 +535,72 @@ pub(super) mod tests {
 		until(&mut app, "the error", |app| matches!(app.files.load_of(shown), Some(Load::Failed(_))));
 		assert_eq!(open(&mut app, &path), shown);
 		until(&mut app, "a new file", |app| loaded(app, shown));
+	}
+
+	#[test]
+	fn a_link_to_a_deleted_file_goes_to_the_block_with_its_unsaved_text() {
+		let (dir, mut app) = tern();
+		let root = dunce::canonicalize(dir.path()).expect("a folder");
+		let first = app.session.focused().expect("a pane").id;
+		let far = attach(&mut app, &root, wire::VERSION);
+		// Another way to the same folder.
+		std::os::unix::fs::symlink("src", root.join("alias")).expect("a symlink");
+		for (host, name, linked) in [(LOCAL, "src/a.rs", "alias/a.rs"), (far, "old/b.rs", "old/b.rs")]
+		{
+			let path = root.join(name);
+			app.session.focus(first);
+			let file = FileRef { host, path: path.clone() };
+			let block =
+				file::open(&mut app, Open::new(file.clone(), Where::Default)).expect("a block");
+			until(&mut app, "the file", |app| loaded(app, block));
+			let text = file::open_document(&mut app, block, &file, false);
+			file::replace_document(&mut app, text, "unsaved one\ntwo\nthree\n");
+			std::fs::remove_file(&path).expect("the file");
+			app.session.focus(first);
+			click(&mut app, host, &root.join(linked));
+			until(&mut app, "the hub's answer", |app| !waiting(app));
+			assert!(!palette::is_open(&app), "{name}: the text is not lost");
+			assert_eq!(app.session.focus_id(), Some(block), "{name}");
+
+			// A hub too old to say that it holds the text.
+			app.session.focus(first);
+			let link = Link { file, written: name.to_owned(), line: None, col: None };
+			go(&mut app, first, link, Where::Default, NO_ROUTES, Err(Error::NotFound), false);
+			assert!(!palette::is_open(&app), "{name}: the text is here");
+			assert_eq!(app.session.focus_id(), Some(block), "{name}");
+		}
+	}
+
+	#[test]
+	fn a_link_to_a_deleted_file_opens_unsaved_text_only_the_hub_has() {
+		let (dir, mut app) = tern();
+		let root = dunce::canonicalize(dir.path()).expect("a folder");
+		let first = app.session.focused().expect("a pane").id;
+
+		// Restored from its journal.
+		let here = root.join("src/a.rs");
+		let journals = root.join("buffers");
+		let hub = Arc::new(Hub::start(Some(journals.clone())).expect("a hub"));
+		let mut other = Files::new();
+		other.in_process(LOCAL, &hub);
+		type_elsewhere(&mut other, LOCAL, &here);
+		drop((other, hub));
+		std::fs::remove_file(&here).expect("the file");
+		app.files
+			.serve_local(&Arc::new(Hub::start(Some(journals)).expect("a hub")));
+		shows_unsaved(&mut app, LOCAL, &here);
+
+		// Of another window, on another host.
+		let there = root.join("old/b.rs");
+		let host = attach(&mut app, &root, wire::VERSION);
+		let (client, _welcome) =
+			Client::connect_to(&crate::daemon::private_socket(&root)).expect("another window");
+		let mut other = Files::new();
+		other.connect(host, &client);
+		type_elsewhere(&mut other, host, &there);
+		std::fs::remove_file(&there).expect("the file");
+		app.session.focus(first);
+		shows_unsaved(&mut app, host, &there);
 	}
 
 	#[test]
@@ -680,7 +796,7 @@ pub(super) mod tests {
 		let lead = |app: &mut Tern, name: &str, routes: Routes, kind| {
 			let file = FileRef { host: LOCAL, path: root.join(name) };
 			let link = Link { file, written: name.to_owned(), line: None, col: None };
-			go(app, pane, link, Where::Default, routes, kind);
+			go(app, pane, link, Where::Default, routes, kind, false);
 		};
 		let all = Routes { file: true, folder: true, missing: true };
 		let nothing = || Err(Error::NotFound);

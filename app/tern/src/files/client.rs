@@ -197,10 +197,12 @@ pub enum FileEvent {
 	Stat {
 		/// The request.
 		ticket: u64,
-		/// The path, canonical when it exists.
+		/// The path, canonical when it exists or text is held for it.
 		path:   String,
 		/// Its metadata.
 		stat:   Result<WireStat, Error>,
+		/// Nothing is there, but the hub holds text for it.
+		held:   bool,
 	},
 	/// What [`Files::locate`] asked.
 	Located {
@@ -217,6 +219,8 @@ pub enum FileEvent {
 		doc:  u64,
 		/// Its file's metadata.
 		stat: Result<WireStat, Error>,
+		/// Nothing is there, but the hub holds text for it.
+		held: bool,
 	},
 	/// `doc` changed: apply `changes` to the replica and map carets through
 	/// them (they are already transformed over the window's pending
@@ -2002,10 +2006,12 @@ impl Files {
 					.events
 					.push(FileEvent::Bytes { ticket: id, offset, bytes, size, last });
 			},
-			Reply::Stat { id, path, stat } => match self.tickets.get_mut(&id) {
+			Reply::Stat { id, path, stat, held } => match self.tickets.get_mut(&id) {
 				Some(Ticket::Stat(_)) => {
 					self.tickets.remove(&id);
-					self.events.push(FileEvent::Stat { ticket: id, path, stat });
+					self
+						.events
+						.push(FileEvent::Stat { ticket: id, path, stat, held });
 				},
 				Some(Ticket::Watch(..)) => {
 					if stat.is_ok()
@@ -2016,11 +2022,11 @@ impl Files {
 						asked.clone_from(&path);
 						self.events.push(FileEvent::Moved { doc: id, to: path });
 					}
-					self.events.push(FileEvent::Watched { doc: id, stat });
+					self.events.push(FileEvent::Watched { doc: id, stat, held });
 				},
 				Some(Ticket::Follow(_, _, named)) => {
 					let event = if *named.get_or_insert_with(|| path.clone()) == path {
-						FileEvent::Watched { doc: id, stat }
+						FileEvent::Watched { doc: id, stat, held }
 					} else {
 						FileEvent::Moved { doc: id, to: path }
 					};

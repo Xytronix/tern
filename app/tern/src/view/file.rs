@@ -211,12 +211,12 @@ use close::*;
 pub use close::{close_now, close_pane, guard_close, quit, show_table};
 #[cfg(native)]
 pub(super) use code_host::{peek, selection_changed, stage};
-pub(super) use content::open_text;
 #[cfg(native)]
 pub(super) use content::read_content;
 pub use content::{bar_name, clock_due, disk_caught_up, focused, load, settled, text};
 #[cfg(desktop)]
 pub(crate) use content::{document_edit, document_pane, document_saved, document_snapshot};
+pub(super) use content::{holds_text, open_text};
 pub use context_menu::menu;
 use context_menu::*;
 pub(super) use context_menu::{groups, open_with_menu, send_item};
@@ -506,8 +506,18 @@ pub(super) fn peeked_git(app: &Tern) -> Option<PeekGit> {
 /// A block's fetched file bytes ([`fetch_bytes`]), or why not.
 pub type Fetched = Result<Arc<[u8]>, String>;
 
+/// What a hub said of a path ([`stat_path`]).
+pub(super) struct Looked {
+	/// The path, canonical when it exists or text is held for it.
+	pub path: String,
+	/// Its metadata.
+	pub stat: Result<wire::Stat, wire::Error>,
+	/// Nothing is there, but the hub holds text for it.
+	pub held: bool,
+}
+
 /// Where a [`stat_path`] answer goes.
-type StatReply = Box<dyn FnOnce(&mut Tern, Result<(String, wire::Stat), wire::Error>)>;
+type StatReply = Box<dyn FnOnce(&mut Tern, Looked)>;
 
 /// A block's own document on a file ([`open_document`]): what a notebook,
 /// board or database block reads and writes its file through.

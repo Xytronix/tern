@@ -561,12 +561,14 @@ message Reply {
   // What `Request.Stat` asked.
   message Stat {
     uint64 id = 1;
-    // The path, canonical when it exists.
+    // The path, canonical when it exists or text is held for it.
     string path = 2;
     oneof result {
       tern.files.Stat stat = 3;
       Error error = 4;
     }
+    // Nothing is there, but the hub holds text for it, which `Open` shows.
+    bool held = 5;
   }
   // The hub will not take this window's changes to a file (the host lets
   // it only view): the block goes read-only.

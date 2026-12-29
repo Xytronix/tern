@@ -317,8 +317,8 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			}
 			true
 		},
-		FileEvent::Watched { doc, stat } => {
-			if let Some(changed) = crate::view::surface_read::followed(app, doc, &stat) {
+		FileEvent::Watched { doc, stat, held } => {
+			if let Some(changed) = crate::view::surface_read::followed(app, doc, &stat, held) {
 				return changed;
 			}
 			watched(app, doc, stat);
@@ -352,10 +352,10 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			crate::view::palette::workspace_symbols_found(app, ticket, &root, symbols, done);
 			false
 		},
-		FileEvent::Stat { ticket, path, stat } => {
+		FileEvent::Stat { ticket, path, stat, held } => {
 			if let Some(at) = app.files.stats.iter().position(|(t, _)| *t == ticket) {
 				let (_, reply) = app.files.stats.swap_remove(at);
-				reply(app, stat.map(|stat| (path, stat)));
+				reply(app, Looked { path, stat, held });
 				return true;
 			}
 			crate::view::termlinks::answer(app, ticket, stat.ok().map(|s| s.kind))
@@ -653,7 +653,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			}
 			if let Some(at) = app.files.stats.iter().position(|(t, _)| *t == ticket) {
 				let (_, reply) = app.files.stats.swap_remove(at);
-				reply(app, Err(error));
+				reply(app, Looked { path: String::new(), stat: Err(error), held: false });
 				return true;
 			}
 			if crate::view::termlinks::answer(app, ticket, None) {

@@ -78,11 +78,12 @@ struct Stated {
 }
 
 /// What a hub's answer to a stat says: only a path it looked for and did not
-/// find is missing.
-const fn kind_of(stat: &Result<wire::Stat, wire::Error>) -> FileKind {
+/// find is missing, unless it holds text for it (`held`), which a click opens.
+const fn kind_of(stat: &Result<wire::Stat, wire::Error>, held: bool) -> FileKind {
 	match stat {
 		Ok(wire::Stat { kind: EntryKind::Dir, .. }) => FileKind::Dir,
 		Ok(_) => FileKind::File,
+		Err(wire::Error::NotFound) if held => FileKind::File,
 		Err(wire::Error::NotFound) => FileKind::Missing,
 		Err(_) => FileKind::Unknown,
 	}
@@ -228,8 +229,8 @@ fn look(app: &mut Tern, id: ReadId, place: Option<&Place>) -> bool {
 	// reply.
 	submit(app, pane, surface, id, file, move |app, file| {
 		let asked = file.clone();
-		file::stat(app, file, move |app, stat| {
-			let kind = kind_of(&stat);
+		file::stat_path(app, file, move |app, looked| {
+			let kind = kind_of(&looked.stat, looked.held || file::holds_text(app, &asked));
 			let stats = &mut app.surface_reads.stats;
 			let Some(stated) = stats.iter_mut().find(|s| s.look == look) else {
 				return;
@@ -323,7 +324,7 @@ fn check_folder(app: &mut Tern, look: u64) {
 		return;
 	};
 	file::stat(app, &folder, move |app, stat| {
-		if kind_of(&stat) == FileKind::Dir {
+		if kind_of(&stat, false) == FileKind::Dir {
 			follow(app, look);
 			return;
 		}
@@ -360,19 +361,20 @@ fn drop_stats(app: &mut Tern, gone: impl Fn(&Stated) -> bool) {
 	}
 }
 
-/// Takes what the path followed under `ticket` is now: whether a view heard
-/// something new; `None` when nothing of a surface follows it.
+/// Takes what the path followed under `ticket` is now (`held`: nothing, but
+/// its hub holds text for it): whether a view heard something new; `None` when
+/// nothing of a surface follows it.
 pub fn followed(
 	app: &mut Tern,
 	ticket: u64,
 	stat: &Result<wire::Stat, wire::Error>,
+	held: bool,
 ) -> Option<bool> {
-	let stated = app
-		.surface_reads
-		.stats
-		.iter_mut()
-		.find(|s| s.follow == Some(ticket))?;
-	let kind = kind_of(stat);
+	let stats = &app.surface_reads.stats;
+	let at = stats.iter().position(|s| s.follow == Some(ticket))?;
+	let file = stats[at].file.as_ref();
+	let kind = kind_of(stat, held || file.is_some_and(|file| file::holds_text(app, file)));
+	let stated = &mut app.surface_reads.stats[at];
 	if stated.told.replace(kind) == Some(kind) {
 		return Some(false);
 	}
@@ -762,6 +764,38 @@ mod tests {
 		until(&mut app, "both dimmed again", &|app| dimmed(app) == ["b", "gone"]);
 	}
 
+	/// A click shows the text a block still has of a deleted file.
+	#[cfg(unix)]
+	#[test]
+	fn a_link_to_a_deleted_file_is_dimmed_once_no_block_has_its_text() {
+		use super::FileKind;
+		use crate::view::file::{Open, Where, close_pane, open};
+
+		let (dir, mut app) = chat("[a](src/a.rs) and [n](src/n.rs)");
+		let root = dir.path().canonicalize().expect("a folder");
+		let is = |app: &super::Tern, name: &str, kind| told(app, name) == Some((kind, true));
+		until(&mut app, "the answers", &|app| {
+			is(app, "a.rs", FileKind::File) && is(app, "n.rs", FileKind::Missing)
+		});
+		let file = FileRef::local(root.join("src/a.rs"));
+		let shown = open(&mut app, Open::new(file.clone(), Where::Default)).expect("a block");
+		until(&mut app, "its text", &|app| super::file::open_text(app, &file).is_some());
+		std::fs::remove_file(&file.path).expect("the file");
+		until(&mut app, "the block to hear", &|app| super::file::bar_name(app, shown) == "deleted");
+		assert!(is(&app, "a.rs", FileKind::File), "a click shows the block");
+		assert!(close_pane(&mut app, shown));
+		until(&mut app, "the link to dim", &|app| is(app, "a.rs", FileKind::Missing));
+
+		// A new file not saved yet counts from its first text on.
+		let new = FileRef::local(root.join("src/n.rs"));
+		let block = open(&mut app, Open::new(new.clone(), Where::Default)).expect("a block");
+		let text = super::file::open_document(&mut app, block, &new, true);
+		super::file::replace_document(&mut app, text, "typed\n");
+		until(&mut app, "the link to light", &|app| is(app, "n.rs", FileKind::File));
+		super::file::replace_document(&mut app, text, "");
+		until(&mut app, "the link to dim again", &|app| is(app, "n.rs", FileKind::Missing));
+	}
+
 	/// Buffers go along with a file Tern renames; a link still names the old
 	/// path.
 	#[cfg(unix)]
@@ -826,7 +860,7 @@ mod tests {
 		let mut results = (None, None);
 		for _ in 0..2 {
 			match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-				Reply::Stat { id: 1, path, stat: Ok(_) } => results.0 = Some(path),
+				Reply::Stat { id: 1, path, stat: Ok(_), .. } => results.0 = Some(path),
 				Reply::Bytes { id: 2, bytes, .. } => results.1 = Some(bytes),
 				other => panic!("unexpected reply: {other:?}"),
 			}

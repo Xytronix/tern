@@ -63,8 +63,9 @@ A file block is an editor. Open one with:
 - A file link in terminal output or an agent chat, or the Files pane. When the
   file is not there, Tern lists files with the same name in the project and its
   other worktrees; choose one to open it at the link's line. For a file deleted
-  in git, the list also offers its last version, read-only. Links to missing
-  files are dimmed in chats.
+  in git, the list also offers its last version, read-only. A deleted file whose
+  text Tern still has, as in an open block, shows that text instead. Links to
+  missing files are dimmed in chats.
 - `tern open PATH[:LINE[:COL]]` from a shell in Tern; `--split right`,
   `--split down`, `--tab` and `--preview` choose where it opens.
 
