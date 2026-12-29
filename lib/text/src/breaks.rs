@@ -62,9 +62,12 @@ fn push(out: &mut String, map: &mut Vec<u32>, at: usize, ch: char, transform: Te
 
 /// Appends a span to the paragraph, borrowing unchanged text until a second
 /// span contributes. Only transformed or marked spans need a source-byte map;
-/// returns the start of this span's entries in `map` when present.
+/// returns the start of this span's entries in `map` when present. `after` is
+/// the character that follows the span, which decides whether a joiner at its
+/// end spells something.
 pub fn process<'a>(
 	text: &'a str,
+	after: impl Fn() -> Option<char>,
 	mode: WhiteSpace,
 	transform: TextTransform,
 	hidden: HiddenText,
@@ -104,7 +107,7 @@ pub fn process<'a>(
 	let put = |out: &mut String, map: &mut Vec<u32>, at: usize, ch: char| {
 		if marks && hidden::is_hidden(ch) {
 			let before = out.len();
-			hidden::push(out, ch, &text[at + ch.len_utf8()..], hidden);
+			hidden::push(out, ch, &text[at + ch.len_utf8()..], &after, hidden);
 			map.extend(std::iter::repeat_n(at as u32, out.len() - before));
 		} else {
 			push(out, map, at, ch, transform);

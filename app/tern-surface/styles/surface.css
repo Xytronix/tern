@@ -1711,11 +1711,12 @@
 
 /* what a person says yes to: a character that hides or reorders text shows as a marker. The joiners
    and variation selectors that emoji and some scripts need stay, but for commands. `data-asks` is on
-   whatever of omp's asks (kinds/phone_sheet.rs `asks`), which is also what wraps on a phone: a console
-   or a panel to read shows its text as it is. `:where`, so that the rule for
+   whatever of omp's asks (kinds/phone_sheet.rs `asks`), which is also what wraps on a phone, and
+   `.pk-ask` on a picker that does: a console, a panel to read or a list to browse shows its text as
+   it is, but for what the list confirms (`.pk-confirm`). `:where`, so that the rule for
    commands under it wins, also on their parts with a role of their own */
 @scope (.sf-region, .sf-picker, .sf-questions, .sf-overlay, .sf-tool) {
-	:where(.sf-picker, .sf-questions, .sf-tool.st-ask, [data-asks]) {
+	:where(.sf-picker.pk-ask, .pk-confirm, .sf-questions, .sf-tool.st-ask, [data-asks]) {
 		-stencil-hidden-text: mark;
 	}
 	.sf-tool.st-ask .sf-tool-target.command,

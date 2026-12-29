@@ -1,13 +1,16 @@
 //! Accessible names and descriptions (accname 1.2, as browsers compute them
 //! for the elements stencil-ui supports).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
+
+use smallvec::SmallVec;
 
 use super::Names;
 use crate::{
 	AttrValue, Document, Node, NodeId, NodeKind, SvgElement, Tag,
 	css::{Keyword, Property},
-	style, text,
+	style,
+	text::{self, HiddenText, is_hidden},
 };
 
 /// The same nonempty element ID used by [`Document::get_element_by_id`].
@@ -97,16 +100,30 @@ pub(super) fn attr_text(n: &Node, name: crate::Atom) -> Option<Cow<'_, str>> {
 struct FlatText {
 	value: String,
 	space: bool,
+	/// The parts of `value` that hold hidden characters, and how they draw.
+	/// Marked once the parts are joined: a joiner spells something with the
+	/// letters around it, also where an element (a search's hit) begins.
+	marks: SmallVec<[(Range<usize>, HiddenText); 1]>,
 }
 
 impl FlatText {
+	/// Appends `text`, whose hidden characters draw as they are.
 	fn push(&mut self, text: &str) {
+		self.push_drawn(text, HiddenText::Normal);
+	}
+
+	/// Appends `text`, whose hidden characters draw as `mode` says.
+	fn push_drawn(&mut self, text: &str, mode: HiddenText) {
 		if text.is_empty() {
 			return;
 		}
-		let mut words = text.split_whitespace();
+		let marks = mode != HiddenText::Normal && text.contains(is_hidden);
+		// Some control characters are white space, but for where they show.
+		let blank = |ch: char| ch.is_whitespace() && !(marks && is_hidden(ch));
+		let start = self.value.len();
+		let mut words = text.split(blank).filter(|word| !word.is_empty());
 		if let Some(first) = words.next() {
-			if !self.value.is_empty() && (self.space || text.starts_with(char::is_whitespace)) {
+			if !self.value.is_empty() && (self.space || text.starts_with(blank)) {
 				self.value.push(' ');
 			}
 			self.value.push_str(first);
@@ -115,17 +132,32 @@ impl FlatText {
 				self.value.push_str(word);
 			}
 		}
-		self.space = text.ends_with(char::is_whitespace);
+		self.space = text.ends_with(blank);
+		if marks {
+			self.marks.push((start..self.value.len(), mode));
+		}
 	}
 
 	fn finish(self) -> Option<String> {
-		(!self.value.is_empty()).then_some(self.value)
+		let Self { value, marks, .. } = self;
+		if value.is_empty() {
+			return None;
+		}
+		if marks.is_empty() {
+			return Some(value);
+		}
+		Some(text::marked_by(&value, |at| {
+			marks
+				.iter()
+				.find(|(part, _)| part.contains(&at))
+				.map_or(HiddenText::Normal, |&(_, mode)| mode)
+		}))
 	}
 }
 
 /// `text` with whitespace runs collapsed to single spaces and trimmed.
 pub(super) fn collapse(text: &str) -> String {
-	let mut out = FlatText { value: String::with_capacity(text.len()), space: false };
+	let mut out = FlatText { value: String::with_capacity(text.len()), ..FlatText::default() };
 	out.push(text);
 	out.value
 }
@@ -241,7 +273,7 @@ fn content(doc: &Document, names: &Names, node: NodeId, skip: NodeId, out: &mut 
 		}
 		let tag = match &c.kind {
 			NodeKind::Text(text) => {
-				out.push(&drawn(holder, text));
+				out.push_drawn(text, style::hidden_text(&holder.style.computed));
 				continue;
 			},
 			NodeKind::Element(tag) => *tag,

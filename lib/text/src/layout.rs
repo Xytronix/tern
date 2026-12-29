@@ -1507,6 +1507,18 @@ fn ceil_layout_unit(value: f32) -> f32 {
 	(value * 64.0).ceil() / 64.0
 }
 
+/// The character that follows in the text of `items`, none before a box.
+fn following(items: &[InlineItem]) -> Option<char> {
+	items
+		.iter()
+		.find_map(|item| match item {
+			InlineItem::Text { text, .. } => text.chars().next().map(Some),
+			InlineItem::Box { .. } => Some(None),
+			InlineItem::Edge { .. } | InlineItem::Float { .. } => None,
+		})
+		.flatten()
+}
+
 impl Prepared {
 	/// White-space processing, segmentation, font matching and shaping.
 	fn new(fonts: &mut FontSystem, items: &[InlineItem], para: &ParagraphStyle) -> Self {
@@ -1515,11 +1527,12 @@ impl Prepared {
 		let mut ranges = SmallVec::<[SpanRange; 4]>::with_capacity(items.len());
 		let mut has_tabs = false;
 		let mut prev_space = true;
-		for item in items {
+		for (index, item) in items.iter().enumerate() {
 			let start = text.len();
 			let offsets = match item {
 				InlineItem::Text { text: source, style, .. } => breaks::process(
 					source,
+					|| following(&items[index + 1..]),
 					para.white_space,
 					style.transform,
 					style.hidden,

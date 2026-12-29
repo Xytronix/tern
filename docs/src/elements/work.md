@@ -255,10 +255,12 @@ program has the answer, set the status it runs in (`running`, `done`, `cancelled
 (*Allowed once*, *Allowed this session*, *Always allowed* in green, *Denied* in red;
 it shows under any status).
 
-While a tool waits for approval, and in `questions`, pickers and omp's own
-questions, approvals and sign-in sheets, characters that are
-invisible or change the text's direction show as markers such as `<U+202E>`. Only what
-shows changes, in tooltips and accessible names too: copies and answers carry your text as sent.
+While a tool waits for approval, and in `questions`, overlays with a
+[`foot`](chrome.md#overlay), pickers that ask something (size `md`, with no search, or
+with a `title` and no `icon`), a picker's `confirm` strip and omp's own questions,
+approvals and sign-in sheets, characters that are invisible or change the text's direction show as
+markers such as `<U+202E>`. Only what shows changes, in tooltips and accessible names
+too: copies and answers carry your text as sent.
 
 `confirm` picks the look:
 

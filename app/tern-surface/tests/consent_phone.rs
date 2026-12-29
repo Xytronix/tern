@@ -1543,6 +1543,33 @@ fn a_screen_reader_hears_what_hides_in_answers() {
 	}
 }
 
+/// The letters around a joiner decide whether it spells something, also where
+/// a search's hit begins or ends beside it.
+#[test]
+fn a_hit_beside_a_joiner_leaves_it_unmarked() {
+	for (label, hits, marks) in [
+		("می\u{200c}خواهم", json!([[3, 8]]), false),
+		("می\u{200c}خواهم", json!([[0, 2]]), false),
+		("👩\u{200d}💻", json!([[3, 5]]), false),
+		("rm\u{200c}build", json!([[3, 8]]), true),
+	] {
+		let mut pane = Pane::new();
+		pane.frame(json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}]]));
+		pane.layered(&json!({"id": "ask", "k": "picker", "p": {
+			"title": "Delete which?", "noun": "options", "size": "md", "layout": "rows",
+			"preview": "none", "query": "x", "items": [{"id": "0", "label": label, "hits": hits}]
+		}}));
+		assert!(pane.app.ui.has_class(pane.only(".sf-picker"), "pk-ask"), "it asks");
+		pane.only(".pk-label mark.sf-mark");
+		let drawn = pane.drawn(pane.only(".pk-label"));
+		// Each character of a marker draws on its own.
+		let shown = drawn.len() > label.chars().count();
+		assert_eq!(shown, marks, "{label:?} {hits}: {drawn:?}");
+		let said = pane.spoken(pane.only(".pk-row[data-pk='row']"));
+		assert_eq!(said.contains("<U+"), marks, "{label:?} {hits}: {said:?}");
+	}
+}
+
 /// A menu or a dropdown wraps where a sheet asks; in the chat it keeps its
 /// one-line rows.
 #[test]
@@ -2824,8 +2851,57 @@ fn a_console_keeps_its_blank_cells_where_a_question_marks_them() {
 			"title": "Runs", "noun": "runs", "size": "lg", "layout": "rows", "preview": "side",
 			"selected": "0", "items": [{"id": "0", "label": graph}]
 		}, "c": [{"id": "out", "k": "ansi", "p": {"text": graph}}]}));
-		assert!(marks(&pane, ".sf-picker"), "a picker's own text, phone {phone}");
+		assert!(!marks(&pane, ".sf-picker"), "a list to browse, phone {phone}");
 		assert!(!marks(&pane, ".tv-mini-rows"), "the output it previews, phone {phone}");
+	}
+}
+
+/// A list to browse shows its rows as they were sent, also to a screen reader,
+/// but for the deletion it confirms; a question marks what hides in its
+/// answers, also with a search.
+#[test]
+fn a_list_to_browse_marks_only_what_it_confirms() {
+	for phone in [false, true] {
+		for (more, asks) in [
+			(json!({"title": "Sessions", "noun": "sessions", "icon": "history"}), false),
+			(json!({"title": "Models", "noun": "models", "icon": "cpu"}), false),
+			(json!({"title": "Theme", "noun": "themes", "icon": "ink"}), false),
+			(json!({"title": "Sessions", "noun": "sessions", "size": "lg"}), false),
+			(json!({"title": "Delete which?", "noun": "sessions"}), true),
+		] {
+			let mut pane = if phone {
+				Pane::consent(390.0, 844.0)
+			} else {
+				let mut pane = Pane::new();
+				pane.frame(json!([["add", "layer", "s1", null, {"id": "layer", "k": "col"}]]));
+				pane
+			};
+			let mut props = json!({
+				"size": "md", "layout": "rows", "preview": "none", "query": "", "selected": "0",
+				"items": [{"id": "0", "label": "Other"}, {"id": "1", "label": "fix\u{200b}build"}],
+				"confirm": {"text": "Delete fix\u{200b}build?"}
+			});
+			for (key, value) in more.as_object().expect("an object") {
+				props[key] = value.clone();
+			}
+			pane.layered(&json!({"id": "pick", "k": "picker", "p": props}));
+			let said = if asks {
+				"fix<U+200B>build"
+			} else {
+				"fix\u{200b}build"
+			};
+			// The strip covers the selected row.
+			let row = pane.spoken(pane.only(".pk-row[data-pk='row']:not(.sel)"));
+			assert_eq!(row, said, "{more}, phone {phone}");
+			for (part, marks) in [(".pk-row:not(.sel) .pk-label", asks), (".pk-ct", true)] {
+				let drawn = pane.drawn(pane.only(part));
+				let hidden = drawn
+					.iter()
+					.find(|d| d.0 == "\u{200b}")
+					.expect("sent whole");
+				assert_eq!(hidden.2 > 1.0, marks, "{part}, {more}, phone {phone}: {drawn:?}");
+			}
+		}
 	}
 }
 

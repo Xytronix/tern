@@ -626,6 +626,9 @@
 			padding: 9px 10px;
 			border-radius: 8px;
 			background: var(--fill-2);
+			/* its lines come marked (needs/card.rs `preview`): a screen's blank
+		   braille cells stay blank */
+			-stencil-hidden-text: normal;
 			&[hidden] {
 				display: none;
 			}

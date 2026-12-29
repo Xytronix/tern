@@ -3,7 +3,11 @@
 
 use stencil_i18n::tr;
 use stencil_term::{Capture, CaptureFormat};
-use stencil_ui::{Document, NodeId, PointerButton, Tag, ui};
+use stencil_ui::{
+	Document, NodeId, PointerButton, Tag,
+	text::{HiddenText, is_hidden, marked},
+	ui,
+};
 use tern_icons::Icon;
 
 use super::{
@@ -21,6 +25,8 @@ use crate::{
 pub const MAX_PICK: usize = 9;
 /// Lines of a pane's screen a card expanded shows.
 const PREVIEW: usize = 6;
+/// The braille cell without dots, which graphs in a terminal leave blank.
+const BLANK_CELL: char = '\u{2800}';
 /// The clock turns warning (ms waited).
 const WARN_MS: f64 = 30_000.0;
 /// The clock turns error and the eyebrow shows (ms waited).
@@ -404,7 +410,8 @@ fn tilde(path: &std::path::Path, home: &std::path::Path) -> String {
 
 /// What a card expanded previews of item `item`'s pane: the prompt's text
 /// and detail for a program drawing a surface, else the last non-empty
-/// lines of its screen.
+/// lines of its screen. What waits on you has its hidden characters marked,
+/// but for a screen's blank braille cells, which graphs are drawn with.
 fn preview(s: &Session, item: &Item) -> Vec<String> {
 	let Some(screen) = s
 		.pane(item.key.pane())
@@ -413,20 +420,41 @@ fn preview(s: &Session, item: &Item) -> Vec<String> {
 	else {
 		return Vec::new();
 	};
+	let asks = item.alert == Alert::Waiting;
 	if screen.surfaces().live().is_some() {
+		let mark = |text: &String| {
+			if asks {
+				marked(text, HiddenText::Mark).into_owned()
+			} else {
+				text.clone()
+			}
+		};
 		return item.prompt.as_ref().map_or_default(|p| {
-			std::iter::once(p.text.clone())
-				.chain(p.detail.clone())
+			std::iter::once(&p.text)
+				.chain(&p.detail)
+				.map(mark)
 				.collect()
 		});
 	}
+	let mark = |line: &str| {
+		if !asks || !line.contains(is_hidden) {
+			return line.to_owned();
+		}
+		let mut out = String::with_capacity(line.len() + 16);
+		for part in line.split_inclusive(BLANK_CELL) {
+			let text = part.trim_end_matches(BLANK_CELL);
+			out.push_str(&marked(text, HiddenText::Mark));
+			out.push_str(&part[text.len()..]);
+		}
+		out
+	};
 	let text = screen.capture(CaptureFormat::Text, Capture::default());
 	let mut lines: Vec<String> = text
 		.lines()
 		.rev()
 		.filter(|l| !l.trim().is_empty())
 		.take(PREVIEW)
-		.map(str::to_owned)
+		.map(mark)
 		.collect();
 	lines.reverse();
 	lines

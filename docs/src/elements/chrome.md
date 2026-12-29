@@ -336,7 +336,7 @@ popovers does.
 | `icon` | icon name | none | A 16px `--t3` icon before the title; wins over the one an omp role implies |
 | `meta` | text (string or spans) | none | Muted text after the title |
 | `end` | a child's id | none | That child is drawn at the right end of the title row instead of in the body: a close or settings `button`, a segmented `tabs` |
-| `foot` | a child's id | none | That child is drawn in a footer bar under the body: the sheet's actions, a `row` of `button`s with the primary one last |
+| `foot` | a child's id | none | That child is drawn in a footer bar under the body: the sheet's actions, a `row` of `button`s with the primary one last. An overlay with a `foot` asks for an answer, so invisible and direction-changing characters in it show as [markers](work.md#tool), and on a phone its title and buttons wrap |
 | `aria` | string | `head` text | The card's accessible name (`aria-label` on the card; as a common prop it also labels the node) |
 
 A `role` of `omp.overlay.<name>` adds a head icon for omp's panel sheets;

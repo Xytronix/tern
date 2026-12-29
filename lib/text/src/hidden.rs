@@ -175,13 +175,20 @@ fn selects(before: &str, ch: char, next: Option<char>) -> bool {
 	}
 }
 
-/// Appends `ch`, which follows `out` and precedes `rest`, as `mode` draws it.
-pub fn push(out: &mut String, ch: char, rest: &str, mode: HiddenText) {
+/// Appends `ch`, which follows `out` and precedes `rest`, as `mode` draws it;
+/// `after`: what follows where `rest` ends, as in a span of its own.
+pub fn push(
+	out: &mut String,
+	ch: char,
+	rest: &str,
+	after: impl FnOnce() -> Option<char>,
+	mode: HiddenText,
+) {
 	let marked = is_hidden(ch)
 		&& match mode {
 			HiddenText::Normal => false,
 			HiddenText::Mark => {
-				let next = rest.chars().next();
+				let next = rest.chars().next().or_else(after);
 				!match ch {
 					'\u{200c}' | '\u{200d}' => joins(out, ch, next),
 					'\u{e0020}'..='\u{e007f}' => flags(out, ch, rest),
@@ -203,11 +210,17 @@ pub fn marked(text: &str, mode: HiddenText) -> Cow<'_, str> {
 	if mode == HiddenText::Normal || !text.contains(is_hidden) {
 		return Cow::Borrowed(text);
 	}
+	Cow::Owned(marked_by(text, |_| mode))
+}
+
+/// `text` with the character at each byte offset as `mode` of it draws it, for
+/// text whose parts draw differently.
+pub fn marked_by(text: &str, mode: impl Fn(usize) -> HiddenText) -> String {
 	let mut out = String::with_capacity(text.len() + 16);
 	for (at, ch) in text.char_indices() {
-		push(&mut out, ch, &text[at + ch.len_utf8()..], mode);
+		push(&mut out, ch, &text[at + ch.len_utf8()..], || None, mode(at));
 	}
-	Cow::Owned(out)
+	out
 }
 
 #[cfg(test)]

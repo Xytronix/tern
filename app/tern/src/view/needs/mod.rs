@@ -2146,4 +2146,41 @@ mod tests {
 		app.drain_deferred();
 		assert_eq!(app.ui.copied(), Some("ABCD-1234"));
 	}
+
+	/// The screen an expanded card previews keeps the blank braille cells of a
+	/// graph blank; what reorders its text shows, as in a prompt's own text.
+	#[test]
+	fn an_expanded_card_previews_a_graph_as_the_screen_draws_it() {
+		let mut session = Session::new(Settings::default(), std::env::temp_dir(), true);
+		let pane = session.focus_id().expect("the focused pane");
+		let feed = Inbox::new();
+		session.pane_mut(pane).expect("the pane").term =
+			Some(Terminal::remote(Screen::new(80, 24), Played, &feed));
+		session.new_tab();
+		let mut app = Tern::new(session);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		feed.push("\u{2880}\u{2800}\u{2800}\u{28ff} load\r\nrm a\u{200b}b\r\n".as_bytes());
+		feed.push(b"\x1b]9;Deploy?\x07");
+		app.session.poll();
+		app.render();
+		app.ui.update(ARM_MS);
+		let key = Key::Waits(pane);
+		let root = app.needs.stage.cards[&key].root;
+		assert!(app.ui.has_class(root, "asks"), "it waits on you");
+		let expand = inbox::child(&app.ui, root, "tn-nd-more");
+		assert!(app.ui.click(expand));
+		app.drain_deferred();
+		app.render();
+		app.ui.update(2.0 * ARM_MS);
+		let lines = app.ui.query_all(".tn-nd-pl").expect("a selector");
+		let drawn: Vec<String> = lines
+			.iter()
+			.map(|&line| {
+				let mode = stencil_ui::style::hidden_text(&app.ui.node(line).style().computed);
+				let text = app.ui.text_content(line);
+				stencil_ui::text::marked(&text, mode).into_owned()
+			})
+			.collect();
+		assert_eq!(drawn, ["\u{2880}\u{2800}\u{2800}\u{28ff} load", "rm a<U+200B>b"]);
+	}
 }

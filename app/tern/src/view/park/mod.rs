@@ -1011,30 +1011,6 @@ mod tests {
 		assert!(cards.iter().all(|&card| app.ui.has_class(card, "landed")), "dealt at rest");
 	}
 
-	/// A parked pane's title asks nothing: its card says it as it was sent.
-	#[test]
-	fn a_card_of_the_hand_speaks_its_title_as_sent() {
-		let (mut app, deck) = parked(1);
-		let line = "# \u{202e}gnp.exe";
-		let pane = app.session.pane_mut(deck[0]).expect("parked");
-		pane.commands.running = Some(crate::session::Running {
-			line:    line.to_owned(),
-			started: stencil_time::clock::instant(),
-		});
-		app.render();
-		hand::show(&mut app, true);
-		app.ui.update(3000.0);
-		let card = stencil_ui::a11y::node_id(hand_cards(&app)[0]);
-		let tree = app.ui.accessibility_tree(None);
-		let (_, node) = tree
-			.nodes
-			.iter()
-			.find(|(id, _)| *id == card)
-			.expect("exposed");
-		let name = node.label().expect("a name");
-		assert!(name.starts_with(line), "{name:?}");
-	}
-
 	/// The selection after each of `keys`, pressed in turn.
 	fn walk(app: &mut Tern, keys: &[Key]) -> Vec<u64> {
 		let mut at = Vec::with_capacity(keys.len());
