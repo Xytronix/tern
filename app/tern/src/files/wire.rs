@@ -334,7 +334,8 @@ pub enum Request {
 		id:     u64,
 		/// Absolute, or `~`/`~/…` for the hub user's home.
 		path:   String,
-		/// A missing file opens as a new, empty buffer (saving creates it).
+		/// A missing file opens as a new, empty buffer (saving creates it);
+		/// without, it fails unless the hub holds text for it.
 		create: bool,
 	},
 	/// Pick up `handle` again after the link dropped, from `version` (the

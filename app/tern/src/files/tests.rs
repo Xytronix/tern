@@ -40,9 +40,14 @@ struct Window {
 impl Window {
 	/// A window on `hub` opening `path`.
 	fn open(hub: &Arc<Hub>, path: &Path) -> Self {
+		Self::open_as(hub, path, true)
+	}
+
+	/// A window on `hub` opening `path`, as a new file if missing and `create`.
+	fn open_as(hub: &Arc<Hub>, path: &Path, create: bool) -> Self {
 		let mut files = Files::new();
 		files.in_process(LOCAL, hub);
-		let doc = files.open(&FileRef::local(path), true);
+		let doc = files.open(&FileRef::local(path), create);
 		let mut window =
 			Self { files, doc, rope: Rope::new(), loaded: false, heard: Vec::new(), mine: None };
 		window.until(|w| w.loaded);
@@ -825,6 +830,65 @@ fn unsaved_text_survives_a_crash_through_its_journal() {
 		.filter(|e| e.path().extension().is_some_and(|x| x == "journal"))
 		.count();
 	assert_eq!(left, 0);
+}
+
+#[test]
+fn a_file_that_must_exist_shows_its_unsaved_text_once_deleted() {
+	let (_dir, path) = fixture("m.txt", "saved\n");
+	let hub = hub();
+	let mut a = Window::open_as(&hub, &path, false);
+	a.type_at(0, "unsaved ");
+	a.until(|w| w.heard(|e| matches!(e, FileEvent::Edited { ack: true, .. })));
+	std::fs::remove_file(&path).unwrap();
+	let b = Window::open_as(&hub, &path, false);
+	assert_eq!(b.text(), "unsaved saved\n");
+	assert!(b.files.dirty(b.doc));
+	// The hub alone has it.
+	drop((a, b));
+	assert_eq!(Window::open_as(&hub, &path, false).text(), "unsaved saved\n");
+}
+
+#[test]
+fn a_file_that_must_exist_shows_its_journal_when_deleted_while_the_hub_was_away() {
+	let (dir, path) = fixture("m.txt", "saved\n");
+	let hub = hub_in(dir.path());
+	let mut a = Window::open_as(&hub, &path, false);
+	a.type_at(0, "unsaved ");
+	a.until(|w| w.heard(|e| matches!(e, FileEvent::Edited { ack: true, .. })));
+	drop(a);
+	drop(hub);
+	assert_eq!(journals(dir.path()), 1);
+	std::fs::remove_file(&path).unwrap();
+	let b = Window::open_as(&hub_in(dir.path()), &path, false);
+	assert_eq!(b.text(), "unsaved saved\n");
+	assert!(b.files.dirty(b.doc));
+}
+
+#[test]
+fn a_missing_file_that_must_exist_is_not_found_in_any_window() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("none.txt");
+	let not_found = |hub: &Arc<Hub>| {
+		let mut files = Files::new();
+		files.in_process(LOCAL, hub);
+		let doc = files.open(&FileRef::local(&path), false);
+		let mut heard = Vec::new();
+		wait(
+			&mut files,
+			&mut heard,
+			|e| matches!(e, FileEvent::Failed { ticket, .. } | FileEvent::Loaded { doc: ticket } if *ticket == doc),
+		);
+		assert!(matches!(heard[..], [FileEvent::Failed { error: Error::NotFound, .. }]), "{heard:?}");
+	};
+	let hub = hub_in(dir.path());
+	not_found(&hub);
+	not_found(&hub);
+	// Another window opened it as a new file, still empty.
+	let new = Window::open(&hub, &path);
+	not_found(&hub);
+	drop(new);
+	drop(hub);
+	not_found(&hub_in(dir.path()));
 }
 
 #[test]

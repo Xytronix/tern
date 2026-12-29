@@ -196,7 +196,8 @@ message Request {
     uint64 id = 1;
     // Absolute, or `~`/`~/…` for the hub user's home.
     string path = 2;
-    // A missing file opens as a new, empty buffer (saving creates it).
+    // A missing file opens as a new, empty buffer (saving creates it);
+    // without, it fails unless the hub holds text for it.
     bool create = 3;
   }
   // Pick up a file again after the link dropped, from the last version the

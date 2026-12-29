@@ -912,6 +912,8 @@ enum Msg {
 		note:   Option<String>,
 		/// The handle a window had of it, which it asks for by its path now.
 		was:    Option<u64>,
+		/// A missing file opens as a new one.
+		create: bool,
 	},
 	/// The first rename waiting names these paths, their folders canonical.
 	Placed {
@@ -1619,7 +1621,7 @@ struct State {
 	/// A worker looks at the first of them.
 	probing:        bool,
 	/// Opens resolved meanwhile ([`Msg::Resolved`]).
-	waiting:        Vec<(u64, u64, Result<(PathBuf, bool), Error>, Option<u64>)>,
+	waiting:        Vec<Msg>,
 	/// The last [`RENAMES`] renames taken, oldest first, and the handle the
 	/// next buffer got then.
 	renamed:        VecDeque<(PathBuf, PathBuf, u64)>,
@@ -1903,8 +1905,8 @@ impl State {
 			Msg::QuerySnapshot(path, tx) => {
 				let _ = tx.send(self.query_snapshot(&path));
 			},
-			Msg::Resolved { conn, id, result, note, was } => {
-				self.resolved(conn, id, result, note, was);
+			Msg::Resolved { conn, id, result, note, was, create } => {
+				self.resolved(conn, id, result, note, was, create);
 			},
 			Msg::Placed { from, to } => {
 				self.probing = false;
@@ -2748,17 +2750,19 @@ impl State {
 				if let Err(error) = &result {
 					tracing::warn!(id, path = %file.display(), error = %error, "cannot resolve file to open");
 				}
-				let _ = tx.send(Msg::Resolved { conn, id, result, note: Some(note), was: None });
+				let note = Some(note);
+				let _ = tx.send(Msg::Resolved { conn, id, result, note, was: None, create: true });
 			});
 			return;
 		}
 		let path = expand_home(path);
 		self.pool.run(move || {
-			let result = resolve(&path, create).map_err(Error::from);
+			// Where a missing one would be, too: its text may be held here.
+			let result = resolve(&path, true).map_err(Error::from);
 			if let Err(error) = &result {
 				tracing::warn!(id, path = %path.display(), error = %error, "cannot resolve file to open");
 			}
-			let _ = tx.send(Msg::Resolved { conn, id, result, note: None, was });
+			let _ = tx.send(Msg::Resolved { conn, id, result, note: None, was, create });
 		});
 	}
 
@@ -2770,7 +2774,8 @@ impl State {
 	}
 
 	/// Opens the resolved path for `conn`: the buffer it has, a new file,
-	/// or a load.
+	/// or a load. Without `create` a missing file fails, unless its buffer
+	/// has text: that may be nowhere else.
 	fn resolved(
 		&mut self,
 		conn: u64,
@@ -2778,6 +2783,7 @@ impl State {
 		result: Result<(PathBuf, bool), Error>,
 		note: Option<String>,
 		was: Option<u64>,
+		create: bool,
 	) {
 		let Some(access) = self.conns.get(&conn).map(|c| c.access) else {
 			return;
@@ -2785,7 +2791,9 @@ impl State {
 		if note.is_none() && !self.renames.is_empty() {
 			// A rename under way may put a buffer at this path, or this file
 			// at another.
-			self.waiting.push((conn, id, result, was));
+			self
+				.waiting
+				.push(Msg::Resolved { conn, id, result, note, was, create });
 			return;
 		}
 		if let Some(was) = was
@@ -2798,7 +2806,7 @@ impl State {
 			self.pool.run(move || {
 				let found = resolve(&path, false).or_else(|_| resolve(&now, false));
 				let result = Ok(found.unwrap_or((path, false)));
-				let _ = tx.send(Msg::Resolved { conn, id, result, note: None, was: None });
+				let _ = tx.send(Msg::Resolved { conn, id, result, note: None, was: None, create });
 			});
 			return;
 		}
@@ -2808,6 +2816,13 @@ impl State {
 				return self.send(conn, Reply::Failed { id, error });
 			},
 		};
+		if !exists && !create {
+			let held = self.paths.get(&path).and_then(|h| self.files.get(h));
+			if held.is_none_or(|e| e.loading.is_none() && e.rope.is_empty()) {
+				tracing::warn!(id, path = %path.display(), "no such file to open");
+				return self.send(conn, Reply::Failed { id, error: Error::NotFound });
+			}
+		}
 		let replica = self.replica();
 		if let Some(&handle) = self.paths.get(&path) {
 			let entry = self.files.get_mut(&handle).expect("paths name open files");
@@ -3571,8 +3586,8 @@ impl State {
 			return;
 		}
 		let Some(rename) = self.renames.front() else {
-			for (conn, id, result, was) in std::mem::take(&mut self.waiting) {
-				self.resolved(conn, id, result, None, was);
+			for open in std::mem::take(&mut self.waiting) {
+				self.handle(open);
 			}
 			let due: Vec<u64> = self
 				.files
