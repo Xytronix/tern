@@ -2,7 +2,8 @@
 //!
 //! Record pane (the palette, a terminal's pane menu) has the pane's daemon
 //! write what its program writes into an `.ompcast` v2 clip
-//! ([`crate::daemon::wire::Request::Record`]); Stop recording uploads it.
+//! ([`crate::daemon::wire::Request::Record`]); stopping it uploads it where
+//! the window can, which every control that stops one says ([`stop_label`]).
 //!
 //! While a pane is recorded, its edge glows red (stage.css
 //! `.tn-pane.recording`, over the agent glow; dimmed and still while paused)
@@ -20,7 +21,7 @@
 //! saved under Tern's state directory (`recordings/`), and the toast names
 //! the file.
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use stencil_hash::HashMap;
 use stencil_i18n::tr;
@@ -109,8 +110,16 @@ impl Pill {
 		Self { host, timer: None }
 	}
 
-	/// Shows `look` for pane `id`, its recording at `elapsed`.
-	fn show(&mut self, ui: &mut Document, id: u64, look: Option<Look>, elapsed: Duration) {
+	/// Shows `look` for pane `id`, its recording at `elapsed`; `uploads` as
+	/// [`uploads`] says.
+	fn show(
+		&mut self,
+		ui: &mut Document,
+		id: u64,
+		look: Option<Look>,
+		elapsed: Duration,
+		uploads: bool,
+	) {
 		ui!(patch ui, self.host =>
 			<div class="tn-rec-host">
 				if let Some(look) = look {
@@ -123,7 +132,7 @@ impl Pill {
 							<span class="tn-rec-time" role="timer">{clock(elapsed)}</span>
 						}
 						<span class="tn-rec-note">{match look {
-							Look::Recording => std::borrow::Cow::Borrowed(""),
+							Look::Recording => Cow::Borrowed(""),
 							Look::Paused => tr!("stage.record.paused"),
 							Look::Full => tr!("stage.record.limit_reached"),
 							Look::Uploading => tr!("stage.record.uploading"),
@@ -138,8 +147,8 @@ impl Pill {
 								on:click={PillAction(id, RecordAction::Resume)}><i:play/></button>
 						}
 						if look != Look::Uploading {
-							<button class="tn-rec-btn tn-rec-stop" type="button" title={tr!("stage.record.stop_recording_and_upload")}
-								aria-label={tr!("stage.record.stop_recording")}
+							<button class="tn-rec-btn tn-rec-stop" type="button" title={stop_label(uploads)}
+								aria-label={stop_label(uploads)}
 								on:click={PillAction(id, RecordAction::Stop)}><i:stop/></button>
 						}
 					</div>
@@ -190,8 +199,36 @@ fn recordable(session: &Session, id: u64) -> bool {
 		&& client(session, id).is_some_and(|c| c.level() >= wire::RECORD_LEVEL)
 }
 
-/// Whether the pane menu offers Record pane or Stop recording for pane
-/// `id`.
+/// Whether a clip that comes back to this window goes up as far as it
+/// knows: it is signed in, or the saved session was not read yet
+/// ([`super::account::may_get_token`]).
+#[cfg(desktop)]
+pub fn uploads(app: &Tern) -> bool {
+	super::account::may_get_token(app)
+}
+
+/// A phone or a browser tab uploads nothing.
+#[cfg(not(desktop))]
+pub const fn uploads(_: &Tern) -> bool {
+	false
+}
+
+/// What stopping a recording is called; `uploads` as [`uploads`] says.
+fn stop_label(uploads: bool) -> Cow<'static, str> {
+	if uploads {
+		tr!("stage.record.stop_recording_and_upload")
+	} else {
+		tr!("stage.record.stop_recording")
+	}
+}
+
+/// What stopping a recording from window `app` is called.
+pub fn stop_label_in(app: &Tern) -> Cow<'static, str> {
+	stop_label(uploads(app))
+}
+
+/// Whether the pane menu offers to record pane `id`, or to stop recording
+/// it.
 pub fn offered(app: &Tern, id: u64) -> bool {
 	recording(&app.session, id).is_some() || (cfg!(native) && recordable(&app.session, id))
 }
@@ -201,7 +238,8 @@ pub fn available(app: &Tern) -> bool {
 	app.session.focus_id().is_some_and(|id| offered(app, id))
 }
 
-/// Whether the focused pane is recorded: Record pane reads Stop recording.
+/// Whether the focused pane is recorded: Record pane stops the recording and
+/// reads so ([`stop_label_in`]).
 pub fn focused_recording(app: &Tern) -> bool {
 	app.session
 		.focus_id()
@@ -228,12 +266,15 @@ pub fn toggle(app: &mut Tern, id: u64) {
 /// first.
 fn start(app: &mut Tern, id: u64) {
 	if !super::account::signed_in(app) {
-		stencil_kit::toast_level(
-			&mut app.ui,
-			ToastLevel::Info,
-			&tr!("stage.record.sign_in_to_record_panes"),
-			&tr!("stage.record.recordings_upload_to_live_omp_sh_with"),
-		);
+		// Where nobody can sign in (a phone), the sign-in card says so.
+		if super::account::signed_out(app) {
+			stencil_kit::toast_level(
+				&mut app.ui,
+				ToastLevel::Info,
+				&tr!("stage.record.sign_in_to_record_panes"),
+				&tr!("stage.record.recordings_upload_to_live_omp_sh_with"),
+			);
+		}
 		super::account::sign_in(app);
 		return;
 	}
@@ -277,6 +318,7 @@ pub(super) fn sync_pane(
 	id: u64,
 	session: &Session,
 	recorder: &Recorder,
+	uploads: bool,
 ) {
 	let state = recording(session, id);
 	let look = match state.map(|r| r.phase) {
@@ -288,12 +330,13 @@ pub(super) fn sync_pane(
 	ui.toggle_class(root, "recording", state.is_some());
 	ui.toggle_class(root, "rec-still", matches!(look, Some(Look::Paused | Look::Full)));
 	ui.toggle_class(root, "rec-shown", look.is_some());
-	pill.show(ui, id, look, state.map_or_default(|r| r.elapsed));
+	pill.show(ui, id, look, state.map_or_default(|r| r.elapsed), uploads);
 }
 
 /// The time on pane `id`'s control is due a new second.
 fn tick(app: &mut Tern, id: u64) {
 	let state = recording(&app.session, id);
+	let uploads = uploads(app);
 	let Tern { ui, stage, .. } = app;
 	let Some(pill) = stage.record_pill(id) else {
 		return;
@@ -301,7 +344,7 @@ fn tick(app: &mut Tern, id: u64) {
 	pill.timer = None;
 	// Other phases render when the session reports the transition.
 	if let Some(r) = state.filter(|r| r.phase == RecordPhase::Recording) {
-		pill.show(ui, id, Some(Look::Recording), r.elapsed);
+		pill.show(ui, id, Some(Look::Recording), r.elapsed, uploads);
 	}
 }
 

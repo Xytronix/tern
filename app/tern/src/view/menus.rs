@@ -812,7 +812,7 @@ fn open_pane_menu(
 		}
 		if super::record::offered(app, id) {
 			let (label, icon) = if super::record::recording(&app.session, id).is_some() {
-				(stencil_i18n::tr!("core.menus.stop_recording"), Icon::Stop)
+				(super::record::stop_label_in(app), Icon::Stop)
 			} else {
 				(stencil_i18n::tr!("core.menus.record"), Command::RecordPane.icon())
 			};

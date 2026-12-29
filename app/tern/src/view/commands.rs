@@ -1567,7 +1567,7 @@ impl Command {
 				stencil_i18n::tr!("core.commands.move_tab_down")
 			},
 			Self::RecordPane if super::record::focused_recording(app) => {
-				stencil_i18n::tr!("core.commands.stop_recording")
+				super::record::stop_label_in(app)
 			},
 			#[cfg(desktop)]
 			Self::ReportPerformance if super::report::profiling(app) => {
@@ -1812,8 +1812,8 @@ impl Command {
 			},
 			// A desktop window, signed out or in.
 			Self::SignIn => super::account::signed_out(app),
-			// A terminal whose daemon records panes (Stop recording on one
-			// recorded).
+			// A terminal whose daemon records panes (stopping the recording on
+			// one recorded).
 			Self::RecordPane => super::record::available(app),
 			// A live program to put to sleep.
 			Self::HibernatePane | Self::WakePane | Self::ToggleKeepAwake => {

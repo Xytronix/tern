@@ -24,9 +24,15 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Stop recording in the pane menu and the palette did not say that it uploads the clip
+
 #### omp & agent chats
 
 - Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters
+
+#### iOS & Android
+
+- The Stop button of a pane recording promised an upload that a phone can't do
 
 ## 1.0.7
 
