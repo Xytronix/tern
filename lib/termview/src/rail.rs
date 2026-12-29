@@ -1,9 +1,9 @@
 //! The turn rail's scrubber: a finger that rests [`HOLD_MS`] on the
 //! scrollbar's track of a chat (its marks, [`Grid::set_marks`]) grabs it,
-//! and its drag scrubs through the turns. The track widens (`.tv-bar.scrub`),
-//! a knob follows the finger 1:1 with a bubble naming the turn under it
-//! (its label, "turn N of M"), and the view jumps to each turn the knob
-//! reaches; lifting narrows the track again. The host feels the grab and
+//! and its drag scrubs through the turns. Meanwhile (`.tv-bar.scrub`) a knob
+//! follows the finger 1:1 with a bubble naming the turn under it (its label,
+//! "turn N of M"), and the view jumps to each turn the knob reaches; the track
+//! keeps its width, and lifting hides the knob. The host feels the grab and
 //! every turn crossed ([`crate::TermAction::Scrubbed`]).
 //!
 //! Phone chats also grab on drag and open the prompt sheet on tap. Other
@@ -83,8 +83,8 @@ pub fn down(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 	true
 }
 
-/// The finger rested: the rail widens, the knob lands under it and the
-/// view goes to the turn there.
+/// The finger rested: the knob lands under it and the view goes to the turn
+/// there.
 fn hold(doc: &mut Document, root: NodeId) {
 	let mut grabbed = false;
 	lend(doc, root, |grid, doc, term| {
@@ -154,8 +154,9 @@ pub fn moved(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 	handled
 }
 
-/// The finger lifted (true: it was one on the rail): a scrub lets the rail
-/// narrow, a tap on a tick glides to its mark.
+/// The finger lifted (true: it was one on the rail): a scrub hides the knob, a
+/// tap asks for the list of prompts on a phone ([`TermAction::Prompts`]), and
+/// elsewhere one on a tick glides to its mark.
 pub fn up(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 	let mut handled = false;
 	lend(doc, root, |grid, doc, term| {
@@ -201,8 +202,8 @@ pub fn cancel(ui: &mut Document, grid: &mut Grid) {
 	scrub(ui, grid, false);
 }
 
-/// Opens the rail under a dragging finger or lets it narrow. The back
-/// button is out of the way meanwhile.
+/// Shows the knob and its bubble under a dragging finger, or hides them. The
+/// back button is out of the way meanwhile.
 fn scrub(ui: &mut Document, grid: &Grid, on: bool) {
 	ui.toggle_class(grid.track.bar, "scrub", on);
 	ui.toggle_class(grid.pill.el, "scrub", on);
