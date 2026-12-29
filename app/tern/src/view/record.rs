@@ -35,7 +35,7 @@ use super::Tern;
 use super::services::Capability;
 use crate::{
 	daemon::{
-		client::{Client, Recorded, Recording},
+		client::{Client, Recorded, Recording, Sent},
 		wire::{self, RecordAction, RecordPhase},
 	},
 	session::{
@@ -76,10 +76,15 @@ pub struct Recorder {
 /// A stop this window asked for ([`stop`]).
 struct Stopped {
 	pane:   u64,
-	/// The connection it went over, which its answer comes back on.
+	/// Whom it asked.
 	client: Client,
+	/// The connection it went out on, which its answer comes back on.
+	sent:   Sent,
 	/// What was pressed named the upload.
 	named:  bool,
+	/// That connection is lost: it goes once the answers that came before
+	/// are taken ([`poll`]).
+	over:   bool,
 }
 
 #[cfg(desktop)]
@@ -294,12 +299,12 @@ pub fn toggle(app: &mut Tern, id: u64, uploads: bool) {
 /// named the upload (`uploads`), whoever signs in until it comes back, here
 /// or in another Tern.
 fn stop(app: &mut Tern, id: u64, uploads: bool) {
-	if act(app, id, RecordAction::Stop)
+	if let Some(sent) = act(app, id, RecordAction::Stop)
 		&& let Some(client) = client(&app.session, id).cloned()
 	{
 		app.recorder
 			.stopped
-			.push(Stopped { pane: id, client, named: uploads });
+			.push(Stopped { pane: id, client, sent, named: uploads, over: false });
 	}
 }
 
@@ -307,15 +312,12 @@ fn stop(app: &mut Tern, id: u64, uploads: bool) {
 /// first.
 fn start(app: &mut Tern, id: u64) {
 	if !super::account::signed_in(app) {
-		// Where nobody can sign in (a phone), the sign-in card says so.
-		if super::account::signed_out(app) {
-			stencil_kit::toast_level(
-				&mut app.ui,
-				ToastLevel::Info,
-				&tr!("stage.record.sign_in_to_record_panes"),
-				&tr!("stage.record.recordings_upload_to_live_omp_sh_with"),
-			);
-		}
+		stencil_kit::toast_level(
+			&mut app.ui,
+			ToastLevel::Info,
+			&tr!("stage.record.sign_in_to_record_panes"),
+			&tr!("stage.record.recordings_upload_to_live_omp_sh_with"),
+		);
 		super::account::sign_in(app);
 		return;
 	}
@@ -325,13 +327,12 @@ fn start(app: &mut Tern, id: u64) {
 	act(app, id, RecordAction::Start { title });
 }
 
-/// Asks pane `id`'s daemon to do `action` to its recording; whether it was
-/// asked.
-fn act(app: &mut Tern, id: u64, action: RecordAction) -> bool {
-	let sent = client(&app.session, id).map(|client| client.record(native(id), action));
-	let asked = matches!(sent, Some(Ok(())));
-	match sent {
-		Some(Ok(())) => {},
+/// Asks pane `id`'s daemon to do `action` to its recording: where that went,
+/// if it was asked.
+fn act(app: &mut Tern, id: u64, action: RecordAction) -> Option<Sent> {
+	let asked = client(&app.session, id).map(|client| client.record(native(id), action));
+	let sent = match asked {
+		Some(Ok(sent)) => Some(sent),
 		Some(Err(error)) => {
 			stencil_kit::toast_level(
 				&mut app.ui,
@@ -339,6 +340,7 @@ fn act(app: &mut Tern, id: u64, action: RecordAction) -> bool {
 				&tr!("stage.record.can_t_record_this_pane"),
 				&error.to_string(),
 			);
+			None
 		},
 		None => {
 			stencil_kit::toast_level(
@@ -347,10 +349,11 @@ fn act(app: &mut Tern, id: u64, action: RecordAction) -> bool {
 				&tr!("stage.record.can_t_record_this_pane"),
 				&tr!("stage.record.its_host_is_not_connected"),
 			);
+			None
 		},
-	}
+	};
 	app.render();
-	asked
+	sent
 }
 
 /// Shows pane `id`'s recording on its pane (`root`'s classes, the glow) and
@@ -397,10 +400,15 @@ fn tick(app: &mut Tern, id: u64) {
 /// renders.
 pub fn poll(app: &mut Tern) -> bool {
 	let Tern { session, recorder, .. } = app;
-	// A lost connection answers no more.
+	// A client that was replaced answers no more.
 	recorder
 		.stopped
 		.retain(|stop| client(session, stop.pane).is_some_and(|c| c.same(&stop.client)));
+	// Nor does a connection that the client's link lost. Looked at before the
+	// clips are taken: all that came on it are among them, and need its stops.
+	for stop in &mut recorder.stopped {
+		stop.over = !stop.client.may_answer(&stop.sent);
+	}
 	let mut ended = Vec::new();
 	for host in app.session.hosts() {
 		if let Some(client) = host.link.client() {
@@ -416,6 +424,7 @@ pub fn poll(app: &mut Tern) -> bool {
 	for (id, recorded) in ended {
 		finished(app, id, recorded);
 	}
+	app.recorder.stopped.retain(|stop| !stop.over);
 	let now: HashMap<u64, RecordPhase> = app
 		.session
 		.panes
@@ -430,18 +439,21 @@ pub fn poll(app: &mut Tern) -> bool {
 }
 
 /// A recording of pane `id` ended with its clip, or why there is none. The
-/// clip goes up if every stop still unanswered named the upload; one its
-/// pane ended, where the controls name it now.
+/// clip goes up if every stop still unanswered on its connection, or waiting
+/// for the link, named the upload; one its pane ended, where the controls
+/// name it now.
 fn finished(app: &mut Tern, id: u64, recorded: Recorded) {
+	let conn = recorded.conn;
+	let stopped = &mut app.recorder.stopped;
+	let answered = |stop: &Stopped| stop.pane == id && stop.sent.went_on(conn);
 	match recorded.cast {
 		Ok(cast) => {
-			let stopped = &mut app.recorder.stopped;
 			let named = stopped
 				.iter()
-				.filter(|stop| stop.pane == id)
+				.filter(|stop| stop.pane == id && (stop.sent.went_on(conn) || stop.sent.waits()))
 				.map(|stop| stop.named)
 				.reduce(|a, b| a && b);
-			if let Some(first) = stopped.iter().position(|stop| stop.pane == id) {
+			if let Some(first) = stopped.iter().position(answered) {
 				stopped.remove(first);
 			}
 			let uploads = named.unwrap_or_else(|| uploads(app));
@@ -450,8 +462,7 @@ fn finished(app: &mut Tern, id: u64, recorded: Recorded) {
 		},
 		Err(error) => {
 			// A second press on Stop fails before the first one's clip comes.
-			let stopped = &mut app.recorder.stopped;
-			if let Some(last) = stopped.iter().rposition(|stop| stop.pane == id) {
+			if let Some(last) = stopped.iter().rposition(answered) {
 				stopped.remove(last);
 			}
 			tracing::warn!(pane = id, %error, "pane recording failed");

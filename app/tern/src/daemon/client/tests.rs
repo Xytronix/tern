@@ -13,6 +13,17 @@ use super::{
 	*,
 };
 
+impl Client {
+	/// The link drops and comes back by itself, as a remote host's does:
+	/// this same client, on another connection (window tests).
+	pub(crate) fn drop_and_return(&self) {
+		self.shared.end_pending("the connection dropped");
+		let conn = self.conn_id() + 1;
+		self.shared.welcomed(conn, self.level(), None);
+		self.shared.reconnected();
+	}
+}
+
 /// Requests within the byte budget arrive in the order sent, and `close`
 /// finishes the connection cleanly after them.
 #[cfg(unix)]

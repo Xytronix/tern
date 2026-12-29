@@ -57,8 +57,8 @@ use super::{
 use crate::{
 	daemon::{
 		client::{
-			BoundedQueue, Client, LinkState, PushOutcome, SEND_BUDGET, Shared, Transport, Update,
-			Welcome,
+			BoundedQueue, Client, LinkState, Passage, PushOutcome, SEND_BUDGET, Shared, Transport,
+			Update, Welcome,
 		},
 		identity::Identity,
 		sync::HistoryGate,
@@ -887,6 +887,14 @@ enum Outgoing {
 		/// Its connection.
 		generation: u64,
 	},
+	/// An encoded request that is answered on the connection it is written
+	/// to, which it tells ([`Transport::send_noted`]).
+	Noted {
+		/// The request.
+		frame:   Vec<u8>,
+		/// Where it tells.
+		passage: Passage,
+	},
 	/// Disconnect for good.
 	Close,
 }
@@ -895,7 +903,10 @@ impl Outgoing {
 	/// Encoded byte length accounted against [`BoundedQueue`].
 	const fn len(&self) -> usize {
 		match self {
-			Self::Frame(frame) | Self::Git { frame, .. } | Self::Pull { frame, .. } => frame.len(),
+			Self::Frame(frame)
+			| Self::Git { frame, .. }
+			| Self::Pull { frame, .. }
+			| Self::Noted { frame, .. } => frame.len(),
 			Self::Close => 0,
 		}
 	}
@@ -916,6 +927,12 @@ impl Outgoing {
 				.upgrade()
 				.is_some_and(|state| state.pull_current(generation))
 				.then_some(frame),
+			Self::Noted { frame, passage } => {
+				if let Some(state) = shared.upgrade() {
+					passage.out(state.generation());
+				}
+				Some(frame)
+			},
 			Self::Close => None,
 		}
 	}
@@ -980,6 +997,11 @@ impl Transport for Remote {
 	fn send_pull(&self, request: &Request, generation: u64) {
 		let frame = request.encode();
 		self.enqueue(frame.len(), Outgoing::Pull { frame, generation });
+	}
+
+	fn send_noted(&self, request: &Request, passage: Passage, _generation: u64) {
+		let frame = request.encode();
+		self.enqueue(frame.len(), Outgoing::Noted { frame, passage });
 	}
 
 	fn close(&self) {
@@ -2892,6 +2914,50 @@ mod tests {
 			matches!(sent[1], GitRequest::Job { ticket, job: Job::HeadMessage } if ticket == read),
 			"{sent:?}"
 		);
+	}
+
+	/// A Stop written before the link drops is answered by no later
+	/// connection, one still queued then by the next, one the queue dropped
+	/// by none.
+	#[test]
+	fn a_stop_is_answered_on_the_connection_it_was_written_to() {
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		let (retry, _) = mpsc::unbounded_channel();
+		let shared = Arc::new(Shared::new(Remote {
+			tx,
+			queued: Arc::new(BoundedQueue::new(SEND_BUDGET)),
+			rtt: Arc::new(AtomicU64::new(0)),
+			retry,
+			tunnels: Arc::default(),
+		}));
+		shared.welcomed(1, wire::RECORD_LEVEL, None);
+		let client = Client::from_shared(Arc::clone(&shared));
+		let stop = || {
+			client
+				.record(7, wire::RecordAction::Stop)
+				.expect("the daemon records panes")
+		};
+		let lost = stop();
+		written(&mut rx, &shared);
+		assert!(client.may_answer(&lost));
+		let queued = stop();
+
+		shared.end_pending("the connection dropped");
+		// A restarted daemon numbers its connections afresh.
+		shared.welcomed(1, wire::RECORD_LEVEL, None);
+		shared.reconnected();
+		assert!(!client.may_answer(&lost));
+		assert!(queued.waits() && client.may_answer(&queued));
+
+		written(&mut rx, &shared);
+		shared.apply(Reply::Recorded { pane: 7, cast: Bytes::from_static(b"clip"), error: None });
+		let clip = client.take_recorded().pop().expect("the clip");
+		assert!(queued.went_on(clip.conn));
+		assert!(!lost.went_on(clip.conn));
+
+		let dropped = stop();
+		while rx.try_recv().is_ok() {}
+		assert!(!dropped.waits() && !client.may_answer(&dropped));
 	}
 
 	/// A pane's scrollback waits for that pane's own screen, not for a

@@ -260,21 +260,17 @@ fn a_session_not_read_yet_still_names_the_upload() {
 	assert_eq!(stop_names(&mut app, id), ["Stop recording"; 4], "no session");
 }
 
+/// Record pane says why it asks to sign in, also where nobody can.
 #[test]
-fn record_pane_speaks_of_uploads_only_where_someone_can_sign_in() {
-	for can_sign_in in [false, true] {
-		let (mut app, ..) = window();
-		if can_sign_in {
-			assert!(account::Script::SignedOut.run(&mut app).is_ok());
-		}
-		record::toggle_focused(&mut app);
-		let toasts = app.ui.query_all(".toast").expect("a selector");
-		let told = toasts
-			.into_iter()
-			.any(|t| app.ui.text_content(t).contains("upload"));
-		assert_eq!(told, can_sign_in);
-		assert!(account::is_shown(&app), "the sign-in card answers");
-	}
+fn record_pane_says_that_recording_needs_a_sign_in() {
+	let (mut app, ..) = window();
+	record::toggle_focused(&mut app);
+	let toasts = app.ui.query_all(".toast").expect("a selector");
+	let told = toasts
+		.into_iter()
+		.any(|t| app.ui.text_content(t).contains("Sign in to record panes"));
+	assert!(told, "the toast says why");
+	assert!(account::is_shown(&app), "the sign-in card answers");
 }
 
 /// The menu's rows keep what they said when it opened, so one whose Stop
@@ -450,6 +446,52 @@ fn a_record_row_that_became_a_stop_uploads_nothing() {
 	app.drain_deferred();
 	let told = clip_comes_back(&mut app, &client, id);
 	assert_eq!(asked.drain().collect::<Vec<_>>(), [""; 0], "posted: {told}");
+}
+
+/// A remote host's link comes back by itself on the same client: the stop
+/// whose answer went with the old connection says nothing of the next
+/// recording.
+#[test]
+fn a_stop_lost_with_its_connection_leaves_the_next_upload_alone() {
+	let _dir = config_dir();
+	let asked = services();
+	let (mut app, client, id) = window();
+	hear_recording(&mut app, &client, id);
+	assert!(account::Script::SignedOut.run(&mut app).is_ok());
+	record::toggle_focused(&mut app);
+	client.drop_and_return();
+	record::poll(&mut app);
+
+	let signed_in = account::Script::SignedIn { name: None, picture: None };
+	assert!(signed_in.run(&mut app).is_ok());
+	hear_recording(&mut app, &client, id);
+	assert_eq!(stop_names(&mut app, id), ["Stop recording and upload"; 4]);
+	record::toggle_focused(&mut app);
+	let told = clip_comes_back(&mut app, &client, id);
+	assert_eq!(asked.drain().collect::<Vec<_>>(), ["/api/clips"], "saved: {told}");
+}
+
+/// The clip came, then the link dropped and came back before the window
+/// looked: what its Stop said holds.
+#[test]
+fn a_clip_that_came_before_the_link_dropped_keeps_what_its_stop_said() {
+	let dir = config_dir();
+	let _asked = services();
+	let (mut app, client, id) = window();
+	hear_recording(&mut app, &client, id);
+	assert!(account::Script::SignedOut.run(&mut app).is_ok());
+	record::toggle_focused(&mut app);
+	client.hear(Reply::Recorded {
+		pane:  native(id),
+		cast:  b"clip".as_slice().into(),
+		error: None,
+	});
+	client.drop_and_return();
+	let signed_in = account::Script::SignedIn { name: None, picture: None };
+	assert!(signed_in.run(&mut app).is_ok());
+	record::poll(&mut app);
+	let saved = std::fs::read_dir(dir.path().join("recordings")).expect("recordings");
+	assert_eq!(saved.count(), 1, "saved, not posted");
 }
 
 /// A stop its daemon never answered says nothing of the next recording,
