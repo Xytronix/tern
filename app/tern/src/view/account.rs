@@ -238,6 +238,7 @@ impl Reaction for View {
 
 	fn react(app: &mut Tern, _: NodeId, (): &(), _: Change) {
 		let _span = tracing::trace_span!("signin_sync").entered();
+		menus::account_changed(app);
 		if !is_shown(app) {
 			if let Some(dialog) = app.account.dialog.take() {
 				dialog.close(&mut app.ui);
