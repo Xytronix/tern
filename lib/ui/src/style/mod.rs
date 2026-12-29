@@ -179,8 +179,9 @@ pub struct PseudoStyles {
 	/// `text-decoration-color` is meaningful, the spelling marks' color
 	/// (the default red when the rules do not set it).
 	pub spelling_error: Option<Rc<ComputedStyle>>,
-	/// `::highlight(name)` styles of a text field, by name (the names its
-	/// rules match), for its atoms of that highlight. Only `color` and
+	/// `::highlight(name)` styles, by name (the names its rules match), for
+	/// a text field's ranges of that highlight, or those of the ordinary text
+	/// within ([`Document::set_text_highlights`]). Only `color` and
 	/// `background-color` are meaningful; `color` is the `currentcolor`
 	/// keyword when the rules do not set it (keep the text's own color).
 	pub highlights:     Box<[(css::HighlightName, Rc<ComputedStyle>)]>,
@@ -290,6 +291,9 @@ struct NodeCache {
 	/// (`.a:has(.x) + .b`), may match differently: every descendant
 	/// re-matches.
 	rematch_below:    bool,
+	/// A scoped stylesheet confined to this root changed: every descendant
+	/// runs a full re-match and recompute without touching sibling subtrees.
+	full_below:       bool,
 	/// Properties in the last animation overlay. With an unchanged base,
 	/// only these and the current overlay can change computed values. Keep
 	/// the mask only on elements that have actually had an overlay.
@@ -1754,12 +1758,17 @@ impl Document {
 				push_subject(&mut walk.subjects, subject.clone());
 			}
 			let change = cache.deferred_inputs.change;
+			let next_full = pass.full || cache.deferred_full;
 			pass = Pass {
-				full: pass.full,
-				rematch: placement || pass.rematch || cache.deferred_rematch,
-				recascade: pass.full || change.inherit,
-				parent_changed: pass.full || change.changed,
-				prune: change.prune,
+				full: next_full,
+				rematch: placement || pass.rematch || cache.deferred_rematch || next_full,
+				recascade: next_full || change.inherit,
+				parent_changed: next_full || change.changed,
+				prune: if cache.deferred_full {
+					None
+				} else {
+					change.prune
+				},
 				vars: change.vars,
 				..Pass::default()
 			};
@@ -2745,6 +2754,18 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 		(None, HasEvent::Entered) if !n.style.styled => (epoch, node),
 		_ => (0, NodeId::default()),
 	};
+	let context_changed = {
+		let n = &doc.nodes[node];
+		if event == HasEvent::Changed && n.style.styled && n.style.cache.sig.parent == parent {
+			doc.styles.deps.has_context_changed(
+				n,
+				&n.style.cache.sig.classes,
+				&n.style.cache.sig.attrs,
+			)
+		} else {
+			doc.styles.deps.has_context(n)
+		}
+	};
 	doc.nodes[node].style.cache.has_seen =
 		HasSeen { parent: stands, generation, groups, fresh, root, pending: None };
 	let Some(tree) = tree else {
@@ -2753,13 +2774,14 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 			states: None,
 			subtree: came || event == HasEvent::Leaving,
 			index,
+			context_changed,
 		};
 		apply_has_change(doc, node, change);
 		return;
 	};
 	// A root changed in place may flip matches beside it through a context
 	// compound; inside the tree, its first style re-matches them.
-	if tree == node && doc.styles.deps.has_context(&doc.nodes[node]) {
+	if tree == node && context_changed {
 		mark_has_reach(doc, node, HasReach::Siblings);
 	}
 	let below = if event != HasEvent::Changed && !doc.nodes[node].children.is_empty() {
@@ -2795,7 +2817,8 @@ fn flush_has_changes(doc: &mut Document) {
 		if seen.fresh != epoch || seen.root != root {
 			continue;
 		}
-		let change = HasChange { groups, states: None, subtree: false, index: None };
+		let context_changed = doc.styles.deps.has_context(&doc.nodes[root]);
+		let change = HasChange { groups, states: None, subtree: false, index: None, context_changed };
 		apply_has_change(doc, root, change);
 	}
 }
@@ -2815,8 +2838,13 @@ pub(crate) fn state_changed(doc: &mut Document, node: NodeId, flag: ElementState
 	if states != 0 && !doc.nodes[node].is_text() && doc.nodes[node].pseudo.is_none() {
 		// The state inputs have already tested the unchanged classes, tag
 		// and attributes; a pure state flip cannot change `HasSeen`.
-		let change =
-			HasChange { groups: u32::MAX, states: Some(states), subtree: false, index: None };
+		let change = HasChange {
+			groups:          u32::MAX,
+			states:          Some(states),
+			subtree:         false,
+			index:           None,
+			context_changed: false,
+		};
 		apply_has_change(doc, node, change);
 	}
 }
@@ -3028,6 +3056,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 	// ([`mark_has_anchors`]); both come with `Dirty::STYLE`.
 	let has_changed = std::mem::take(&mut doc.nodes[node].style.cache.has_changed);
 	let rematch_below = std::mem::take(&mut doc.nodes[node].style.cache.rematch_below);
+	let full_below = std::mem::take(&mut doc.nodes[node].style.cache.full_below);
 	// What typed inline writes marked, consumed here whatever runs: a patch
 	// outliving its mark must not stand in for a later cascade.
 	let inline_patch =
@@ -3115,7 +3144,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 	// propagates it only to the next path element in `resolve_pending_styles`.
 	// Queue only changes originating here for the frame to replay.
 	let mut rematch_children =
-		(!walk.reading_path && pass.rematch) || resibling_below || rematch_below;
+		(!walk.reading_path && pass.rematch) || resibling_below || rematch_below || full_below;
 	let rematch = pass.rematch || resibling || subject;
 	let mut need_cascade = recascade || !styled || cascade_dirty;
 	let subjects = walk.subjects.len();
@@ -3468,13 +3497,14 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		n.dirty
 			.remove(Dirty::STYLE | Dirty::CASCADE | Dirty::ANIMATED);
 		if !n.children.is_empty()
-			&& (rematch_children || walk.subjects.len() > subjects || change.changed)
+			&& (rematch_children || full_below || walk.subjects.len() > subjects || change.changed)
 		{
 			let cache = &mut n.style.cache;
 			if !cache.refresh_children {
 				cache.deferred_display = display_before;
 			}
 			cache.refresh_children = true;
+			cache.deferred_full |= full_below;
 			cache.deferred_rematch |= rematch_children;
 			let inputs = &mut *cache.deferred_inputs;
 			inputs.change = inputs.change.then(change);
@@ -3491,7 +3521,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		return None;
 	}
 	let deferred = DeferredPlan {
-		full: pass.full,
+		full: pass.full || full_below,
 		rematch: rematch_children,
 		change,
 		// Retimed animations below ([`retime_below`]) mark it too.
@@ -3578,7 +3608,7 @@ fn enter(doc: &mut Document, node: NodeId, mut pass: Pass, walk: &mut Walk) -> O
 		(None, false)
 	};
 	let plan = ChildPlan {
-		full: pass.full || replay_full,
+		full: pass.full || replay_full || full_below,
 		rematch: rematch_children || replay_rematch,
 		shifted,
 		shifted_back: resized && doc.styles.deps.placed.after,
@@ -4864,9 +4894,9 @@ fn update_pseudo_styles(doc: &mut Document, node: NodeId) {
 			n.style.pseudo.placeholder.as_deref().map(|s| &s.values),
 		)
 	});
-	// Highlight pseudo-elements paint only in text fields: their spelling
-	// marks and atoms. Each keeps the host's text color, mark color or
-	// background unless its rules set one.
+	// Highlight pseudo-elements paint a field's spelling marks and ranges,
+	// and ranges of ordinary text. Each keeps the host's text color, mark
+	// color or background unless its rules set one.
 	let declares = |kind: PseudoElement, properties: &[Property]| {
 		rules_for(matched, kind)
 			.flat_map(|m| m.rule.declarations().iter())
@@ -4887,25 +4917,23 @@ fn update_pseudo_styles(doc: &mut Document, node: NodeId) {
 		style
 	});
 	let mut highlights: SmallVec<[(css::HighlightName, ComputedStyle); 1]> = SmallVec::new();
-	if field {
-		for m in matched {
-			if let Some(kind @ PseudoElement::Highlight(name)) = m.pseudo
-				&& !m.rule.starting
-				&& !highlights.iter().any(|(h, _)| *h == name)
-			{
-				let old = n
-					.style
-					.pseudo
-					.highlights
-					.iter()
-					.find(|(h, _)| *h == name)
-					.map(|(_, s)| &s.values);
-				let mut style = run(kind, &host, false, old);
-				if !declares(kind, &[Property::Color]) {
-					style.set(Property::Color, Value::Keyword(Keyword::CurrentColor));
-				}
-				highlights.push((name, style));
+	for m in matched {
+		if let Some(kind @ PseudoElement::Highlight(name)) = m.pseudo
+			&& !m.rule.starting
+			&& !highlights.iter().any(|(h, _)| *h == name)
+		{
+			let old = n
+				.style
+				.pseudo
+				.highlights
+				.iter()
+				.find(|(h, _)| *h == name)
+				.map(|(_, s)| &s.values);
+			let mut style = run(kind, &host, false, old);
+			if !declares(kind, &[Property::Color]) {
+				style.set(Property::Color, Value::Keyword(Keyword::CurrentColor));
 			}
+			highlights.push((name, style));
 		}
 	}
 	let hide_scrollbar = rules_for(matched, PseudoElement::WebkitScrollbar)
@@ -4979,7 +5007,9 @@ fn update_pseudo_styles(doc: &mut Document, node: NodeId) {
 			let highlights_changed = pseudo.spelling_error.is_some() || !pseudo.highlights.is_empty();
 			let scrollbar_changed = pseudo.hide_scrollbar;
 			*pseudo = crate::lazy::Lazy::default();
-			if scrollbar_changed || highlights_changed {
+			if highlights_changed {
+				doc.repaint_highlights(node);
+			} else if scrollbar_changed {
 				doc.mark_repaint(node);
 			}
 		}
@@ -5012,10 +5042,12 @@ fn update_pseudo_styles(doc: &mut Document, node: NodeId) {
 	}
 	let scrollbar_changed = style.hide_scrollbar != hide_scrollbar;
 	style.hide_scrollbar = hide_scrollbar;
-	if scrollbar_changed || highlights_changed {
-		// A pseudo-only selector change can leave the host's computed style
-		// identical, but changes its paint-order scrollbar decision or the
-		// colors its spelling marks and atoms paint in.
+	// A pseudo-only selector change can leave the host's computed style
+	// identical, but changes its paint-order scrollbar decision or the
+	// colors its spelling marks and highlighted ranges paint in.
+	if highlights_changed {
+		doc.repaint_highlights(node);
+	} else if scrollbar_changed {
 		doc.mark_repaint(node);
 	}
 }

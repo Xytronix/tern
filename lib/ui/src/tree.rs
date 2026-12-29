@@ -943,6 +943,9 @@ pub struct Document {
 	pub fonts: text::FontSystem,
 	/// Registered images.
 	pub images: HashMap<ImageKey, ImageEntry>,
+	/// A window without frames owes the renderer at least one removal.
+	#[cfg(target_os = "macos")]
+	pub(crate) removed_images: bool,
 	/// Optional seek hooks for time-driven custom painters.
 	pub(crate) painter_timelines: HashMap<NodeId, crate::PainterTimeline>,
 	/// Element extensions' instances and the built-ins' state
@@ -993,6 +996,9 @@ pub struct Document {
 	/// Reverse ownership so a fold decoration transferred to another item
 	/// cannot be detached later by its former owner.
 	pub(crate) item_prefix_owner: HashMap<NodeId, NodeId>,
+	/// Custom highlights of ordinary text, by text node
+	/// ([`Self::set_text_highlights`]).
+	pub(crate) text_highlights: HashMap<NodeId, Vec<crate::TextHighlight>>,
 	/// Layout-pass motion and exits, keyed only by opted-in nodes.
 	pub(crate) layout_motion: crate::layout_motion::State,
 	/// Closure-driven virtuals awaiting another refresh to bind their next band.
@@ -1172,6 +1178,8 @@ impl Document {
 			occluded: false,
 			fonts: text::FontSystem::new(),
 			images: HashMap::default(),
+			#[cfg(target_os = "macos")]
+			removed_images: false,
 			painter_timelines: HashMap::default(),
 			extensions: crate::extension::Extensions::new(),
 			next_image: 0,
@@ -1197,6 +1205,7 @@ impl Document {
 			virtuals: HashMap::default(),
 			item_prefixes: HashMap::default(),
 			item_prefix_owner: HashMap::default(),
+			text_highlights: HashMap::default(),
 			layout_motion: crate::layout_motion::State::default(),
 			banded_items: SmallVec::new(),
 			layout_batch: 0,
@@ -2100,6 +2109,9 @@ impl Document {
 			self.item_prefixes.remove(&node);
 			self.item_prefix_owner.remove(&node);
 			self.layout_motion.freed(node);
+			if !self.text_highlights.is_empty() {
+				self.text_highlights.remove(&node);
+			}
 			let Some(n) = self.nodes.get_mut(node) else {
 				continue;
 			};
@@ -2664,6 +2676,10 @@ impl Document {
 			return entry.remove().owner;
 		}
 		self.paint.dirty = true;
+		#[cfg(target_os = "macos")]
+		{
+			self.removed_images = true;
+		}
 		let entry = entry.get_mut();
 		entry.size = [0, 0];
 		entry.owner.take()

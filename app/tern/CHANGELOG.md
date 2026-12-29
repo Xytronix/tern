@@ -19,11 +19,190 @@ versions (`src/changelog.rs`).
 
 - In phone chats, drag the dashes at the right edge to move between your prompts or tap them for a list; a small arrow returns to the newest message
 
+### Changed
+
+- Each tab remembers its own Files pane width
+- Relayout on close also evens out the blocks left behind when one is parked or moved to another tab, session or window
+
+#### Carly
+
+- Her voice follows your preferences in `USER.md`, talks about one task at a time, and passes on your yes or no instead of answering for you
+
 ### Fixed
+
+#### omp & agent chats
+
+- Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters
 
 #### iOS & Android
 
 - The button for returning to the latest message on a phone was missing when you scrolled back less than a screen
+
+## 1.0.7
+
+### Changed
+
+- Plain-text `tern capture --scrollback` uses less memory on long terminal histories without embedded surfaces
+
+### Fixed
+
+- Files show their code again with the minimap on
+- List pull requests, List issues and List Actions runs open from a pane on a remote host, once Tern is updated there too
+- Terminal file hover previews now recognize scripts without extensions from their shebang, just like the editor
+- `ls` aliased to `eza -al` shows the listing table instead of pieces of rows as files
+- Hibernating a pane with long scrollback or opening the Clear confirmation on a phone could spike memory usage
+
+#### omp & agent chats
+
+- A chat started as `omp "PROMPT"` no longer gets its first prompt again when it wakes, reopens after a restart, or is forked
+- Hibernated omp panes timed out on wake with "The program did not resume" in fish
+- Hibernation no longer stops a chat when the pane switched to a shell Tern cannot resume it through
+- Running `/fork` from an omp chat in Bash could leave the new pane blank when ble.sh attached from `.bashrc`
+- The browser tool could list or open browser blocks in the first Tern window instead of the window containing the omp pane
+- A streaming SVG diagram with many unmatched closing tags could make the chat freeze
+- Viewing many SVG figures could leave Tern using more memory even after you closed the chat
+- Long provider lists in omp's `/model` dropdown now scroll so every provider is reachable
+- The cursor no longer flickers when it rests on the outer edge of a chat's scrollbar
+
+#### Tabs
+
+- Dragging the side tabs' edge stuttered with long chats open
+- Closing the last window now remembers its position for the next launch
+
+#### Plugins
+
+- Plugin-defined command lenses now work in `tern plugin test` and after `plugins load` in headless Tern
+
+#### Remote
+
+- **Hibernate idle panes** could show the host's old setting after reconnecting
+
+#### macOS
+
+- Icons, SVGs and Mermaid diagrams were blank on Macs with Intel HD Graphics 530
+
+#### Windows
+
+- Windows could reopen across two displays with different scaling after a restart or update
+
+#### iOS & Android
+
+- Plugin panels made for the sidebar never showed on phones; they're now in the drawer, under the sessions
+
+## 1.0.6
+
+### Added
+
+- **Copy working directory**: from the palette, pane menu, your own shortcut, or a click on the directory in the Native prompt
+- **Markdown Contents**: jump between headings in Rendered or Source view
+- **Find uses**: ⌘/Ctrl-click or F12 on a definition lists where it's used
+- **ovnfs checkouts**: review their uncommitted work from Files › Changes
+- **Relayout on close**: optionally even out the remaining blocks (Settings › General › Tabs and splits)
+- Turn off bold, italic or synthetic italic terminal text in Settings › Appearance › Text
+
+#### iOS & Android
+
+- **Try a demo**: take a guided tour of Tern without a computer or network
+- Pull a hidden picture-in-picture block in from the screen edge to bring it back
+
+#### Plugins
+
+- Columns can sit side by side on a computer and stack on a phone, using a `basis` like `"60ch"` in a wrapping row
+
+### Changed
+
+- **Hibernation on by default**: idle omp and ACP chats sleep to save memory (macOS and Linux; Settings › Agents › Hibernate idle panes)
+- Renaming a new window's first tab also renames its session and window
+- Close block shortcuts also close the tab once it's empty, and the window with its last tab
+- A third block now stacks under the right one instead of spanning the bottom
+- Scrollbars are easier to see and grab, including in Git diffs
+- Many themes show running work in blue or cyan, so it no longer looks like a warning
+- Terminal scrollback uses less memory, and Tern takes about 22 MB less disk space
+- Browser automation allowlists are stricter and allow only HTTP and HTTPS
+- SSH keys marked `no-port-forwarding` now load browser pages from your computer, not through the host
+
+#### iOS & Android
+
+- Scrolling and dragging on Android follow your finger more closely
+
+#### macOS
+
+- Browser blocks parked by scripts use fewer resources
+
+#### omp & agent chats
+
+- Code blocks in Reader and Spine chats show a language icon, with Copy and Run sliding out on hover in Spine
+
+#### Tabs
+
+- Working agents have their own color, and finished ones keep a green check until you view them
+- **Show agent activity in tabs** now includes failed agents, every split, and agents with no status text
+
+### Fixed
+
+- On a shared computer, another user could run code as you when you opened a binary in IDA, Ghidra or Binary Ninja
+- Git could delete files outside your repository, or misread branch names that start with a dash
+- Changing sidebars, bars or panels in one window changed every other window
+- Damaged or oversized files could crash or freeze Tern instead of showing an error
+- Some encrypted PDFs failed to open
+- Declining a commit in SQLite could mark the wrong text or crash
+- Unusual terminal output or damaged scrollback could crash Tern
+- Stutters and freezes when hovering odd file paths, scrolling long panes or using large task boards
+- Pasting a long query into Manual search could freeze Tern; very long searches now return no results
+- Some terminal programs received their own color queries back as replies
+- The Laravel version prompt ran project code
+- Web client screen readers could still find buttons on a sheet page you had left
+
+#### Browser blocks
+
+- Video and animations did unnecessary work on every frame
+
+#### iOS & Android
+
+- Tern could run out of memory on a phone when the computer had many tabs open
+
+#### macOS
+
+- Terminal history could take up double the memory after an update
+- Updates and downloads ignored System Settings proxies when Tern was opened from Finder or the Dock
+- The Window menu repeated system items each time you switched windows
+
+#### Windows
+
+- omp chats in WSL panes came back empty after an update or restart
+- ClearType text used more and more memory over time
+
+#### omp & agent chats
+
+- **Approve and execute** in plan reviews was unreadable in light themes
+- Folded thinking steps could briefly expand and jump while new work streamed in
+- Clicking a web address in inline code copied it instead of opening it
+- On touchscreens, dragging a text selection to a chat's edge didn't scroll it
+- Long chats could freeze or stutter
+- Text you just typed could briefly disappear while omp was busy
+- Very tall or wide screenshots showed as empty previews
+- Antigravity's model picker offered thinking levels the model doesn't have
+- Antigravity's highest thinking level looked like thinking was off
+- Old messages could reappear between folded tool calls after omp compacted a chat
+- Small visual glitches in code block corners, hibernated chats and Carly's working glow
+
+#### Plugins
+
+- Overlapping `tern.secrets.set` calls could fail or corrupt a secret when no system keychain was available
+
+#### Remote
+
+- Accounts blocked by the host's login policy could still update its system service
+- On a shared host, one stuck session could keep everyone else from connecting
+- Closing a remote host's last tab could leave it open in other windows
+
+#### Tabs
+
+- Agent failure, waiting and bell marks could reappear, go missing or hide each other
+
+#### Plugins & SDK
+
+- Plugin blocks from a remote host could stay blank after reconnecting if the plugin was updated meanwhile
 
 ## 1.0.5
 

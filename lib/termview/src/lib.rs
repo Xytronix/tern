@@ -494,6 +494,8 @@ pub enum TermAction {
 	Typed,
 	/// A selection gesture finished with text selected.
 	Selected,
+	/// The current Native prompt's directory button was activated.
+	CopyPromptDirectory,
 	/// A detected or surface link was clicked.
 	OpenUrl {
 		/// Target URL or path.
@@ -1799,7 +1801,7 @@ impl Grid {
 			<div class="tv">
 				<div ref={&mut body} class="tv-grid">
 					<div ref={&mut rows} class="tv-rows" aria-label={stencil_i18n::tr!("grid.label")}/>
-					<div ref={&mut pbars} class="tv-pbars" aria-hidden="true"/>
+					<div ref={&mut pbars} class="tv-pbars"/>
 					<div ref={&mut blocks} class="tv-blocks"/>
 					<div ref={&mut flashes} class="tv-flashes" aria-hidden="true"/>
 					<span ref={&mut chip} class="tv-copied" aria-hidden="true"/>
@@ -1817,7 +1819,7 @@ impl Grid {
 				<div ref={&mut fx_top} class="tv-fx top" aria-hidden="true"/>
 				<div ref={&mut cover} class="tv-cover"/>
 				<div ref={&mut layer} class="tv-layer"/>
-				<div ref={&mut bar} class="tv-bar" aria-hidden="true">
+				<div ref={&mut bar} class="kit-bar tv-bar" aria-hidden="true">
 					<div ref={&mut grip} class="tv-grip">
 						<div class="tv-knob"/>
 						<div class="tv-bubble"><b ref={&mut grip_title}/><span ref={&mut grip_sub}/></div>
@@ -1829,6 +1831,7 @@ impl Grid {
 		doc.append_text(chip, &stencil_i18n::tr!("grid.copied"));
 		let pill_icon = IconHandle::mount(Icon::ArrowDown, doc, pill).root;
 		doc.insert_before(pill, pill_icon, Some(back));
+		prompt::wire_directory_copy(doc, pbars, root);
 		doc.on_event(root, EventKind::PointerDown, move |doc, ev| pointerdown(doc, root, ev));
 		doc.on_event(root, EventKind::PointerMove, move |doc, ev| pointermove(doc, root, ev));
 		doc.on_event(root, EventKind::PointerUp, move |doc, ev| pointerup(doc, root, ev));
@@ -1855,6 +1858,7 @@ impl Grid {
 		doc.on_event(bar, EventKind::PointerDown, move |doc, ev| bar_down(doc, root, ev));
 		doc.on_event(bar, EventKind::PointerMove, move |doc, ev| bar_move(doc, root, ev));
 		doc.on_event(bar, EventKind::PointerUp, move |doc, ev| bar_up(doc, root, ev));
+		stencil_kit::Scrollbar::register_edge(doc, bar, move |doc, ev| bar_down(doc, root, ev));
 		// The host's text system selecting in the text the app reports for
 		// the field ([`TermPolicy::select_text`]).
 		doc.on_event(input, EventKind::BeforeInput, move |doc, ev| {
@@ -1906,7 +1910,11 @@ impl Grid {
 			editor: Editor { fx_top, ..Editor::default() },
 			typing: Typing { input, ..Typing::default() },
 			sizing: Sizing { font: 12, ..Sizing::default() },
-			drawn: Drawn { rows_el: rows, bars: prompt::Bars::new(pbars, glyphs), ..Drawn::default() },
+			drawn: Drawn {
+				rows_el: rows,
+				bars: prompt::Bars::new(pbars, glyphs).with_directory_buttons(),
+				..Drawn::default()
+			},
 			view: Viewport::default(),
 			scrolling: Scrolling::default(),
 			surfaces: Surfaces { blocks_el: blocks, layer, cover, ..Surfaces::default() },

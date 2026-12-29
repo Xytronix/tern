@@ -22,30 +22,14 @@
 
 		/* ---------- a file's rail (editor.css .railed): no column beside the
 	   text; it lies over the full-width text as the overlay scrollbar,
-	   shown while scrolling (the pill steps the changes) */
+	   shown while scrolling (the pill steps the changes). A minimap keeps
+	   its column */
 		.ed-code.railed {
-			> .ed-text {
+			&:not(.has-minimap) > .ed-text {
 				right: 0;
 			}
-			> .ed-sbar {
-				-stencil-rail-thumb: light-dark(rgba(0, 0, 0, 0.28), rgba(255, 255, 255, 0.3));
-				-stencil-rail-edge: transparent;
-				display: none;
-				top: 2px;
-				bottom: 2px;
-				right: 2px;
-				width: 6px;
+			> .ed-sbar.marked:not(.on, .drag) {
 				opacity: 0;
-				border-radius: 0;
-				background: none;
-				transition: opacity 0.25s var(--ease);
-				&.has {
-					display: block;
-				}
-				&.on,
-				&.drag {
-					opacity: 1;
-				}
 			}
 		}
 
