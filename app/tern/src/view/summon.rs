@@ -141,6 +141,7 @@ impl Reaction for Summons {
 	fn react(app: &mut Tern, stack: NodeId, (): &(), _: Change) {
 		update(app, stack);
 		let s = &app.session;
+		let needs = &app.needs.model;
 		let behind = s
 			.summoned()
 			.iter()
@@ -150,18 +151,21 @@ impl Reaction for Summons {
 			.rev()
 			.filter_map(|(k, &id)| {
 				let pane = s.pane(id)?;
-				let asks = s
+				let entry = s
 					.inbox
 					.entries()
 					.iter()
-					.find(|e| e.pane == id && e.alert == Alert::Waiting)
-					.map_or("", |e| e.detail.as_str());
-				Some((k, id, pane.label(), asks))
+					.find(|e| e.pane == id && e.alert == Alert::Waiting);
+				// What waits on you marks what hides in it (`glimpse.css`); a
+				// pane only peeked at does not.
+				let waits = entry.is_some() || needs.waits(id);
+				let asks = entry.map_or("", |e| e.detail.as_str());
+				Some((k, id, pane.label(), asks, waits))
 			});
 		ui!(patch &mut app.ui, stack =>
 			<div class:on={s.summoned().len() > 1}>
-				for (k, id, label, asks) in behind, key = id {
-					<button class="tn-sm-card" data-k={(k + 1).to_string()}
+				for (k, id, label, asks, waits) in behind, key = id {
+					<button class="tn-sm-card" class:asks={waits} data-k={(k + 1).to_string()}
 						aria-label={tr!("stage.summon.bring_label_forward", label = stencil_i18n::Arg::display(&label))}
 						on:click={SummonAction::Focus(id)}>
 						<span class="tn-sm-label">{label.as_str()}</span>
@@ -488,6 +492,40 @@ mod tests {
 		play(&mut app, &second, WORKING);
 		assert!(app.session.summoned().is_empty());
 		assert!(keyed(&mut app, here.0));
+	}
+
+	/// The card of a pane waiting behind the front one shows and says what
+	/// hides in the pane's title; that of one only peeked at does not.
+	#[test]
+	fn a_card_behind_marks_what_hides_in_its_title_while_it_waits() {
+		const TITLE: &str = "\x1b]2;# \u{202e}gnp.exe\x07";
+		/// The accessible name of the card behind, and how its title draws.
+		fn behind(app: &mut Tern) -> (String, stencil_ui::text::HiddenText) {
+			app.ui.update(1000.0);
+			let one = |selector| app.ui.query_all(selector).expect("a selector")[0];
+			let (card, title) = (one(".tn-sm-card"), one(".tn-sm-label"));
+			let tree = app.ui.accessibility_tree(None);
+			let id = stencil_ui::a11y::node_id(card);
+			let (_, node) = tree.nodes.iter().find(|(n, _)| *n == id).expect("exposed");
+			let draws = stencil_ui::style::hidden_text(&app.ui.node(title).style().computed);
+			(node.label().expect("a name").to_owned(), draws)
+		}
+		let (mut app, [agent, idle, _]) = window();
+		play(&mut app, &agent, TITLE.as_bytes());
+		play(&mut app, &idle, TITLE.as_bytes());
+		play(&mut app, &agent, BLOCKED);
+		assert!(peek(&mut app, idle.0));
+		assert_eq!(app.session.summoned(), [idle.0, agent.0]);
+		let (name, draws) = behind(&mut app);
+		assert_eq!(draws, stencil_ui::text::HiddenText::Mark);
+		assert!(name.contains("# <U+202E>gnp.exe"), "{name:?}");
+
+		app.session.focus(agent.0);
+		app.render();
+		assert_eq!(app.session.summoned(), [agent.0, idle.0]);
+		let (name, draws) = behind(&mut app);
+		assert_eq!(draws, stencil_ui::text::HiddenText::Normal);
+		assert!(name.contains("# \u{202e}gnp.exe"), "{name:?}");
 	}
 
 	#[test]

@@ -213,6 +213,15 @@ pub fn marked(text: &str, mode: HiddenText) -> Cow<'_, str> {
 	Cow::Owned(marked_by(text, |_| mode))
 }
 
+/// Appends `text` as `mode` draws it beside `out`, which it follows on the
+/// same line; `after`: the character that follows it there.
+pub fn push_marked(out: &mut String, text: &str, after: Option<char>, mode: HiddenText) {
+	out.reserve(text.len());
+	for (at, ch) in text.char_indices() {
+		push(out, ch, &text[at + ch.len_utf8()..], || after, mode);
+	}
+}
+
 /// `text` with the character at each byte offset as `mode` of it draws it, for
 /// text whose parts draw differently.
 pub fn marked_by(text: &str, mode: impl Fn(usize) -> HiddenText) -> String {

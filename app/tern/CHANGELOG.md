@@ -15,7 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
-- Questions and approvals on Needs You cards and banners could hide or reorder characters; they now show as markers such as `<U+200B>`, also for screen readers
+- Questions, approvals and pane titles on Needs You cards and banners could hide or reorder characters; they now show as markers such as `<U+200B>`, also for screen readers
 
 #### iOS & Android
 

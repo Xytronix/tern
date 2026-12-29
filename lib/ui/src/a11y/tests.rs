@@ -925,6 +925,75 @@ fn what_hides_reads_as_it_draws() {
 	assert_eq!(node(&update, button).description(), Some(sent), "its title is not");
 }
 
+/// A joiner at the edge of inline markup spells something with the letters
+/// beyond it, drawn and said alike, and follows them as they change.
+#[test]
+fn a_joiner_at_an_inline_edge_reads_as_it_draws() {
+	const MARKER: &str = "<U+200C>";
+	/// Whether the lines of `p` draw a marker: each of its characters is one
+	/// more glyph.
+	fn drawn(app: &App, p: NodeId) -> bool {
+		let (_, inline) =
+			crate::layout::inline_layout(&app.ui, app.ui.children(p)[0]).expect("lines");
+		let glyphs: usize = inline
+			.paragraph
+			.lines
+			.iter()
+			.flat_map(|line| &line.runs)
+			.map(|run| run.glyphs.len())
+			.sum();
+		glyphs > app.ui.text_content(p).chars().count()
+	}
+	let mut app = app();
+	let body = app.ui.body();
+	app.ui.set_style(body, "-stencil-hidden-text:mark");
+	let mut platform = Platform::new(&mut app);
+	for (style, marks) in [
+		("", false),
+		("padding:0 4px", false),
+		("display:contents", false),
+		("display:inline-block", true),
+		("display:block", true),
+	] {
+		// Before the element, after it, and alone in it, with the text beside.
+		for (texts, joiner, beside) in [
+			(["می\u{200c}", "خواهم", ""], 0, 1),
+			(["", "می", "\u{200c}خواهم"], 2, 1),
+			(["می", "\u{200c}", "خواهم"], 1, 0),
+		] {
+			let step = format!("{style:?} {texts:?}");
+			let p = el(&mut app, body, Tag::P, &[]);
+			let first = app.ui.append_text(p, texts[0]);
+			let strong = el(&mut app, p, Tag::Strong, &[]);
+			app.ui.set_style(strong, style);
+			let inner = app.ui.append_text(strong, texts[1]);
+			let last = app.ui.append_text(p, texts[2]);
+			let nodes = [first, inner, last];
+			platform.sync(&mut app, &step);
+			let said = |app: &mut App| {
+				let update = tree(app);
+				node(&update, nodes[joiner])
+					.value()
+					.expect("a text")
+					.to_owned()
+			};
+			let shown = said(&mut app);
+			assert_eq!(shown.contains(MARKER), marks, "{step}: {shown:?}");
+			if style != "display:block" && style != "display:inline-block" {
+				assert_eq!(drawn(&app, p), marks, "{step}: draws");
+			}
+			// The letters beside the joiner go, and come back.
+			app.ui.set_text(nodes[beside], ".");
+			platform.sync(&mut app, &step);
+			assert!(said(&mut app).contains(MARKER), "{step}: beside no letter");
+			app.ui.set_text(nodes[beside], texts[beside]);
+			platform.sync(&mut app, &step);
+			assert_eq!(said(&mut app).contains(MARKER), marks, "{step}: beside one again");
+			app.ui.remove(p);
+		}
+	}
+}
+
 #[test]
 fn hidden_subtrees_are_pruned() {
 	let mut app = app();

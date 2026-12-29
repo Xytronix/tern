@@ -133,6 +133,7 @@ mod tests {
 			"daemon.server_persist.",
 			"phone.banners.",
 			"stage.needs.",
+			"stage.summon.",
 		] {
 			assert!(keys.iter().any(|key| key.starts_with(group)), "no messages in {group}");
 			for key in keys.iter().filter(|key| key.starts_with(group)) {

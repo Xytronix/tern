@@ -45,7 +45,9 @@ use stencil_term::status::{Records, State};
 use stencil_ui::{
 	AttrValue, Document, ExitTransition, NodeId, PatchChild, Sheet, Tag,
 	css::{Keyword, Length, Property},
-	sheet, ui,
+	sheet,
+	text::{HiddenText, marked as shown},
+	ui,
 };
 use tern_icons::Icon;
 
@@ -206,6 +208,16 @@ impl Card {
 			mark: Mark::for_card(p),
 			still: !p.working(),
 		}
+	}
+
+	/// This card where text marks what hides in it: a session icon that hides
+	/// something stays in the text ([`Self::beside`]), which marks it.
+	pub fn marking(mut self) -> Self {
+		self.glyph = self.glyph.filter(|g| {
+			let icon = g.as_str();
+			shown(icon, HiddenText::Mark) == icon
+		});
+		self
 	}
 
 	/// `text` set beside this card: without the session icon heading it,

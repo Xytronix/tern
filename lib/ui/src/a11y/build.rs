@@ -59,7 +59,7 @@ use crate::{
 	gfx,
 	input::{self, edit::EditState},
 	layout, paint, style,
-	text::{Direction, HiddenText, marked},
+	text::{Direction, HiddenText, is_hidden, marked},
 };
 
 /// A recorded change bit: the node changed (see [`super::Change::Node`]).
@@ -2096,7 +2096,13 @@ impl<'a> Walk<'a> {
 		if shown.hidden {
 			return None;
 		}
-		let text = marked(text, shown.marks);
+		let text = if shown.marks == HiddenText::Normal || !text.contains(is_hidden) {
+			Cow::Borrowed(text)
+		} else {
+			layout::inline_layout(doc, id)
+				.and_then(|(_, inline)| inline.drawn_text(&doc.nodes, id))
+				.map_or_else(|| marked(text, shown.marks), Cow::Owned)
+		};
 		let value = if shown.preserve {
 			text.trim_matches('\n').to_owned()
 		} else {

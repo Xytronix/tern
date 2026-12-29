@@ -62,9 +62,7 @@ use stencil_ui::{
 	Document, EventKind, NodeId, PointerButton, Sheet, Tag,
 	anim::Fill,
 	css::{Property as P, TimingFunction, Transform},
-	sheet,
-	text::{HiddenText, marked},
-	ui,
+	sheet, ui,
 };
 use tern_icons::Icon;
 
@@ -654,9 +652,12 @@ fn patch(ui: &mut Document, card: NodeId, s: &Session, e: &Entry) -> bool {
 		.filter(|&id| id != s.space)
 		.and_then(|id| s.space_of(id))
 		.map_or("", |sp| sp.name.as_str());
-	let face = s
-		.pane(e.pane)
-		.map(|p| Card { mark: None, ..Card::of(s, p) });
+	// What waits on you marks what hides in its text and name (`banners.css`).
+	let asks = e.alert == Alert::Waiting;
+	let face = s.pane(e.pane).map(|p| {
+		let card = Card { mark: None, ..Card::of(s, p) };
+		if asks { card.marking() } else { card }
+	});
 	let (line, machine) = line(e.alert, &label, &e.detail);
 	let label = match face {
 		Some(f) => f.beside(label),
@@ -665,18 +666,11 @@ fn patch(ui: &mut Document, card: NodeId, s: &Session, e: &Entry) -> bool {
 	let glyph = inbox::child(ui, card, "tn-bn-ic");
 	let text = inbox::child(ui, card, "tn-bn-tx");
 	let mut body = NodeId::default();
-	// What waits on you marks what hides in its text (`banners.css`).
-	let asks = e.alert == Alert::Waiting;
 	ui.toggle_class(card, "asks", asks);
-	let marks = if asks {
-		HiddenText::Mark
-	} else {
-		HiddenText::Normal
-	};
 	ui.patch_attr(
 		card,
 		"aria-label",
-		tr!("phone.banners.notification_item", label = &label, line = &*marked(&line, marks),),
+		tr!("phone.banners.notification_item", label = &label, line = &line),
 	);
 	let phone = ui.has_class(ui.root(), "tn-phone");
 	ui.patch_attr(card, "data-gesture-drag", if phone { "both" } else { "x" });

@@ -2016,6 +2016,10 @@ impl<'a> Tree<'a> {
 			Kind::Text | Kind::Inline | Kind::Contents => {
 				if let Some(revision) = text_revision {
 					self.doc.stamp_text(c, revision);
+					// The text beside it changed how it draws, not its own.
+					if kind == Kind::Text && inline::leans(&self.doc.nodes, c) {
+						self.doc.changed(c);
+					}
 				}
 				let nl = &mut self.doc.nodes[c].layout;
 				if changed || !nl.data.visible || nl.has_box || nl.parent != Some(owner) {

@@ -2973,14 +2973,21 @@ mod tests {
 		let check = |app: &Tern, card: &str, text: &str, marked: bool| {
 			let (marks, name) = said(app, card, text);
 			assert_eq!(marks, marked, "{card} draws");
-			let shown = if marked { "# <U+202E>gnp.exe" } else { SENT };
-			assert!(name.contains(shown), "{card} says {name:?}");
+			let (shown, not) = if marked {
+				("# <U+202E>gnp.exe", SENT)
+			} else {
+				(SENT, "<U+202E>")
+			};
+			assert!(name.contains(shown) && !name.contains(not), "{card} says {name:?}");
 		};
-		let waits = |app: &mut Tern, pane: u64| {
+		// Its program sets a title that hides something too.
+		let titled = |app: &mut Tern, pane: u64, title: &str| {
 			let feed = stencil_term::Inbox::new();
 			app.session.pane_mut(pane).expect("the pane").term =
 				Some(Terminal::remote(Screen::new(80, 24), Played, &feed));
-			app.session.record(pane, Alert::Waiting, SENT.to_owned());
+			feed.push(format!("\x1b]2;{title}\x07").as_bytes());
+			app.session.poll();
+			assert_eq!(label(&app.session, pane).as_deref(), Some(title));
 		};
 
 		let mut desk = app(Layout::Tiles, TabOrientation::Horizontal);
@@ -2990,7 +2997,12 @@ mod tests {
 			panes.push(desk.session.focus_id().expect("a pane"));
 			desk.session.new_tab();
 		}
-		waits(&mut desk, panes[0]);
+		for &pane in &panes {
+			titled(&mut desk, pane, SENT);
+		}
+		desk
+			.session
+			.record(panes[0], Alert::Waiting, SENT.to_owned());
 		desk
 			.session
 			.record(panes[1], Alert::Failed, SENT.to_owned());
@@ -3001,22 +3013,36 @@ mod tests {
 		stencil_window::update(&mut desk, 1000.0);
 		check(&desk, ".g-waiting .tn-nd-card", ".g-waiting .tn-nd-t", true);
 		check(&desk, ".g-failed .tn-nd-card", ".g-failed .tn-nd-t", false);
-		check(&desk, ".tn-bn-card", ".tn-bn-b", false);
+		for part in [".tn-bn-t", ".tn-bn-b"] {
+			check(&desk, ".tn-bn-card", part, false);
+		}
 		open(&mut desk, Select::First);
 		stencil_window::update(&mut desk, 2400.0);
 		check(&desk, ".tn-ib-hist .tn-ib-card", ".tn-ib-hist .tn-ib-b", false);
 
-		let mut phone = app(Layout::Tiles, TabOrientation::Horizontal);
-		phone.ui.set_viewport(390.0, 844.0, 1.0);
-		crate::view::phone::Script::Phone(None)
-			.run(&mut phone)
-			.expect("the phone shell");
-		let pane = phone.session.focus_id().expect("a pane");
-		phone.session.new_tab();
-		waits(&mut phone, pane);
-		phone.render();
-		stencil_window::update(&mut phone, 1000.0);
-		check(&phone, ".tn-bn-card", ".tn-bn-b", true);
+		// A session's icon that hides something stays in its title.
+		for (title, says) in
+			[(SENT, "# <U+202E>gnp.exe"), ("\u{200b} CI: deploy", "<U+200B> CI: deploy")]
+		{
+			let mut phone = app(Layout::Tiles, TabOrientation::Horizontal);
+			phone.ui.set_viewport(390.0, 844.0, 1.0);
+			crate::view::phone::Script::Phone(None)
+				.run(&mut phone)
+				.expect("the phone shell");
+			let pane = phone.session.focus_id().expect("a pane");
+			phone.session.new_tab();
+			titled(&mut phone, pane, title);
+			phone.session.record(pane, Alert::Waiting, SENT.to_owned());
+			phone.render();
+			stencil_window::update(&mut phone, 1000.0);
+			for part in [".tn-bn-t", ".tn-bn-b"] {
+				check(&phone, ".tn-bn-card", part, true);
+			}
+			let heading = phone.ui.query_all(".tn-bn-t").expect("a selector")[0];
+			assert_eq!(phone.ui.text_content(heading), title);
+			let (_, name) = said(&phone, ".tn-bn-card", ".tn-bn-t");
+			assert!(name.starts_with(says), "{name:?}");
+		}
 	}
 
 	#[test]

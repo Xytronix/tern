@@ -184,6 +184,10 @@
 		line-height: 14px;
 		color: var(--t2);
 		text-align: left;
+		/* what waits on you shows the characters that hide in it as markers */
+		&.asks {
+			-stencil-hidden-text: mark;
+		}
 		pointer-events: auto;
 		cursor: pointer;
 		transition:
@@ -219,7 +223,6 @@
 		font-weight: 600;
 	}
 	.tn-sm-asks {
-		-stencil-hidden-text: mark;
 		flex: 1 1 auto;
 		min-width: 0;
 		overflow: hidden;

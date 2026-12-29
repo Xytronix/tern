@@ -78,6 +78,10 @@
 		&:-stencil-backdrop-busy {
 			box-shadow: var(--pop-shadow-busy);
 		}
+		/* what waits on you shows the characters that hide in it as markers */
+		&.asks {
+			-stencil-hidden-text: mark;
+		}
 		pointer-events: auto;
 		user-select: none;
 		animation: tnBnIn 0.52s var(--out);
@@ -259,10 +263,6 @@
 		line-height: 17px;
 		letter-spacing: -0.003em;
 		color: var(--t1);
-		/* what waits on you shows the characters that hide in it as markers */
-		.tn-bn-card.asks & {
-			-stencil-hidden-text: mark;
-		}
 		/* a machine line in parts (inbox.rs detail) keeps to one line:
 	   its longest part (the command, a path) gives way, the facts beside
 	   it (`exit 1`, `1m 24s`) stay whole */

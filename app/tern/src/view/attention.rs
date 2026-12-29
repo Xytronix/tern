@@ -414,14 +414,9 @@ fn list(app: &Tern) -> List {
 			.filter(|&id| id != s.space)
 			.and_then(|id| s.space_of(id))
 			.map_or_default(|sp| sp.name.clone());
-		let face = s.pane(e.pane).map(|p| {
-			let card = Card::of(s, p);
-			// An icon that hides something stays in the label, which marks it.
-			let glyph = card
-				.glyph
-				.filter(|g| marked(g.as_str(), HiddenText::Mark) == g.as_str());
-			Card { mark: None, glyph, ..card }
-		});
+		let face = s
+			.pane(e.pane)
+			.map(|p| Card { mark: None, ..Card::of(s, p).marking() });
 		let group = Group::of(e.alert);
 		let item = Item { row, session, face };
 		match groups.iter_mut().find(|(g, _)| *g == group) {

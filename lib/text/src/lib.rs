@@ -87,7 +87,7 @@ pub use fonts::{
 	EmojiVariant, Error, Face, FaceData, FaceId, Family, FamilyInfo, FontMetrics, FontSystem,
 	Kerning, LineHeight, TextStyle, TextTransform, family_key,
 };
-pub use hidden::{HiddenText, is_hidden, marked, marked_by};
+pub use hidden::{HiddenText, is_hidden, marked, marked_by, push_marked};
 pub use layout::{
 	Align, BoxAlign, DominantBaseline, EllipsisAt, Exclusions, Fit, FitLines, FitMode, GlyphRun,
 	Glyphs, InlineItem, Line, OverEdge, OverflowWrap, Paragraph, ParagraphStyle, PlacedBox,

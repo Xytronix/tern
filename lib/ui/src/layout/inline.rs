@@ -1287,7 +1287,77 @@ pub(super) struct Segment {
 	pub(super) rect: gfx::Rect,
 }
 
+/// Text node `node`'s text and how its hidden characters draw; `None` for an
+/// element.
+fn text_of(nodes: &Nodes, node: NodeId) -> Option<(&str, text::HiddenText)> {
+	let node = &nodes[node];
+	let NodeKind::Text(text) = &node.kind else {
+		return None;
+	};
+	Some((text, style::hidden_text(&nodes[node.parent?].style.computed)))
+}
+
+/// Whether the text beside text node `node` decides how it draws its hidden
+/// characters ([`InlineLayout::drawn_text`]): one of them is at an end.
+pub(super) fn leans(nodes: &Nodes, node: NodeId) -> bool {
+	text_of(nodes, node).is_some_and(|(text, mode)| {
+		mode == text::HiddenText::Mark
+			&& (text.starts_with(text::is_hidden) || text.ends_with(text::is_hidden))
+	})
+}
+
+/// The texts of `spans` up to an atomic box. The edges of inline elements and
+/// floats leave the text around them together, as when it is shaped.
+fn texts(
+	nodes: &Nodes,
+	spans: impl Iterator<Item = NodeId>,
+) -> impl Iterator<Item = (&str, text::HiddenText)> {
+	spans
+		.map_while(|span| {
+			let text = text_of(nodes, span);
+			let data = &nodes[span].layout.data;
+			(text.is_some() || data.kind == Kind::Inline || is_float(data)).then_some(text)
+		})
+		.flatten()
+		.filter(|(text, _)| !text.is_empty())
+}
+
 impl InlineLayout {
+	/// The text of `node`, a text node of this content, with its hidden
+	/// characters as they draw: a joiner at either end spells something with
+	/// the text beside it.
+	pub(crate) fn drawn_text(&self, nodes: &Nodes, node: NodeId) -> Option<String> {
+		let (text, mode) = text_of(nodes, node)?;
+		let place = self
+			.placements
+			.binary_search_by_key(&node, |p| p.node)
+			.ok()?;
+		let at = self.placements[place].spans.start as usize;
+		// What precedes a character that shows decides nothing after it.
+		let mut before = SmallVec::<[_; 2]>::new();
+		if text.starts_with(text::is_hidden) {
+			for (part, mode) in texts(nodes, self.spans[..at].iter().rev().copied()) {
+				let shown = part.rfind(|ch| !text::is_hidden(ch));
+				before.push((&part[shown.unwrap_or(0)..], mode));
+				if shown.is_some() {
+					break;
+				}
+			}
+		}
+		let after = texts(nodes, self.spans[at + 1..].iter().copied())
+			.next()
+			.and_then(|(part, _)| part.chars().next());
+		let mut out = String::new();
+		while let Some((part, mode)) = before.pop() {
+			let next = before.last().map_or(text, |&(part, _)| part);
+			text::push_marked(&mut out, part, next.chars().next(), mode);
+		}
+		let start = out.len();
+		text::push_marked(&mut out, text, after, mode);
+		out.drain(..start);
+		Some(out)
+	}
+
 	/// Publishes a new paragraph over the same spans and inline elements.
 	/// Changed glyphs alone don't move boxes, but can move individual stops.
 	pub(super) fn reflow(&mut self, paragraph: Rc<text::Paragraph>, origin: gfx::Vec2) -> bool {
