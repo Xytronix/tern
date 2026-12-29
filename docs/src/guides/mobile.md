@@ -52,22 +52,38 @@ you name instead of scanning a code.
 A paired computer reaches the phone while Tern is closed there:
 
 - An agent that starts waiting for you (an approval, a question) sends a
-  notification. Tap it to open its pane.
+  notification. Tap it to open its pane. Dismissing its inbox item takes the
+  notification away too.
 - While agents work, the Lock Screen shows a Live Activity with what they
   are doing, one per computer, and **Allow** and **Deny** when one asks for
   approval. On an iPhone (iOS 17.2 or later) it is also in the Dynamic
   Island; on Android it is an ongoing notification, a Live Update on
-  Android 16.
+  Android 16. Once it shows, it alerts when an agent waits for you and,
+  unless **Turn finished** is **Off**, when a turn fails. A successful turn
+  only updates it.
 
 **Settings › Agents › Notifications** on the phone chooses what it gets:
-**Needs attention** (on), **Turn finished** (off) and **Live Activity**
-(on). With the first two off, no computer reaches the phone.
+**Needs attention** (on), **Turn finished** (**Off**, **Failures only** or
+**All turns**; off at first) and **Live Activity** (on). With the first two
+off, no computer reaches the phone.
+
+| Turn finished | A turn fails | A turn succeeds |
+| --- | --- | --- |
+| **Off** | No alert | No alert |
+| **Failures only** | One alert | No alert |
+| **All turns** | One alert | A notification, or only an update while a Live Activity shows |
+
+When Tern's push service does not accept an update of the Live Activity
+within 30 seconds, or the Live Activity ends before that, the computer sends
+the usual notification instead. It cannot tell whether the phone received
+either one. **Failures only** needs this version of Tern on the computer
+too: an older one sends nothing about turns to a closed app.
 
 The phone is told only when nothing nearer to you is:
 
 | Where you are | What the phone does |
 | --- | --- |
-| Tern is in front on the phone | Tern shows everything itself and runs no Live Activity. A wait you leave unanswered for 30 seconds is sent as a notification all the same. |
+| Tern is in front on the phone | Tern shows everything itself and runs no Live Activity. A wait you leave unanswered for 30 seconds is sent as a notification all the same; on an iPhone or iPad showing all of that computer's windows it goes to Notification Center without a banner or a sound. |
 | At the computer: you touched its keyboard or pointer within the last minute, and Tern has a window open there (macOS and Windows) | Nothing. Tern tells you on the computer. No notification is sent and no Live Activity is started, however long you stay. |
 | Away from both | A notification as soon as an agent waits, and a Live Activity while agents work. |
 

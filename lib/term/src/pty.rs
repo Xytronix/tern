@@ -392,6 +392,25 @@ impl std::fmt::Debug for Inbox {
 	}
 }
 
+/// A point in a program's output, as the far end of a [`Terminal::remote`]
+/// counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutputPoint {
+	/// The far end's run, whose outputs `count` counts.
+	pub run:   u64,
+	/// How many outputs came before it.
+	pub count: u64,
+}
+
+impl OutputPoint {
+	/// Whether the output up to here holds all of that up to `other`. Counts
+	/// of two runs say nothing about each other.
+	#[must_use]
+	pub const fn covers(self, other: Self) -> bool {
+		self.run == other.run && self.count >= other.count
+	}
+}
+
 /// One item of a mirror's output stream. Assets precede the bytes using them.
 #[derive(Debug)]
 enum Output {
@@ -400,6 +419,8 @@ enum Output {
 	Bytes {
 		bytes:  Bytes,
 		credit: u64,
+		/// Where the output stands after the last byte, when the far end said.
+		at:     Option<OutputPoint>,
 	},
 	Blob(RelayedBlob),
 	Image(RelayedImage),
@@ -468,12 +489,18 @@ impl Inbox {
 	/// Queues a live mirror frame and its end-of-frame receipt as one item.
 	/// Coalesced tiny frames return their combined credit at the last byte.
 	pub fn push_output(&self, bytes: Bytes, credit: u64) {
+		self.push_counted(bytes, credit, None);
+	}
+
+	/// [`Self::push_output`] of what the far end sent up to `at`, which
+	/// [`Terminal::reached`] says once all of it is parsed.
+	pub fn push_counted(&self, bytes: Bytes, credit: u64, at: Option<OutputPoint>) {
 		const SMALL: usize = 256;
-		if bytes.is_empty() && credit == 0 {
+		if bytes.is_empty() && credit == 0 && at.is_none() {
 			return;
 		}
 		let mut queue = self.queue.lock();
-		if let Some(Output::Bytes { bytes: last, credit: owed }) = queue.back_mut()
+		if let Some(Output::Bytes { bytes: last, credit: owed, at: end }) = queue.back_mut()
 			&& (bytes.is_empty() || bytes.len() <= SMALL && last.len() < 4096)
 		{
 			if !bytes.is_empty() {
@@ -484,10 +511,13 @@ impl Inbox {
 					.unwrap_or_else(|old| BytesMut::from(old.as_ref()));
 				buf.extend_from_slice(&bytes);
 				*last = buf.freeze();
+				*end = at;
+			} else if at.is_some() {
+				*end = at;
 			}
 			*owed = owed.saturating_add(credit);
 		} else {
-			queue.push_back(Output::Bytes { bytes, credit });
+			queue.push_back(Output::Bytes { bytes, credit, at });
 		}
 		drop(queue);
 		#[cfg(native)]
@@ -643,49 +673,90 @@ impl SurfaceClock {
 }
 
 /// The surface and status facts a window can inspect without taking a
-/// background parser's screen. `S` holds the program's `hello` name.
+/// background parser's screen. `S` holds shared string fields (`app`,
+/// `live_title`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScreenSummary<S> {
 	/// The program named by a listening surface.
-	pub app:       Option<S>,
+	pub app:          Option<S>,
+	/// Some open surface's program listens for host events.
+	pub listening:    bool,
 	/// The active buffer has a live surface.
-	pub live:      bool,
+	pub live:         bool,
 	/// That live surface is a chat (not just one kept in history).
-	pub live_chat: bool,
+	pub live_chat:    bool,
+	/// The handle of the live surface, if any.
+	pub live_id:      Option<crate::SurfaceId>,
+	/// The title `o` gave the live surface, if any.
+	pub live_title:   Option<S>,
+	/// Whether the live surface flows inline (inline mode, or a stand-in
+	/// screen surface) and is not suspended.
+	pub live_flows:   bool,
+	/// The surface currently taking edits: the live surface, or the active
+	/// inline surface when hibernated with no live surface.
+	pub editing_id:   Option<crate::SurfaceId>,
+	/// Whether the program requested paste events (`Screen::paste_events`).
+	pub paste_events: bool,
+	/// Only an outline of its program's screen ([`Screen::outline`]).
+	pub outline:      bool,
 	/// The running command draws its frames in the cells
 	/// ([`Screen::command_drew`]).
-	pub drew:      bool,
+	pub drew:         bool,
 	/// The newest chat, including a closed transcript, and its document epoch.
-	pub chat_doc:  Option<(crate::SurfaceId, crate::surface::EpochId)>,
+	pub chat_doc:     Option<(crate::SurfaceId, crate::surface::EpochId)>,
 	/// The state and blocker of the current status record.
-	pub status:    Option<(crate::status::State, Option<crate::status::Blocker>)>,
+	pub status:       Option<(crate::status::State, Option<crate::status::Blocker>)>,
 }
 
 impl<'a> ScreenSummary<&'a str> {
 	fn of(screen: &'a Screen) -> Self {
 		let surfaces = screen.surfaces();
 		let live = surfaces.live();
+		let live_id = live.map(crate::Surface::key);
+		let live_flows = live.is_some_and(|s| {
+			matches!(s.mode(), crate::SurfaceMode::Inline)
+				|| (s.mode() == crate::SurfaceMode::Screen && !surfaces.covers(s))
+		}) && live.is_some_and(|s| !s.doc().suspended());
+		let editing_id = if live_id.is_none() && surfaces.hibernated().is_some() {
+			surfaces.active_inline_id()
+		} else {
+			live_id
+		};
 		Self {
-			app:       surfaces.app(),
-			live:      live.is_some(),
+			app: surfaces.app(),
+			listening: surfaces.listening(),
+			live: live.is_some(),
 			live_chat: live.is_some_and(crate::Surface::chat),
-			drew:      screen.command_drew(),
-			chat_doc:  surfaces
+			live_id,
+			live_title: live.and_then(crate::Surface::title),
+			live_flows,
+			editing_id,
+			paste_events: screen.paste_events(),
+			outline: screen.is_outline(),
+			drew: screen.command_drew(),
+			chat_doc: surfaces
 				.iter()
 				.rfind(|s| s.chat())
 				.map(|s| (s.key(), s.doc().epoch())),
-			status:    screen.status().current().map(|r| (r.state, r.blocker)),
+			status: screen.status().current().map(|r| (r.state, r.blocker)),
 		}
 	}
 }
 
 #[cfg(native)]
 impl<S> ScreenSummary<S> {
-	const fn with_app<T>(&self, app: Option<T>) -> ScreenSummary<T> {
+	const fn with_strings<T>(&self, app: Option<T>, live_title: Option<T>) -> ScreenSummary<T> {
 		ScreenSummary {
 			app,
+			listening: self.listening,
 			live: self.live,
 			live_chat: self.live_chat,
+			live_id: self.live_id,
+			live_title,
+			live_flows: self.live_flows,
+			editing_id: self.editing_id,
+			paste_events: self.paste_events,
+			outline: self.outline,
 			drew: self.drew,
 			chat_doc: self.chat_doc,
 			status: self.status,
@@ -764,7 +835,9 @@ impl Terminal {
 	/// (`$SHELL -l`, else `/bin/zsh` or `/bin/sh`; `%COMSPEC%` or `cmd.exe` on
 	/// Windows), like kitty's default child. `wake` runs on the reader thread
 	/// when output arrives (once until a [`Terminal::pump`] takes it) and
-	/// when the program's output ends (on Windows when the program exits).
+	/// when the program's output ends (on Windows when the program exits),
+	/// and on the scrollback packer's when it is through with pages a pump or
+	/// resize left packing, which the next pump collects.
 	///
 	/// # Errors
 	/// When the pseudoterminal, the shell or the reader thread cannot start.
@@ -1265,6 +1338,7 @@ impl Terminal {
 		if changed {
 			self.release_held();
 		}
+		self.poll_history();
 		// A lens view the tick held back shows though no more output comes.
 		changed |= self.state.screen_mut().lens_fed();
 		self.lens_at = self
@@ -1306,6 +1380,27 @@ impl Terminal {
 			None => self.held_update = None,
 		}
 		changed
+	}
+
+	/// Collects what packing the scrollback left behind, unless more output
+	/// is on its way and with it another pump: after a program's last output,
+	/// or a resize it ignores, nothing else would. Jobs still running by then
+	/// wake the host for one more pump.
+	fn poll_history(&mut self) {
+		match &self.backend {
+			#[cfg(native)]
+			Backend::Pty(local) => {
+				let out = local.out();
+				if !out.pending() {
+					self.state.screen_mut().poll_history(out.waker());
+				}
+			},
+			Backend::Remote { .. } => {
+				if !self.state.backlogged() {
+					self.state.poll_history();
+				}
+			},
+		}
 	}
 
 	/// Whether user actions currently belong to a handover queue.
@@ -1571,6 +1666,15 @@ impl Terminal {
 		self.state.screen_mut().take_events()
 	}
 
+	/// How far the far end's output is parsed ([`Inbox::push_counted`]);
+	/// `None` before it said and while one of its outputs is parsed in part.
+	/// Read in the turn of a [`Terminal::events`], every event so far was
+	/// raised by output up to there, and none of that raises another.
+	#[must_use]
+	pub fn reached(&self) -> Option<OutputPoint> {
+		self.state.reached()
+	}
+
 	/// Clears the screen and scrollback and has the program redraw (^L), as
 	/// a terminal's Clear command does. The clear is queued as program
 	/// output, after what the program wrote so far, so the next pump applies
@@ -1686,6 +1790,7 @@ impl Terminal {
 	/// Rewraps any deferred cold scrollback pages at the current width.
 	pub fn settle_reflow(&mut self) {
 		self.state.screen_mut().settle_reflow();
+		self.poll_history();
 	}
 
 	/// Whether the screen has a size the program has not been told
@@ -1720,6 +1825,14 @@ impl Terminal {
 	/// The screen model, for selection changes.
 	pub fn screen_mut(&mut self) -> &mut Screen {
 		self.state.screen_mut()
+	}
+
+	/// Frees the screen and its history, leaving an empty one, and keeps the
+	/// program running: for a process that handed the terminal on and only
+	/// waits for the program to end.
+	#[cfg(target_os = "macos")]
+	pub fn discard_screen(&mut self) {
+		self.state = parse::Lease::new(Screen::new(1, 1));
 	}
 
 	/// Sets the host's surface clock, as [`Screen::set_surface_clock`].
@@ -1875,6 +1988,7 @@ impl Terminal {
 			},
 		}
 		self.respond(Screen::send_inband_resize);
+		self.poll_history();
 	}
 
 	/// Updates the held button from a press or release.
@@ -2308,7 +2422,9 @@ fn shell_dir() -> Option<&'static Path> {
 	static FILES: std::sync::LazyLock<CacheFiles> = std::sync::LazyLock::new(|| {
 		CacheFiles::new(
 			"shell integration",
-			cache_dir().map(|dir| dir.join("shell-integration")),
+			// Versions that start the scripts differently share this cache: raise
+			// the number when scripts and the code that starts them must match.
+			cache_dir().map(|dir| dir.join("shell-integration").join("v2")),
 			shell::installed,
 			shell::install,
 		)

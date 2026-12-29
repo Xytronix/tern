@@ -687,21 +687,21 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 	let mut s = new();
 	assert!(!s.set_window_place(
 		DSize::new(0.0, 0.0),
-		Some(DVec2::new(-32000.0, -32000.0)),
+		Some(WindowAnchor::ScreenPoints((-32000, -32000))),
 		Some(false)
 	));
 	assert!(!s.set_window_place(DSize::new(1280.0, 100.0), None, None));
 	assert_eq!(kept(&s), (None, None));
 	assert!(s.set_window_place(
 		DSize::new(1280.0, 800.0),
-		Some(DVec2::new(1920.4, -120.6)),
+		Some(WindowAnchor::ScreenPoints((1920, -121))),
 		Some(false)
 	));
 	assert_eq!(kept(&s), (Some((1280, 800)), Some((1920, -121))));
 	// Minimized as it quits: where it was before stays.
 	assert!(!s.set_window_place(
 		DSize::new(0.0, 0.0),
-		Some(DVec2::new(-32000.0, -32000.0)),
+		Some(WindowAnchor::ScreenPoints((-32000, -32000))),
 		Some(false)
 	));
 	// A size change alone keeps the corner last read.
@@ -720,16 +720,16 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 	// opened by default) does not replace it.
 	let mut s = new();
 	s.attached.geometry.open_size = Some((900, 600));
-	s.attached.geometry.open_at = Some((2000, 40));
+	s.attached.geometry.open_at = Some(WindowAnchor::ScreenPoints((2000, 40)));
 	assert!(!s.set_window_place(
 		DSize::new(1280.0, 800.0),
-		Some(DVec2::new(320.0, 120.0)),
+		Some(WindowAnchor::ScreenPoints((320, 120))),
 		Some(false)
 	));
 	assert_eq!(kept(&s), (Some((900, 600)), Some((2000, 40))));
 	let saved = Place {
 		size:   Some(DSize::new(900.0, 600.0)),
-		at:     Some(DVec2::new(2000.0, 40.0)),
+		at:     Some(WindowAnchor::ScreenPoints((2000, 40))),
 		zoomed: false,
 	};
 	assert_eq!(s.take_open_place(), saved);
@@ -741,30 +741,27 @@ fn a_minimized_window_keeps_its_last_place_and_a_saved_one_opens_once() {
 fn a_compositor_placed_window_keeps_its_restore_size_without_a_screen_origin() {
 	let mut s = Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
 	let size = DSize::new(1100.0, 700.0);
-	assert!(s.set_window_place(size, Some(DVec2::new(0.0, 0.0)), Some(false)));
+	assert!(s.set_window_place(size, Some(WindowAnchor::ScreenPoints((0, 0))), Some(false)));
 	assert!(s.set_window_place(size, None, Some(true)));
 	let saved = s.structure(LOCAL);
 	assert_eq!(saved.window_at, None);
 	s.attached
 		.geometry
-		.opens_at(saved.window, saved.window_at, saved.window_zoomed);
+		.opens_at(saved.window, saved.window_anchor(), saved.window_zoomed);
 	assert_eq!(s.take_open_place(), Place { size: Some(size), at: None, zoomed: true });
 }
 
 #[test]
 fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	let new = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	let anchor = Some(WindowAnchor::ScreenPoints((200, 80)));
 	let saved = |s: &Session| {
 		let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
 		let back: Structure = serde_json::from_str(&json).expect("structure parses");
 		(json, back)
 	};
 	let mut s = new();
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(false)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(false)));
 	// A structure that never kept the flag (an older build's) opens the
 	// window as it was: not maximized.
 	let (json, back) = saved(&s);
@@ -772,16 +769,8 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	assert!(!back.window_zoomed);
 
 	// Quit maximized: the place it restores to and the flag.
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(true)
-	));
-	assert!(!s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(true)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(true)));
+	assert!(!s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(true)));
 	// The size each turn reads leaves the flag alone.
 	assert!(!s.set_window_place(DSize::new(1100.0, 700.0), None, None));
 	let (_, back) = saved(&s);
@@ -793,25 +782,158 @@ fn a_maximized_window_reopens_maximized_where_it_restores_to() {
 	// The next launch: the window opens there, maximized, once.
 	let mut s = new();
 	s.attached.geometry.open_size = back.window;
-	s.attached.geometry.open_at = back.window_at;
+	s.attached.geometry.open_at = back.window_anchor();
 	s.attached.geometry.open_zoomed = back.window_zoomed;
 	assert!(saved(&s).1.window_zoomed, "kept until the view applies it");
-	assert!(!s.set_window_place(DSize::new(1280.0, 800.0), Some(DVec2::new(0.0, 0.0)), Some(false)));
-	let place = Place {
-		size:   Some(DSize::new(1100.0, 700.0)),
-		at:     Some(DVec2::new(200.0, 80.0)),
-		zoomed: true,
-	};
+	assert!(!s.set_window_place(
+		DSize::new(1280.0, 800.0),
+		Some(WindowAnchor::ScreenPoints((0, 0))),
+		Some(false)
+	));
+	let place = Place { size: Some(DSize::new(1100.0, 700.0)), at: anchor, zoomed: true };
 	assert_eq!(s.take_open_place(), place);
 	assert_eq!(s.take_open_place(), Place::default(), "once");
 	assert!(saved(&s).1.window_zoomed);
 	// Restored before it quits: the flag goes.
-	assert!(s.set_window_place(
-		DSize::new(1100.0, 700.0),
-		Some(DVec2::new(200.0, 80.0)),
-		Some(false)
-	));
+	assert!(s.set_window_place(DSize::new(1100.0, 700.0), anchor, Some(false)));
 	assert!(!saved(&s).1.window_zoomed);
+}
+
+#[cfg(desktop)]
+#[test]
+fn a_windows_frame_survives_the_daemon_welcome_without_losing_its_pixel_space() {
+	use crate::daemon::{
+		client::{self, Welcome},
+		identity::Identity,
+		wire::VERSION,
+	};
+
+	let window = || Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+	let mut previous = window();
+	let size = DSize::new(1189.0, 760.0);
+	let frame = WindowAnchor::WindowsPixels([1952, -18, 1808, 1152]);
+	assert!(previous.set_window_place(size, Some(frame), Some(true)));
+	let restore = |layout| {
+		let mut next = window();
+		next.attach(client::recording(VERSION, None).0, Welcome {
+			ids:      1 << 20,
+			layout:   Some(layout),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		next.take_open_place()
+	};
+	let mut json = serde_json::to_value(previous.structure(LOCAL)).expect("structure serializes");
+	assert_eq!(restore(json.to_string()), Place {
+		size:   Some(size),
+		at:     Some(frame),
+		zoomed: true,
+	});
+	let legacy = json.as_object_mut().expect("structure is an object");
+	legacy.remove("window_frame_px");
+	legacy.remove("window_zoomed");
+	legacy.insert("window_at".to_owned(), serde_json::json!([1301, 12]));
+	assert_eq!(restore(json.to_string()), Place {
+		size:   Some(size),
+		at:     Some(WindowAnchor::ScreenPoints((1301, 12))),
+		zoomed: false,
+	});
+}
+
+/// A window keeps its chrome across launches; older saves use settings
+/// defaults.
+#[cfg(desktop)]
+#[test]
+fn a_window_reopens_with_its_own_chrome() {
+	use crate::{
+		daemon::{
+			client::{self, Welcome},
+			identity::Identity,
+			wire::VERSION,
+		},
+		filetree::FilesTab,
+		settings::{FilesLayout, FilesSort, Settings, WindowChrome},
+	};
+
+	let window = |settings| Session::new(settings, PathBuf::from("/tmp"), true);
+	let relaunched = |saved: &Structure, settings| {
+		let mut s = window(settings);
+		s.attach(client::recording(VERSION, None).0, Welcome {
+			ids:      1 << 20,
+			layout:   Some(serde_json::to_string(saved).expect("structure serializes")),
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  VERSION,
+			plugins:  None,
+			window:   Some(String::new()),
+		});
+		s
+	};
+
+	let mut settings = Settings::default();
+	settings.file_tree.open = false;
+	settings.file_tree.width = 280;
+	let old = settings.window_chrome();
+	let own = WindowChrome {
+		files:           FilesLayout {
+			open:       true,
+			width:      352,
+			sort:       FilesSort::Modified,
+			descending: true,
+		},
+		files_tab:       Some(FilesTab::Refs),
+		refs_folded:     vec!["tags".to_owned(), "remotes".to_owned()],
+		sidebar_hidden:  true,
+		tabs_width:      Some(320),
+		widgets_hidden:  true,
+		agent_inspector: true,
+		inspector_width: 400,
+		park_pile:       0.75,
+		park_pile_size:  1.5,
+	};
+	let mut s = window(settings.clone());
+	s.set_window_chrome(own.clone());
+	s.new_tab();
+	s.set_files_width(416);
+	let mut saved = s.structure(LOCAL);
+
+	let mut restored = relaunched(&saved, settings.clone());
+	assert_eq!(restored.window_chrome(), &own);
+	assert_eq!(restored.files.tab, FilesTab::Refs);
+	assert_eq!(restored.files_width(), 416);
+	restored.select_tab(0);
+	assert_eq!(restored.files_width(), own.files.width, "unresized tab uses the saved window width");
+	assert!(restored.take_files_landing(), "restores the Files pane without a slide");
+	assert!(!restored.take_files_landing(), "the landing is consumed once");
+
+	let mut matching_files = settings.clone();
+	matching_files.file_tree.set_layout(own.files);
+	let mut restored = relaunched(&saved, matching_files);
+	assert_eq!(restored.window_chrome(), &own);
+	assert!(!restored.take_files_landing(), "other chrome does not affect Files landing");
+
+	saved.chrome = None;
+	let mut fallback = relaunched(&saved, settings);
+	assert_eq!(fallback.window_chrome(), &old);
+	assert_eq!(fallback.files.tab, FilesTab::Files);
+	assert!(!fallback.take_files_landing());
+
+	let mut new = old.clone();
+	new.files.width = 360;
+	new.widgets_hidden = true;
+	let mut changed = own.clone();
+	assert!(changed.apply_diff(&old, &new));
+	assert!(!changed.apply_diff(&old, &new), "already matches the changed defaults");
+	let mut expected = own;
+	expected.files.width = 360;
+	assert_eq!(changed, expected, "only changed leaves follow preferences");
+	restored.apply_settings_chrome(&old, &new);
+	assert_eq!(restored.window_chrome(), &expected);
 }
 
 #[test]
@@ -932,6 +1054,32 @@ fn session_locks_round_trip_and_older_sessions_read_unlocked() {
 	let old: SavedSpace =
 		serde_json::from_str(r#"{"id":1,"name":"work"}"#).expect("an older session parses");
 	assert!(!old.locked);
+}
+
+#[test]
+fn project_name_remains_shared_after_reopen_but_legacy_names_stay_independent() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut s = attached(dir.path());
+	let tab = s.tab().expect("initial tab").id;
+	s.name_tab(tab, Some("Lobster"));
+	let json = serde_json::to_string(&s.structure(LOCAL)).expect("structure serializes");
+	let saved: Structure = serde_json::from_str(&json).expect("structure parses");
+	s.rename_space(s.space, "Temporary".into());
+	s.adopt(LOCAL, saved, Adopt::Update);
+	assert_eq!(s.current_space().name, "Lobster");
+	s.name_tab(tab, Some("Expenses"));
+	assert_eq!(s.current_space().name, "Expenses");
+	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Expenses");
+
+	let mut legacy = s.structure(LOCAL);
+	legacy.spaces[0] = serde_json::from_value(serde_json::json!({
+		"id": native(s.space), "name": "Old projects",
+	}))
+	.expect("an older session parses");
+	s.adopt(LOCAL, legacy, Adopt::Update);
+	s.name_tab(tab, Some("Books"));
+	assert_eq!(s.current_space().name, "Old projects");
+	assert_eq!(s.tab_title(s.tab_by_id(tab).unwrap()), "Books");
 }
 
 #[test]
@@ -1781,14 +1929,15 @@ fn a_window_that_showed_a_remote_session_gets_one_here_only_if_that_host_fails()
 	// stays here.
 	let remote = tagged(host, 1);
 	s.spaces.push(Space {
-		id:        remote,
-		name:      String::from("work"),
-		key:       String::new(),
-		locked:    false,
-		folded:    false,
-		note:      None,
-		park:      Park::default(),
-		protected: Vec::new(),
+		id:         remote,
+		name:       String::from("work"),
+		shared_tab: None,
+		key:        String::new(),
+		locked:     false,
+		folded:     false,
+		note:       None,
+		park:       Park::default(),
+		protected:  Vec::new(),
 	});
 	s.switch_space(remote);
 	s.set_host_state(host, HostState::Connected);
@@ -2066,4 +2215,518 @@ fn attach_keeps_scrollback_that_arrives_before_a_snapshot_installs() {
 		.expect("terminal 2 installed")
 		.screen();
 	assert_eq!(screen2.history_len(), 1);
+}
+
+/// Failed programs a host's daemon keeps, told of once each
+/// ([`crate::session::exits`]).
+#[cfg(desktop)]
+pub(in crate::session) mod failures {
+	use std::{thread, time::Duration};
+
+	use bytes::Bytes;
+
+	use crate::{
+		daemon::{
+			client::{self, Client, Welcome},
+			identity::Identity,
+			wire::{Reply, VERSION},
+		},
+		plugins::cx::agents,
+		session::{Alert, Session, hosts},
+		settings::Settings,
+	};
+
+	/// A host's daemon as a window hears it: run `run`, with a pane out of
+	/// sight, whose program fails, and one in front.
+	pub(in crate::session) struct Host {
+		client: Client,
+		run:    u64,
+		/// The daemon's id of the pane out of sight.
+		pane:   u64,
+		layout: String,
+	}
+
+	impl Host {
+		pub(in crate::session) fn new(run: u64) -> Self {
+			let mut kept = Session::new(Settings::default(), std::env::temp_dir(), true);
+			let pane = hosts::native(kept.focus_id().expect("a pane"));
+			kept.new_tab();
+			Self {
+				client: client::recording(VERSION, None).0,
+				run,
+				pane,
+				layout: serde_json::to_string(&kept.structure(hosts::LOCAL)).expect("a structure"),
+			}
+		}
+
+		/// The same daemon, as a new launch of the app reaches it.
+		pub(in crate::session) fn relaunched(&self) -> Self {
+			Self {
+				client: client::recording(VERSION, None).0,
+				run:    self.run,
+				pane:   self.pane,
+				layout: self.layout.clone(),
+			}
+		}
+
+		/// Attaches it to `s` at `address`; the window's id of the pane.
+		pub(in crate::session) fn attach(&self, s: &mut Session, address: &str) -> u64 {
+			let host = s
+				.attach_client(address, self.client.clone(), self.welcome())
+				.expect("the host attaches");
+			hosts::tagged(host, self.pane)
+		}
+
+		fn welcome(&self) -> Welcome {
+			Welcome {
+				ids:      1 << 20,
+				layout:   Some(self.layout.clone()),
+				identity: Identity::local(),
+				conn:     1,
+				build:    None,
+				version:  VERSION,
+				plugins:  None,
+				window:   Some(String::new()),
+			}
+		}
+
+		/// A connection's daemon sends the pane's screen: that of its
+		/// `instance`th program, which `exited` or runs.
+		pub(in crate::session) fn connects(
+			&self,
+			s: &mut Session,
+			instance: u64,
+			exited: Option<i32>,
+		) {
+			self
+				.client
+				.hear(Reply::Panes { epoch: self.run, panes: vec![self.pane] });
+			let screen = stencil_term::Screen::with_config(80, 24, stencil_term::Config::default());
+			self.client.hear(Reply::Snapshot {
+				pane: self.pane,
+				cols: 80,
+				rows: 24,
+				exited,
+				keep_open: true,
+				screen: Bytes::from(screen.save()),
+				instance,
+				restart_id: 0,
+			});
+			// Its screen may be read on a worker. One the window never takes
+			// shows in what the test asserts next.
+			for _ in 0..200 {
+				s.poll();
+				if !self.client.screen_waits(self.pane) {
+					break;
+				}
+				thread::sleep(Duration::from_millis(5));
+			}
+			s.poll();
+		}
+
+		/// The daemon dropped the pane's block and could not start another.
+		pub(in crate::session) fn fails_to_restart(&self, s: &mut Session) {
+			self.client.hear(Reply::Failed {
+				pane:       self.pane,
+				error:      String::from("no such block"),
+				terminal:   true,
+				restart_id: 0,
+			});
+			s.poll();
+		}
+	}
+
+	pub(in crate::session) fn window() -> Session {
+		Session::new(Settings::default(), std::env::temp_dir(), true)
+	}
+
+	/// How often the window said something of pane `id` in a toast: once for
+	/// each exit it tells of.
+	pub(in crate::session) fn told(s: &Session, id: u64) -> usize {
+		s.out.toasts.iter().filter(|t| t.pane == Some(id)).count()
+	}
+
+	/// Whether the inbox lists an exit of pane `id`.
+	pub(in crate::session) fn listed(s: &Session, id: u64) -> bool {
+		s.inbox
+			.entries()
+			.iter()
+			.any(|e| e.pane == id && matches!(e.alert, Alert::Exited(_)))
+	}
+
+	#[test]
+	fn reconnects_tell_of_a_failure_once() {
+		let host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, Some(2));
+		assert_eq!((told(&s, id), listed(&s, id)), (1, true), "failed while the window was away");
+		let next = s.inbox.next();
+		for _ in 0..3 {
+			host.connects(&mut s, 1, Some(2));
+		}
+		assert_eq!((told(&s, id), s.inbox.next()), (1, next));
+		assert_eq!(s.pane(id).and_then(|p| p.exited), Some(2), "the pane still says so");
+	}
+
+	#[test]
+	fn a_dismissed_failure_stays_away_after_a_reconnect() {
+		let host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, Some(2));
+		let seq = s.inbox.entries().first().expect("an entry").seq;
+		s.dismiss_entry(seq);
+		host.connects(&mut s, 1, Some(2));
+		assert!(!listed(&s, id));
+		assert_eq!(told(&s, id), 1);
+	}
+
+	#[test]
+	fn a_failure_after_a_restart_elsewhere_is_told() {
+		let host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, Some(2));
+		assert_eq!(agents::state(s.pane(id).expect("the pane")), "exited");
+		// Another window restarted it: it runs, whatever its last program did.
+		host.connects(&mut s, 2, None);
+		assert_eq!(told(&s, id), 1);
+		let pane = s.pane(id).expect("the pane");
+		assert!(pane.term.is_some() && pane.exited.is_none(), "it runs");
+		assert_ne!(agents::state(pane), "exited", "plugins see it run");
+		host
+			.client
+			.hear(Reply::Exited { pane: host.pane, status: 2 });
+		s.poll();
+		assert_eq!(told(&s, id), 2);
+		// And once more while the window was away.
+		host.connects(&mut s, 3, Some(2));
+		assert_eq!(told(&s, id), 3);
+	}
+
+	/// A daemon from before it numbered on counts from 1 after this.
+	#[test]
+	fn a_failure_after_a_failed_restart_is_told() {
+		let host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, Some(2));
+		host.fails_to_restart(&mut s);
+		let before = told(&s, id);
+		host.connects(&mut s, 1, Some(2));
+		assert_eq!(told(&s, id), before + 1);
+	}
+
+	#[test]
+	fn a_daemon_taking_over_a_reused_pane_counts_from_one() {
+		let mut host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, None);
+		host.fails_to_restart(&mut s);
+		host.connects(&mut s, 2, None);
+		let before = told(&s, id);
+		// A remote reconnect keeps the client, not the daemon's counters.
+		host.run = 8;
+		host.connects(&mut s, 1, Some(2));
+		assert_eq!(s.pane(id).and_then(|p| p.exited), Some(2));
+		assert_eq!(told(&s, id), before + 1);
+	}
+
+	#[test]
+	fn a_host_attached_again_tells_only_of_a_new_failure() {
+		let host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, Some(2));
+		// Its link was given up, and a retry made another.
+		let again = host.relaunched();
+		s.attach_host(hosts::host_of(id), again.client.clone(), again.welcome());
+		again.connects(&mut s, 1, Some(2));
+		assert_eq!(told(&s, id), 1);
+		let again = host.relaunched();
+		s.attach_host(hosts::host_of(id), again.client.clone(), again.welcome());
+		again.connects(&mut s, 2, Some(2));
+		assert_eq!(told(&s, id), 2, "restarted and failed while the window was away");
+	}
+
+	#[test]
+	fn a_program_the_window_started_is_told_of_once() {
+		let host = Host::new(7);
+		let mut s = window();
+		let id = host.attach(&mut s, "me@box");
+		host.connects(&mut s, 1, None);
+		// The daemon sends no screen, so no instance, to the window that
+		// started a program.
+		s.pane_mut(id).expect("the pane").instance = 0;
+		host
+			.client
+			.hear(Reply::Exited { pane: host.pane, status: 2 });
+		s.poll();
+		assert_eq!(told(&s, id), 1);
+		host.connects(&mut s, 1, Some(2));
+		assert_eq!(told(&s, id), 1);
+	}
+
+	#[test]
+	fn the_same_pane_number_on_two_hosts_is_two_failures() {
+		let (a, b) = (Host::new(7), Host::new(8));
+		assert_eq!(a.pane, b.pane);
+		let mut s = window();
+		let on_a = a.attach(&mut s, "me@box");
+		let on_b = b.attach(&mut s, "me@desk");
+		a.connects(&mut s, 1, Some(2));
+		b.connects(&mut s, 1, Some(2));
+		a.connects(&mut s, 1, Some(2));
+		assert_eq!((told(&s, on_a), told(&s, on_b)), (1, 1));
+		assert!(listed(&s, on_a) && listed(&s, on_b));
+	}
+}
+
+#[cfg(desktop)]
+#[test]
+fn fresh_desktop_windows_suppress_remote_host_reconnection() {
+	use std::time::{Duration, Instant};
+
+	let cfg = tempfile::tempdir().expect("config dir");
+	// SAFETY: nextest runs each test in its own process.
+	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, cfg.path()) };
+	std::fs::write(cfg.path().join("hosts"), "me@127.0.0.1:42001\nme@127.0.0.2:42002\n")
+		.expect("hosts file");
+
+	let sock_dir = tempfile::tempdir().expect("socket dir");
+	let socket = crate::daemon::private_socket(sock_dir.path());
+	let served = socket.clone();
+	stencil_thread::Builder::new("tern-test-daemon", stencil_thread::Qos::User)
+		.spawn(move || crate::daemon::serve(&served))
+		.expect("daemon thread");
+	let connect = |key: &str, attach: Attach| {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		loop {
+			match Client::connect_window(&socket, key, attach) {
+				Ok(pair) => return pair,
+				Err(error) => assert!(Instant::now() < deadline, "daemon unavailable: {error}"),
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+	};
+	let new_session = || {
+		let mut s = Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+		// Non-ephemeral so restore_hosts reads the isolated hosts file.
+		s.ephemeral = false;
+		s
+	};
+	let remotes = |s: &Session| -> Vec<String> {
+		s.hosts()
+			.iter()
+			.filter(|h| !h.is_local())
+			.map(|h| h.address().to_owned())
+			.collect()
+	};
+	let wake_session = |s: &mut Session| {
+		s.set_wake(Wake::Noop);
+	};
+
+	// 0. Cold first-window launch ("", layout: None) still restores saved
+	// hosts.
+	{
+		let mut s = new_session();
+		s.daemon.restore.get_or_insert(hosts::Restore {
+			intent: hosts::RestoreIntent::Launch,
+			shown:  None,
+			only:   None,
+		});
+		let (client, welcome) = connect("", Attach::Fresh);
+		assert_eq!(welcome.window.as_deref(), Some(""));
+		s.attach(client, welcome);
+		wake_session(&mut s);
+		assert_eq!(
+			remotes(&s),
+			["me@127.0.0.1:42001", "me@127.0.0.2:42002"],
+			"cold primary launch restores saved hosts"
+		);
+		s.close_window();
+	}
+
+	// 1. Fresh secondary window (Cmd+N / Open::New) — both wake orderings
+	// register zero remote hosts even with reconnect_hosts=true.
+	for wake_first in [false, true] {
+		let mut s = new_session();
+		s.set_window_key(String::from("2"));
+		if wake_first {
+			wake_session(&mut s);
+		}
+		let (client, welcome) = connect("2", Attach::Fresh);
+		s.join_daemon(client, welcome, hosts::RestoreIntent::Fresh);
+		if !wake_first {
+			wake_session(&mut s);
+		}
+		assert!(
+			remotes(&s).is_empty(),
+			"fresh window (wake_first={wake_first}) must not register remote hosts: {:?}",
+			remotes(&s)
+		);
+		// Rejoining the local daemon later must not re-arm host restoration.
+		let (client2, welcome2) = connect("2", Attach::Restore);
+		s.join_host(LOCAL, client2, welcome2, true, None);
+		assert!(remotes(&s).is_empty(), "rejoin must not restore hosts on a fresh window");
+		s.close_window();
+	}
+
+	// 2. First-use Quick Terminal (no saved workspace; even if the daemon
+	// synthesizes a startup-only `windows` envelope) registers zero remote
+	// hosts.
+	{
+		let mut s = new_session();
+		s.set_window_key(String::from(crate::daemon::QUICK_WINDOW));
+		let (client, welcome) = connect(crate::daemon::QUICK_WINDOW, Attach::Restore);
+		s.join_daemon(client, welcome, hosts::RestoreIntent::Quick);
+		wake_session(&mut s);
+		assert!(remotes(&s).is_empty(), "first-use quick terminal starts local-only");
+		s.leave_daemon();
+	}
+
+	// 3. Quick Terminal with a local-only saved layout (shown: None) stays
+	// local-only instead of reconnecting every saved host.
+	{
+		let mut s = new_session();
+		s.set_window_key(String::from(crate::daemon::QUICK_WINDOW));
+		let (client, mut welcome) = connect(crate::daemon::QUICK_WINDOW, Attach::Restore);
+		welcome.layout = Some(serde_json::to_string(&s.structure(LOCAL)).expect("layout json"));
+		s.join_daemon(client, welcome, hosts::RestoreIntent::Quick);
+		wake_session(&mut s);
+		assert!(remotes(&s).is_empty(), "local-only quick terminal stays local-only");
+		s.leave_daemon();
+	}
+
+	// 4. Quick Terminal with a saved remote foreground restores ONLY that host
+	// and waits for it before creating a local default session.
+	{
+		let mut s = new_session();
+		s.set_window_key(String::from(crate::daemon::QUICK_WINDOW));
+		let (client, mut welcome) = connect(crate::daemon::QUICK_WINDOW, Attach::Restore);
+		let remote_only = Structure {
+			shown: Some(hosts::Shown {
+				host:  String::from("me@127.0.0.1:42001"),
+				space: 1,
+				tab:   Some(1),
+			}),
+			..Structure::default()
+		};
+		welcome.layout = Some(serde_json::to_string(&remote_only).expect("layout json"));
+		s.join_daemon(client, welcome, hosts::RestoreIntent::Quick);
+		assert!(
+			s.attached.remote_first.is_some(),
+			"quick terminal with saved remote foreground waits for that host"
+		);
+		wake_session(&mut s);
+		assert_eq!(
+			remotes(&s),
+			["me@127.0.0.1:42001"],
+			"quick terminal restores only its saved foreground remote host"
+		);
+		s.leave_daemon();
+	}
+
+	// 5. Primary launch beside an active Window 1 receiving a freshly minted
+	// numbered key with no workspace (or startup-only layout) starts
+	// local-only.
+	let (holder, holder_welcome) = connect("", Attach::Fresh);
+	assert_eq!(holder_welcome.window.as_deref(), Some(""), "holder claims the primary key");
+	{
+		let mut s = new_session();
+		s.daemon.restore.get_or_insert(hosts::Restore {
+			intent: hosts::RestoreIntent::Launch,
+			shown:  None,
+			only:   None,
+		});
+		let (client, welcome) = connect("", Attach::Fresh);
+		assert_ne!(welcome.window.as_deref(), Some(""), "assigned a fresh numbered key");
+		s.attach(client, welcome);
+		wake_session(&mut s);
+		assert!(
+			remotes(&s).is_empty(),
+			"primary launch assigned fresh numbered key must not restore hosts"
+		);
+		s.leave_daemon();
+	}
+	{
+		// Synthetic startup-only layout (no local spaces, no shown remote) on
+		// a freshly minted numbered key is not a workspace.
+		let mut s = new_session();
+		s.daemon.restore.get_or_insert(hosts::Restore {
+			intent: hosts::RestoreIntent::Launch,
+			shown:  None,
+			only:   None,
+		});
+		let (client, mut welcome) = connect("", Attach::Fresh);
+		assert_ne!(welcome.window.as_deref(), Some(""), "assigned a fresh numbered key");
+		welcome.layout = Some(String::from(r#"{"windows":["3"]}"#));
+		s.attach(client, welcome);
+		wake_session(&mut s);
+		assert!(
+			remotes(&s).is_empty(),
+			"startup-only layout on fresh numbered key must not trigger restore"
+		);
+		s.leave_daemon();
+	}
+
+	// 6. Primary launch adopting an existing numbered workspace WITH layout
+	// still restores saved hosts.
+	{
+		let mut s = new_session();
+		s.daemon.restore.get_or_insert(hosts::Restore {
+			intent: hosts::RestoreIntent::Launch,
+			shown:  None,
+			only:   None,
+		});
+		let (client, mut welcome) = connect("", Attach::Fresh);
+		welcome.layout = Some(serde_json::to_string(&s.structure(LOCAL)).expect("layout json"));
+		s.attach(client, welcome);
+		wake_session(&mut s);
+		assert_eq!(
+			remotes(&s),
+			["me@127.0.0.1:42001", "me@127.0.0.2:42002"],
+			"adopted numbered workspace still restores saved hosts"
+		);
+		s.leave_daemon();
+	}
+
+	// 7. Explicit Open::Restore and predecessor restore_windows preserve
+	// restore intent even when the daemon has no local layout.
+	{
+		let mut s = new_session();
+		s.set_window_key(String::from("9"));
+		let (client, welcome) = connect("9", Attach::Restore);
+		assert!(welcome.layout.is_none());
+		s.join_daemon(client, welcome, hosts::RestoreIntent::Restore);
+		wake_session(&mut s);
+		assert_eq!(
+			remotes(&s),
+			["me@127.0.0.1:42001", "me@127.0.0.2:42002"],
+			"explicit Open::Restore keeps restore intent without local layout"
+		);
+		s.leave_daemon();
+	}
+	{
+		let mut s = new_session();
+		s.restore_windows(vec![String::from("10")]);
+		s.daemon.restore.get_or_insert(hosts::Restore {
+			intent: hosts::RestoreIntent::Restore,
+			shown:  None,
+			only:   None,
+		});
+		let (client, welcome) = connect("10", Attach::Restore);
+		assert!(welcome.layout.is_none());
+		s.attach(client, welcome);
+		wake_session(&mut s);
+		assert_eq!(
+			remotes(&s),
+			["me@127.0.0.1:42001", "me@127.0.0.2:42002"],
+			"predecessor restore_windows keeps restore intent without local layout"
+		);
+		s.leave_daemon();
+	}
+	holder.detach();
 }

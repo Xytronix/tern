@@ -29,9 +29,9 @@
 //! ([`pushing`]), whose push arrives whatever state the app is in. Until
 //! then, and for a host that takes no grant, [`super::notices`] posts as on
 //! a desktop. Back in front, the pushed notification of the pane in sight
-//! is removed, as a local one is, and that of a pane whose entries the user
-//! dismisses; a host clears a waiting pane's itself once the pane is
-//! answered.
+//! is removed, as a local one is; a host clears a waiting pane's itself
+//! once the pane is answered, and that of an inbox entry the user dealt
+//! with here ([`follow_pushes`]).
 //!
 //! While a program on a connected host is under way and something would
 //! notify, the app also asks the system to keep it running a while after it
@@ -74,7 +74,7 @@ use crate::{
 		Pane, Session,
 		hosts::{Host, HostId, HostState, host_of, native, tagged},
 	},
-	settings::agents::AgentSettings,
+	settings::agents::{AgentSettings, TurnAlerts},
 };
 
 pub(in crate::view) fn install(app: &mut Tern) {
@@ -117,7 +117,7 @@ struct Seen {
 	/// Needs attention.
 	needs:    bool,
 	/// Turn finished.
-	turns:    bool,
+	turns:    TurnAlerts,
 	/// Live activities were asked for ([`live_asked`]).
 	activity: bool,
 	/// The window's remote hosts.
@@ -191,12 +191,6 @@ pub struct View {
 	/// The pane whose pushed notification was removed since the app last
 	/// came to the front or the focus last moved.
 	cleared: Option<u64>,
-	/// The number of the first inbox entry since the app last came to the
-	/// front.
-	front:   u64,
-	/// The panes the user dealt with whose pushed notification goes once
-	/// the inbox lists nothing a host pushes about them ([`clear_dealt`]).
-	dealt:   Vec<u64>,
 	/// A pushed notification's click still to follow.
 	click:   Option<Click>,
 	/// The held grants' keys, as the worker last said: what a surface the
@@ -221,7 +215,7 @@ pub struct View {
 /// Whether notifications reach the phone while Tern is closed.
 pub fn status(app: &Tern) -> Status {
 	let settings = &app.session.settings;
-	if !settings.agents.notify_needs_attention && !settings.agents.notify_turn_finished {
+	if !settings.agents.notify_needs_attention && !settings.agents.notify_turn_finished.failed() {
 		return Status::Off;
 	}
 	if let Err(error) = gateway::origin(settings.push_gateway.as_deref()) {
@@ -304,10 +298,6 @@ pub fn presence(app: &mut Tern, active: bool) {
 	}
 	if active {
 		app.push.cleared = None;
-		// What went while the app was away may predate a newer push.
-		app.session.inbox.take_dealt();
-		app.push.dealt.clear();
-		app.push.front = app.session.inbox.next();
 		clear_seen(app);
 	}
 	// The hosts' live surfaces show as the app leaves and end as it comes
@@ -373,59 +363,18 @@ fn clear_seen(app: &mut Tern) {
 	}
 }
 
-/// Removes the pushed notification about each pane the user dealt with
-/// while the app is in front (`dealt`, as [`Inbox::take_dealt`] gives it),
-/// once the inbox lists nothing else a host pushes about it.
-///
-/// An entry that goes by itself removes nothing for a pane the user left
-/// alone: its host takes the push back, and what the window hears late,
-/// catching up after the app was suspended or the link dropped, may be
-/// older than what the host pushed since. For the same reason a pane still
-/// listed is only waited for while its host is attached and what lists it
-/// came since the app is in front; dismissing the rest removes it as well.
-///
-/// What no host was asked to push ([`Entry::asked`]) counts for neither: the
-/// notification says nothing of it. An entry pushed before its setting went
-/// off still takes its notification along, but keeps no other's.
-///
-/// [`Inbox::take_dealt`]: crate::inbox::Inbox::take_dealt
-/// [`Entry::asked`]: crate::inbox::Entry::asked
-fn clear_dealt(app: &mut Tern, dealt: Vec<u64>) {
-	if app.push.active != Some(true) {
-		return;
-	}
-	for pane in dealt {
-		if !app.push.dealt.contains(&pane) {
-			app.push.dealt.push(pane);
+/// Has each attached host say which of its pushes stand on this phone, and
+/// tells it which ones the user dealt with here. The host takes their
+/// notifications back, as only it knows whether it pushed a newer one since:
+/// one that says nothing of its pushes keeps them.
+fn follow_pushes(app: &mut Tern) {
+	for (grant, address) in app.push.held.iter().flatten() {
+		let host = app.session.hosts().iter().find(|h| h.address() == address);
+		if let Some(client) = host.and_then(|host| link(&app.session, host)) {
+			client.follow_pushes(grant);
 		}
 	}
-	let mut dealt = std::mem::take(&mut app.push.dealt);
-	let Some(held) = &app.push.held else {
-		app.push.dealt = dealt;
-		return;
-	};
-	let (session, front) = (&app.session, app.push.front);
-	let agents = &session.settings.agents;
-	dealt.retain(|&pane| {
-		let oldest = session
-			.inbox
-			.entries()
-			.iter()
-			.filter(|e| e.pane == pane && e.asked && super::notices::calls(e.alert, agents))
-			.map(|e| e.first)
-			.min();
-		if let Some(oldest) = oldest {
-			return oldest >= front
-				&& session
-					.remote_host_of(pane)
-					.is_some_and(|h| matches!(h.link.state, HostState::Connected | HostState::Stalled));
-		}
-		if let Some(id) = pushed_id(session, held, pane) {
-			app.system.remove_notification(&id);
-		}
-		false
-	});
-	app.push.dealt = dealt;
+	app.session.tell_dealt();
 }
 
 /// A click on notification `id`, on the notification or any of its
@@ -509,17 +458,22 @@ pub const fn live_offered(app: &Tern) -> bool {
 /// changed, shows, updates and ends the hosts' live surfaces, and has a
 /// waiting click followed when its host arrived.
 pub fn sync(app: &mut Tern) {
-	let dealt = app.session.inbox.take_dealt();
 	if !super::phone::client(app) {
 		return;
 	}
 	hold(app);
 	if !app.push.asked
 		&& super::notices::asks_ahead(&app.session.settings.agents, app.session.hosts())
+		&& app
+			.session
+			.hosts()
+			.iter()
+			.any(|host| pushes(&app.session, host) && host.link.state == HostState::Connected)
 	{
 		app.push.asked = true;
 		app.system.register_push();
 	}
+	watch(app);
 	// Before the worker hears: an ended surface's token goes with this
 	// pass.
 	live::sync(app);
@@ -529,7 +483,7 @@ pub fn sync(app: &mut Tern) {
 		want(app);
 	}
 	clear_seen(app);
-	clear_dealt(app, dealt);
+	follow_pushes(app);
 	// Followed from `poll`: a click switches sessions, which this render
 	// already drew.
 	if due(app) {
@@ -589,6 +543,39 @@ fn link<'a>(session: &'a Session, host: &Host) -> Option<&'a crate::daemon::clie
 	attached.then(|| session.screen_client(host.id)).flatten()
 }
 
+/// Whether `host` may push: a remote host, but not the demo computer, which
+/// runs inside this app and tells it everything itself.
+fn pushes(session: &Session, host: &Host) -> bool {
+	!host.is_local()
+		&& !session
+			.host_spec(host.id)
+			.is_some_and(|spec| spec.is_demo())
+}
+
+/// Tells the system whose pushes the app in front shows by itself: those of
+/// the hosts that answer it now. One it lost, or never reached, says nothing
+/// here, so its push shows as ever. Older hosts push for every window but
+/// show the phone only one of them: keep their alerts too.
+fn watch(app: &mut Tern) {
+	let mut grants = Vec::new();
+	if app.push.active == Some(true) {
+		for (grant, address) in app.push.held.iter().flatten() {
+			let answers = app.session.hosts().iter().any(|h| {
+				h.address() == address
+					&& h.link.state == HostState::Connected
+					&& h
+						.link
+						.client()
+						.is_none_or(crate::daemon::client::Client::shows_every)
+			});
+			if answers {
+				grants.push(grant.clone());
+			}
+		}
+	}
+	app.system.set_watched_grants(grants);
+}
+
 /// Whether what the last [`Want`] was made from changed.
 fn changed(app: &Tern) -> bool {
 	let Some(seen) = &app.push.seen else {
@@ -604,7 +591,7 @@ fn changed(app: &Tern) -> bool {
 		|| !session
 			.hosts()
 			.iter()
-			.filter(|h| !h.is_local())
+			.filter(|h| pushes(session, h))
 			.map(|h| (h.address(), h.name.as_str(), link(session, h).is_some()))
 			.eq(
 				seen
@@ -622,7 +609,12 @@ fn want(app: &mut Tern) {
 	let before = app.push.seen.take();
 	let mut hosts = Vec::new();
 	let mut wants = Vec::new();
-	for host in app.session.hosts().iter().filter(|h| !h.is_local()) {
+	for host in app
+		.session
+		.hosts()
+		.iter()
+		.filter(|h| pushes(&app.session, h))
+	{
 		let client = link(&app.session, host);
 		let conn = client.map(|client| {
 			let kept = before
@@ -654,7 +646,10 @@ fn want(app: &mut Tern) {
 	}
 	// A saved host out of the window (disconnected, not forgotten) keeps
 	// its grant.
-	for saved in remote::hosts() {
+	for saved in remote::hosts()
+		.into_iter()
+		.filter(|saved| !saved.spec.is_demo())
+	{
 		let address = saved.spec.to_string();
 		if !wants.iter().any(|w| w.address == address) {
 			let label = saved.name.unwrap_or_else(|| saved.spec.name());
@@ -682,9 +677,6 @@ fn want(app: &mut Tern) {
 		hosts,
 	});
 	app.push.fresh = false;
-	if wanted.needs {
-		app.session.inbox.ask_waits();
-	}
 	if let Some(worker) = worker(app) {
 		worker.want(wanted);
 	}
@@ -1039,7 +1031,7 @@ mod tests {
 		assert!(matches!(status(&app), Status::Unavailable(_)), "a gateway that cannot be used");
 		app.session.settings.agents.notify_needs_attention = false;
 		assert_eq!(status(&app), Status::Off, "both settings off");
-		app.session.settings.agents.notify_turn_finished = true;
+		app.session.settings.agents.notify_turn_finished = TurnAlerts::Failures;
 		app.session.settings.push_gateway = None;
 		assert_eq!(status(&app), Status::On, "either setting keeps it on");
 	}
@@ -1073,7 +1065,7 @@ mod tests {
 			address:  String::from("me@devbox"),
 			conn:     2,
 			needs:    true,
-			turns:    false,
+			turns:    TurnAlerts::Off,
 			activity: true,
 		}];
 		assert_eq!(acknowledged(&seen(Some(2)), &acked, "me@devbox"), Some(&acked[0]));
@@ -1081,6 +1073,37 @@ mod tests {
 		assert_eq!(acknowledged(&seen(None), &acked, "me@devbox"), None, "not attached");
 		assert_eq!(acknowledged(&seen(Some(2)), &[], "me@devbox"), None, "nothing acknowledged");
 		assert_eq!(acknowledged(&seen(Some(2)), &acked, "me@mini"), None, "another host");
+	}
+
+	#[test]
+	fn a_phone_showing_only_one_window_keeps_the_hosts_alerts() {
+		use crate::daemon::{client, identity::Identity, wire};
+
+		let mut app = phone();
+		let version = wire::EVERY_LEVEL - 1;
+		let welcome = client::Welcome {
+			ids: 1 << 20,
+			layout: None,
+			identity: Identity::local(),
+			conn: 1,
+			build: None,
+			version,
+			plugins: None,
+			window: Some(String::from("2")),
+		};
+		let host = app
+			.session
+			.attach_client("me@devbox", client::Client::replaying(version), welcome)
+			.expect("a host");
+		let address = app
+			.session
+			.host(host)
+			.expect("attached")
+			.address()
+			.to_owned();
+		app.push.held = Some(vec![(String::from("g1"), address)]);
+		presence(&mut app, true);
+		assert_eq!(app.system.json()["watchedGrants"], serde_json::json!([]));
 	}
 
 	#[test]
@@ -1144,7 +1167,7 @@ mod tests {
 		run(&mut s, remote, true);
 		assert!(asks(&s), "an agent under way may start waiting once the app left the screen");
 		s.settings.agents.notify_needs_attention = false;
-		s.settings.agents.notify_turn_finished = true;
+		s.settings.agents.notify_turn_finished = TurnAlerts::Failures;
 		assert!(asks(&s), "either setting notifies");
 		s.set_host_state(host, HostState::Failed(String::from("unreachable")));
 		assert!(!asks(&s), "a host that is not connected says nothing");
@@ -1318,12 +1341,12 @@ mod tests {
 		app.push.seen = Some(Seen {
 			gateway:  None,
 			needs:    true,
-			turns:    false,
+			turns:    TurnAlerts::Off,
 			activity: true,
 			hosts:    vec![seen],
 		});
 		app.push.pushing =
-			vec![Pushing { address, conn: 1, needs: true, turns: false, activity: true }];
+			vec![Pushing { address, conn: 1, needs: true, turns: TurnAlerts::Off, activity: true }];
 
 		report(&mut app.session, pane, "state=working:app=omp");
 		app.push.active = Some(true);

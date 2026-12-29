@@ -19,17 +19,11 @@
 
 use std::time::Duration;
 
-use stencil_term::status::State;
+use stencil_term::{OutputPoint, status::State};
 use tern_surface::text::is_icon;
 use web_time::Instant;
 
-use crate::{
-	session::{
-		Alert, Session, Tab, duration,
-		hosts::{LOCAL, host_of},
-	},
-	view::notices::calls,
-};
+use crate::session::{Alert, Session, Tab, duration};
 
 /// Bells a tab rings out of sight before the Notification Center asks
 /// whether to mute it ([`Inbox::chatty`]).
@@ -234,13 +228,26 @@ pub struct Entry {
 	pub count:  u32,
 	/// When it last happened; `None` in headless sessions (no clocks).
 	pub at:     Option<Instant>,
-	/// A remote host may have pushed it or one of its repeats to this phone:
-	/// the settings asked for that as it arrived, or while it waited
-	/// ([`Inbox::ask_waits`]). Stays set whatever they say later.
-	pub asked:  bool,
+	/// The number of its host's push that tells of it
+	/// ([`Session::tie_pushes`]).
+	pub push:   Option<u64>,
+	/// How far its pane's output was parsed as it came or its text last
+	/// changed ([`crate::session::Pane::reached`]).
+	reached:    Option<OutputPoint>,
 }
 
 impl Entry {
+	/// Whether it tells of nothing after point `at` of its pane's output.
+	pub(crate) fn by(&self, at: OutputPoint) -> bool {
+		self.reached.is_some_and(|reached| at.covers(reached))
+	}
+
+	/// Whether its pane's output is known to have gone on past point `at`
+	/// when it was raised or refreshed.
+	pub(crate) fn past(&self, at: OutputPoint) -> bool {
+		self.reached.is_some_and(|reached| reached.covers(at)) && !self.by(at)
+	}
+
 	/// What this entry coalesces with in the same pane.
 	pub(crate) const fn kind(&self) -> Kind {
 		self.kind
@@ -263,9 +270,8 @@ pub struct Inbox {
 	bells:   Vec<(u64, u32)>,
 	/// Tabs whose chatty prompt was answered Keep: never asked again.
 	kept:    Vec<u64>,
-	/// The panes whose pushed entries the user dealt with here, each once
-	/// ([`Self::take_dealt`]).
-	dealt:   Vec<u64>,
+	/// What [`Self::take_dealt`] gives next.
+	dealt:   Vec<(u64, u64)>,
 }
 
 impl Inbox {
@@ -309,32 +315,38 @@ impl Inbox {
 		let at = self.clock.then(Instant::now);
 		let seq = self.next;
 		self.next += 1;
-		let (first, count, asked) = self
+		let (first, count) = self
 			.entries
 			.iter()
 			.position(|e| e.pane == pane && e.kind == kind)
-			.map_or((seq, 1, false), |i| {
+			.map_or((seq, 1), |i| {
 				let e = self.entries.remove(i);
-				(e.first, e.count.saturating_add(1), e.asked)
+				(e.first, e.count.saturating_add(1))
 			});
-		self
-			.entries
-			.insert(0, Entry { seq, first, pane, alert, kind, detail, count, at, asked });
-	}
-
-	/// Counts every wait listed as one a host may push ([`Entry::asked`]):
-	/// the hosts are asked for waits from now on, and one that held a wait's
-	/// push back while somebody may be watching pushes it then, though it
-	/// began before.
-	pub fn ask_waits(&mut self) {
-		for entry in &mut self.entries {
-			entry.asked |= entry.alert == Alert::Waiting;
-		}
+		self.entries.insert(0, Entry {
+			seq,
+			first,
+			pane,
+			alert,
+			kind,
+			detail,
+			count,
+			at,
+			push: None,
+			reached: None,
+		});
 	}
 
 	/// Refreshes a program status message without counting it as another
-	/// alert or notifying the user again.
-	pub(crate) fn refresh_status(&mut self, pane: u64, alert: Alert, detail: String) {
+	/// alert or notifying the user again; `reached` is how far the pane's
+	/// output is parsed.
+	pub(crate) fn refresh_status(
+		&mut self,
+		pane: u64,
+		alert: Alert,
+		detail: String,
+		reached: Option<OutputPoint>,
+	) {
 		let kind = if alert == Alert::Waiting {
 			Kind::StatusWait
 		} else {
@@ -346,6 +358,9 @@ impl Inbox {
 			.find(|e| e.pane == pane && e.kind == kind)
 		{
 			entry.detail = detail;
+			entry.reached = reached;
+			// The push told of what it said before.
+			entry.push = None;
 		}
 	}
 
@@ -368,22 +383,41 @@ impl Inbox {
 	/// there were any.
 	fn drop_dealt(&mut self, of: impl Fn(&Entry) -> bool) -> bool {
 		let before = self.entries.len();
+		let dealt = &mut self.dealt;
 		self.entries.retain(|e| {
 			let gone = of(e);
 			if gone {
-				note(&mut self.dealt, e);
+				dealt.extend(e.push.map(|push| (e.pane, push)));
 			}
 			!gone
 		});
 		self.entries.len() != before
 	}
 
-	/// The panes on remote hosts where the user dealt with an entry the host
-	/// may have pushed ([`Entry::asked`]) since the last call: dismissed,
-	/// read, cleared or muted here, or closed with its pane. Never for one
-	/// that went by itself (a status wait that ended, a program that exited).
-	pub fn take_dealt(&mut self) -> Vec<u64> {
+	/// The panes and pushes of the entries the user dealt with since the last
+	/// call: dismissed, read, cleared or muted here, or closed with their
+	/// pane. Never of one that went by itself (a wait that ended, a program
+	/// that exited).
+	pub(crate) fn take_dealt(&mut self) -> Vec<(u64, u64)> {
 		std::mem::take(&mut self.dealt)
+	}
+
+	/// Has the entry numbered `seq` tell of push `push`, and say `detail` when
+	/// that is given.
+	pub(crate) fn tie(&mut self, seq: u64, push: u64, detail: Option<String>) {
+		if let Some(entry) = self.entries.iter_mut().find(|e| e.seq == seq) {
+			entry.push = Some(push);
+			if let Some(detail) = detail {
+				entry.detail = detail;
+			}
+		}
+	}
+
+	/// Forgets the pushes that told of the entries of the panes `of` accepts.
+	pub(crate) fn untie(&mut self, of: impl Fn(u64) -> bool) {
+		for entry in self.entries.iter_mut().filter(|e| of(e.pane)) {
+			entry.push = None;
+		}
 	}
 
 	/// Takes out the entries numbered in `seqs`, newest first.
@@ -392,9 +426,9 @@ impl Inbox {
 			.into_iter()
 			.partition(|e| seqs.contains(&e.seq));
 		self.entries = kept;
-		for e in &taken {
-			note(&mut self.dealt, e);
-		}
+		self
+			.dealt
+			.extend(taken.iter().filter_map(|e| Some((e.pane, e.push?))));
 		taken
 	}
 
@@ -402,7 +436,9 @@ impl Inbox {
 	/// their pane has a newer entry of the same kind by now (it took their
 	/// place, as a repeat does).
 	pub fn restore(&mut self, entries: Vec<Entry>) {
-		for e in entries {
+		for mut e in entries {
+			// Its host took the push back as the entry went.
+			e.push = None;
 			let taken = self
 				.entries
 				.iter()
@@ -461,29 +497,28 @@ impl Inbox {
 		self.entries.retain(|e| alive(e.pane));
 	}
 
-	/// The newest entry's alert in pane `pane`.
-	pub fn latest(&self, pane: u64) -> Option<Alert> {
-		self
+	/// The alert that marks pane `pane`: its newest entry's, a bell only
+	/// when it has no other, so that ringing never hides what the pane waits
+	/// on or how its work ended.
+	pub fn mark(&self, pane: u64) -> Option<Alert> {
+		let mut alerts = self
 			.entries
 			.iter()
-			.find(|e| e.pane == pane)
-			.map(|e| e.alert)
-	}
-}
-
-/// Notes in `dealt` the pane of `entry`, which the user dealt with, when a
-/// remote host may have pushed it: only then is there a notification to take
-/// along.
-fn note(dealt: &mut Vec<u64>, entry: &Entry) {
-	if entry.asked && host_of(entry.pane) != LOCAL && !dealt.contains(&entry.pane) {
-		dealt.push(entry.pane);
+			.filter(|e| e.pane == pane)
+			.map(|e| e.alert);
+		let newest = alerts.next()?;
+		if newest == Alert::Bell {
+			alerts.find(|&a| a != Alert::Bell).or(Some(newest))
+		} else {
+			Some(newest)
+		}
 	}
 }
 
 impl Session {
 	/// Records `alert` in pane `pane` (its inbox entry and the unseen mark
-	/// its tab shows), with one line of `detail`. A parked pane that alert
-	/// calls for attention moves to its deck's calling stack
+	/// its tab shows, [`Inbox::mark`]), with one line of `detail`. A parked pane
+	/// that alert calls for attention moves to its deck's calling stack
 	/// ([`crate::session::park`]).
 	pub fn record(&mut self, pane: u64, alert: Alert, detail: String) {
 		self.record_as(pane, alert, Kind::of(alert), Some(detail));
@@ -494,8 +529,8 @@ impl Session {
 		self.record_as(pane, Alert::Waiting, Kind::StatusWait, detail);
 	}
 
-	/// Resolves only the pane's status wait and restores its newest remaining
-	/// mark.
+	/// Resolves only the pane's status wait and restores the mark of what
+	/// remains.
 	pub(crate) fn resolve_status_wait(&mut self, pane: u64) {
 		let Some(index) = self
 			.inbox
@@ -505,8 +540,8 @@ impl Session {
 		else {
 			return;
 		};
-		self.inbox.entries.remove(index);
-		self.remark(std::iter::once(pane));
+		let entry = self.inbox.entries.remove(index);
+		self.remark(std::iter::once((pane, entry.alert)));
 	}
 
 	fn record_as(&mut self, pane: u64, alert: Alert, kind: Kind, detail: Option<String>) {
@@ -517,38 +552,35 @@ impl Session {
 		let Some(p) = self.pane_mut(pane) else {
 			return;
 		};
-		p.signals.alert = Some(alert);
+		// Not from the entries ([`Inbox::mark`]): a pane moved in from another
+		// window brings its mark without them.
+		if alert != Alert::Bell || p.signals.alert.is_none() {
+			p.signals.alert = Some(alert);
+		}
 		let detail = detail.unwrap_or_else(|| p.label());
+		let reached = p.reached;
 		if let (Alert::Bell, Some(tab)) = (alert, tab) {
 			self.inbox.ring(tab);
 		}
 		self.inbox.push(pane, alert, kind, detail);
-		if calls(alert, &self.settings.agents)
-			&& let Some(entry) = self.inbox.entries.first_mut()
-		{
-			entry.asked = true;
-		}
+		self.inbox.entries[0].reached = reached;
 		self.call_parked(pane, alert);
 		self.version += 1;
 	}
 
 	/// Drops the inbox entry numbered `seq` (its pane keeps any other).
 	pub fn dismiss_entry(&mut self, seq: u64) {
-		let Some(pane) = self
+		let Some(changed) = self
 			.inbox
 			.entries()
 			.iter()
 			.find(|e| e.seq == seq)
-			.map(|e| e.pane)
+			.map(|e| (e.pane, e.alert))
 		else {
 			return;
 		};
 		self.inbox.dismiss(seq);
-		let latest = self.inbox.latest(pane);
-		if let Some(p) = self.pane_mut(pane) {
-			p.signals.alert = latest;
-		}
-		self.version += 1;
+		self.remark(std::iter::once(changed));
 	}
 
 	/// Takes the entries numbered in `seqs` out of the inbox, their panes'
@@ -556,7 +588,7 @@ impl Session {
 	/// [`Self::restore_entries`] (Undo).
 	pub fn take_entries(&mut self, seqs: &[u64]) -> Vec<Entry> {
 		let taken = self.inbox.take(seqs);
-		self.remark(taken.iter().map(|e| e.pane));
+		self.remark(taken.iter().map(|e| (e.pane, e.alert)));
 		taken
 	}
 
@@ -575,13 +607,9 @@ impl Session {
 			clippy::needless_collect,
 			reason = "`alive` moves into the inbox before the panes are remarked"
 		)]
-		let panes: Vec<u64> = alive.iter().map(|e| e.pane).collect();
+		let changed: Vec<(u64, Alert)> = alive.iter().map(|e| (e.pane, e.alert)).collect();
 		self.inbox.restore(alive);
-		// The hosts may have been asked for waits while these were out.
-		if self.settings.agents.notify_needs_attention {
-			self.inbox.ask_waits();
-		}
-		self.remark(panes.into_iter());
+		self.remark(changed.into_iter());
 	}
 
 	/// Mutes tab `tab`'s alerts (`on`), taking its entries out (returned, for
@@ -603,12 +631,18 @@ impl Session {
 		self.take_entries(&seqs)
 	}
 
-	/// Marks `panes` with their newest entry left.
-	fn remark(&mut self, panes: impl Iterator<Item = u64>) {
-		for pane in panes {
-			let latest = self.inbox.latest(pane);
+	/// Marks the panes of the entries that came or went (`changed`: pane and
+	/// alert) by the entries they have now ([`Inbox::mark`]).
+	fn remark(&mut self, changed: impl Iterator<Item = (u64, Alert)>) {
+		for (pane, alert) in changed {
+			let mark = self.inbox.mark(pane);
 			if let Some(p) = self.pane_mut(pane) {
-				p.signals.alert = latest;
+				// A bell never decides over another mark, which a pane moved in
+				// from another window has without an entry.
+				if alert == Alert::Bell && p.signals.alert.is_some_and(|a| a != Alert::Bell) {
+					continue;
+				}
+				p.signals.alert = mark;
 			}
 		}
 		self.version += 1;
@@ -681,7 +715,7 @@ mod tests {
 		assert_eq!(inbox.entries()[0].count, 2);
 		let order: Vec<u64> = inbox.entries().iter().map(|e| e.seq).collect();
 		assert!(order.is_sorted_by(|a, b| a > b), "{order:?}");
-		assert_eq!(inbox.latest(1), Some(Alert::Bell));
+		assert_eq!(inbox.mark(1), Some(Alert::Done(1)), "the bell on top hides no failure");
 	}
 
 	#[test]
@@ -752,6 +786,98 @@ mod tests {
 		assert_eq!(s.pane(id).and_then(|p| p.signals.alert), Some(Alert::Bell));
 		s.close_pane(id);
 		assert!(s.inbox.is_empty());
+	}
+
+	/// Pane `pane`'s unseen mark.
+	fn marked(s: &Session, pane: u64) -> Option<Alert> {
+		s.pane(pane).and_then(|p| p.signals.alert)
+	}
+
+	#[test]
+	fn a_bell_marks_a_pane_only_when_nothing_else_does() {
+		let mut s = session();
+		let id = s.focus_id().expect("a pane");
+		s.new_tab();
+		for alert in [Alert::Waiting, Alert::Failed, Alert::Done(1), Alert::Finished, Alert::Done(0)]
+		{
+			s.record(id, Alert::Bell, String::new());
+			assert_eq!(marked(&s, id), Some(Alert::Bell), "alone");
+			// What came before the bell stays, and what comes after replaces it.
+			s.record(id, alert, String::new());
+			assert_eq!(marked(&s, id), Some(alert));
+			s.record(id, Alert::Bell, String::new());
+			assert_eq!(marked(&s, id), Some(alert), "{alert:?}, then a bell");
+			assert_eq!(s.inbox.entries()[0].alert, Alert::Bell, "the bell is listed all the same");
+			s.clear_inbox();
+		}
+		// Any other alert replaces an older one, pressing or not.
+		s.record(id, Alert::Waiting, String::new());
+		s.record(id, Alert::Finished, String::new());
+		assert_eq!(marked(&s, id), Some(Alert::Finished));
+		s.record(id, Alert::Failed, String::new());
+		assert_eq!(marked(&s, id), Some(Alert::Failed));
+	}
+
+	#[test]
+	fn dismissing_a_finish_or_the_bell_leaves_the_other() {
+		let mut s = session();
+		let id = s.focus_id().expect("a pane");
+		s.new_tab();
+		for (dismissed, left) in [(Alert::Finished, Alert::Bell), (Alert::Bell, Alert::Finished)] {
+			s.record(id, Alert::Finished, String::new());
+			s.record(id, Alert::Bell, String::new());
+			let seq = s
+				.inbox
+				.entries()
+				.iter()
+				.find(|e| e.alert == dismissed)
+				.map(|e| e.seq)
+				.expect("both are listed");
+			let taken = s.take_entries(&[seq]);
+			assert_eq!(marked(&s, id), Some(left), "{dismissed:?} taken out");
+			s.restore_entries(taken);
+			assert_eq!(marked(&s, id), Some(Alert::Finished), "Undo");
+			s.dismiss_entry(seq);
+			assert_eq!(marked(&s, id), Some(left), "{dismissed:?} dismissed");
+			s.clear_inbox();
+		}
+	}
+
+	/// A program that reports its status and rings (OSC 7501, then BEL).
+	#[cfg(native)]
+	#[test]
+	fn a_program_that_rings_keeps_its_status_mark_until_seen() {
+		let mut s = session();
+		let id = s.focus_id().expect("a pane");
+		let feed = stencil_term::Inbox::new();
+		s.pane_mut(id).expect("the pane").term = Some(stencil_term::Terminal::remote(
+			stencil_term::Screen::new(80, 24),
+			crate::session::tests::Played,
+			&feed,
+		));
+		s.new_tab();
+		let away = s.focus_id().expect("a pane");
+		let play = |s: &mut Session, output: &str| {
+			feed.push(output.as_bytes());
+			s.poll();
+		};
+		for (state, alert) in
+			[("blocked", Alert::Waiting), ("error", Alert::Failed), ("done", Alert::Finished)]
+		{
+			play(&mut s, &format!("\x1b]7501;state={state}:app=omp\x07"));
+			play(&mut s, "\x07");
+			assert_eq!(marked(&s, id), Some(alert), "{state}, then a bell");
+			play(&mut s, "\x1b]7501;state=working:app=omp\x07");
+		}
+		play(&mut s, "\x1b]7501;state=done:app=omp\x07\x07");
+		assert_eq!(marked(&s, id), Some(Alert::Finished), "both in one read");
+		// Seen, the finish is old news though still reported: a bell shows.
+		s.focus(id);
+		s.seen();
+		s.focus(away);
+		assert_eq!(marked(&s, id), None);
+		play(&mut s, "\x07");
+		assert_eq!(marked(&s, id), Some(Alert::Bell));
 	}
 
 	#[test]

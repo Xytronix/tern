@@ -29,21 +29,11 @@ use stencil_textbuf::segment;
 
 use super::{Drag, EditCommand, EventKind, FieldState, Preedit, Unit, dispatch::queue, spelling};
 use crate::{
-	Document, NodeId, Tag,
-	css::{HighlightName, Keyword, Property},
+	Document, NodeId, Tag, TextHighlight,
+	css::{Keyword, Property},
 	gfx, paint,
 	text::Paragraph,
 };
-
-/// A range of a text field's value painted in a custom highlight
-/// ([`FieldBehavior::highlights`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FieldHighlight {
-	/// Its bytes of the value.
-	pub range:     Range<usize>,
-	/// The custom highlight it paints in (the field's `::highlight(name)`).
-	pub highlight: HighlightName,
-}
 
 /// How one text field edits beyond plain text
 /// ([`Document::set_field_behavior`]).
@@ -76,7 +66,7 @@ pub trait FieldBehavior: Any + Send + Sync {
 	}
 
 	/// Ranges of the value painted in custom highlights, in value order.
-	fn highlights(&self) -> &[FieldHighlight] {
+	fn highlights(&self) -> &[TextHighlight] {
 		&[]
 	}
 
@@ -647,7 +637,12 @@ fn visual_line(doc: &Document, node: NodeId, at: usize) -> (usize, usize) {
 	let Some(para) = value_paragraph(doc, node) else {
 		return (0, value.len());
 	};
-	let line = line_at(para, para.caret(0, at).1);
+	let (_, y, height) = para.caret(0, at);
+	// Zero-height lines share a y coordinate, so use explicit line breaks.
+	if height <= 0.0 {
+		return segment::line_at(value, at);
+	}
+	let line = line_at(para, y);
 	(line_start(para, value, line), line_end(para, value, line))
 }
 
@@ -1039,18 +1034,18 @@ pub(super) fn focused(doc: &mut Document, node: NodeId) {
 	spelling::focused(doc, node);
 }
 
-/// Field `node` lost focus: composition ends, an input's text scrolls back to
-/// the start.
+/// A field drops unconfirmed text on blur unless the draft explicitly
+/// keeps it (`data-commit-on-blur`). An input scrolls back to the start.
 pub(super) fn blurred(doc: &mut Document, node: NodeId) {
-	let input = &mut doc.node_mut(node).input;
-	let had_preedit = input
-		.field
-		.as_mut()
-		.is_some_and(|f| f.preedit.take().is_some());
-	input.scroll_x = 0.0;
-	if had_preedit {
-		doc.mark_layout(node);
+	if doc.node(node).input.preedit().is_some() {
+		if doc.attr(node, "data-commit-on-blur").is_some() {
+			doc.commit_composition(node);
+		} else {
+			doc.node_mut(node).input.field_mut().preedit = None;
+			doc.mark_layout(node);
+		}
 	}
+	doc.node_mut(node).input.scroll_x = 0.0;
 	doc.mark_paint(node);
 	relayout_cut(doc, node);
 	spelling::blurred(doc, node);
@@ -1415,7 +1410,7 @@ impl Document {
 
 	/// The custom-highlighted ranges of text field `node`'s value
 	/// ([`FieldBehavior::highlights`]), in value order.
-	pub(crate) fn field_highlights(&self, node: NodeId) -> &[FieldHighlight] {
+	pub(crate) fn field_highlights(&self, node: NodeId) -> &[TextHighlight] {
 		self
 			.node(node)
 			.input

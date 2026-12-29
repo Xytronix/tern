@@ -130,8 +130,11 @@ waiting** ⇧⌘U (Ctrl+Alt+U) brings up the pane that has waited longest.
 
 While Tern is in the background, an agent waiting for you, or finishing its
 turn, can post a system notification: Settings › Agents › Notifications ›
-Needs attention and Turn finished. On a paired phone they arrive as
-notifications; see [Remote Hosts and Phones](remote.md#phones-and-tablets).
+Needs attention and Turn finished (Off, Failures only or All turns). On a
+paired phone they arrive as notifications. While a Live Activity shows
+there, it alerts for an agent that waits or fails instead, and a successful
+turn only updates it; see
+[Notifications and the Live Activity](../guides/mobile.md#notifications-and-the-live-activity).
 **Sound while Tern is in front** there (off by default) plays a sound
 instead while you are in Tern, for the same agents, unless you are already
 in their pane.
@@ -267,3 +270,7 @@ the start of every conversation and writes as she learns), her voice and
 how often she goes through her heartbeat checklist.
 Leave the model blank on a phone or in the browser to use the host’s Carly
 model. If the host has no model selected, Carly uses `@smol`.
+
+Her voice also follows your preferences in `USER.md`, in her memory folder: how
+to address you, which language to speak, how much detail to give. It reads the
+first 4,000 characters each time you turn it on.

@@ -32,14 +32,15 @@ mod store;
 
 use self::send::What;
 pub(super) use self::{
-	live::{Asks, Event, Post, Seen, Step, Surface, mint},
+	live::{ALERT_LIFE, Asks, Call, Event, Post, Seen, Step, Surface, mint},
 	policy::{Desk, Fact, Looker, Push, Watch, Watched, decide, falls_back, watch},
 	poll::{Heard, Polled, Poller},
-	send::{End, Message, Outcome, Sender, Told},
+	send::{Carried, End, Message, Outcome, Sender, Told},
 	store::{Grant, Store},
 };
 use crate::{
 	activity,
+	attention::AttentionState,
 	sealed::{self, SealError},
 };
 
@@ -65,6 +66,28 @@ impl Kind {
 			Self::Finished => "finished",
 			Self::Failed => "failed",
 			Self::Clear => "clear",
+		}
+	}
+
+	/// The state of a pane it tells of; `None` for one that takes a
+	/// notification back.
+	const fn state(self) -> Option<AttentionState> {
+		match self {
+			Self::NeedsYou => Some(AttentionState::Waiting),
+			Self::Finished => Some(AttentionState::Finished),
+			Self::Failed => Some(AttentionState::Failed),
+			Self::Clear => None,
+		}
+	}
+
+	/// Whether a live surface alerts for it, its pane being in `state` now: a
+	/// wait only while it lasts, a turn that failed whatever its program does
+	/// since, one that finished never.
+	pub(super) const fn alerts(self, state: AttentionState) -> bool {
+		match self {
+			Self::NeedsYou => matches!(state, AttentionState::Waiting),
+			Self::Failed => true,
+			Self::Finished | Self::Clear => false,
 		}
 	}
 
@@ -156,15 +179,17 @@ pub(super) fn message(
 	})
 }
 
-/// `post` as the sender posts it for `grant`'s live surface at `now`: its
-/// state, numbered `seq` and said by host `host` at `at` (Unix seconds),
-/// with its text sealed under the grant's key ([`activity::content`]).
+/// `post`, which carries `calls`, as the sender posts it for `grant`'s live
+/// surface at `now`: its state, numbered `seq` and said by host `host` at
+/// `at` (Unix seconds), with its text sealed under the grant's key
+/// ([`activity::content`]).
 ///
 /// # Errors
 /// When the system gives no random nonce or the text cannot be sealed.
 pub(super) fn surface_message(
 	grant: &Grant,
 	post: &Post,
+	calls: Vec<Carried>,
 	seq: u64,
 	host: &str,
 	at: u64,
@@ -180,11 +205,12 @@ pub(super) fn surface_message(
 			event: post.event,
 			seq,
 			state,
-			alert: post.alert,
+			call: post.call,
 			urgent: post.urgent(),
 			stale_s: live::STALE_S,
 			dismiss_s: post.dismiss_s,
+			calls,
 		},
-		expires: now + post.life(),
+		expires: post.expires(now),
 	})
 }

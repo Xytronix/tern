@@ -6,7 +6,7 @@ impl From<&Request> for pb::Request {
 	fn from(request: &Request) -> Self {
 		use request::Kind;
 		let kind = match request {
-			Request::Hello { version, identity, kind, window, fresh, every } => {
+			Request::Hello { version, identity, kind, window, fresh, every, native } => {
 				Kind::Hello(request::Hello {
 					version:  *version,
 					identity: identity.as_ref().map(pb::Identity::from),
@@ -14,6 +14,7 @@ impl From<&Request> for pb::Request {
 					window:   window.clone(),
 					fresh:    *fresh,
 					every:    *every,
+					native:   *native,
 				})
 			},
 			Request::Spawn(spawn) => Kind::Spawn(pb::Spawn::from(spawn)),
@@ -46,6 +47,7 @@ impl From<&Request> for pb::Request {
 			Request::CloseWindow => Kind::CloseWindow(request::CloseWindow {}),
 			Request::FollowViewers => Kind::FollowViewers(request::FollowViewers {}),
 			Request::Viewed => Kind::Viewed(request::Viewed {}),
+			Request::SessionEnv(vars) => Kind::SessionEnv(request::SessionEnv { vars: vars.clone() }),
 			Request::ListDir { id, path, depth, dirs_only } => {
 				let (depth, hidden) = match *depth {
 					Depth::Tree => (request::Depth::Tree, false),
@@ -287,7 +289,14 @@ impl From<&Request> for pb::Request {
 			Request::PushRevoke { grant } => {
 				Kind::PushRevoke(request::PushRevoke { grant: grant.clone() })
 			},
+			Request::Pushes { grant } => Kind::Pushes(request::Pushes { grant: grant.clone() }),
+			Request::PushSeen { grant, pane, seq } => {
+				Kind::PushSeen(request::PushSeen { grant: grant.clone(), pane: *pane, seq: *seq })
+			},
 			&Request::Presence { active } => Kind::Presence(request::Presence { active }),
+			Request::ActFor { identity } => {
+				Kind::ActFor(request::ActFor { identity: Some(pb::Identity::from(identity)) })
+			},
 			Request::SharedHosts => Kind::SharedHosts(request::SharedHosts {}),
 			Request::WidgetAction { plugin, widget, row, act, value } => {
 				Kind::WidgetAction(request::WidgetAction {
@@ -356,6 +365,7 @@ impl TryFrom<pb::Request> for Request {
 				window:   m.window,
 				fresh:    m.fresh,
 				every:    m.every,
+				native:   m.native,
 			},
 			Kind::Spawn(m) => Self::Spawn(m.try_into()?),
 			Kind::RestartPane(m) => Self::RestartPane {
@@ -381,6 +391,7 @@ impl TryFrom<pb::Request> for Request {
 			Kind::CloseWindow(_) => Self::CloseWindow,
 			Kind::FollowViewers(_) => Self::FollowViewers,
 			Kind::Viewed(_) => Self::Viewed,
+			Kind::SessionEnv(m) => Self::SessionEnv(m.vars),
 			Kind::ListDir(m) => Self::ListDir {
 				id:        m.id,
 				path:      m.path,
@@ -575,6 +586,9 @@ impl TryFrom<pb::Request> for Request {
 				grant: m.grant.ok_or(DecodeError::Malformed)?.try_into()?,
 			},
 			Kind::PushRevoke(m) => Self::PushRevoke { grant: m.grant },
+			Kind::Pushes(m) => Self::Pushes { grant: m.grant },
+			Kind::PushSeen(m) => Self::PushSeen { grant: m.grant, pane: m.pane, seq: m.seq },
+			Kind::ActFor(m) => Self::ActFor { identity: identity_of(m.identity)? },
 			Kind::Presence(m) => Self::Presence { active: m.active },
 			Kind::SharedHosts(_) => Self::SharedHosts,
 			Kind::WidgetAction(m) => Self::WidgetAction {
@@ -953,6 +967,10 @@ impl From<&Reply> for pb::Reply {
 			Reply::Quit => Kind::Quit(reply::Quit {}),
 			Reply::Show(what) => Kind::Show(reply::Show { what: Some(pb::Show::from(what)) }),
 			&Reply::Shown { id, window } => Kind::Shown(reply::Shown { id, window }),
+			Reply::Pushes { grant, pushes } => Kind::Pushes(reply::Pushes {
+				grant:  grant.clone(),
+				pushes: pushes.iter().map(pb::StandingPush::from).collect(),
+			}),
 			Reply::PushGrant { id, error } => {
 				Kind::PushGrant(reply::PushGrant { id: *id, error: error.clone() })
 			},
@@ -1211,6 +1229,14 @@ impl TryFrom<pb::Reply> for Reply {
 			Kind::Show(m) => Self::Show(show_of(m.what)?),
 			Kind::Shown(m) => Self::Shown { id: m.id, window: m.window },
 			Kind::PushGrant(m) => Self::PushGrant { id: m.id, error: m.error },
+			Kind::Pushes(m) => Self::Pushes {
+				grant:  m.grant,
+				pushes: m
+					.pushes
+					.into_iter()
+					.map(StandingPush::try_from)
+					.collect::<Result<_, _>>()?,
+			},
 			Kind::SharedHosts(m) => Self::SharedHosts(
 				m.hosts
 					.into_iter()
@@ -1507,5 +1533,33 @@ impl TryFrom<pb::State> for State {
 				.map(PaneState::try_from)
 				.collect::<Result<_, _>>()?,
 		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_messages_about_standing_pushes_round_trip() {
+		let grant = || String::from("EBESExQVFhcYGRobHB0eHw");
+		for request in [Request::Pushes { grant: grant() }, Request::PushSeen {
+			grant: grant(),
+			pane:  7,
+			seq:   9,
+		}] {
+			let payload = Bytes::from(request.encode());
+			assert_eq!(Request::decode(payload).expect("decodes"), request);
+		}
+		let push = StandingPush {
+			pane:    7,
+			state:   AttentionState::Waiting,
+			seq:     9,
+			message: String::from("Allow edit?"),
+			at:      OutputPoint { run: 3, count: 41 },
+		};
+		let reply = Reply::Pushes { grant: grant(), pushes: vec![push] };
+		let payload = Bytes::from(reply.encode());
+		assert_eq!(Reply::decode(payload).expect("decodes"), reply);
 	}
 }

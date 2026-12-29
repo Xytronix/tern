@@ -14,6 +14,8 @@ use super::*;
 pub(super) struct Pending {
 	/// [`Screen::save`] bytes.
 	pub(super) screen:     Bytes,
+	/// The window needed only its outline as it came ([`Screen::outline`]).
+	pub(super) outline:    bool,
 	/// The screen's size.
 	pub(super) size:       (u16, u16),
 	/// Where its output queues meanwhile.
@@ -107,7 +109,7 @@ impl<T> Registry<T> {
 /// Every session registry of a connection.
 pub(super) struct Subsystems {
 	/// Listings in flight.
-	pub(super) listings:    Registry<Arc<Mutex<Listed>>>,
+	pub(super) listings:    Registry<Arc<Listed>>,
 	/// Where the answers to questions in flight go, by request id (also
 	/// the ids of requests whose answers come among the updates).
 	pub(super) answers:     Registry<Sender<Reply>>,
@@ -406,6 +408,9 @@ pub(super) struct SessionState {
 	/// Where the panes' attention summaries go while they are followed
 	/// ([`Client::attend`]).
 	pub(super) attention: Option<Sender<Summary>>,
+	/// The grant whose standing pushes are followed
+	/// ([`Client::follow_pushes`]).
+	pub(super) pushes:    Option<String>,
 	/// Who else views the window's sessions, as this connection's daemon
 	/// last said ([`Client::viewers`]).
 	pub(super) viewers:   wire::Viewers,
@@ -867,7 +872,7 @@ impl Shared {
 				state.pending_restart = None;
 			}
 			let inbox = self.pane_inbox(&mut panes, pane);
-			panes.pull.snapshot(pane);
+			let outline = panes.pull.snapshot(pane);
 			let state = panes.map.entry(pane).or_default();
 			let known = state.inbox.replace(inbox.clone()).is_some() || state.resync;
 			state.cold_inbox = None;
@@ -877,12 +882,12 @@ impl Shared {
 			// The screen carries what the engine sent before it.
 			state.prompt = None;
 			state.child_pid = None;
-			if let Some(status) = exited {
-				state.exit = Some(status);
-			}
+			// One without a status runs: its last program's is no more.
+			state.exit = exited;
 			state.kept = keep_open;
 			let pending = Pending {
 				screen,
+				outline,
 				size: (cols, rows),
 				inbox,
 				instance,
@@ -911,16 +916,18 @@ impl Shared {
 		.entered();
 		match reply {
 			Reply::Output { pane, bytes, seq, credit } => {
-				let inbox = {
+				let (inbox, at) = {
 					let mut panes = self.panes.lock();
 					// A daemon before the pull level counts nothing.
 					if seq != 0 {
 						panes.pull.output(pane, seq);
 					}
-					self.credited_inbox(&mut panes, pane, credit)
+					let run = panes.pull.epoch().filter(|_| seq != 0);
+					let at = run.map(|run| OutputPoint { run, count: seq });
+					(self.credited_inbox(&mut panes, pane, credit), at)
 				};
 				if let Some(inbox) = inbox {
-					inbox.push_output(bytes, credit);
+					inbox.push_counted(bytes, credit, at);
 					// Its terminal's job wakes the window once it parsed it.
 					if inbox.parses_in_background() {
 						return;
@@ -1052,7 +1059,7 @@ impl Shared {
 			Reply::Dir { id, root, entries, done, error } => {
 				let listing = self.subsystems().listings.get(id).cloned();
 				if let Some(listing) = listing {
-					listing.lock().receive(entries, root, done, error);
+					listing.receive(entries, root, done, error);
 					if done {
 						self.subsystems().listings.remove(id);
 					}
@@ -1221,6 +1228,7 @@ impl Shared {
 				self.push(Update::HostSettings { settings, error });
 			},
 			Reply::SharedHosts(hosts) => self.push(Update::SharedHosts(hosts)),
+			Reply::Pushes { grant, pushes } => self.push(Update::Pushes { grant, pushes }),
 			// A script waits for its answer (`Client::swap_layout`); a
 			// window hears it among its updates (`Client::publish_over`).
 			Reply::LayoutSwapped { id, swapped, revision } => {
@@ -1254,18 +1262,33 @@ impl Shared {
 			// first order ([`Client::prioritize`]): this comes before it
 			// adopted the layout the welcome carried.
 			Reply::Panes { epoch, panes } => {
-				self.schedule(|state, out| state.pull.listed(epoch, panes, out));
+				self.schedule(|state, out| {
+					// A successor takes over the same pane ids but counts their
+					// instances from one. Only fence stale screens within a run.
+					if state.pull.epoch().is_some_and(|last| last != epoch) {
+						for pane in state.map.values_mut() {
+							pane.last_instance = 0;
+						}
+					}
+					state.pull.listed(epoch, panes, out);
+				});
 				self.notify(Capability::Session);
 			},
 			Reply::Synced { pane, seq, lines, replayed, gone, generation, child_pid } => {
+				let mut mirror = None;
 				self.schedule(|panes, out| {
 					if let Some(state) = panes.map.get_mut(&pane) {
 						state.child_pid = child_pid;
+						mirror = state.inbox.clone().zip(panes.pull.epoch());
 					}
 					panes
 						.pull
 						.synced(pane, (seq, lines, generation), replayed, gone, out);
 				});
+				// The screen before it holds the output so far.
+				if let Some((inbox, run)) = mirror.filter(|_| !gone) {
+					inbox.push_counted(Bytes::new(), 0, Some(OutputPoint { run, count: seq }));
+				}
 				self.notify(Capability::Session);
 			},
 			// A restart answers at once, then (as [`Reply::Error`]) when the
@@ -1481,7 +1504,7 @@ impl Shared {
 			(listings, Arc::clone(&subsystems.git))
 		};
 		for listing in listings {
-			listing.lock().fail(error);
+			listing.fail(error);
 		}
 		// Edits queue until the link is back.
 		self.link_news(crate::files::client::Inbound::Down, crate::canvas::client::Inbound::Down);
@@ -1535,6 +1558,11 @@ impl Shared {
 		self.level() >= wire::GIT_REVIEW_LEVEL
 	}
 
+	/// Whether the daemon names checkouts' github.com repositories.
+	pub(in crate::daemon) fn names_github_repos(&self) -> bool {
+		self.level() >= wire::GITHUB_REPO_LEVEL
+	}
+
 	/// Ends the event feed (the connection is gone): git finds fail, but a
 	/// browser tab's wait for the redial's [`GitLink::reattach`], which
 	/// always follows.
@@ -1561,15 +1589,21 @@ impl Shared {
 	/// SQLite: each track re-sends what its engine needs).
 	#[cfg(native)]
 	pub(in crate::daemon) fn reconnected(&self) {
-		let (events, attending) = {
+		let (events, attending, pushes) = {
 			let session = self.session.lock();
-			(session.feed.as_ref().map(|(events, _)| *events), session.attention.is_some())
+			let events = session.feed.as_ref().map(|(events, _)| *events);
+			(events, session.attention.is_some(), session.pushes.clone())
 		};
 		if let Some(events) = events {
 			self.send(&Request::Subscribe { events });
 		}
 		if attending {
 			self.send(&Request::Attention { on: true });
+		}
+		if let Some(grant) = pushes
+			&& self.level() >= wire::PUSHES_LEVEL
+		{
+			self.send(&Request::Pushes { grant });
 		}
 		if self.level() >= wire::PUSH_LEVEL && self.meta.away.load(Ordering::Relaxed) {
 			self.send(&Request::Presence { active: false });

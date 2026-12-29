@@ -618,6 +618,14 @@ pub enum Reply {
 		/// machine.
 		window: bool,
 	},
+	/// The pushes of grant `grant` that stand, one per pane, for a client
+	/// that asked ([`Request::Pushes`]).
+	Pushes {
+		/// The grant's id.
+		grant:  String,
+		/// The pushes.
+		pushes: Vec<StandingPush>,
+	},
 	/// The answer to [`Request::PushGrant`] `id` ([`PUSH_LEVEL`]).
 	PushGrant {
 		/// The request.

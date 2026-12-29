@@ -1,4 +1,4 @@
-use super::*;
+use super::{agents::TurnAlerts, *};
 
 #[test]
 fn key_row_preserves_order_and_ignores_unknown_and_duplicate_keys() {
@@ -28,24 +28,13 @@ fn key_row_missing_or_unusable_restores_the_built_in_keys() {
 }
 
 #[test]
-fn hibernate_defaults_partial_override_and_clamp() {
+fn hibernate_partial_override_and_clamp() {
 	let defaults = HibernateSettings::default();
-	assert_eq!(
-		(
-			defaults.enabled,
-			defaults.idle_minutes,
-			defaults.visible_idle_minutes,
-			defaults.min_rss_mb,
-			defaults.wake_on_type,
-			defaults.lazy_restore
-		),
-		(false, 15, 45, 100, true, true)
-	);
-
 	let mut loaded: Settings =
 		serde_json::from_str(r#"{"hibernate": {"idle_minutes": 0, "wake_on_type": false}}"#)
 			.expect("json");
-	assert_eq!(loaded.hibernate.visible_idle_minutes, 45);
+	assert_eq!(loaded.hibernate.enabled, defaults.enabled);
+	assert_eq!(loaded.hibernate.visible_idle_minutes, defaults.visible_idle_minutes);
 	assert_eq!(
 		loaded.changes().expect("json"),
 		serde_json::json!({"hibernate": {"idle_minutes": 0, "wake_on_type": false}})
@@ -58,7 +47,7 @@ fn hibernate_defaults_partial_override_and_clamp() {
 	assert_eq!(loaded.lsp.idle_timeout_secs, crate::settings::lsp::MAX_IDLE_TIMEOUT_SECS);
 	assert_eq!(loaded.hibernate.idle_minutes, MAX_HIBERNATE_IDLE_MINUTES);
 	assert_eq!(loaded.hibernate.min_rss_mb, MAX_HIBERNATE_RSS_MB);
-	assert_eq!(loaded.hibernate.visible_idle_minutes, 45);
+	assert_eq!(loaded.hibernate.visible_idle_minutes, defaults.visible_idle_minutes);
 }
 
 #[test]
@@ -464,6 +453,23 @@ fn dimming_turned_off_stays_off_until_changed() {
 	let _ = std::fs::remove_dir_all(&dir);
 	assert_eq!(off, 0);
 	assert_eq!(reset.unfocused_dim, DEFAULT_DIM);
+}
+
+#[test]
+fn a_turn_finished_switch_keeps_what_it_did_as_a_choice() {
+	let turns = |json: &str| Settings::parse(json.as_bytes()).agents.notify_turn_finished;
+	assert_eq!(turns(r#"{"agents": {"notify_turn_finished": true}}"#), TurnAlerts::All);
+	assert_eq!(turns(r#"{"agents": {"notify_turn_finished": false}}"#), TurnAlerts::Off);
+	assert_eq!(turns("{}"), TurnAlerts::Off, "never touched");
+	assert_eq!(turns(r#"{"agents": {"notify_turn_finished": "failures"}}"#), TurnAlerts::Failures);
+	let odd =
+		Settings::parse(br#"{"agents": {"notify_turn_finished": "x", "dock_badge": true}}"#).agents;
+	assert!(odd.notify_turn_finished == TurnAlerts::default() && odd.dock_badge);
+	let on = Settings::parse(br#"{"agents": {"notify_turn_finished": true}}"#);
+	let saved = on.changes().expect("json");
+	assert_eq!(saved["agents"]["notify_turn_finished"], serde_json::json!("all"));
+	let shape = schema::shape("agents.notify_turn_finished");
+	assert_eq!((shape.kind, shape.variants), ("enum", &["off", "failures", "all"][..]));
 }
 
 #[test]

@@ -21,12 +21,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use stencil_encoding::base64::{Engine as _, URL_SAFE_NO_PAD};
+use stencil_term::OutputPoint;
 
 use super::{Kind, policy::Push};
 use crate::daemon::{
 	identity::{Actor, sanitize},
 	state,
-	wire::PushGrant,
+	wire::{PushGrant, StandingPush},
 };
 
 /// The most grants a daemon keeps: one more replaces the one unused for
@@ -36,6 +37,10 @@ const MAX_GRANTS: usize = 16;
 /// The most grants one client holds: one more replaces its own unused for
 /// the longest.
 const MAX_OWNED: usize = 4;
+
+/// The most panes whose last push a grant remembers ([`Grant::last`]): one
+/// more forgets the oldest push.
+const MAX_LAST: usize = 32;
 
 /// The most bytes of a gateway's URL.
 const MAX_GATEWAY: usize = 256;
@@ -97,8 +102,12 @@ pub(in crate::daemon) struct Grant {
 	owner: Actor,
 	/// It hears of a pane that starts waiting.
 	pub(super) needs: bool,
-	/// It hears of finished and failed turns.
+	/// It hears of finished turns, and of failed ones.
 	pub(super) turns: bool,
+	/// It hears of failed turns. A file from before it could hear of these
+	/// alone says `turns` for both.
+	#[serde(default)]
+	pub(super) failures: bool,
 	/// The number of its last push (0: none yet).
 	pub(in crate::daemon) seq: u64,
 	/// When it was last pushed to, or given while it never was (Unix
@@ -107,6 +116,11 @@ pub(in crate::daemon) struct Grant {
 	/// What its phone shows of each pane, as far as the daemon pushed it.
 	#[serde(default)]
 	pub(super) pushed: BTreeMap<u64, Kind>,
+	/// The last push about each pane until it is taken back. Unlike
+	/// [`Grant::pushed`] it stays when the pane moves on or closes: its
+	/// notification does too. Missing in a file from before it.
+	#[serde(default)]
+	last: BTreeMap<u64, Last>,
 	/// Its phone's live surface is kept current with what the agents do.
 	pub(in crate::daemon) activity: bool,
 	/// The number of the last state its surface was posted (0: none yet).
@@ -114,6 +128,19 @@ pub(in crate::daemon) struct Grant {
 	/// Its surface runs as far as the daemon knows: a restarted daemon
 	/// still has it to end.
 	pub(in crate::daemon) live: bool,
+}
+
+/// The last push about a pane.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Last {
+	/// What it told.
+	kind:    Kind,
+	/// Its number.
+	seq:     u64,
+	/// What the pane's program said.
+	message: String,
+	/// Where the pane's output stood.
+	at:      OutputPoint,
 }
 
 /// Without the secret and the key, which no log may hold.
@@ -126,6 +153,7 @@ impl std::fmt::Debug for Grant {
 			.field("owner", &self.owner)
 			.field("needs", &self.needs)
 			.field("turns", &self.turns)
+			.field("failures", &self.failures)
 			.field("seq", &self.seq)
 			.field("pushed", &self.pushed)
 			.field("activity", &self.activity)
@@ -136,6 +164,26 @@ impl std::fmt::Debug for Grant {
 }
 
 impl Grant {
+	/// The pushes its phone may still show, as the daemon says them in its run
+	/// `run`: one from an earlier run was made before any output of this one.
+	pub(in crate::daemon) fn standing(&self, run: u64) -> impl Iterator<Item = StandingPush> {
+		self.last.iter().filter_map(move |(&pane, last)| {
+			let state = last.kind.state()?;
+			let message = last.message.clone();
+			let at = if last.at.run == run {
+				last.at
+			} else {
+				OutputPoint { run, count: 0 }
+			};
+			Some(StandingPush { pane, state, seq: last.seq, message, at })
+		})
+	}
+
+	/// Whether push `seq` is the last one about pane `pane`.
+	pub(in crate::daemon) fn stands(&self, pane: u64, seq: u64) -> bool {
+		self.last.get(&pane).is_some_and(|last| last.seq == seq)
+	}
+
 	/// Where its pushes are posted.
 	pub(super) fn notify_url(&self) -> String {
 		format!("{}/v1/grants/{}/notify", self.gateway, self.grant)
@@ -225,11 +273,14 @@ fn sized(text: &str, len: usize) -> bool {
 pub(in crate::daemon) struct Store {
 	/// The file (`None`: nowhere to keep it; the grants last as long as the
 	/// daemon).
-	path:   Option<PathBuf>,
+	path: Option<PathBuf>,
 	/// The grants, in the order they were first given.
 	grants: Vec<Grant>,
 	/// The file is behind `grants` ([`Store::flush`]).
-	dirty:  bool,
+	dirty: bool,
+	/// Counts the grants given and the changes of the pushes that stand
+	/// ([`Grant::standing`]).
+	pub(in crate::daemon) revision: u64,
 }
 
 impl Store {
@@ -258,7 +309,7 @@ impl Store {
 				},
 			})
 			.unwrap_or_default();
-		Self { path, grants, dirty: false }
+		Self { path, grants, dirty: false, revision: 0 }
 	}
 
 	/// The grants.
@@ -269,6 +320,11 @@ impl Store {
 	/// The grant of id `grant`.
 	pub(in crate::daemon) fn get(&self, grant: &str) -> Option<&Grant> {
 		self.grants.iter().find(|g| g.grant == grant)
+	}
+
+	/// The grant of id `grant` when `owner` gave it.
+	pub(in crate::daemon) fn owned(&self, grant: &str, owner: &Actor) -> Option<&Grant> {
+		self.get(grant).filter(|g| g.owner == *owner)
 	}
 
 	/// Keeps `grant`, given by `owner` at `now` (Unix seconds), and saves:
@@ -304,9 +360,11 @@ impl Store {
 		}
 		let before = self.grants.clone();
 		let mut gone = Vec::new();
-		let (seq, shown_seq, live, pushed) = earlier
-			.map(|at| &mut self.grants[at])
-			.map_or_default(|g| (g.seq, g.shown_seq, g.live, std::mem::take(&mut g.pushed)));
+		let (seq, shown_seq, live, pushed, last) =
+			earlier.map(|at| &mut self.grants[at]).map_or_default(|g| {
+				let (pushed, last) = (std::mem::take(&mut g.pushed), std::mem::take(&mut g.last));
+				(g.seq, g.shown_seq, g.live, pushed, last)
+			});
 		let kept = Grant {
 			gateway,
 			grant: grant.grant,
@@ -315,10 +373,12 @@ impl Store {
 			device: sanitize(&grant.device),
 			owner: owner.clone(),
 			needs: grant.needs,
-			turns: grant.turns,
+			turns: grant.turns.finished(),
+			failures: grant.turns.failed(),
 			seq,
 			used: now,
 			pushed,
+			last,
 			activity: grant.activity,
 			shown_seq,
 			live: live && grant.activity,
@@ -339,6 +399,7 @@ impl Store {
 			}
 			self.grants.push(kept);
 		}
+		self.revision += 1;
 		self.write().map(|()| gone).map_err(|error| {
 			self.grants = before;
 			GrantError::Save(error.kind())
@@ -390,9 +451,19 @@ impl Store {
 		grant.used = now;
 		if push.kind == Kind::Clear {
 			grant.pushed.remove(&push.pane);
+			grant.last.remove(&push.pane);
 		} else {
 			grant.pushed.insert(push.pane, push.kind);
+			let message = push.said.clone();
+			let last = Last { kind: push.kind, seq: push.seq, message, at: push.at };
+			grant.last.insert(push.pane, last);
+			if grant.last.len() > MAX_LAST
+				&& let Some((&oldest, _)) = grant.last.iter().min_by_key(|(_, last)| last.seq)
+			{
+				grant.last.remove(&oldest);
+			}
 		}
+		self.revision += 1;
 		self.dirty = true;
 	}
 
@@ -453,7 +524,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::daemon::identity::Method;
+	use crate::{daemon::identity::Method, settings::agents::TurnAlerts};
 
 	/// No grant went.
 	const NONE: Vec<String> = Vec::new();
@@ -476,7 +547,7 @@ mod tests {
 			key:      [n; 32],
 			device:   format!("phone {n}"),
 			needs:    true,
-			turns:    false,
+			turns:    TurnAlerts::Off,
 			activity: false,
 		}
 	}
@@ -488,7 +559,56 @@ mod tests {
 
 	/// A push numbered `seq` of `kind` about pane `pane` for grant `n`.
 	fn push(n: u8, pane: u64, kind: Kind, seq: u64) -> Push {
-		Push { grant: id(n), pane, kind, seq, title: String::new(), body: String::new() }
+		Push {
+			grant: id(n),
+			pane,
+			kind,
+			seq,
+			title: String::new(),
+			body: String::new(),
+			said: format!("said {seq}"),
+			at: OutputPoint { run: 1, count: seq },
+		}
+	}
+
+	#[test]
+	fn a_grant_kept_before_failures_were_told_apart_still_takes_both() {
+		let mut store = Store::open(None);
+		let turns = PushGrant { turns: TurnAlerts::All, ..grant(1) };
+		assert_eq!(store.grant(turns, &owner(1), 1), Ok(NONE));
+		let mut kept = serde_json::to_value(&store.grants()[0]).expect("JSON");
+		kept.as_object_mut().expect("an object").remove("failures");
+		let read: Grant = serde_json::from_value(kept).expect("an older file's grant");
+		for kind in [Kind::Failed, Kind::Finished] {
+			assert!(crate::daemon::push::falls_back(&read, kind), "{kind:?}");
+		}
+	}
+
+	#[test]
+	fn a_file_from_before_pushes_were_numbered_per_pane_still_loads() {
+		let dir = tempfile::tempdir().expect("a directory");
+		let path = dir.path().join("daemon.push");
+		let mut store = Store::open(Some(path.clone()));
+		assert_eq!(store.grant(grant(1), &owner(1), 1), Ok(NONE));
+		store.pushed(&push(1, 7, Kind::NeedsYou, 4), 2);
+		store.flush();
+		let mut file: serde_json::Value =
+			serde_json::from_slice(&std::fs::read(&path).expect("the file")).expect("JSON");
+		let kept = file["grants"][0].as_object_mut().expect("a grant");
+		assert!(kept.remove("last").is_some());
+		std::fs::write(&path, file.to_string()).expect("written");
+		let mut store = Store::open(Some(path));
+		let read = store.get(&id(1)).expect("kept");
+		assert_eq!((read.seq, read.standing(1).count()), (4, 0));
+		assert_eq!(read.pushed, BTreeMap::from([(7, Kind::NeedsYou)]));
+		// The next push is numbered on, and what it told outlasts the turn.
+		store.pushed(&push(1, 7, Kind::Finished, 5), 3);
+		store.forget(&id(1), 7);
+		let read = store.get(&id(1)).expect("kept");
+		assert!(read.stands(7, 5) && !read.stands(7, 4));
+		let at = |run| read.standing(run).map(|p| p.at).collect::<Vec<_>>();
+		assert_eq!(at(1), [OutputPoint { run: 1, count: 5 }]);
+		assert_eq!(at(2), [OutputPoint { run: 2, count: 0 }], "an earlier run's");
 	}
 
 	#[test]
@@ -629,7 +749,7 @@ mod tests {
 		assert_eq!((kept.seq, kept.key), (4, [1; 32]));
 		assert_eq!(kept.pushed, BTreeMap::from([(8, Kind::Finished)]));
 		// The phone giving it again (new settings, a new key) keeps its count.
-		let renewed = PushGrant { key: [9; 32], turns: true, ..grant(1) };
+		let renewed = PushGrant { key: [9; 32], turns: TurnAlerts::All, ..grant(1) };
 		assert_eq!(again.grant(renewed.clone(), &owner(1), 30), Err(GrantError::Owner));
 		assert_eq!(again.grant(renewed, &owner(0), 30), Ok(vec![id(1)]));
 		let kept = Store::open(Some(path)).get(&id(1)).cloned().expect("kept");

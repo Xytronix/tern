@@ -2,6 +2,7 @@
 //! spawns.
 
 use super::*;
+use crate::settings::agents::TurnAlerts;
 
 /// A host a machine saved and shares ([`Reply::SharedHosts`]): where it is
 /// and what the machine calls it. No key or secret goes with it: a device
@@ -66,6 +67,23 @@ pub enum Show {
 	Quick,
 }
 
+/// A push the host made last about a pane, which its phone may still show
+/// ([`Reply::Pushes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandingPush {
+	/// The pane.
+	pub pane:    u64,
+	/// What it told: a wait, a turn that finished or one that failed.
+	pub state:   AttentionState,
+	/// Its number among the grant's pushes.
+	pub seq:     u64,
+	/// What the pane's program said, at most 2048 bytes of it.
+	pub message: String,
+	/// Where the pane's output stood: a window that parsed it so far knows
+	/// all the push may tell of.
+	pub at:      OutputPoint,
+}
+
 /// What a phone gives a host to push notifications to it
 /// ([`Request::PushGrant`]).
 ///
@@ -87,8 +105,9 @@ pub struct PushGrant {
 	pub device:   String,
 	/// Push a pane that starts waiting on its user.
 	pub needs:    bool,
-	/// Push finished and failed turns.
-	pub turns:    bool,
+	/// Push turns that ended: a daemon before [`TURN_ALERTS_LEVEL`] pushes
+	/// none for [`TurnAlerts::Failures`].
+	pub turns:    TurnAlerts,
 	/// Post what the host's agents do to the phone's live surface (an iOS
 	/// Live Activity, an Android Live Update) and take its answers
 	/// ([`ACTIVITY_LEVEL`]); false from a phone that knows none.

@@ -9,11 +9,17 @@
 //! says) until the message is no longer worth delivering, dropped, or the
 //! grant itself is forgotten. A newer message about the same notification
 //! or the same surface replaces an older one still waiting and takes its
-//! turn, so a busy surface cannot cut short a wait the gateway asked for.
+//! turn, so a busy surface cannot cut short a wait the gateway asked for; a
+//! failed turn's notification is posted all the same, before it.
 //! A grant's surface states also keep to the gateway's budget for them
 //! ([`Pace`]): they wait on the host for room rather than draw `429`s.
+//! A state goes for no longer than the calls for the user it carries may
+//! wait ([`Carried`]), but for those the gateway took with an earlier one:
+//! the thread, which posts one message at a time, knows of that before it
+//! takes up the next, and before the loop does.
 //! Every message's end goes back to the loop ([`Outcome`]), which alone
-//! changes the grants.
+//! changes the grants. That the gateway took a message says nothing of the
+//! phone: no push service tells the host what it delivered.
 
 use std::{
 	sync::Arc,
@@ -25,7 +31,10 @@ use serde::Serialize;
 use stencil_hash::HashMap;
 use stencil_thread::{Builder, Qos};
 
-use super::{Kind, live::Event};
+use super::{
+	Kind,
+	live::{Call, Event},
+};
 
 /// How long one post may take, connecting included.
 const POST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -61,6 +70,20 @@ pub(in crate::daemon) struct Message {
 	pub(super) expires: Instant,
 }
 
+impl Message {
+	/// Whether it is about the same notification or live surface as `other`.
+	fn same(&self, other: &Self) -> bool {
+		self.grant == other.grant && self.id == other.id
+	}
+
+	/// Whether it is to be posted though `newer` is about the same
+	/// notification: a failed turn, whatever its pane did next.
+	const fn outlasts(&self, newer: &Self) -> bool {
+		matches!(self.what, What::Notify { kind: Kind::Failed, .. })
+			&& !matches!(newer.what, What::Notify { kind: Kind::Failed, .. })
+	}
+}
+
 /// What a message says.
 pub(in crate::daemon) enum What {
 	/// A notification.
@@ -78,15 +101,56 @@ pub(in crate::daemon) enum What {
 		seq:       u64,
 		/// The content state, as JSON.
 		state:     String,
-		/// It lights the screen or alerts again.
-		alert:     bool,
-		/// It is delivered at once, whatever the phone's power saving.
+		/// The calls it carries: whether it lights the screen or alerts again.
+		call:      Call,
+		/// It is delivered at once, whatever the phone's power saving; one that
+		/// was to alert only when it does.
 		urgent:    bool,
 		/// How many seconds the view shows it before calling itself stale.
 		stale_s:   u32,
 		/// How many seconds the final state of an [`Event::End`] stays.
 		dismiss_s: u32,
+		/// The calls for the user it carries that notifications tell when it
+		/// does not.
+		calls:     Vec<Carried>,
 	},
+}
+
+/// A call for the user that a live surface's state carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::daemon) struct Carried {
+	/// The number of the first state posted with it: once the gateway took
+	/// that one or a later one, the call is told.
+	pub(in crate::daemon) first: u64,
+	/// When a notification tells it instead; `None` when none would.
+	pub(in crate::daemon) by:    Option<Instant>,
+}
+
+impl Carried {
+	/// When notifications tell `calls` at the latest, the gateway having
+	/// taken the states up to number `taken`: the earliest time of those
+	/// not told yet. `None` without one, and while one is among them that
+	/// no notification would tell.
+	pub(in crate::daemon) fn end(calls: &[Self], taken: u64) -> Option<Instant> {
+		let mut end: Option<Instant> = None;
+		for call in calls.iter().filter(|call| call.first > taken) {
+			let by = call.by?;
+			end = Some(end.map_or(by, |end| end.min(by)));
+		}
+		end
+	}
+}
+
+impl Message {
+	/// Ends a live surface's state with the calls it carries, the gateway
+	/// having taken the states up to number `taken` ([`Carried::end`]).
+	fn settle(&mut self, taken: u64) {
+		if let What::Surface { calls, .. } = &self.what
+			&& let Some(end) = Carried::end(calls, taken)
+		{
+			self.expires = self.expires.min(end);
+		}
+	}
 }
 
 impl What {
@@ -146,13 +210,18 @@ pub(in crate::daemon) enum End {
 	Forget(u16),
 	/// The gateway refuses this message for good (the status it answered).
 	Refused(u16),
-	/// It was not delivered while it was worth it.
+	/// The gateway did not take it while it was worth delivering.
 	Expired,
 	/// The gateway has no live surface of the grant to post the state to:
 	/// the phone runs none, or has yet to say which.
 	Missing,
 	/// The phone's live surface is gone for good, the grant is not.
 	Gone,
+	/// Of an [`Event::End`] only, which is still to be posted and ends once
+	/// more: no state before it is posted any more, and what became of each
+	/// that was is told. The calls the gateway took none with are the
+	/// notifications' to tell, however long the end itself waits.
+	Superseded,
 }
 
 /// What the gateway's answer means for the message it answers.
@@ -233,27 +302,50 @@ struct Waiting {
 	at:      Instant,
 }
 
+impl Waiting {
+	/// A surface's expiry wakes the sender for fallback without moving the
+	/// turn a later replacement inherits.
+	fn due(&self) -> Instant {
+		match self.message.what {
+			What::Notify { .. } => self.at,
+			What::Surface { .. } => self.at.min(self.message.expires),
+		}
+	}
+}
+
 /// The messages waiting, oldest first.
 #[derive(Default)]
 struct Queue(Vec<Waiting>);
 
 impl Queue {
-	/// Queues `waiting` in place of an older message about the same
+	/// Queues the new `waiting` in place of an older message about the same
 	/// notification or the same live surface, which it takes the turn and
 	/// the failed tries of: a newer state goes no sooner than the older
-	/// one would have.
+	/// one would have, and ends in its own time. A failed turn still waiting
+	/// goes before it all the same ([`Message::outlasts`]).
 	fn put(&mut self, mut waiting: Waiting) {
-		let (grant, id) = (&waiting.message.grant, &waiting.message.id);
-		if let Some(at) = self
-			.0
-			.iter()
-			.position(|w| w.message.grant == *grant && w.message.id == *id)
-		{
-			let older = self.0.remove(at);
+		self.0.retain(|older| {
+			if !older.message.same(&waiting.message) {
+				return true;
+			}
 			waiting.attempt = waiting.attempt.max(older.attempt);
 			waiting.at = waiting.at.max(older.at);
-		}
+			older.message.outlasts(&waiting.message)
+		});
 		self.0.push(waiting);
+	}
+
+	/// Queues `waiting`, taken before, to be tried again: ahead of a newer
+	/// message about the same notification, which goes no sooner.
+	fn again(&mut self, waiting: Waiting) {
+		let mut before = self.0.len();
+		for (at, newer) in self.0.iter_mut().enumerate().rev() {
+			if newer.message.same(&waiting.message) {
+				newer.at = newer.at.max(waiting.at);
+				before = at;
+			}
+		}
+		self.0.insert(before, waiting);
 	}
 
 	/// Drops grant `grant`'s messages.
@@ -261,17 +353,20 @@ impl Queue {
 		self.0.retain(|w| w.message.grant != grant);
 	}
 
-	/// When the next try is due; `None` while nothing waits.
+	/// When the next try or surface expiry is due; `None` while nothing waits.
 	fn next(&self) -> Option<Instant> {
-		self.0.iter().map(|w| w.at).min()
+		self.0.iter().map(Waiting::due).min()
 	}
 
-	/// Takes the message whose try has been due at `now` for the longest.
+	/// Takes the message due at `now` for the longest.
 	fn take_due(&mut self, now: Instant) -> Option<Waiting> {
-		let at = (0..self.0.len())
-			.filter(|&at| self.0[at].at <= now)
-			.min_by_key(|&at| self.0[at].at)?;
-		Some(self.0.remove(at))
+		let (at, due) = self
+			.0
+			.iter()
+			.map(Waiting::due)
+			.enumerate()
+			.min_by_key(|&(_, due)| due)?;
+		(due <= now).then(|| self.0.remove(at))
 	}
 }
 
@@ -341,6 +436,28 @@ impl Pace {
 	}
 }
 
+/// The number of the last surface state the gateway took, by grant, but for
+/// ends: they carry no call. It says which calls are told: they neither alert
+/// again nor end a state ([`Carried::end`]).
+#[derive(Default)]
+struct Taken(HashMap<String, u64>);
+
+impl Taken {
+	/// Grant `grant`'s; 0 before one was.
+	fn newest(&self, grant: &str) -> u64 {
+		self.0.get(grant).copied().unwrap_or_default()
+	}
+
+	/// Whether grant `grant`'s next surface state alerts for `call`.
+	fn alerts(&self, grant: &str, call: Call) -> bool {
+		match call {
+			Call::None | Call::Silent => false,
+			Call::Pending { seq } => self.newest(grant) < seq,
+			Call::Alert => true,
+		}
+	}
+}
+
 /// What the loop asks of the thread.
 enum Job {
 	/// Post a message.
@@ -399,19 +516,29 @@ fn run(jobs: &Receiver<Job>, report: &(dyn Fn(Outcome) + Send + Sync)) {
 	let agent = crate::account::http_agent(Some(POST_TIMEOUT));
 	let mut queue = Queue::default();
 	let mut pace = Pace::default();
+	let mut taken = Taken::default();
 	loop {
 		let job = match queue.next() {
 			Some(at) => jobs.recv_deadline(at),
 			None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
 		};
 		match job {
-			Ok(Job::Post(message)) => {
+			Ok(Job::Post(mut message)) => {
+				message.settle(taken.newest(&message.grant));
+				let ends = matches!(message.what, What::Surface { event: Event::End, .. }).then(|| {
+					let told = message.what.told();
+					Outcome { grant: message.grant.clone(), told, end: End::Superseded }
+				});
 				queue.put(Waiting { message, attempt: 0, at: Instant::now() });
+				if let Some(outcome) = ends {
+					report(outcome);
+				}
 				continue;
 			},
 			Ok(Job::Forget(grant)) => {
 				queue.forget(&grant);
 				pace.forget(&grant);
+				taken.0.remove(&grant);
 				continue;
 			},
 			Err(RecvTimeoutError::Disconnected) => return,
@@ -421,19 +548,28 @@ fn run(jobs: &Receiver<Job>, report: &(dyn Fn(Outcome) + Send + Sync)) {
 		let Some(mut waiting) = queue.take_due(now) else {
 			continue;
 		};
-		let surface = matches!(waiting.message.what, What::Surface { .. });
+		let (surface, alert) = match waiting.message.what {
+			What::Surface { call, .. } => (true, taken.alerts(&waiting.message.grant, call)),
+			What::Notify { .. } => (false, false),
+		};
 		// A surface's state waits for room in its grant's budget: the gateway
-		// would refuse it until then.
-		if surface {
-			let due = pace.due(&waiting.message.grant, now);
-			if due > now {
-				waiting.at = due;
-				queue.put(waiting);
-				continue;
-			}
+		// would refuse it until then. One not worth that wait ends at once.
+		let due = if surface {
+			pace.due(&waiting.message.grant, now)
+		} else {
+			now
+		};
+		if due > now && due < waiting.message.expires {
+			waiting.at = due;
+			queue.again(waiting);
+			continue;
 		}
 		let message = &waiting.message;
-		let answer = post(&agent, message, Instant::now());
+		let answer = if due > now {
+			None
+		} else {
+			post(&agent, message, alert, now)
+		};
 		// The gateway counts what it answers, but for a refusal of the budget
 		// itself, whose `Retry-After` says when the budget has room again.
 		if surface {
@@ -449,10 +585,16 @@ fn run(jobs: &Receiver<Job>, report: &(dyn Fn(Outcome) + Send + Sync)) {
 		}
 		let end = match answer {
 			None => Some(End::Expired),
-			Some((Verdict::Sent, _)) => Some(End::Sent),
+			Some((Verdict::Sent, _)) => {
+				if let What::Surface { event: Event::Start | Event::Update, seq, .. } = message.what {
+					taken.0.insert(message.grant.clone(), seq);
+				}
+				Some(End::Sent)
+			},
 			Some((Verdict::Forget, status)) => {
 				queue.forget(&message.grant);
 				pace.forget(&message.grant);
+				taken.0.remove(&message.grant);
 				Some(End::Forget(status))
 			},
 			Some((Verdict::Refuse, status)) => Some(End::Refused(status)),
@@ -478,7 +620,7 @@ fn run(jobs: &Receiver<Job>, report: &(dyn Fn(Outcome) + Send + Sync)) {
 				let told = waiting.message.what.told();
 				report(Outcome { grant: waiting.message.grant, told, end });
 			},
-			None => queue.put(waiting),
+			None => queue.again(waiting),
 		}
 	}
 }
@@ -505,8 +647,9 @@ const fn priority(urgent: bool) -> &'static str {
 }
 
 /// The body posting `message` with `ttl_s` seconds left to deliver it (a
-/// live surface's state says no time: the gateway keeps its own).
-fn body(message: &Message, ttl_s: u64) -> String {
+/// live surface's state says no time: the gateway keeps its own), a surface's
+/// alerting (`alert`) or not.
+fn body(message: &Message, alert: bool, ttl_s: u64) -> String {
 	match &message.what {
 		What::Notify { kind, sealed } => {
 			let notify =
@@ -514,28 +657,41 @@ fn body(message: &Message, ttl_s: u64) -> String {
 			serde_json::to_string(&notify).unwrap_or_default()
 		},
 		// The state is JSON already and the rest needs no escaping.
-		What::Surface { event, state, alert, urgent, stale_s, dismiss_s, .. } => format!(
+		What::Surface { event, state, urgent, stale_s, dismiss_s, .. } => format!(
 			"{{\"event\":\"{}\",\"state\":{state},\"alert\":{alert},\"priority\":\"{}\",\"stale_s\":\
 			 {stale_s},\"dismiss_s\":{dismiss_s}}}",
 			event.as_str(),
-			priority(*urgent),
+			priority(*urgent && (alert || matches!(event, Event::End))),
 		),
 	}
 }
 
-/// Posts `message` at `now`: what the gateway's answer means and its
+/// Posts `message` at `now`, a surface's state alerting (`alert`) or not:
+/// what the gateway's answer means and its
 /// status (0 when it was not reached, which is worth another try); `None`
 /// when the message is no longer worth delivering.
-fn post(agent: &ureq::Agent, message: &Message, now: Instant) -> Option<(Verdict, u16)> {
-	let left = message.expires.saturating_duration_since(now).as_secs();
-	if left == 0 {
+fn post(
+	agent: &ureq::Agent,
+	message: &Message,
+	alert: bool,
+	now: Instant,
+) -> Option<(Verdict, u16)> {
+	let left = message.expires.saturating_duration_since(now);
+	let ttl_s = left.as_secs();
+	// A notification says its time in whole seconds and none is no time; a
+	// surface's state says none and goes until its time is over.
+	let over = match message.what {
+		What::Notify { .. } => ttl_s == 0,
+		What::Surface { .. } => left.is_zero(),
+	};
+	if over {
 		return None;
 	}
 	let answer = agent
 		.post(&message.url)
 		.header("Authorization", &format!("Bearer {}", message.secret))
 		.header("Content-Type", stencil_filetype::mime::APPLICATION_JSON)
-		.send(body(message, left).as_bytes());
+		.send(body(message, alert, ttl_s).as_bytes());
 	Some(match answer {
 		Ok(response) => {
 			let status = response.status().as_u16();
@@ -586,10 +742,11 @@ mod tests {
 				event,
 				seq: 7,
 				state: state.to_owned(),
-				alert: event == Event::Update,
+				call: Call::None,
 				urgent: event == Event::End,
 				stale_s: 180,
 				dismiss_s: if event == Event::End { 240 } else { 0 },
+				calls: Vec::new(),
 			},
 			expires: Instant::now() + Duration::from_mins(10),
 		}
@@ -645,6 +802,41 @@ mod tests {
 		}
 		assert_eq!(backoff(0, 500), Duration::from_secs(1));
 		assert_eq!(backoff(u32::MAX, 30_000), Duration::from_mins(1));
+	}
+
+	#[test]
+	fn a_newer_message_ends_in_its_own_time_whatever_turn_it_takes() {
+		let now = Instant::now();
+		let mut queue = Queue::default();
+		let later = now + Duration::from_mins(1);
+		queue.put(Waiting {
+			message: surface("g", Event::Update, "old"),
+			attempt: 1,
+			at:      later,
+		});
+		let mut message = surface("g", Event::Update, "new");
+		message.expires = now + Duration::from_secs(30);
+		let expires = message.expires;
+		queue.put(Waiting { message, attempt: 0, at: now });
+		assert_eq!(queue.next(), Some(expires));
+		assert_eq!(queue.take_due(expires).map(carried).as_deref(), Some("new"));
+	}
+
+	#[test]
+	fn a_turn_between_two_waits_does_not_shorten_the_gateways_retry_after() {
+		let now = Instant::now();
+		let retry = now + Duration::from_mins(20);
+		let mut queue = Queue::default();
+		let wait = |text| message("g", "g.pane-1", text);
+		queue.put(Waiting { message: wait("first"), attempt: 1, at: retry });
+		let mut turn = wait("");
+		turn.what = What::Notify { kind: Kind::Finished, sealed: String::from("finished") };
+		turn.expires = now + Kind::Finished.ttl();
+		let expires = turn.expires;
+		queue.put(Waiting { message: turn, attempt: 0, at: now });
+		queue.put(Waiting { message: wait("second"), attempt: 0, at: now });
+		assert_eq!(queue.take_due(expires).map(carried), None);
+		assert_eq!(queue.take_due(retry).map(carried).as_deref(), Some("second"));
 	}
 
 	#[test]
@@ -711,6 +903,38 @@ mod tests {
 	}
 
 	#[test]
+	fn a_failed_turn_waiting_to_be_posted_goes_before_what_its_pane_did_next() {
+		let now = Instant::now();
+		let later = now + Duration::from_secs(5);
+		let of = |kind, sealed: &str| {
+			let what = What::Notify { kind, sealed: sealed.to_owned() };
+			Waiting {
+				message: Message { what, ..message("g", "g.pane-1", "") },
+				attempt: 0,
+				at:      now,
+			}
+		};
+		let mut queue = Queue::default();
+		queue.put(of(Kind::Failed, "failed"));
+		queue.put(of(Kind::NeedsYou, "waits"));
+		let mut failed = queue.take_due(now).expect("the failure first");
+		// The gateway has no room: the wait does not overtake it, as the phone
+		// drops what is older than the last it showed.
+		(failed.attempt, failed.at) = (1, later);
+		queue.again(failed);
+		assert_eq!(queue.take_due(now).map(carried), None);
+		// Nor does what takes the wait's place.
+		queue.put(of(Kind::Clear, "over"));
+		assert_eq!(queue.take_due(later).map(carried).as_deref(), Some("failed"));
+		assert_eq!(queue.take_due(later).map(carried).as_deref(), Some("over"));
+		// A newer failure stands for the older one.
+		queue.put(of(Kind::Failed, "old"));
+		queue.put(of(Kind::Failed, "new"));
+		assert_eq!(queue.take_due(now).map(carried).as_deref(), Some("new"));
+		assert_eq!(queue.next(), None);
+	}
+
+	#[test]
 	fn a_surfaces_newer_state_replaces_its_older_one_and_no_notification() {
 		let now = Instant::now();
 		let mut queue = Queue::default();
@@ -728,7 +952,8 @@ mod tests {
 	#[test]
 	fn a_post_says_what_the_gateway_reads() {
 		let said: serde_json::Value =
-			serde_json::from_str(&body(&message("g", "g.pane-12", "c2VhbGVk"), 3600)).expect("JSON");
+			serde_json::from_str(&body(&message("g", "g.pane-12", "c2VhbGVk"), false, 3600))
+				.expect("JSON");
 		assert_eq!(
 			said,
 			serde_json::json!({
@@ -741,7 +966,9 @@ mod tests {
 		);
 		let mut turn = message("g", "g.pane-12", "");
 		turn.what = What::Notify { kind: Kind::Failed, sealed: String::new() };
-		assert!(body(&turn, 600).contains(r#""kind":"failed","sealed":"","priority":"normal""#));
+		assert!(
+			body(&turn, false, 600).contains(r#""kind":"failed","sealed":"","priority":"normal""#)
+		);
 	}
 
 	#[test]
@@ -750,11 +977,11 @@ mod tests {
 			r#"{"state":"waiting","working":0,"waiting":1,"#,
 			r#""since":5,"at":6,"seq":7,"sealed":"c2VhbGVk"}"#
 		);
-		let read = |message: &Message| -> serde_json::Value {
-			serde_json::from_str(&body(message, 600)).expect("JSON")
+		let read = |message: &Message, alert: bool| -> serde_json::Value {
+			serde_json::from_str(&body(message, alert, 600)).expect("JSON")
 		};
 		assert_eq!(
-			read(&surface("g", Event::Update, state)),
+			read(&surface("g", Event::Update, state), true),
 			serde_json::json!({
 				"event": "update",
 				"state": {
@@ -772,13 +999,13 @@ mod tests {
 				"dismiss_s": 0,
 			})
 		);
-		let end = read(&surface("g", Event::End, state));
+		let end = read(&surface("g", Event::End, state), false);
 		assert_eq!(
 			(end["event"].as_str(), end["alert"].as_bool(), end["priority"].as_str()),
 			(Some("end"), Some(false), Some("high"))
 		);
 		assert_eq!(end["dismiss_s"].as_u64(), Some(240));
-		assert_eq!(read(&surface("g", Event::Start, state))["event"].as_str(), Some("start"));
+		assert_eq!(read(&surface("g", Event::Start, state), true)["event"].as_str(), Some("start"));
 	}
 
 	#[test]

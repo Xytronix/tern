@@ -39,7 +39,7 @@ use parking_lot::{ArcMutexGuard, Mutex, RawMutex};
 use stencil_thread::{Builder, Qos, Wake};
 use web_time::Instant;
 
-use super::{Inbox, Output, ScreenSummary, SurfaceClock, Tee};
+use super::{Inbox, Output, OutputPoint, ScreenSummary, SurfaceClock, Tee};
 use crate::{Screen, parser::Feed};
 
 /// How long one [`Terminal::pump`](super::Terminal::pump) of a remote
@@ -78,20 +78,28 @@ const WORKER_IDLE: Duration = Duration::from_secs(5);
 /// from its inbox and not parsed yet.
 pub(super) struct Parsed {
 	/// The screen model.
-	pub(super) screen: Screen,
+	pub(super) screen:  Screen,
 	/// The host's latest surface-clock sample and when it was taken. The
 	/// background parser advances it before stamping incoming node ages;
 	/// an idle owner's last poll is not the time new output arrived.
 	#[cfg(native)]
-	surface_clock:     Option<(u64, Instant)>,
+	surface_clock:      Option<(u64, Instant)>,
 	/// The summary last published by the holder of this screen.
 	#[cfg(native)]
-	published:         PublishedSummary,
+	published:          PublishedSummary,
 	/// Output taken from the inbox; consumed chunks are released as they finish.
-	backlog:           VecDeque<Output>,
+	backlog:            VecDeque<Output>,
 	/// Items arriving inside one raw escape/UTF-8 token. Its continuation
 	/// precedes these, but the next raw token does not.
-	after_token:       Vec<Output>,
+	after_token:        Vec<Output>,
+	/// Where the output parsed so far ends ([`Inbox::push_counted`]); `None`
+	/// inside of what the far end counts as one.
+	reached:            Option<OutputPoint>,
+	/// A large TSP frame was taken off-lock by the background worker and has
+	/// not been applied yet; keeps `backlogged()`/`exit_pending()` true until
+	/// it lands.
+	#[cfg(native)]
+	deferred_in_flight: bool,
 }
 
 impl Parsed {
@@ -105,9 +113,16 @@ impl Parsed {
 		}
 	}
 
-	/// Whether output taken from the inbox waits to be parsed.
+	/// Whether output taken from the inbox waits to be parsed or applied.
 	const fn backlogged(&self) -> bool {
-		!self.backlog.is_empty()
+		#[cfg(native)]
+		{
+			!self.backlog.is_empty() || self.deferred_in_flight
+		}
+		#[cfg(not(native))]
+		{
+			!self.backlog.is_empty()
+		}
 	}
 
 	/// Takes the next batch without copying or holding the inbox lock while
@@ -119,37 +134,54 @@ impl Parsed {
 	}
 
 	/// Parses in order, returning whether the screen changed and any credit
-	/// reached after processing the preceding output and assets.
+	/// reached after processing the preceding output and assets. When
+	/// `defer_frames` is true (background worker without a mirror tee),
+	/// pauses right after any completed large TSP `f` APC so the caller can
+	/// decode JSON and pre-build nodes off the screen lock.
 	fn parse(
 		&mut self,
 		chunk: usize,
 		mut stop: impl FnMut() -> bool,
 		mut tee: Option<&mut Tee>,
+		defer_frames: bool,
 	) -> (bool, u64) {
 		let _span = tracing::trace_span!("pty_parse").entered();
 		let mut changed = false;
 		let mut consumed = 0u64;
 		while let Some(next) = self.backlog.front_mut() {
 			match next {
-				Output::Bytes { bytes, credit } if self.after_token.is_empty() || !bytes.is_empty() => {
+				Output::Bytes { bytes, credit, at }
+					if self.after_token.is_empty() || !bytes.is_empty() =>
+				{
 					let continuing = !self.after_token.is_empty();
 					let mut len = chunk.min(bytes.len());
 					if continuing {
 						len = self.screen.continuation_len(&bytes[..len]);
 					}
 					if len != 0 {
-						feed(&mut self.screen, Feed::Borrowed(&bytes[..len]), tee.as_deref_mut());
+						if defer_frames && tee.is_none() {
+							len = self.screen.feed_yielding(&bytes[..len]);
+						} else {
+							feed(&mut self.screen, Feed::Borrowed(&bytes[..len]), tee.as_deref_mut());
+						}
 						changed = true;
+						self.reached = None;
 					}
 					if len < bytes.len() {
 						bytes.advance(len);
 					} else {
-						if continuing && *credit != 0 {
+						let (credit, at) = (*credit, *at);
+						if continuing && (credit != 0 || at.is_some()) {
 							self
 								.after_token
-								.push(Output::Bytes { bytes: Bytes::new(), credit: *credit });
+								.push(Output::Bytes { bytes: Bytes::new(), credit, at });
 						} else {
-							consumed = consumed.saturating_add(*credit);
+							consumed = consumed.saturating_add(credit);
+							if at.is_some() && at != self.reached {
+								// The owner hears of it though nothing was printed.
+								self.reached = at;
+								changed = true;
+							}
 						}
 						self.backlog.pop_front();
 					}
@@ -157,6 +189,9 @@ impl Parsed {
 						for item in self.after_token.drain(..).rev() {
 							self.backlog.push_front(item);
 						}
+					}
+					if self.screen.has_deferred_frame() {
+						break;
 					}
 				},
 				_ => match self.backlog.pop_front() {
@@ -272,6 +307,9 @@ impl Lease {
 			published: ScreenSummary::default(),
 			backlog: VecDeque::new(),
 			after_token: Vec::new(),
+			reached: None,
+			#[cfg(native)]
+			deferred_in_flight: false,
 		};
 		Self {
 			id,
@@ -291,6 +329,17 @@ impl Lease {
 		&self.get().screen
 	}
 
+	/// Where the output parsed so far ends.
+	pub(super) fn reached(&self) -> Option<OutputPoint> {
+		let parsed = self.get();
+		// A frame a worker still prepares is part of the output before.
+		#[cfg(native)]
+		if parsed.deferred_in_flight {
+			return None;
+		}
+		parsed.reached
+	}
+
 	/// A summary read never takes the parser's lock. Only a summary that
 	/// changed after release needs even the short publication lock.
 	pub(super) fn with_summary<T>(&self, read: impl FnOnce(ScreenSummary<&str>) -> T) -> T {
@@ -299,10 +348,14 @@ impl Lease {
 			&& self.held.get().is_none()
 		{
 			if !job.summary_changed.load(Ordering::Acquire) {
-				return read(self.known.with_app(self.known.app.as_deref()));
+				return read(
+					self
+						.known
+						.with_strings(self.known.app.as_deref(), self.known.live_title.as_deref()),
+				);
 			}
 			let summary = job.summary.lock().clone();
-			return read(summary.with_app(summary.app.as_deref()));
+			return read(summary.with_strings(summary.app.as_deref(), summary.live_title.as_deref()));
 		}
 		read(ScreenSummary::of(self.screen()))
 	}
@@ -451,10 +504,30 @@ impl Lease {
 		let state = self.get_mut();
 		state.take(inbox);
 		let deadline = Instant::now() + PARSE_BUDGET;
-		let (changed, consumed) = state.parse(PARSE_CHUNK, || Instant::now() >= deadline, tee);
+		let (changed, consumed) = state.parse(PARSE_CHUNK, || Instant::now() >= deadline, tee, false);
 		let drained = !state.backlogged() && !inbox.pending();
 		inbox.note_consumed(consumed, drained);
 		changed
+	}
+
+	/// Collects the scrollback pages packed since they were sealed
+	/// ([`Screen::poll_history`]). Those still packing wake the owner of a
+	/// background job; any other owner finds them at its next pump.
+	pub(super) fn poll_history(&mut self) {
+		#[cfg(native)]
+		{
+			self.get();
+			let nobody = Wake::Noop;
+			let wake = self.job.as_ref().map_or(&nobody, |job| &job.wake);
+			self
+				.held
+				.get_mut()
+				.expect("the lease was just taken")
+				.screen
+				.poll_history(wake);
+		}
+		#[cfg(wasm)]
+		self.screen_mut().poll_history();
 	}
 
 	/// Ends the owner's turn: a job that parked while the owner held the
@@ -589,6 +662,14 @@ enum Worker {
 /// while [`Lease::backlogged`] says so, and once it ends. Waking it for
 /// every slice parsed would only have it take the state from the job
 /// more often than it draws.
+/// A large TSP `f` frame prepared off-lock, waiting for the screen lock.
+#[cfg(native)]
+struct PendingPrepared {
+	frame:      crate::screen::PreparedSurfaceFrame,
+	credit:     u64,
+	generation: u64,
+}
+
 #[cfg(native)]
 pub(super) struct Job {
 	/// The state the owner leases.
@@ -683,11 +764,13 @@ impl Job {
 	/// after sustained silence. A kick/resume publishes RUNNING before
 	/// taking `worker`: either this sees work or it is woken/started again.
 	fn run(&self) {
+		let mut pending: Option<PendingPrepared> = None;
 		let mut worker = self.worker.lock();
 		loop {
 			let phase = self.phase.load(Ordering::Acquire);
 			if *worker == Worker::Closed {
 				drop(worker);
+				drop(pending);
 				if matches!(phase, RUNNING | SETTLING) {
 					self.inbox.note_consumed(0, true);
 				}
@@ -695,7 +778,7 @@ impl Job {
 			}
 			if phase == RUNNING {
 				drop(worker);
-				self.slice();
+				self.slice(&mut pending);
 				worker = self.worker.lock();
 				continue;
 			}
@@ -717,7 +800,7 @@ impl Job {
 				continue;
 			}
 			if phase != SETTLING {
-				if self.phase.load(Ordering::Acquire) == phase {
+				if pending.is_none() && self.phase.load(Ordering::Acquire) == phase {
 					*worker = Worker::Absent;
 					return;
 				}
@@ -741,7 +824,7 @@ impl Job {
 	fn publish(&self, state: &mut Parsed) {
 		let summary = ScreenSummary::of(&state.screen);
 		let previous = &state.published;
-		if summary == previous.with_app(previous.app.as_deref()) {
+		if summary == previous.with_strings(previous.app.as_deref(), previous.live_title.as_deref()) {
 			return;
 		}
 		let app = if summary.app == previous.app.as_deref() {
@@ -749,14 +832,53 @@ impl Job {
 		} else {
 			summary.app.map(Arc::from)
 		};
-		state.published = summary.with_app(app);
+		let live_title = if summary.live_title == previous.live_title.as_deref() {
+			previous.live_title.clone()
+		} else {
+			summary.live_title.map(Arc::from)
+		};
+		state.published = summary.with_strings(app, live_title);
 		self.summary.lock().clone_from(&state.published);
 		self.summary_changed.store(true, Ordering::Release);
 	}
 
+	/// Applies a finished [`PendingPrepared`] frame while holding `state`,
+	/// then releases `state`, returns credit, wakes the owner, and settles if
+	/// the queue is empty.
+	fn finish_prepared(
+		&self,
+		mut state: parking_lot::MutexGuard<'_, Parsed>,
+		ready: PendingPrepared,
+	) {
+		state.deferred_in_flight = false;
+		state.advance_surface_clock();
+		let stale = if state.screen.surface_generation() == ready.generation {
+			state.screen.apply_prepared_frame(ready.frame);
+			None
+		} else {
+			Some(ready.frame)
+		};
+		self.publish(&mut state);
+		self.fresh.store(true, Ordering::Release);
+		let more = state.backlogged();
+		drop(state);
+		self.let_go();
+		drop(stale);
+		self.inbox.note_consumed(ready.credit, false);
+		self.tell();
+		if !more {
+			let queue = self.inbox.queue.lock();
+			if queue.is_empty() {
+				self.phase.store(SETTLING, Ordering::SeqCst);
+			}
+		}
+	}
+
 	/// Parses one bounded slice, yielding to an owner after the chunk in
-	/// hand and checking for terminal teardown between slices.
-	fn slice(&self) {
+	/// hand and checking for terminal teardown between slices. Large TSP
+	/// frames are decoded and pre-built off `self.state` so the owner never
+	/// stalls behind JSON parsing or node construction.
+	fn slice(&self, pending: &mut Option<PendingPrepared>) {
 		let state = if self.waits.load(Ordering::Acquire) {
 			None
 		} else {
@@ -766,11 +888,39 @@ impl Job {
 			self.park();
 			return;
 		};
+		if let Some(ready) = pending.take() {
+			self.finish_prepared(state, ready);
+			return;
+		}
 		state.take(&self.inbox);
 		state.advance_surface_clock();
 		let deadline = Instant::now() + JOB_SLICE;
 		let stop = || self.waits.load(Ordering::Relaxed) || Instant::now() >= deadline;
-		let (parsed, consumed) = state.parse(JOB_CHUNK, stop, None);
+		let (parsed, consumed) = state.parse(JOB_CHUNK, stop, None, true);
+		if let Some(deferred) = state.screen.take_deferred_frame() {
+			state.deferred_in_flight = true;
+			let generation = state.screen.surface_generation();
+			if parsed {
+				self.publish(&mut state);
+				self.fresh.store(true, Ordering::Release);
+			}
+			drop(state);
+			self.let_go();
+			let frame = crate::screen::PreparedSurfaceFrame::prepare(deferred);
+			let ready = PendingPrepared { frame, credit: consumed, generation };
+			let state = if self.waits.load(Ordering::Acquire) {
+				None
+			} else {
+				self.state.try_lock()
+			};
+			let Some(state) = state else {
+				*pending = Some(ready);
+				self.park();
+				return;
+			};
+			self.finish_prepared(state, ready);
+			return;
+		}
 		if parsed {
 			// Set under the lock, so the owner's pump finds it in the screen.
 			self.publish(&mut state);
@@ -1110,9 +1260,32 @@ mod tests {
 		let mut lease = Lease::new(Screen::new(10, 2));
 		let state = lease.get_mut();
 		state.take(&inbox);
-		assert_eq!(state.parse(1, || true, None), (true, 0));
-		assert_eq!(state.parse(1, || true, None), (true, 512));
+		assert_eq!(state.parse(1, || true, None, false), (true, 0));
+		assert_eq!(state.parse(1, || true, None, false), (true, 512));
 		assert!(state.screen.runs(0)[0].text.starts_with("ab"));
+	}
+
+	#[test]
+	fn output_is_reached_once_its_last_byte_is_parsed() {
+		let point = |count| Some(crate::OutputPoint { run: 7, count });
+		let inbox = Inbox::new();
+		let mut lease = Lease::new(Screen::new(10, 2));
+		let state = lease.get_mut();
+		let mut parsed = |inbox: &Inbox| {
+			state.take(inbox);
+			let (changed, _) = state.parse(1, || true, None, false);
+			(changed, state.reached)
+		};
+		// Two small outputs queue as one.
+		inbox.push_counted(Bytes::from_static(b"a"), 0, point(1));
+		inbox.push_counted(Bytes::from_static(b"b"), 0, point(2));
+		assert_eq!(parsed(&inbox), (true, None));
+		assert_eq!(parsed(&inbox), (true, point(2)));
+		// One without bytes is news too, once.
+		inbox.push_counted(Bytes::new(), 0, point(3));
+		assert_eq!(parsed(&inbox), (true, point(3)));
+		inbox.push_counted(Bytes::new(), 0, point(3));
+		assert_eq!(parsed(&inbox), (false, point(3)));
 	}
 
 	#[test]
@@ -1141,7 +1314,7 @@ mod tests {
 			ops: vec![json!(["add", "t", "p", null, {"id":"t","k":"text","p":{"text":"old"}}])],
 		});
 		state.take(&inbox);
-		state.parse(2, || false, Some(&mut tee));
+		state.parse(2, || false, Some(&mut tee), false);
 		inbox.push(b"\x1b\\\xe7");
 		inbox.push_surface_frame(Frame {
 			sf:  "p".into(),
@@ -1151,7 +1324,7 @@ mod tests {
 		inbox.push_credit(12);
 		inbox.push(b"\x95\x8c\x1b]2;after\x07\x1b_tsp;f;{\"sf\":\"p\",\"s\":3,\"ops\":[[\"text\",\"t\",\"append\",\"!\"]]}\x1b\\");
 		state.take(&inbox);
-		assert_eq!(state.parse(2, || false, Some(&mut tee)), (true, 12));
+		assert_eq!(state.parse(2, || false, Some(&mut tee), false), (true, 12));
 
 		let check = |s: &mut Screen| {
 			let surface = s.surfaces().iter().find(|s| s.is_open()).unwrap();
@@ -1173,7 +1346,7 @@ mod tests {
 		inbox.push(b"\x1b_tsp;x;{\"id\":\"p\",\"keep\":false}\x1b\\");
 		inbox.push_surface_frame(Frame { sf: "p".into(), s: 4, ops: vec![] });
 		state.take(&inbox);
-		state.parse(2, || false, None);
+		state.parse(2, || false, None, false);
 		assert!(state.screen.surfaces().iter().all(|s| !s.is_open()));
 	}
 
@@ -1202,11 +1375,11 @@ mod tests {
 		let state = lease.get_mut();
 		state.take(&inbox);
 
-		state.parse(1, || true, None);
+		state.parse(1, || true, None, false);
 		assert!(!released.load(Ordering::Relaxed), "the chunk still has an unread byte");
-		state.parse(1, || true, None);
+		state.parse(1, || true, None, false);
 		assert!(released.load(Ordering::Relaxed), "the consumed payload must not stay allocated");
-		state.parse(1, || true, None);
+		state.parse(1, || true, None, false);
 		assert!(state.screen.runs(0)[0].text.starts_with("abc"));
 	}
 
@@ -1221,7 +1394,7 @@ mod tests {
 		assert_eq!(term.exit_status(), None, "output still queued");
 		let state = term.state.get_mut();
 		state.take(&inbox);
-		state.parse(2, || true, None);
+		state.parse(2, || true, None, false);
 		assert_eq!(term.exit_status(), None, "output only partially parsed");
 		term.pump();
 		assert_eq!(term.exit_status(), Some(7));
@@ -1432,5 +1605,116 @@ mod tests {
 		assert!(term.pump());
 		assert!(matches!(term.events()[..], [Event::Bell]));
 		assert!(!term.backlogged());
+	}
+
+	/// A large (>4 KiB) chunked TSP frame parsed by the background worker takes
+	/// the off-lock prepare path and preserves exact ordering with follow-up
+	/// frames and grid output in the same byte chunk, even while the owner
+	/// takes and releases turns concurrently.
+	#[test]
+	fn background_worker_defers_large_surface_frames_off_lock_in_order() {
+		let mut children = Vec::with_capacity(200);
+		for i in 0..200 {
+			children.push(serde_json::json!({
+				"id": format!("n{i}"),
+				"k": "text",
+				"p": {"text": format!("row {i} payload padding to exceed 4KiB")}
+			}));
+		}
+		let big_body = serde_json::json!({
+			"sf": "chat",
+			"s": 1,
+			"ops": [["add", "main", "chat", null, {"id": "main", "k": "col", "c": children}]]
+		})
+		.to_string();
+		assert!(big_body.len() > 8192);
+
+		let mut wire = Vec::new();
+		wire.extend_from_slice(
+			b"\x1b_tsp;o;{\"id\":\"chat\",\"mode\":\"inline\",\"chat\":true,\"title\":\"My Chat\"}\x1b\\",
+		);
+		crate::surface::wire::chunked(&mut wire, "f", "c=big", big_body.as_bytes(), 2048);
+		// Follow-up op in the exact same byte burst referring to nodes from the
+		// big frame.
+		wire.extend_from_slice(
+			b"\x1b_tsp;f;{\"sf\":\"chat\",\"s\":2,\"ops\":[[\"text\",\"n199\",\"append\",\"!\"],[\"settle\",\"main\"]]}\x1b\\",
+		);
+
+		let mut reference =
+			Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+		reference.feed(&wire);
+
+		let (done_tx, done_rx) = flume::bounded(1);
+		let inbox = Inbox::with_on_consumed(move |bytes, _| {
+			if bytes > 0 {
+				let _ = done_tx.send(bytes);
+			}
+		});
+		let screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+		let mut term = Terminal::remote(screen, Silent, &inbox);
+		term.parse_in_background(Wake::Noop);
+
+		inbox.push_output(Bytes::from(wire), 42);
+		// Repeatedly take and release owner turns while the worker parses.
+		let deadline = Instant::now() + Duration::from_secs(10);
+		let mut got_credit = false;
+		while !got_credit {
+			assert!(Instant::now() < deadline, "background large frame never finished");
+			if done_rx.try_recv().is_ok() {
+				got_credit = true;
+			}
+			term.pump();
+			term.release();
+			std::thread::sleep(Duration::from_micros(50));
+		}
+		term.pump();
+		let live = term.screen().surfaces().live().expect("live chat");
+		let live_key = live.key();
+		let ref_live = reference.surfaces().live().expect("ref live chat");
+		live.doc().check();
+		assert_eq!(live.doc().to_wire(), ref_live.doc().to_wire());
+		assert!(live.doc().get("main").unwrap().settled());
+		assert_eq!(live.doc().get("n199").unwrap().text(), "row 199 payload padding to exceed 4KiB!");
+		term.release();
+
+		// Verify new ScreenSummary fields without taking a lease.
+		term.with_screen_summary(|s| {
+			assert!(s.listening);
+			assert!(s.live && s.live_chat);
+			assert_eq!(s.live_id, Some(live_key));
+			assert_eq!(s.live_title, Some("My Chat"));
+			assert!(s.live_flows);
+			assert_eq!(s.editing_id, Some(live_key));
+			assert!(!s.paste_events);
+		});
+		assert!(term.state.held.get().is_none());
+
+		// Suspend disables `live_flows`; large `del` exercises deferred
+		// background drop.
+		term.screen_mut().feed(
+			b"\x1b_tsp;f;{\"sf\":\"chat\",\"s\":3,\"ops\":[[\"suspend\"],[\"del\",\"main\"]]}\x1b\\",
+		);
+		term.screen().surfaces().live().unwrap().doc().check();
+		term.release();
+		term.with_screen_summary(|s| {
+			assert!(s.live);
+			assert!(!s.live_flows);
+		});
+
+		// Hibernation updates `live_id` -> None while `editing_id` stays the
+		// inline surface, and ?5522 updates `paste_events`.
+		term.screen_mut().feed(b"\x1b[?5522h");
+		term.screen_mut().hibernate_live_surfaces();
+		let expected_inline = term.screen().surfaces().active_inline_id();
+		term.release();
+		term.with_screen_summary(|s| {
+			assert!(!s.live);
+			assert!(!s.listening);
+			assert_eq!(s.live_id, None);
+			assert_eq!(s.live_title, None);
+			assert!(!s.live_flows);
+			assert_eq!(s.editing_id, expected_inline);
+			assert!(s.paste_events);
+		});
 	}
 }

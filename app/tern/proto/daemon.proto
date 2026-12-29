@@ -275,6 +275,12 @@ message Request {
     // every window key's panes, and its edits go back into each key's
     // structure. An older daemon skips it and shows the window `window`.
     bool every = 6;
+    // True only for a direct native local client (a desktop window or local
+    // CLI, never a browser tab through `tern web serve` or a remote host;
+    // level 100). Older web relays (`< 100`) re-encode `Hello` without this
+    // field so it reads as false on a level-100 daemon and cannot present
+    // native provenance for `SessionEnv` or pane env reuse.
+    bool native = 7;
   }
   // Input for a pane's program.
   message Input {
@@ -347,6 +353,14 @@ message Request {
   // 96; said once on each connection): another window of its key closing
   // for good ends nothing.
   message Viewed {}
+  // Allowlisted graphical-session variables of a local Linux client (level
+  // 100): applied only to panes started or restarted for that local client
+  // when the daemon predates the compositor. Ignored for remote clients and
+  // browser tabs, and never merged into the daemon's own environment.
+  message SessionEnv {
+    // Each allowlisted variable set (and not empty), by name.
+    map<string, string> vars = 1;
+  }
   // How much of a directory a listing wants.
   enum Depth {
     DEPTH_UNSPECIFIED = 0;
@@ -876,11 +890,30 @@ message Request {
     uint64 id = 1;
     tern.daemon.PushGrant grant = 2;
   }
+  // Whom a local script acts for, as the web server authenticated them: the
+  // panes it starts from here on are theirs. Ignored from any other client.
+  message ActFor {
+    Identity identity = 1;
+  }
   // The daemon forgets grant `grant` (its id) and pushes with it no more
   // (level 50). Only a client the network service authenticated may say
   // it.
   message PushRevoke {
     string grant = 1;
+  }
+  // The daemon says which pushes of grant `grant` stand (level 106): a
+  // `Reply.Pushes` at once, then one after each change. Only the client
+  // that gave the grant hears any.
+  message Pushes {
+    string grant = 1;
+  }
+  // The user dealt with push `seq` of grant `grant` about pane `pane`
+  // (level 106): the daemon takes its notification back if it pushed
+  // nothing newer about the pane.
+  message PushSeen {
+    string grant = 1;
+    uint64 pane = 2;
+    uint64 seq = 3;
   }
   // A phone's app came to the front (`active`) or left it (level 50): one
   // that left looks at nothing, so what its host's panes ask is pushed to
@@ -1134,6 +1167,13 @@ message Request {
     // Level 96.
     FollowViewers follow_viewers = 94;
     Viewed viewed = 95;
+    // Level 99.
+    ActFor act_for = 96;
+    // Level 100.
+    SessionEnv session_env = 97;
+    // Level 106.
+    Pushes pushes = 98;
+    PushSeen push_seen = 99;
   }
   // 71: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 23, 29, 71;
@@ -1149,7 +1189,10 @@ message Request {
 // phone's live surface (a Live Activity, a Live Update) through the same
 // gateway and takes the answers given there. A phone before level 51 never
 // sets it and a daemon before level 51 ignores it, so a phone sets it only
-// for daemons at level 51 or later.
+// for daemons at level 51 or later. `failures` (level 105): push failed
+// turns, with `turns` or without. An older phone never sets it, and its
+// `turns` stands for both kinds; an older daemon ignores it, and pushes no
+// turn of a grant without `turns`.
 message PushGrant {
   string gateway = 1;
   string grant = 2;
@@ -1159,6 +1202,7 @@ message PushGrant {
   bool needs = 6;
   bool turns = 7;
   bool activity = 8;
+  bool failures = 9;
 }
 
 // A structured approval a pane's program waits on (an omp tool asking):
@@ -1168,6 +1212,20 @@ message Approval {
   string surface = 1;
   string node = 2;
   bool scopes = 3;
+}
+
+// The push a host made last about a pane, in a `Reply.Pushes`: what it told
+// (waiting, finished or failed), its number among the grant's pushes, what
+// the pane's program said (at most 2048 bytes of it, a longer text ending in
+// `…`), and where the pane's output stood: `count` outputs
+// (`Reply.Output.seq`) of the daemon's run `run` (`Reply.Panes.epoch`).
+message StandingPush {
+  uint64 pane = 1;
+  AttentionState state = 2;
+  uint64 seq = 3;
+  string message = 4;
+  uint64 run = 5;
+  uint64 count = 6;
 }
 
 // One pane in a `Reply.Attention`.
@@ -1489,6 +1547,11 @@ message Reply {
   message PushGrant {
     uint64 id = 1;
     optional string error = 2;
+  }
+  // The pushes of grant `grant` that stand, one per pane (level 106).
+  message Pushes {
+    string grant = 1;
+    repeated StandingPush pushes = 2;
   }
   // Pane `pane` is in sync (level 42): its `Snapshot`, or the output the
   // window missed (`replayed`), came just before on its stream. `seq` is
@@ -2158,6 +2221,8 @@ message Reply {
     PluginAnswer plugin_answer = 75;
     // Level 96.
     Viewers viewers = 76;
+    // Level 106.
+    Pushes pushes = 78;
   }
   // 59: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 17, 21, 59;

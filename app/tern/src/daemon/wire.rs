@@ -22,8 +22,8 @@ use prost::Message;
 use serde::{Serialize, Serializer};
 use stencil_color::Rgb8;
 use stencil_term::{
-	CaptureFormat, Key, Mods, MouseAction, MouseButton, PromptConfig, PromptStyle, SurfaceEnv,
-	Theme, Values,
+	CaptureFormat, Key, Mods, MouseAction, MouseButton, OutputPoint, PromptConfig, PromptStyle,
+	SurfaceEnv, Theme, Values,
 };
 
 use super::{

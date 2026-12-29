@@ -7,22 +7,23 @@
 //! The scripts live in `lib/term/shell` and are embedded here. [`install`]
 //! writes them out, and [`inject`] rewrites one shell's spawn so that it reads
 //! them: zsh through `ZDOTDIR`, bash through `ENV` plus `--posix`, fish through
-//! `XDG_DATA_DIRS`, PowerShell through `-NoExit -Command` after its profiles,
-//! xonsh through `--rc` (the integration reads the user's own run control
-//! files first), nushell through `-e` (which nu runs once it has read the
-//! user's files). wsl.exe starts the user's login shell in WSL through
-//! [`WSL_START`], which integrates a bash, a zsh or a fish as on Linux.
-//! Every script puts the user's own startup files back in charge and clears the
-//! variables it was started with, so integration applies to the shell the
-//! terminal started and to no other. Once those files have run, each puts the
-//! directories [`crate::PATH_PREPEND_ENV`] names first on `PATH` again.
+//! `XDG_DATA_DIRS` (plus `-C` when it resumes a program), PowerShell through
+//! `-NoExit -Command` after its profiles, xonsh through `--rc` (the integration
+//! reads the user's own run control files first), nushell through `-e` (which
+//! nu runs once it has read the user's files). wsl.exe starts the user's login
+//! shell in WSL through [`WSL_START`], which integrates a bash, a zsh or a fish
+//! as on Linux. Every script puts the user's own startup files back in charge
+//! and clears the variables it was started with, so integration applies to the
+//! shell the terminal started and to no other. Once those files have run, each
+//! puts the directories [`crate::PATH_PREPEND_ENV`] names first on `PATH`
+//! again.
 
 use std::{
 	fs, io,
 	path::{Path, PathBuf},
 };
 
-use crate::pty::env::Env;
+use crate::{pty::env::Env, resume::RESUME_FILE_ENV};
 
 /// The zsh shim, installed as `$ZDOTDIR/.zshenv`.
 const ZSH_ZSHENV: &str = include_str!("../shell/zsh/.zshenv");
@@ -216,6 +217,12 @@ const WSL_START: &str = concat!(
 	"exec $s",
 );
 
+/// What fish runs through `-C`, once it has read the user's files, to resume a
+/// program: the integration's own hooks are event handlers, whose commands
+/// fish gives no foreground process group. A fish that read no integration
+/// (`--no-config`, or not interactive) has no such function.
+const FISH_RESUME: &str = "functions -q __ksi_resume; and __ksi_resume";
+
 /// What an integrated cmd's `PROMPT` starts with: its directory as OSC 9;9
 /// (`$e` is ESC, `$P` the current drive and path), which cmd has no other
 /// way to report.
@@ -368,7 +375,7 @@ pub(crate) fn inject(program: &str, args: &mut Vec<String>, env: &mut Env, dir: 
 	let applied = match shell {
 		Shell::Zsh => inject_zsh(env, dir),
 		Shell::Bash => inject_bash(args, env, dir, program.starts_with('-')),
-		Shell::Fish => inject_fish(env, dir),
+		Shell::Fish => inject_fish(args, env, dir),
 		Shell::Pwsh => inject_powershell(args, env, dir),
 		Shell::Xonsh => inject_xonsh(args, dir),
 		Shell::Nu => inject_nu(args, env, dir, &flags),
@@ -598,8 +605,12 @@ fn inject_bash(args: &mut Vec<String>, env: &mut Env, dir: &Path, program_login:
 }
 
 /// Puts the integration on fish's data path, where fish reads
-/// `fish/vendor_conf.d` from.
-fn inject_fish(env: &mut Env, dir: &Path) -> bool {
+/// `fish/vendor_conf.d` from. With a program to resume
+/// ([`RESUME_FILE_ENV`]), fish runs [`FISH_RESUME`] too.
+fn inject_fish(args: &mut Vec<String>, env: &mut Env, dir: &Path) -> bool {
+	if env.text(RESUME_FILE_ENV).is_some() {
+		args.splice(0..0, ["-C", FISH_RESUME].map(str::to_owned));
+	}
 	let root = dir.to_string_lossy().into_owned();
 	let existing = env.text("XDG_DATA_DIRS").unwrap_or("").to_owned();
 	let mut dirs: Vec<&str> = existing
@@ -1542,6 +1553,17 @@ mod tests {
 		let mut args = Vec::new();
 		assert!(inject("fish", &mut args, &mut env, &dir));
 		assert_eq!(env.text("XDG_DATA_DIRS"), Some(root));
+		assert!(args.is_empty(), "nothing to resume");
+	}
+
+	#[test]
+	fn inject_fish_resumes_a_program_before_the_first_prompt() {
+		let dir = scratch("fish-resume");
+		let mut env = base_env(Path::new("/tmp"));
+		env.set(RESUME_FILE_ENV, "/tmp/resume.args");
+		let mut args = vec!["-l".to_owned()];
+		assert!(inject("fish", &mut args, &mut env, &dir));
+		assert_eq!(args, ["-C", FISH_RESUME, "-l"]);
 	}
 
 	#[test]
@@ -2437,6 +2459,63 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(unix)]
+	fn bash_ble_marks_the_first_prompt_when_startup_files_attach_the_editor() {
+		if !Path::new("/bin/bash").exists() {
+			return;
+		}
+		let integration = scratch("bash-ble-first-prompt");
+		install(&integration).expect("install");
+		let home = home("bash-ble-first-prompt-home", ".bashrc");
+		// Replay ble.sh's startup contract: defer to PROMPT_COMMAND during
+		// injection; otherwise draw immediately. Once attached, the editor
+		// owns the prompt and Bash's own PS1 output is suppressed.
+		fs::write(
+			home.join(".bashrc"),
+			r#"BLE_VERSION=0.4
+PS1='ble> '
+blehook() {
+	case $1 in PRECMD+=*) precmd=${1#*=} ;; esac
+}
+draw_prompt() {
+	eval "${precmd-}"
+	local rendered=${PS1//\\[/}
+	printf '%s' "${rendered//\\]/}" >&2
+	exec 2>/dev/null
+}
+ble-attach() {
+	if [[ ${kitty_bash_inject-} ]]; then
+		PROMPT_COMMAND=draw_prompt
+	else
+		draw_prompt
+	fi
+}
+ble-attach
+"#,
+		)
+		.unwrap();
+		let output = run_shell(
+			"/bin/bash",
+			&[],
+			&home,
+			&home,
+			&integration,
+			"printf 'FIRST_PROMPT_%s\\n' OK; exit\n",
+			"enabled",
+		);
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+
+		let (before, after) = output
+			.split_once("ble> ")
+			.expect("editor drew its first prompt");
+		assert!(before.ends_with("\x1b]133;A\x07"), "{output:?}");
+		assert!(after.starts_with("\x1b]133;B\x07"), "{output:?}");
+		assert!(!before.contains("\x1b]133;D;"), "{output:?}");
+		assert!(after.contains("FIRST_PROMPT_OK"), "{output:?}");
+	}
+
+	#[test]
 	fn bash_ble_reports_only_accepted_lines_between_prompt_hooks() {
 		if !Path::new("/bin/bash").exists() {
 			return;
@@ -2487,6 +2566,71 @@ exit
 		]);
 		let _ = fs::remove_dir_all(&home);
 		let _ = fs::remove_dir_all(&integration);
+	}
+
+	/// Asserts the native prompt started. Only `native-prompt.bash` writes
+	/// this, so it proves the integration found the script beside it.
+	fn assert_native_prompt(output: &str) {
+		assert!(output.contains("\x1b_npp;s;"), "the native prompt did not start:\n{output:?}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn bash_finds_the_native_prompt_beside_a_path_with_a_backslash() {
+		// A Unix directory name may hold a literal `\`, even alongside spaces.
+		if !Path::new("/bin/bash").exists() {
+			return;
+		}
+		let integration = scratch("bash-cache\\dir with spaces");
+		install(&integration).expect("install");
+		let home = home("bash-backslash-home", ".bashrc");
+		let output =
+			run_shell("/bin/bash", &[], &home, &home, &integration, "exit\n", "native-prompt=rainbow");
+		assert_native_prompt(&output);
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn bash_finds_the_native_prompt_beside_a_windows_env_path() {
+		// Tern passes `ENV` as the Windows spelling
+		// (`C:\Users\me\bash\kitty.bash`), where `%/*` finds no `/`.
+		let Some(bash) = git_bash() else {
+			return;
+		};
+		let integration = scratch("bash-windows-path with spaces");
+		install(&integration).expect("install");
+		let home = home("bash-windows-path-home", ".bashrc");
+		let mut env = base_env(&home);
+		env.set(FLAGS, "native-prompt=rainbow");
+		let mut args = vec!["--noprofile".to_owned(), "-il".to_owned()];
+		assert!(inject(&bash, &mut args, &mut env, &integration));
+		// Run the final prompt hook after login startup, routing its bytes to
+		// stdout instead of /dev/tty: the system ConPTY can swallow APCs.
+		let probe = r#"_ksi_emit() { builtin printf '%s' "$1"; }; _ksi_arm"#;
+		let output = std::process::Command::new(bash)
+			.args(args)
+			.args(["-c", probe])
+			.env_clear()
+			.envs(env.entries().iter().map(|(name, value)| (name, value)))
+			.current_dir(&home)
+			.output()
+			.expect("run Git Bash");
+		assert_native_prompt(&String::from_utf8_lossy(&output.stdout));
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+	}
+
+	/// Git for Windows' bash, which is what a Windows pane runs.
+	#[cfg(windows)]
+	fn git_bash() -> Option<String> {
+		let root = std::env::var_os("ProgramFiles")?;
+		["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe"]
+			.into_iter()
+			.map(|relative| Path::new(&root).join(relative))
+			.find(|path| path.is_file())
+			.map(|path| path.to_string_lossy().into_owned())
 	}
 
 	#[test]
@@ -3159,6 +3303,13 @@ exit
 		assert!(!output.contains("\x1b]133;C\x1b\\"), "{output:?}");
 		// An empty line ran nothing, so nothing ended (and `exit` never does).
 		assert_eq!(output.matches("\x1b]133;D").count(), 1, "{output:?}");
+		// nu's cursor key reset would end a command's native view: it comes once
+		// the command has finished, before the next prompt.
+		let (_, ran) = output.split_once("\x1b]133;C;").expect("a command");
+		let (ran, after) = ran.split_once("\x1b]133;D;").expect("its end");
+		let (after, _) = after.split_once("\x1b]133;A").expect("the next prompt");
+		assert!(!ran.contains("\x1b[?1l"), "reset cursor keys in a command:\n{output:?}");
+		assert!(after.contains("\x1b[?1l"), "never reset cursor keys:\n{output:?}");
 		let _ = fs::remove_dir_all(&home);
 		let _ = fs::remove_dir_all(&cwd);
 		let _ = fs::remove_dir_all(&integration);
