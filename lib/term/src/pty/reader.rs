@@ -98,6 +98,10 @@ pub(super) struct Shared {
 	gathering: AtomicBool,
 	/// The pseudoterminal reached its end: nothing more will be read.
 	closed:    AtomicBool,
+	/// Everything the pseudoterminal held as it was adopted is queued
+	/// ([`Shared::hold`]).
+	#[cfg(unix)]
+	dry:       AtomicBool,
 }
 
 impl Shared {
@@ -110,6 +114,8 @@ impl Shared {
 			stopping: AtomicBool::new(false),
 			gathering: AtomicBool::new(false),
 			closed: AtomicBool::new(false),
+			#[cfg(unix)]
+			dry: AtomicBool::new(true),
 		}
 	}
 
@@ -153,6 +159,30 @@ impl Shared {
 		self.wake.wake();
 	}
 
+	/// The pseudoterminal, not read yet, holds output from before it was
+	/// adopted: [`Shared::dry`] once the thread has queued it.
+	#[cfg(unix)]
+	pub(super) fn hold(&self) {
+		self.dry.store(false, Ordering::Relaxed);
+	}
+
+	/// The thread queued all the pseudoterminal held: wakes the consumer the
+	/// first time after [`Shared::hold`], whether or not this batch did.
+	#[cfg(unix)]
+	fn ran_dry(&self) {
+		if !self.dry.load(Ordering::Relaxed) {
+			self.dry.store(true, Ordering::Release);
+			self.wake.wake();
+		}
+	}
+
+	/// Whether everything the pseudoterminal held as it was adopted is
+	/// queued, or was taken since.
+	#[cfg(unix)]
+	pub(super) fn dry(&self) -> bool {
+		self.dry.load(Ordering::Acquire)
+	}
+
 	/// Wakes the consumer when a closed Unix PTY's child becomes reapable.
 	#[cfg(unix)]
 	pub(super) fn child_exited(&self) {
@@ -192,6 +222,11 @@ impl Shared {
 				self.taken.notify_one();
 			}
 		}
+	}
+
+	/// What wakes the consumer.
+	pub(super) const fn waker(&self) -> &Wake {
+		&self.wake
 	}
 
 	/// Whether the queue or the reader's current batch holds more output.
@@ -312,6 +347,7 @@ pub(super) fn read_loop(
 		}
 		// The PTY ran dry. Everything read is visible to the consumer before
 		// we sleep, even if it takes the queue just after this point.
+		shared.ran_dry();
 		let left = IDLE.saturating_sub(last.elapsed());
 		// Rounded up, so a wait never ends just short of `IDLE`.
 		let timeout =

@@ -63,6 +63,17 @@ pub(super) struct Watch {
 	pub(super) gates: HashMap<u64, super::cc::Gateway>,
 }
 
+impl Watch {
+	/// Whether a window showing the panes `shown` shows the mirrors of
+	/// helper `helper`: they are drawn over the panes whose tmux clients
+	/// show its session, and windows name only those.
+	pub(super) fn shows(&self, helper: u64, shown: &[u64]) -> bool {
+		shown
+			.iter()
+			.any(|pane| self.hosts.get(pane).is_some_and(|h| h.helper == helper))
+	}
+}
+
 /// A control client on one session, and what it learned.
 struct Helper {
 	/// The server.
@@ -113,6 +124,11 @@ pub(super) struct Shadow {
 	pub(super) tmux:   u32,
 	/// Reading how its program started, until known.
 	probe:             Option<Probe>,
+	/// Its program may go by the features a terminal before this one had,
+	/// whatever it writes first (an omp back from an editor says hello again
+	/// but keeps to the first answer): it is told those there are now once it
+	/// listens.
+	untold:            bool,
 	/// Its tmux pane is gone: its link reports an exit.
 	gone:              Arc<AtomicBool>,
 	/// Its helper's commands.
@@ -209,6 +225,8 @@ impl Daemon {
 		host.pid = pid;
 		host.helper = helper;
 		tracing::debug!(pane, pid, session, helper, "tmux client watched");
+		// Whoever shows the pane shows other mirrors now.
+		self.apply_screen_env();
 		if let Some(before) = before {
 			self.tmux_retire_idle(before);
 		}
@@ -225,6 +243,8 @@ impl Daemon {
 		if host.view.is_some() {
 			self.tell_pane_at(pane, &Reply::Tmux { pane, view: None }, takes_tmux);
 		}
+		// Whoever shows the pane no longer shows the session's mirrors.
+		self.apply_screen_env();
 		self.tmux_retire_idle(host.helper);
 	}
 
@@ -541,7 +561,9 @@ impl Daemon {
 
 	/// Mirror `id`'s tmux pane wrote `bytes`: to its screen, and while its
 	/// program's start is not known, to its probe; a program found drawing a
-	/// surface opened before is told it is gone, so it opens it again.
+	/// surface opened before is told it is gone, so it opens it again. The
+	/// first to listen hears which features there are now
+	/// ([`Shadow::untold`]).
 	fn tmux_feed(&mut self, id: u64, bytes: &[u8]) {
 		let Some(pane) = self.panes.get_mut(&id) else {
 			return;
@@ -563,6 +585,14 @@ impl Daemon {
 			}
 		}
 		self.output(id);
+		if let Some(pane) = self.panes.get_mut(&id)
+			&& let Some(shadow) = &mut pane.shadow
+			&& shadow.untold
+			&& pane.term.screen().surfaces().listening()
+		{
+			shadow.untold = false;
+			super::tell_features(&mut pane.term);
+		}
 	}
 
 	/// The next mirror's (or `tmux -CC` pane's) pane id, from a block of
@@ -586,11 +616,15 @@ impl Daemon {
 			self.defaults.looks.scrollback,
 			self.mirror_lenses(),
 		);
-		let env = self.screen_env();
 		let blind = self.blind();
-		let Some(helper) = self.watch.helpers.get_mut(&id) else {
+		let Some(helper) = self.watch.helpers.get(&id) else {
 			return;
 		};
+		let window = helper.window.clone();
+		let looks = self.defaults.looks.surfaces;
+		let env = super::windows::surface_env(&self.clients, looks, &window, |shown| {
+			self.watch.shows(id, shown)
+		});
 		let (cols, rows) = helper
 			.state
 			.pane(tmux)
@@ -603,8 +637,9 @@ impl Daemon {
 		let writer = helper.control.writer().clone();
 		let link = TmuxLink { writer: writer.clone(), pane: tmux, gone: Arc::clone(&gone) };
 		let term = Terminal::remote(screen, link, &inbox);
-		helper.shadows.insert(tmux, pane);
-		let window = helper.window.clone();
+		if let Some(helper) = self.watch.helpers.get_mut(&id) {
+			helper.shadows.insert(tmux, pane);
+		}
 		tracing::debug!(id = pane, helper = id, tmux, cols, rows, "tmux pane mirrored");
 		self.panes.insert(pane, Pane {
 			term,
@@ -631,7 +666,14 @@ impl Daemon {
 			moved_to: None,
 			tmux: FollowedTmux::default(),
 			password: None,
-			shadow: Some(Shadow { helper: id, tmux, probe: Some(Probe::default()), gone, writer }),
+			shadow: Some(Shadow {
+				helper: id,
+				tmux,
+				probe: Some(Probe::default()),
+				untold: true,
+				gone,
+				writer,
+			}),
 			cc: None,
 			limits: None,
 			seq: 0,
@@ -643,6 +685,7 @@ impl Daemon {
 			keep_awake: false,
 			instance: 1,
 			last_cpu: None,
+			session_env: None,
 		});
 		self.announce(pane, None, takes_tmux);
 		self.tmux_feed(pane, start);

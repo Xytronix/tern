@@ -44,7 +44,9 @@ impl Local {
 			rows = spawn.rows,
 			"pty program spawned"
 		);
-		Self::on(started.master, started.pid, None, wake)
+		let local = Self::on(started.master, started.pid, None, wake)?;
+		local.port.read()?;
+		Ok(local)
 	}
 
 	/// The program `pid` (reaped already when its exit `status` is known)
@@ -72,11 +74,14 @@ impl Local {
 		}
 		stencil_os::fd::set_on_exec(&master, stencil_os::fd::OnExec::Close).map_err(io)?;
 		let local = Self::on(File::from(master), pid, status, wake)?;
+		local.port.hold();
+		local.port.read()?;
 		tracing::debug!(pid, "pty program adopted");
 		Ok(local)
 	}
 
-	/// Reads `master` (made non-blocking) for program `pid`.
+	/// Program `pid` on `master` (made non-blocking), which nothing reads
+	/// before [`Port::read`].
 	fn on(
 		master: File,
 		pid: libc::pid_t,
@@ -85,9 +90,7 @@ impl Local {
 	) -> Result<Self, TermError> {
 		stencil_os::fd::set_nonblocking(&master).map_err(|e| TermError::Io(e.to_string()))?;
 		let port = Port::new(master, Shared::new(wake), status.is_none().then_some(pid));
-		let local = Self { port, output: Vec::new(), pid, status };
-		local.port.read()?;
-		Ok(local)
+		Ok(Self { port, output: Vec::new(), pid, status })
 	}
 
 	/// The master's descriptor.

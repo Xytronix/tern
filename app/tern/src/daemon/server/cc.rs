@@ -415,6 +415,9 @@ impl Daemon {
 		let Some(cwd) = self.panes.get(&gateway).map(|p| p.dir().to_path_buf()) else {
 			return;
 		};
+		let Some(window) = self.watch.gates.get(&gateway).map(|g| g.window.clone()) else {
+			return;
+		};
 		let pane = self.tmux_id();
 		let config = profile::daemon_config(
 			self.defaults.looks.theme,
@@ -422,7 +425,7 @@ impl Daemon {
 			self.lenses_for(pane),
 		);
 		let mut screen = stencil_term::Screen::with_config(cols.max(1), rows.max(1), config);
-		self.dress(&mut screen);
+		self.dress(pane, &window, &mut screen);
 		let inbox = Inbox::new();
 		let gone = Arc::new(AtomicBool::new(false));
 		let bracketed = Arc::new(AtomicBool::new(false));
@@ -439,7 +442,6 @@ impl Daemon {
 		};
 		gate.panes.insert(tmux, pane);
 		gate.starting.insert(tmux, Start::default());
-		let window = gate.window.clone();
 		tracing::debug!(id = pane, gateway, tmux, cols, rows, "tmux pane shown");
 		self.panes.insert(pane, Pane {
 			term,
@@ -478,6 +480,7 @@ impl Daemon {
 			keep_awake: false,
 			instance: 1,
 			last_cpu: None,
+			session_env: None,
 		});
 		self.announce(pane, None, |_| true);
 		self.sync_panes();

@@ -235,6 +235,12 @@ impl Port {
 		if self.out.closed() {
 			return self.out.pending();
 		}
+		self.ready() & libc::POLLHUP != 0
+	}
+
+	/// What `poll` reports of the master's output now, without waiting: 0
+	/// while the pseudoterminal is open and holds none.
+	fn ready(&self) -> libc::c_short {
 		let mut fd = reader::pollfd(self.fd());
 		loop {
 			// SAFETY: one pollfd that outlives the call; the master is open
@@ -242,8 +248,16 @@ impl Port {
 			let ready = unsafe { libc::poll(&raw mut fd, 1, 0) };
 			if ready >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
 			{
-				return ready > 0 && fd.revents & libc::POLLHUP != 0;
+				return if ready > 0 { fd.revents } else { 0 };
 			}
+		}
+	}
+
+	/// Marks the output an adopted pseudoterminal already holds
+	/// ([`Shared::hold`]); before the first [`Port::read`].
+	pub(super) fn hold(&self) {
+		if self.ready() != 0 {
+			self.out.hold();
 		}
 	}
 

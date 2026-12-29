@@ -42,7 +42,7 @@ pub(super) struct Client {
 	pub(super) view:      View,
 	/// Its terminal colors, reported on attachment and appearance changes.
 	pub(super) theme:     Option<Box<stencil_term::Theme>>,
-	/// It goes without the agents tray ([`Request::Surfaces`],
+	/// Its Agents tray setting is off ([`Request::Surfaces`],
 	/// [`Request::ViewerSettings`]); `None` until it says.
 	pub(super) no_tray:   Option<bool>,
 	/// It follows what the panes ask of their user
@@ -58,25 +58,39 @@ pub(super) struct Client {
 /// What a connection is: its reply queue, protocol and who it is.
 pub(super) struct Conn {
 	/// Its byte-budgeted reply queue, shared with its workers.
-	pub(super) tx:       Outbox,
+	pub(super) tx:          Outbox,
 	/// It said hello with the right version.
-	pub(super) ready:    bool,
+	pub(super) ready:       bool,
 	/// The protocol level its hello gave ([`wire::VERSION`] of its build).
-	pub(super) version:  u32,
+	pub(super) version:     u32,
 	/// Who it is: what the network service verified, else the daemon's
 	/// own user.
-	pub(super) identity: Identity,
+	pub(super) identity:    Identity,
 	/// What it is (a hello the network service stamped is remote).
-	pub(super) kind:     ClientKind,
+	pub(super) kind:        ClientKind,
 	/// When it said hello, in milliseconds since the Unix epoch.
-	pub(super) since:    u64,
+	pub(super) since:       u64,
 	/// The process at the other end, where the system says: a restart ends
 	/// it when the window hangs ([`restart`]).
-	pub(super) pid:      Option<u32>,
+	pub(super) pid:         Option<u32>,
 	/// A JSON script ([`json`]): it says only hello and its ops, so it hears
 	/// only its welcome and their answers, through [`Self::frame`] (forks
 	/// through [`json::fork_answer`]).
-	pub(super) json:     bool,
+	pub(super) json:        Option<JsonScript>,
+	/// True only for a direct native local client (`Hello.native`, local
+	/// `Window`/`Cli`, never a web relay or remote host).
+	pub(super) native:      bool,
+	/// Authoritative allowlisted graphical-session snapshot reported by this
+	/// native local client ([`Request::SessionEnv`]); `None` when none was
+	/// reported or for non-native clients.
+	pub(super) session_env: Option<Vec<(String, String)>>,
+}
+
+/// The routing context of a JSON script on the daemon socket.
+#[derive(Clone, Copy)]
+pub(super) struct JsonScript {
+	/// The pane that launched the peer, if identified from its process tree.
+	pub(super) pane: Option<u64>,
 }
 
 /// A connection's window key: which it shows, its id block and the
@@ -125,8 +139,8 @@ impl KeyState {
 	}
 
 	/// Whether it is a window of window key `key`: its own, unless it closed
-	/// for good or shows every window. Such a window keeps launches from
-	/// reopening the key.
+	/// for good or shows every window. Such a window of this machine keeps
+	/// launches from reopening the key ([`Daemon::shown_here`]).
 	pub(super) fn shows(&self, key: &str) -> bool {
 		!self.closed && !self.every && self.window == key
 	}
@@ -487,7 +501,9 @@ impl Client {
 				kind: ClientKind::Window,
 				since: 0,
 				pid,
-				json: false,
+				json: None,
+				native: false,
+				session_env: None,
 			},
 			events:             Events::NONE,
 			sessions:           Sessions::default(),
@@ -517,7 +533,9 @@ impl Client {
 	/// A window that speaks per-pane parsed-byte credit
 	/// ([`wire::CREDIT_LEVEL`]).
 	pub(super) const fn metered(&self) -> bool {
-		self.conn.version >= wire::CREDIT_LEVEL && self.conn.kind.is_window() && !self.conn.json
+		self.conn.version >= wire::CREDIT_LEVEL
+			&& self.conn.kind.is_window()
+			&& self.conn.json.is_none()
 	}
 
 	/// Whether pane `pane`'s replies reach it (when it shows the pane).
@@ -675,7 +693,7 @@ impl Client {
 	/// `reply` as a frame for it: protobuf, or for a JSON script the
 	/// replies it reads (`None` for the rest).
 	pub(super) fn frame(&self, reply: &Reply) -> Option<Bytes> {
-		if !self.conn.json {
+		if self.conn.json.is_none() {
 			return framed(reply);
 		}
 		wire::frame(&json::encode(reply)?)

@@ -47,13 +47,17 @@ pub(super) fn tag(doc: &mut Document, prefs: prefs::Prefs) {
 			stencil_i18n::tr!("prefs.git.editor"),
 			"external editor vscode visual studio code cursor sublime zed vim ide open in",
 		),
+		(
+			stencil_i18n::tr!("prefs.agents.sound_in_front"),
+			"audio chime bell ding notification foreground focused",
+		),
 		(stencil_i18n::tr!("prefs.agents.fold_work"), "tool calls work worked expand collapse steps"),
 		(stencil_i18n::tr!("prefs.agents.fold_finished"), "done settled hide steps collapse"),
 		(stencil_i18n::tr!("prefs.agents.fold_thinking"), "thoughts expand reasoning collapse"),
 		(stencil_i18n::tr!("prefs.agents.thought_lines"), "thought lines thinking lines max lines"),
 		(
 			stencil_i18n::tr!("prefs.agents.hibernate_enabled"),
-			"hibernation sleep suspend idle memory ram experimental enable",
+			"hibernation sleep suspend idle memory ram enable",
 		),
 		(
 			stencil_i18n::tr!("prefs.agents.hibernate_hidden"),

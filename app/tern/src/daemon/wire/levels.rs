@@ -215,7 +215,21 @@ use super::*;
 /// ([`Request::HistoryPage`]'s and [`Reply::History`]'s `request`).
 /// 98: why omp gave no usage report comes typed, for the window to word
 /// ([`super::super::omp::OmpFailure`], [`OMP_FAILURE_LEVEL`]).
-/// 99: windows, browser tabs too, say whether they show the agents tray as
+/// 99: the web server's scripts say whom they act for
+/// ([`Request::ActFor`]).
+/// 100: direct native local clients mark their hello (`Hello.native`) and on
+/// Linux report their allowlisted graphical-session environment for panes they
+/// start ([`Request::SessionEnv`], [`SESSION_ENV_LEVEL`]).
+/// 101: the file hub takes back a note's text a window still held when the
+/// hub before went away without writing it
+/// (`crate::files::wire::Request::Recover`, [`RECOVER_LEVEL`]).
+/// 102: windows tell the file hub what they renamed, and its buffers follow
+/// (`crate::files::wire::Request::Moved`, [`MOVED_LEVEL`]).
+/// 103: a live screen carries the chunked message its program is in the
+/// middle of ([`SURFACE_CHUNKS_LEVEL`]).
+/// 104: git sessions name the github.com repository of a directory's
+/// checkout (`daemon::git::GitRequest::GitHub`, [`GITHUB_REPO_LEVEL`]).
+/// 105: windows, browser tabs too, say whether they show the agents tray as
 /// they join (`agents_tray` in [`Request::ViewerSettings`]). An older daemon
 /// skips the key, so nothing checks this level before sending it.
 ///
@@ -224,7 +238,33 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 99;
+pub const VERSION: u32 = 105;
+
+/// The first level whose daemons name the github.com repository of a
+/// directory's checkout (`daemon::git::GitRequest::GitHub`).
+///
+/// An older one drops the ask unanswered, so windows send it none.
+pub const GITHUB_REPO_LEVEL: u32 = 104;
+
+/// The first level whose daemons send a live screen with the chunked surface
+/// message it half received.
+///
+/// A phone asks for whole screens over and over, as its chats show, only of
+/// these: an older one's, taken between two chunks, would lose that frame.
+pub const SURFACE_CHUNKS_LEVEL: u32 = 103;
+
+/// The first level whose daemons have open files follow a rename
+/// (`crate::files::wire::Request::Moved`). An older one is told nothing.
+pub const MOVED_LEVEL: u32 = 102;
+
+/// The first level whose daemons weigh a note's text a window gives back
+/// against the note's file (`crate::files::wire::Request::Recover`).
+pub const RECOVER_LEVEL: u32 = 101;
+
+/// The first level whose daemons take a local Linux client's allowlisted
+/// graphical-session environment for panes it starts
+/// ([`Request::SessionEnv`]).
+pub const SESSION_ENV_LEVEL: u32 = 100;
 
 /// The first level whose windows read
 /// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and
@@ -410,16 +450,16 @@ pub const SWAP_LEVEL: u32 = 62;
 /// feature `tray`, a `col` with role `omp.tray` in a surface's dock).
 ///
 /// An older one draws the tray as a plain column of every card, finished
-/// ones included, over the transcript, so while one is attached (a phone
-/// not yet updated, say) the daemon's screens leave `tray` out of what they
-/// tell programs, which then show their running work themselves.
+/// ones included, over the transcript, so while one shows a pane (a phone
+/// not yet updated, say) the daemon leaves `tray` out of what it tells the
+/// pane's program, which then shows its running work itself.
 pub const AGENTS_TRAY_LEVEL: u32 = 60;
 
 /// The first level whose daemons tell their panes' programs themselves
 /// when the surface feature `tray` comes or goes (a `features` event).
 ///
-/// They decide from the windows' Agents tray setting, and the windows
-/// attached ([`AGENTS_TRAY_LEVEL`]).
+/// They decide from the Agents tray setting and the level
+/// ([`AGENTS_TRAY_LEVEL`]) of the windows showing the pane.
 ///
 /// A window tells an older one's programs through its mirrors of their
 /// panes, and one of this level's not: its mirror, which knows only its own

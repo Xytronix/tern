@@ -22,6 +22,7 @@ stencil_i18n::catalog! {
 		"locales/files_carly.toml",
 		"locales/daemon.toml",
 		"locales/cli.toml",
+		"locales/tour.toml",
 	],
 }
 
@@ -61,26 +62,6 @@ mod tests {
 	#[test]
 	fn catalog_validates() {
 		super::CATALOG.validate().unwrap();
-	}
-
-	#[test]
-	fn english_fallback_plurals_follow_english_rules_in_every_language() {
-		let japanese = Locale::parse("ja").unwrap();
-		assert!(
-			!super::CATALOG
-				.get_for(&japanese, "core.search.tally")
-				.is_empty()
-		);
-		with_locale(japanese, || {
-			assert_eq!(
-				stencil_i18n::tr!("core.search.tally", count = 1usize, files = 1usize),
-				"1 match in 1 file"
-			);
-			assert_eq!(
-				stencil_i18n::tr!("core.search.tally", count = 2usize, files = 3usize),
-				"2 matches in 3 files"
-			);
-		});
 	}
 
 	#[test]

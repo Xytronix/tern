@@ -132,6 +132,14 @@ While Tern is in the background, an agent waiting for you, or finishing its
 turn, can post a system notification: Settings › Agents › Notifications ›
 Needs attention and Turn finished. On a paired phone they arrive as
 notifications; see [Remote Hosts and Phones](remote.md#phones-and-tablets).
+**Sound while Tern is in front** there (off by default) plays a sound
+instead while you are in Tern, for the same agents, unless you are already
+in their pane.
+
+On macOS, turn on Settings › Agents › Notifications › Dock badge to count
+panes with unread requests for input, finished turns or failed turns across
+Tern's windows. Each pane counts once. The badge follows the Notification
+Center and works even when system notifications are off.
 
 An agent in another tab or session that starts waiting for you comes to the
 middle of the window over the tab you are in, with the keys, so you can
@@ -148,11 +156,9 @@ waits for a pause first. Turn it off under Settings › Agents › Notifications
 
 Turn on **Agent Inspector** under Settings › Appearance › Programs or run
 **Show Agent Inspector** in the palette. The inspector follows the focused
-omp chat; while it is on, a button in the tab bar hides it. Live activity and
-most agent controls need **Agents tray**, on the same settings page, turned on
-in every window connected to the machine running the chat, whichever session it
-shows, phones and browser tabs included. While one has it off, the inspector
-lists only the agents the chat itself shows.
+omp chat; while it is on, a button in the tab bar hides it. It needs
+**Agents tray** on the same settings page, turned on in every window that
+shows the chat, phones and browser tabs included.
 
 - Each row shows the agent's name, current activity, model and thinking
   effort when available. A dot next to the timer marks a running agent.
@@ -262,3 +268,7 @@ the start of every conversation and writes as she learns), her voice and
 how often she goes through her heartbeat checklist.
 Leave the model blank on a phone or in the browser to use the host’s Carly
 model. If the host has no model selected, Carly uses `@smol`.
+
+Her voice also follows your preferences in `USER.md`, in her memory folder: how
+to address you, which language to speak, how much detail to give. It reads the
+first 4,000 characters each time you turn it on.
