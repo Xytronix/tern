@@ -97,8 +97,8 @@ pub use self::{
 	screen::{
 		Capture, CaptureFormat, CellUrl, CommandBlock, CommandOutput, Corrupt, CursorShape,
 		ExtraCursor, ExtraCursorColor, HistoryParts, MAX_MARK_GROUP, Marker, MarkerClick, OutputFold,
-		Run, Screen, SearchSnapshot, SelectionMode, Shown, TmuxControl, ends_link, join_history,
-		split_history,
+		Run, Screen, SearchSnapshot, SelectionMode, Shown, TmuxControl, join_history, split_history,
+		web_url,
 	},
 	surface::{
 		Blob, ChunkMeta, ChunkSearchHit, ComposerDraft, DEFAULT_BLOCKS_PER_CHUNK, DecodedChunk,

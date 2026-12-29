@@ -6,11 +6,10 @@
 //! upgraded node dialed by its legacy id is reached through its alias and
 //! reported by both ids; a node with only a hybrid key cannot address a
 //! legacy id. How fast a link and a dial get there: a dial's QUIC
-//! `Initial` goes with its request for a route on a v2 relay (and waits for
-//! the route on v1; a hybrid handshake takes a leg more than an Ed25519
-//! one did), a
-//! link to a TLS relay comes up past connections whose handshake stalls,
-//! and a relay that refuses the node's proof says so to a dial.
+//! `Initial`s go with its request for a route on a v2 relay (and wait for
+//! the route on v1), a link to a TLS relay comes up past connections whose
+//! handshake stalls, and a relay that refuses the node's proof says so to a
+//! dial.
 //!
 //! Run: `cargo test -p stencil-net --features testing --test relay --
 //! --nocapture`.
@@ -23,6 +22,7 @@ use std::{
 	time::Duration,
 };
 
+use rustls::NamedGroup;
 use stencil_net::{
 	Net, NetError, NodeKey, PathKind, PeerBook, ProtocolOpts, Way, WayError,
 	direct::Candidates,
@@ -154,13 +154,11 @@ async fn slow_dial(behaviour: Behaviour) -> (Duration, Stages) {
 	(took, stages)
 }
 
-/// On v2 and later the QUIC `Initial` goes with its request for a route:
-/// with the relay's answers [`SLOW`] late, the handshake needs two slow
-/// legs, not three (the route's, then the handshake's two). Two, not one:
-/// nodes of this release offer the hybrid scheme, so even dialed by its
-/// legacy id an upgraded server presents its hybrid certificate, a flight
-/// over QUIC's anti-amplification budget that waits for a round trip of
-/// the client's.
+/// On v2 and later the QUIC `Initial`s go with their request for a route:
+/// with the relay's answers [`SLOW`] late, the handshake needs one slow
+/// leg, not two (the route's, then its own). Both datagrams of the hello go
+/// ahead of the route: the server answers nothing before it has them, and
+/// they allow it its whole flight at once.
 async fn initial_before_route(behaviour: Behaviour, metric: &str) {
 	let (took, stages) = slow_dial(behaviour).await;
 	measure(metric, ms(took));
@@ -168,7 +166,7 @@ async fn initial_before_route(behaviour: Behaviour, metric: &str) {
 		panic!("the dial sent and was routed: {stages:?}");
 	};
 	assert!(sent < routed, "the Initial left before the route arrived: {stages:?}");
-	assert!(took < SLOW * 2 + SLOW / 2, "two slow legs, not three: {took:?}");
+	assert!(took < SLOW * 2, "one slow leg, not two: {took:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -210,7 +208,8 @@ async fn a_dial_on_a_v1_relay_waits_for_the_route() {
 
 /// A relay that refuses the node's proof is redialed with backoff, as a
 /// failed dial is, not in a loop: the first retry is after about 250 ms
-/// and the next is not until about 700 ms.
+/// and the next is not until about 700 ms. Its links never count as
+/// welcomed, and waiting for one says the relay's reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_proof_is_redialed_with_backoff() {
 	let relay = LoopbackRelay::with(Behaviour { refuse_proofs: true, ..Behaviour::default() })
@@ -218,9 +217,12 @@ async fn a_refused_proof_is_redialed_with_backoff() {
 		.expect("the relay starts");
 	let (key, _) = support::upgraded_key();
 	let bound = raw_dialer(&relay, &key);
+	let link = bound.link.clone().expect("a relay link");
 	let watch = Duration::from_millis(450);
-	tokio::time::sleep(watch).await;
+	let refused = link.wait_welcomed(watch).await.expect_err("no welcome");
+	assert!(matches!(refused, RelayError::Closed { .. }), "{refused:?}");
 	let dials = relay.accepted();
+	drop(link);
 	drop(bound);
 	assert!((2..=3).contains(&dials), "{dials} dials in {watch:?}");
 	assert_eq!(relay.registrations(), 0);
@@ -287,6 +289,7 @@ async fn a_node_no_direct_way_reaches_is_reached_through_the_relay() {
 		.expect("connect");
 	measure("relay.cold_connect_ms", ms(start.elapsed()));
 	assert_eq!(conn.path(), PathKind::Relayed);
+	assert_eq!(conn.key_exchange(), Some(NamedGroup::X25519MLKEM768));
 	assert_eq!(conn.peer().way, Way::Relay);
 	assert_eq!(conn.peer().node, b.id());
 	assert_eq!(conn.peer().addr, None, "a relayed peer has no address worth showing");

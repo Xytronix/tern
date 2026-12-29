@@ -5,9 +5,8 @@
 //! The grammar works on characters. A path is a run of characters up to
 //! whitespace, quotes, the brackets paths seldom hold (`()`, `{}`, `<>`),
 //! the separators tool output puts around paths (`|`, `,`, `;`, `=`), box
-//! drawing and icon glyphs. In prose, Chinese and Japanese sentence marks and
-//! brackets ([`ends_link`]) end it too. Trailing sentence punctuation and
-//! unbalanced `[`/`]` are not part of it. A position may follow: `:line`,
+//! drawing and icon glyphs. Trailing sentence punctuation and unbalanced
+//! `[`/`]` are not part of it. A position may follow: `:line`,
 //! `:line:col` (the first such group, so grep's `path:line:text` works),
 //! a range `:start-end`, a GitHub-style fragment `#Lline`, `#LlineCcol`,
 //! `#Lstart-Lend` or `#Lstart-end`, `(line)` / `(line,col)` (`MSBuild`,
@@ -23,8 +22,6 @@
 //! prompts name files to an agent) is not part of the path.
 
 use std::ops::Range;
-
-use stencil_term::ends_link;
 
 /// A path found in text: character ranges into it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,181 +94,16 @@ pub fn at(text: &[char], i: usize) -> Option<Found> {
 	link(text, token(text, p - 1)).filter(|found| found.span.contains(&i))
 }
 
-/// Whether `c` ends a path in prose, where nothing tells whether a mark is the
-/// name's.
-fn ends_prose(c: char) -> bool {
-	breaks(c) || ends_link(c)
-}
-
-/// The bracket or quote that the mark `c` ([`ends_link`]) closes.
-const fn opener(c: char) -> Option<char> {
-	Some(match c {
-		'”' => '“',
-		'〉' => '〈',
-		'》' => '《',
-		'」' => '「',
-		'』' => '『',
-		'】' => '【',
-		'〕' => '〔',
-		'〗' => '〖',
-		'〙' => '〘',
-		'〛' => '〚',
-		'〞' | '〟' => '〝',
-		'）' => '（',
-		'］' => '［',
-		'｝' => '｛',
-		'｠' => '｟',
-		'｣' => '｢',
-		_ => return None,
-	})
-}
-
-/// Where the bracket that `text[close]` closes opens in the same line; `None`
-/// when it is not a closing one or has no match there.
-fn opening(text: &[char], close: usize) -> Option<usize> {
-	let closer = text[close];
-	let opener = opener(closer)?;
-	let mut nested = 0;
-	for i in (close.saturating_sub(MAX_PATH)..close).rev() {
-		match text[i] {
-			c if c == closer => nested += 1,
-			c if c == opener && nested == 0 => return Some(i),
-			c if c == opener => nested -= 1,
-			c if c.is_control() => return None,
-			_ => {},
-		}
-	}
-	None
-}
-
-/// Where the bracket `text[open]` closes in the same line; `None` when it does
-/// not.
-fn closing(text: &[char], open: usize) -> Option<usize> {
-	let limit = text.len().min(open + MAX_PATH);
-	let mut nested = 0;
-	for (i, &c) in text[..limit].iter().enumerate().skip(open + 1) {
-		if c == text[open] {
-			nested += 1;
-		} else if opener(c) == Some(text[open]) {
-			if nested == 0 {
-				return Some(i);
-			}
-			nested -= 1;
-		} else if c.is_control() {
-			return None;
-		}
-	}
-	None
-}
-
-/// Whether `c` is a bracket or quote that [`opener`] pairs, the opening one.
-const fn opens(c: char) -> bool {
-	matches!(
-		c,
-		'“' | '〈'
-			| '《'
-			| '「'
-			| '『'
-			| '【'
-			| '〔'
-			| '〖'
-			| '〘'
-			| '〚'
-			| '〝'
-			| '（'
-			| '［'
-			| '｛'
-			| '｟'
-			| '｢'
-	)
-}
-
-/// Whether the prose token up to `end` is only the start of a path through a
-/// name with brackets in it: after the brackets against it the path goes on
-/// (`a.zip（旧）/b.rs`, `a.zip（旧）版/b.rs`, `a.zip（旧）.bak`), where a
-/// note's text does not (`a.rs（新增）然后`).
-fn name_continues(text: &[char], end: usize) -> bool {
-	// Whether the text at `i` is against a name, not after a bracket around
-	// the token alone (`（a.rs）b.rs`).
-	let mut against = true;
-	let mut i = end;
-	while let Some(&c) = text.get(i) {
-		if separator(&c) {
-			return true;
-		} else if opens(c) {
-			i = closing(text, i).unwrap_or(i);
-		} else if opener(c).is_some() {
-			against = opening(text, i).is_none_or(|open| {
-				open < end && open > 0 && !ends_prose(text[open - 1]) && ends_name(text, open)
-			});
-		} else if !against || ends_prose(c) {
-			return false;
-		} else if matches!(c, '.' | ':') && text.get(i + 1).is_some_and(char::is_ascii_alphanumeric) {
-			return true;
-		}
-		i += 1;
-	}
-	false
-}
-
-/// Whether the prose token at `start` is the rest of a path through a name
-/// with brackets in it, not a path of its own: a separator right after a
-/// closing bracket (`项目（旧）/a.rs`), or text after brackets that stand
-/// against a name (`项目（旧）版/a.rs`, but not `（见下）src/a.rs`), or after a
-/// bracket against a path that never closes (`a.zip（旧/b.rs`).
-fn continues_name(text: &[char], start: usize) -> bool {
-	let Some(mut close) = start.checked_sub(1) else {
-		return false;
-	};
-	if separator(&text[start]) {
-		return opener(text[close]).is_some();
-	}
-	if opens(text[close]) {
-		return closing(text, close).is_none()
-			&& text[..close]
-				.iter()
-				.rev()
-				.take_while(|&&c| !ends_prose(c))
-				.any(separator);
-	}
-	while let Some(open) = opening(text, close)
-		&& let Some(before) = open.checked_sub(1)
-	{
-		if !ends_prose(text[before]) {
-			return ends_name(text, open);
-		}
-		// Brackets against brackets: the first ones decide.
-		close = before;
-	}
-	false
-}
-
-/// Whether the prose token up to `end` is a name there: not a list's bullet
-/// or number (`1.`), nor a word with punctuation after it (`见:`).
-fn ends_name(text: &[char], end: usize) -> bool {
-	let start = text[..end]
-		.iter()
-		.rposition(|&c| ends_prose(c))
-		.map_or_default(|b| b + 1);
-	trim(text, start, end).is_some_and(|(s, e)| {
-		e == end
-			&& text[s..e]
-				.iter()
-				.any(|c| c.is_alphanumeric() || separator(c))
-	})
-}
-
 /// Quoted alternatives to [`at`], in row order. Pair delimiters from the
 /// left so an apostrophe inside double quotes cannot start another path.
-/// `ends`: what ends a plain token.
-fn quoted(text: &[char], ends: fn(char) -> bool) -> impl Iterator<Item = Found> + '_ {
+fn quoted(text: &[char]) -> impl Iterator<Item = Found> + '_ {
 	let mut next = 0;
 	std::iter::from_fn(move || {
 		while next < text.len() {
 			let open = next;
 			let quote = text[open];
 			next += 1;
-			if !matches!(quote, '"' | '\'') || (open > 0 && !ends(text[open - 1])) {
+			if !matches!(quote, '"' | '\'') || (open > 0 && !breaks(text[open - 1])) {
 				continue;
 			}
 			let start = next;
@@ -287,7 +119,7 @@ fn quoted(text: &[char], ends: fn(char) -> bool) -> impl Iterator<Item = Found> 
 				|| text[start].is_whitespace()
 				|| text[end - 1].is_whitespace()
 				|| path.iter().any(|c| c.is_control())
-				|| (!path.iter().any(|&c| ends(c)) && trim(text, start, end) == Some((start, end)))
+				|| (!path.iter().any(|&c| breaks(c)) && trim(text, start, end) == Some((start, end)))
 			{
 				continue;
 			}
@@ -312,12 +144,7 @@ enum Context {
 }
 
 fn scan(text: &[char], context: Context) -> impl Iterator<Item = Found> + '_ {
-	let ends = if context == Context::Prose {
-		ends_prose
-	} else {
-		breaks
-	};
-	let mut quotes = quoted(text, ends).peekable();
+	let mut quotes = quoted(text).peekable();
 	let mut i = 0;
 	std::iter::from_fn(move || {
 		while i < text.len() {
@@ -329,12 +156,12 @@ fn scan(text: &[char], context: Context) -> impl Iterator<Item = Found> + '_ {
 				i = q.span.end;
 				return Some(q);
 			}
-			if ends(text[i]) {
+			if breaks(text[i]) {
 				i += 1;
 				continue;
 			}
 			let start = i;
-			i = token_end(text, i, ends);
+			i = token_end(text, i);
 			let range = if context == Context::Prose {
 				mentioned(text, start..i)
 			} else {
@@ -342,9 +169,7 @@ fn scan(text: &[char], context: Context) -> impl Iterator<Item = Found> + '_ {
 			};
 			let found = match context {
 				Context::Terminal => spaced(text, range),
-				Context::Prose => link(text, range).filter(|f| {
-					names_file(text, f) && !continues_name(text, start) && !name_continues(text, i)
-				}),
+				Context::Prose => link(text, range).filter(|f| names_file(text, f)),
 			};
 			if let Some(found) = found {
 				i = i.max(found.span.end);
@@ -381,7 +206,7 @@ fn spaced(text: &[char], first: Range<usize>) -> Option<Found> {
 		if next == end || next == limit || breaks(text[next]) {
 			break;
 		}
-		let stop = token_end(&text[..limit], next, breaks);
+		let stop = token_end(&text[..limit], next);
 		if stop == limit && limit < text.len() && !breaks(text[limit]) {
 			return None;
 		}
@@ -520,13 +345,13 @@ fn token(text: &[char], i: usize) -> Range<usize> {
 		.iter()
 		.rposition(|&c| breaks(c))
 		.map_or_default(|b| b + 1);
-	start..token_end(text, i, breaks)
+	start..token_end(text, i)
 }
 
-fn token_end(text: &[char], i: usize, ends: fn(char) -> bool) -> usize {
+fn token_end(text: &[char], i: usize) -> usize {
 	text[i..]
 		.iter()
-		.position(|&c| ends(c))
+		.position(|&c| breaks(c))
 		.map_or(text.len(), |b| i + b)
 }
 
@@ -567,13 +392,16 @@ fn literal(text: &[char], s: usize, e: usize) -> Option<Found> {
 /// `s..e` without trailing punctuation or unbalanced brackets; `None` when
 /// nothing is left.
 fn trim(text: &[char], mut s: usize, mut e: usize) -> Option<(usize, usize)> {
-	loop {
-		if s >= e {
-			return None;
+	// Punctuation and paired wrappers leave the balance unchanged.
+	let mut balance = 0isize;
+	for c in &text[s..e] {
+		match c {
+			'[' => balance += 1,
+			']' => balance -= 1,
+			_ => {},
 		}
-		let t = &text[s..e];
-		let opens = t.iter().filter(|&&c| c == '[').count();
-		let closes = t.iter().filter(|&&c| c == ']').count();
+	}
+	while s < e {
 		match (text[s], text[e - 1]) {
 			(_, '.' | ',' | ':' | ';' | '!' | '?') => e -= 1,
 			// `[path:4]`: a note's brackets around the path.
@@ -581,11 +409,18 @@ fn trim(text: &[char], mut s: usize, mut e: usize) -> Option<(usize, usize)> {
 				s += 1;
 				e -= 1;
 			},
-			(_, ']') if closes > opens => e -= 1,
-			('[', _) if opens > closes => s += 1,
+			(_, ']') if balance < 0 => {
+				e -= 1;
+				balance += 1;
+			},
+			('[', _) if balance > 0 => {
+				s += 1;
+				balance -= 1;
+			},
 			_ => return Some((s, e)),
 		}
 	}
+	None
 }
 
 /// A GitHub-style `#L…` fragment ending the token `s..e`: `#L12`,
@@ -737,7 +572,7 @@ mod tests {
 		let i = line[..byte].chars().count();
 		show(
 			&text,
-			quoted(&text, breaks)
+			quoted(&text)
 				.find(|f| f.span.contains(&i))
 				.or_else(|| at(&text, i)),
 		)
@@ -889,7 +724,7 @@ mod tests {
 			let text: Vec<_> = format!("File \"{name}\", line 12").chars().collect();
 			let range = 6..6 + name.chars().count();
 			for i in range.clone() {
-				let found = quoted(&text, breaks).find(|f| f.span.contains(&i)).unwrap();
+				let found = quoted(&text).find(|f| f.span.contains(&i)).unwrap();
 				assert_eq!(found.path, range);
 				assert_eq!(found.line, Some(12));
 			}
@@ -903,7 +738,7 @@ mod tests {
 		let i = text.len() - 3;
 		assert_eq!(show(&text, at(&text, i)), "./src/main.rs | ./src/main.rs | -:-");
 		assert_eq!(
-			show(&text, quoted(&text, breaks).next()),
+			show(&text, quoted(&text).next()),
 			"cannot open ./src/main.rs | cannot open ./src/main.rs | -:-"
 		);
 	}
@@ -926,136 +761,12 @@ mod tests {
 	}
 
 	#[test]
-	fn chinese_and_japanese_marks_end_a_path_in_prose() {
-		for text in [
-			"见 src/main.rs。",
-			"见 src/main.rs，然后继续",
-			"（src/main.rs）",
-			"「src/main.rs」と『次』",
-			"见：src/main.rs；然后",
-			"“src/main.rs”",
-			"（见下）src/main.rs",
-			"（见下【一】）（重要）src/main.rs",
-			"【前端/后端】src/main.rs",
-			"改了 docs/，1）src/main.rs",
-			"见:（新增）src/main.rs",
-			"1.（新增）src/main.rs",
-			"✅（新增）src/main.rs",
-		] {
-			assert_eq!(prose(text), ["src/main.rs | src/main.rs | -:-"], "{text}");
-		}
-		assert_eq!(prose("见 src/main.rs:12:3：错误"), ["src/main.rs:12:3 | src/main.rs | 12:3"]);
-		for text in
-			["改了 src/a.rs、src/b.rs。", "改了 src/a.rs，（新增）src/b.rs。", "（src/a.rs）src/b.rs"]
-		{
-			assert_eq!(
-				prose(text),
-				["src/a.rs | src/a.rs | -:-", "src/b.rs | src/b.rs | -:-"],
-				"{text}"
-			);
-		}
-		assert_eq!(prose("路径：/src/main.rs"), ["/src/main.rs | /src/main.rs | -:-"]);
-		// Letters, the middle dot and the long vowel mark are part of names.
-		let name = "文档/ガイド・入門.md";
-		for ch in "“”　、。〈〉《》「」『』【】〔〕〖〗〘〙〚〛〝〞〟！（），．：；？［］｛｝｟｠｡｢｣､"
-			.chars()
-		{
-			assert_eq!(prose(&format!("{name}{ch}然后")), [format!("{name} | {name} | -:-")], "{ch}");
-		}
-		assert_eq!(prose(&format!("{name}。")), [format!("{name} | {name} | -:-")]);
-		let name = "docs/报告（终稿）.txt";
-		assert_eq!(prose(&format!("cat '{name}'")), [format!("{name} | {name} | -:-")]);
-		assert_eq!(code(name), format!("{name} | {name} | -:-"));
-		// A terminal, which asks the disk, still reads the marks with the path.
-		let text: Vec<char> = "「src/main.rs」。".chars().collect();
-		assert_eq!(show(&text, at(&text, 3)), "「src/main.rs」。 | 「src/main.rs」。 | -:-");
-	}
-
-	/// The rest of a path through a name with brackets is another file's path.
-	#[test]
-	fn a_path_through_a_name_with_brackets_does_not_link_in_part() {
-		for text in [
-			"已修改 项目（旧）/src/main.rs",
-			r"已修改 项目【旧】\src\main.rs",
-			"已修改 docs/项目（旧）版/main.rs",
-			"已修改 项目（旧）版/main.rs",
-			"已修改 docs/（旧）版/main.rs",
-			"已修改 项目（旧【二】）版/main.rs",
-			"已修改 项目（旧）【二】版/main.rs",
-			"已修改 项目（旧 二）版/main.rs",
-		] {
-			assert_eq!(prose(text), [""; 0], "{text}");
-		}
-	}
-
-	/// Nor does its start, when that reads as a file itself.
-	#[test]
-	fn a_file_name_before_brackets_in_a_path_does_not_link() {
-		for text in [
-			"docs/archive.zip（旧）/README.md",
-			r"docs\archive.zip（旧）\README.md",
-			"docs/archive.zip（旧）版/README.md",
-			"docs/archive.zip（旧）.bak",
-			"docs/archive.zip（旧）:12:3: error",
-			"docs/archive.zip（旧 版）/README.md",
-			"docs/archive.zip（旧（二））/README.md",
-			"docs/archive.zip（旧【二】）/README.md",
-			"docs/archive.zip（旧）【二】/README.md",
-			"docs/archive.zip（旧）版【二】/README.md",
-			"docs/archive.zip（旧/README.md",
-			"docs/archive.zip（旧【二】/README.md",
-			"docs/archive.zip（旧】/README.md",
-			"（docs/archive.zip）/README.md",
-			"项目（docs/archive.zip）版/README.md",
-		] {
-			assert_eq!(prose(text), [""; 0], "{text}");
-			assert_eq!(prose(&format!("已修改 {text}。")), [""; 0], "{text}");
-		}
-		for pair in [
-			"“”", "〈〉", "《》", "「」", "『』", "【】", "〔〕", "〖〗", "〘〙", "〚〛", "〝〞",
-			"〝〟", "（）", "［］", "｛｝", "｟｠", "｢｣",
-		] {
-			let (open, close) = pair.split_at(3);
-			let text = format!("docs/archive.zip{open}旧{close}/README.md");
-			assert_eq!(prose(&text), [""; 0], "{text}");
-			let text = format!("docs/archive.zip{open}旧{close}。");
-			assert_eq!(prose(&text), ["docs/archive.zip | docs/archive.zip | -:-"], "{text}");
-		}
-		// Quoted, the path links whole.
-		let path = "docs/archive.zip（旧）/README.md";
-		assert_eq!(prose(&format!("cat '{path}'")), [format!("{path} | {path} | -:-")]);
-		assert_eq!(code(path), format!("{path} | {path} | -:-"));
-	}
-
-	#[test]
-	fn a_note_in_brackets_after_a_file_leaves_its_link() {
-		for text in [
-			"见 src/main.rs（入口）。",
-			"见 src/main.rs（入口）然后继续",
-			"见 src/main.rs（入口）.",
-			"见 src/main.rs（入口（新））【二】",
-			"见 src/main.rs（入口",
-			"见 src/main.rs（入口 和更多",
-			"（src/main.rs）",
-			"见（src/main.rs）。",
-			"见（src/main.rs",
-		] {
-			assert_eq!(prose(text), ["src/main.rs | src/main.rs | -:-"], "{text}");
-		}
-		assert_eq!(prose("（tests/app.rs）"), ["tests/app.rs | tests/app.rs | -:-"]);
-		for text in [
-			"src/a.rs（入口）和 src/b.rs",
-			"src/a.rs（入口），src/b.rs（新）",
-			"src/a.rs（见 src/b.rs）",
-			"src/a.rs（见 src/b.rs 和更多）",
-			"src/a.rs（src/b.rs）",
-		] {
-			assert_eq!(
-				prose(text),
-				["src/a.rs | src/a.rs | -:-", "src/b.rs | src/b.rs | -:-"],
-				"{text}"
-			);
-		}
+	fn hover_excludes_nested_wrappers_but_keeps_balanced_route_names() {
+		let line = "[[app/[slug]/page.tsx:12:3...]]?!";
+		assert_eq!(find(line, "12"), "app/[slug]/page.tsx:12:3 | app/[slug]/page.tsx | 12:3");
+		assert_eq!(find(line, "..."), "none");
+		assert_eq!(find("app/[slug]]].]...", "slug"), "app/[slug] | app/[slug] | -:-");
+		assert_eq!(find("[[[id]/page.tsx...", "id"), "[id]/page.tsx | [id]/page.tsx | -:-");
 	}
 
 	#[test]

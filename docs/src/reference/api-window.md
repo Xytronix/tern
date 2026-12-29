@@ -1813,7 +1813,7 @@ and one-based file `from` (default follows the view).
 | `terminal`, `agent` | `lines`, `more`, `surface` |
 | `plugin` | `title`, `text` (main, dock and layer) |
 | `browser` | `url`, `title`, `loading`, `progress`, `error`, `back`, `forward`, `driven` |
-| `file` | `path`, `host`, `file_kind`, `mode`, `dirty`, `load`, `first`, `total`, `lines`, `caret`, `selection`; media/hex: `size`, `image`, `hex` |
+| `file` | `path`, `host` (numeric `id` from `cx.hosts:list()`, not the name passed to `tern.route.open`), `file_kind`, `mode`, `dirty`, `load`, `first`, `total`, `lines`, `caret`, `selection`; media/hex: `size`, `image`, `hex` |
 | `git` | `root`, `ready`, `provisional`, `head`, `upstream`, `operation`, `staged`, `unstaged`, `conflicts`, `selection`, `open`, `commits`, `stashes`, `running` |
 | `database` | `path`, `memory`, `phase`, `read_only`, `dirty`, `area`, `schema`, `browse`, `execute`; cached query rows retain SQL NULL and mark unloaded rows |
 | `notebook` | `path`, `phase`, `kernel`, `dirty`, `active`, `cells` with source, outputs, tags, index, kind, execution count and state |
@@ -2134,8 +2134,10 @@ prints the same rows, `tern agents transcript AGENT` an agent's messages, and
   omitted command and placement use settings. `how` is `"split"`, `"tab"` or
   `"replace_if_alone"`. The window submits the prompt once input is ready, even
   after the launching VM resets.
-- `ask(agent, text)`: dispatches one prompt when ready or queues it until the
-  pane is ready. Returns no value; raises if the prompt cannot be admitted.
+- `ask(agent, text)`: dispatches one prompt when ready or queues it for that
+  chat. If the recipient chat closes or is replaced before delivery, the
+  prompt is discarded and `wait` rejects. Returns no value; raises if the
+  prompt cannot be admitted.
 - `try_ask(agent, text) -> {status: string}`: same dispatch and queue behavior,
   with a locale-independent admission status:
   - `"accepted"`: Tern dispatched the prompt. This does not mean the agent
@@ -2328,6 +2330,9 @@ map. Numeric values within their storage type clamp through the existing setting
 clamp. Null/nil clears optional preferences; `get` returns nil for them.
 `list` retains unset keys as `tern.json.null`. Headless sessions remain ephemeral.
 `cx.actions:keys()` shows the effective bindings.
+
+`profile_digest_url` is the user's alone: `set` and `set_many` raise when a
+plugin would change it.
 
 ```lua
 cx.settings:set_many({["carly.model"] = "@smol", notebook = {start_on_open = true}})

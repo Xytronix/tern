@@ -1965,11 +1965,16 @@ impl<'a> Tree<'a> {
 			self.doc.mark_moved(owner);
 			self.doc.changed_layout(owner);
 		} else if !same_content {
-			if same_nodes && let Some(ifc) = ifcs.get_mut(index) {
-				changed = ifc.reflow(Rc::clone(paragraph), origin);
+			let paragraph = Rc::clone(paragraph);
+			if let Some(ifc) = ifcs.get_mut(index) {
+				if same_nodes {
+					changed = ifc.reflow(paragraph, origin);
+				} else {
+					ifc.replace(paragraph, &a.spans, origin, &a.elements);
+					changed = true;
+				}
 			} else {
-				let ifc =
-					InlineLayout::new(Rc::clone(paragraph), a.spans.clone(), origin, a.elements.clone());
+				let ifc = InlineLayout::new(paragraph, a.spans.clone(), origin, a.elements.clone());
 				ifcs.set(index, ifc);
 				changed = true;
 			}
@@ -2102,9 +2107,14 @@ impl<'a> Tree<'a> {
 			.as_ref()
 			.is_some_and(|old| old.origin == origin && old.has_paragraph(paragraph));
 		if !same {
-			let ifc = InlineLayout::new(Rc::clone(paragraph), vec![n], origin, Vec::new());
+			let paragraph = Rc::clone(paragraph);
 			let layout = &mut self.doc.nodes[n].layout;
-			layout.inline = Some(Box::new(ifc));
+			if let Some(ifc) = layout.inline.as_deref_mut() {
+				ifc.replace(paragraph, &[n], origin, &[]);
+			} else {
+				layout.inline =
+					Some(Box::new(InlineLayout::new(paragraph, vec![n], origin, Vec::new())));
+			}
 			layout.inline_changed();
 			self.doc.mark_moved(n);
 			self.doc.changed_layout(n);
@@ -2223,6 +2233,9 @@ impl<'a> Tree<'a> {
 		let mut para = style::paragraph_style(&cs);
 		para.white_space = text::WhiteSpace::Pre;
 		para.ellipsis = false;
+		if cs.writing_axes().1 == K::Rtl {
+			para.direction = text::Direction::Rtl;
+		}
 		para.align = text::Align::Left;
 		para.span_style.raise = style::text_baseline_shift(&cs, &mut self.doc.fonts);
 		let items =
@@ -2270,6 +2283,8 @@ impl<'a> Tree<'a> {
 			} else {
 				il.border.top + il.padding.top - paragraph.width
 			}
+		} else if paragraph.is_rtl() {
+			il.width - il.border.right - il.padding.right
 		} else {
 			il.border.left + il.padding.left - paragraph.width
 		};
@@ -2344,6 +2359,8 @@ impl<'a> Tree<'a> {
 			} else {
 				il.border.top - hanging
 			}
+		} else if cs.writing_axes().1 == K::Rtl {
+			il.width - il.border.right + hanging - width
 		} else {
 			il.border.left - hanging
 		};
@@ -2542,6 +2559,10 @@ impl LayoutTree for Tree<'_> {
 		let (paragraph, _) = self.marker_text(marker);
 		let baseline = paragraph.lines.first().map_or_default(|l| l.baseline);
 		Some(MarkerLine { height: paragraph.height, baseline })
+	}
+
+	fn scratch(&mut self) -> Option<&mut engine::Scratch> {
+		Some(&mut self.doc.layout.scratch)
 	}
 }
 
@@ -3790,7 +3811,9 @@ pub(crate) fn place_layer_anchors(doc: &mut Document) {
 			| AnchorSizing::Within(_)
 			| AnchorSizing::EndAt(_) => None,
 			AnchorSizing::Joined { .. } => Some(Overflow::Flip),
-			AnchorSizing::Fixed(overflow) | AnchorSizing::Centered(overflow) => Some(overflow),
+			AnchorSizing::Fixed(overflow)
+			| AnchorSizing::Centered(overflow)
+			| AnchorSizing::ViewportFit(overflow) => Some(overflow),
 			AnchorSizing::Menu { min_room } if fit.is_some_and(|p| p.max_h < min_room) => {
 				Some(Overflow::Prefer)
 			},
@@ -3833,10 +3856,16 @@ pub(crate) fn place_layer_anchors(doc: &mut Document) {
 				height < natural,
 			)
 		} else if let Some(overflow) = fixed {
+			let height = if matches!(sizing, AnchorSizing::ViewportFit(_)) {
+				natural.min((bounds.h - 2.0 * spec.margin).max(0.0))
+			} else {
+				natural
+			};
+			let size = gfx::Size { h: height, ..size };
 			(
 				place_fixed(aligned, size, bounds, spec.gap, spec.margin, spec.prefer, overflow),
-				natural,
-				false,
+				height,
+				height < natural,
 			)
 		} else {
 			let fit = fit.expect("a fit policy computed its space");

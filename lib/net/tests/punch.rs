@@ -8,6 +8,7 @@ mod support;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use rustls::NamedGroup;
 use stencil_net::{
 	Conn, Net, NetError, NodeId, NodeKey, PathKind, ProtocolOpts, Way, WayError,
 	direct::Candidates,
@@ -120,6 +121,7 @@ async fn v3_punch_connects_directly_without_relay_data() {
 		.expect("punch");
 	assert_eq!(conn.path(), PathKind::Direct);
 	assert_eq!(conn.remote_addr(), Some(shim.addr()));
+	assert_eq!(conn.key_exchange(), Some(NamedGroup::X25519MLKEM768));
 	timeout(WAIT, support::echo(&conn))
 		.await
 		.expect("a direct echo");
@@ -319,6 +321,13 @@ async fn easy_and_hard_port_guess_connects_directly() {
 			let mut echo = [0];
 			recv.read_exact(&mut echo).await.expect("the echo");
 			assert_eq!(echo, [42]);
+			// A paste spanning several datagrams must get through in both
+			// directions, including on the hard dialer's winning port.
+			let paste = [42; 4096];
+			send.write_all(&paste).await.expect("a paste");
+			let mut reply = [0; 4096];
+			recv.read_exact(&mut reply).await.expect("the paste echoed");
+			assert_eq!(reply, paste);
 		})
 		.await
 		.expect("the guessed path carries data");
