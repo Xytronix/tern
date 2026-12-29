@@ -388,6 +388,7 @@ impl MarkdownEditor {
 		let overlay = Rc::new(RefCell::new(Overlay::default()));
 		ui.set_painted(over, overlay::OverlayPainted(Rc::clone(&overlay)));
 		input::wire(ui, root, editor.root());
+		let _ = stencil_kit::Scrollbar::attach(ui, parent, root).observe_content(ui, col);
 		let find_host = ui.create(Tag::Div);
 		ui.append(parent, find_host);
 		ui!(patch ui, find_host => <div class="ed-findhost"/>);

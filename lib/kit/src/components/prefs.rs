@@ -1050,6 +1050,7 @@ pub fn page_frame(ui: &mut Document, parent: NodeId) -> PageFrame {
 			</div>
 		</div>
 	);
+	let _ = crate::Scrollbar::attach(ui, root, scroll).observe_content(ui, doc);
 	PageFrame { root, nav, brand, groups, scroll, doc }
 }
 
@@ -1104,6 +1105,7 @@ fn mount_dom(
 			</div>
 		</div>
 	);
+	let _ = crate::Scrollbar::attach(doc, root, scroll).observe_content(doc, doc_node);
 	IconHandle::mount(Icon::Sliders, doc, mark);
 	doc.set_text(name, &title);
 	doc.set_attr(groups, "role", "tablist");
