@@ -354,7 +354,15 @@ impl Face {
 			place: place(app, item.key.pane()),
 			line,
 			alert: item.alert,
-			icon: pane.map(|p| deck::Card { mark: None, ..deck::Card::of(s, p) }),
+			// What waits on you marks what hides in its text (`needs.css`).
+			icon: pane.map(|p| {
+				let card = deck::Card { mark: None, ..deck::Card::of(s, p) };
+				if item.alert == Alert::Waiting {
+					card.marking()
+				} else {
+					card
+				}
+			}),
 			count,
 			answered,
 			expanded,

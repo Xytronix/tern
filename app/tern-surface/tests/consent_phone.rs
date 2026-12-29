@@ -1083,7 +1083,6 @@ fn every_sheet_that_asks_shows_all_it_asks_and_answers() {
 				),
 			];
 			for (name, place, ask, parts) in cases {
-				println!("{name} at {width}, text {font}: {text}");
 				let mut pane = Pane::consent(width, 700.0);
 				pane.ui_font = font;
 				if matches!(place, "dialog" | "dock") {
@@ -2300,7 +2299,6 @@ fn a_sheet_that_scrolls_as_a_whole_says_so() {
 			pane.docked(&sheet);
 			let el = pane.only(&format!("[data-role='{role}']"));
 			let end = pane.app.ui.max_scroll(el)[1];
-			println!("{role} at {height}, {chat:?}: {end} more");
 			if pane.app.ui.user_scrollable(el)[1] && end > 1.0 {
 				whole += 1;
 				assert!(pane.marked(el), "{role} at {height} hides that it goes on");
@@ -3187,7 +3185,6 @@ fn a_question_that_fits_never_fades() {
 				let ui = &pane.app.ui;
 				let title = pane.only(title);
 				let tall = ui.scroll_size(title).h;
-				println!("{name}: {tall} in {:?}", ui.client_size(title).h);
 				if tall < height * 0.24 {
 					let more = ui.max_scroll(title)[1];
 					assert!(more < 1.0, "{name}: the question scrolls by {more}");

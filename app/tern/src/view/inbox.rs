@@ -3020,6 +3020,34 @@ mod tests {
 		stencil_window::update(&mut desk, 2400.0);
 		check(&desk, ".tn-ib-hist .tn-ib-card", ".tn-ib-hist .tn-ib-b", false);
 
+		// A session's icon that hides something stays in the text of a card
+		// that marks it, not on its tile; other cards wear it as before. The
+		// first tab has a name, which its cards show in place of the title.
+		const ICON: &str = "\u{200b} CI: deploy";
+		let mut desk = app(Layout::Tiles, TabOrientation::Horizontal);
+		desk.ui.set_viewport(1440.0, 900.0, 1.0);
+		desk.session.new_tab();
+		for alert in [Alert::Waiting, Alert::Failed] {
+			let pane = desk.session.focus_id().expect("a pane");
+			desk.session.new_tab();
+			titled(&mut desk, pane, ICON);
+			desk.session.record(pane, alert, SENT.to_owned());
+		}
+		desk.render();
+		stencil_window::update(&mut desk, 1000.0);
+		for (group, tiles, says) in [(".g-waiting", 0, "<U+200B> CI: deploy"), (".g-failed", 1, ICON)]
+		{
+			let part = |class: &str| format!("{group} {class}");
+			let worn = desk.ui.query_all(&part(".tn-dk-g")).expect("a selector");
+			assert_eq!(worn.len(), tiles, "{group} wears the icon");
+			let place = desk.ui.query_all(&part(".tn-nd-p")).expect("a selector")[0];
+			let place = desk.ui.text_content(place);
+			assert!(place.starts_with(ICON), "{group} is at {place:?}");
+			let (marks, name) = said(&desk, &part(".tn-nd-card"), &part(".tn-nd-p"));
+			assert_eq!(marks, tiles == 0, "{group} draws");
+			assert!(name.contains(says), "{name:?}");
+		}
+
 		// A session's icon that hides something stays in its title.
 		for (title, says) in
 			[(SENT, "# <U+202E>gnp.exe"), ("\u{200b} CI: deploy", "<U+200B> CI: deploy")]
