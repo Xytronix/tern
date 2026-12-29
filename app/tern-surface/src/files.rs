@@ -768,14 +768,23 @@ mod tests {
 			paths
 		}
 
-		/// Whether the link reading `text` is dimmed.
-		fn dimmed(&self, text: &str) -> bool {
+		/// The link reading `text`.
+		fn drawn(&self, text: &str) -> NodeId {
 			let links = self.ui.query_all(".sf-link").expect("a selector");
-			let link = links
+			links
 				.into_iter()
 				.find(|&el| self.ui.text_content(el) == text)
-				.expect("the link is drawn");
-			self.ui.has_class(link, "sf-dead")
+				.expect("the link is drawn")
+		}
+
+		/// Whether the link reading `text` is dimmed.
+		fn dimmed(&self, text: &str) -> bool {
+			self.ui.has_class(self.drawn(text), "sf-dead")
+		}
+
+		/// What a click on the link reading `text` opens.
+		fn opens(&self, text: &str) -> Option<String> {
+			stencil_termview::link_at(&self.ui, self.drawn(text))
 		}
 	}
 
@@ -816,6 +825,30 @@ mod tests {
 		assert_eq!(chat.followed(), [full, "src/new.rs", "view/peek.rs"]);
 		chat.tell(full, FileKind::Missing);
 		assert!(chat.dimmed("short"), "the file it leads to went");
+	}
+
+	#[test]
+	fn a_led_link_goes_by_its_own_file_while_nobody_could_look_at_a_newer_one() {
+		let full = "/w/a/view/peek.rs";
+		let mut chat = Chat::new(&[link("read", full), link("short", "view/peek.rs")]);
+		chat.tell("view/peek.rs", FileKind::Missing);
+		chat.tell(full, FileKind::File);
+		let add = |id: &str, path: &str| json!([["add", id, "main", null, link(id, path)]]);
+		let short = |chat: &Chat| (chat.opens("short"), chat.dimmed("short"));
+		chat.frame(&add("newer", "/w/b/view/peek.rs"));
+		chat.tell("/w/b/view/peek.rs", FileKind::Unknown);
+		assert_eq!(short(&chat), (Some(full.into()), false), "its own file is there");
+		chat.tell(full, FileKind::Missing);
+		assert_eq!(short(&chat), (Some(full.into()), true), "it went");
+		// Its file comes back before the host tells of a still newer path.
+		chat.frame(&add("newest", "/w/c/view/peek.rs"));
+		chat.tell(full, FileKind::File);
+		assert_eq!(short(&chat), (Some(full.into()), false), "it is back");
+		// Followed still, though only the link that leads there names it.
+		chat.frame(&json!([["del", "read"]]));
+		chat.tell("/w/c/view/peek.rs", FileKind::Unknown);
+		chat.tell(full, FileKind::Missing);
+		assert_eq!(short(&chat), (Some(full.into()), true), "it went again");
 	}
 
 	#[test]

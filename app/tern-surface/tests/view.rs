@@ -16548,28 +16548,26 @@ fn a_led_link_is_not_dimmed_by_a_newer_missing_path() {
 
 #[test]
 fn a_led_link_is_dimmed_only_while_the_file_it_opens_is_gone() {
-	use tern_surface::FileKind::{File, Missing, Unknown};
-	for newer in [Missing, Unknown] {
-		let (mut pane, led) = led_link();
-		let stat = add_newer_link(&mut pane, "newer", "/w/b/view/peek.rs");
-		pane.view.file_stat(stat, newer);
-		pane.sync();
-		pane.view.file_stat(led, Missing);
-		pane.sync();
-		assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), true), "{newer:?}: it went");
-		// Its file comes back before the host tells of a still newer path.
-		let newest = add_newer_link(&mut pane, "newest", "/w/c/view/peek.rs");
-		pane.view.file_stat(led, File);
-		pane.sync();
-		assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), false), "{newer:?}: it is back");
-		// Followed still, though only the link that leads there names it.
-		pane.frame(json!([["del", "read"]]));
-		pane.sync();
-		pane.view.file_stat(newest, newer);
-		pane.view.file_stat(led, Missing);
-		pane.sync();
-		assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), true), "{newer:?}: it went again");
-	}
+	use tern_surface::FileKind::{File, Missing};
+	let (mut pane, led) = led_link();
+	let newer = add_newer_link(&mut pane, "newer", "/w/b/view/peek.rs");
+	pane.view.file_stat(newer, Missing);
+	pane.sync();
+	pane.view.file_stat(led, Missing);
+	pane.sync();
+	assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), true), "it went");
+	// Its file comes back before the host tells of a still newer path.
+	let newest = add_newer_link(&mut pane, "newest", "/w/c/view/peek.rs");
+	pane.view.file_stat(led, File);
+	pane.sync();
+	assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), false), "it is back");
+	// Followed still, though only the link that leads there names it.
+	pane.frame(json!([["del", "read"]]));
+	pane.sync();
+	pane.view.file_stat(newest, Missing);
+	pane.view.file_stat(led, Missing);
+	pane.sync();
+	assert_eq!(short_link(&pane), ("/w/a/view/peek.rs".into(), true), "it went again");
 }
 
 #[test]
