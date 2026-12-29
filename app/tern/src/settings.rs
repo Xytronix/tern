@@ -2346,11 +2346,11 @@ pub struct HibernateSettings {
 	pub enabled:              bool = true,
 	/// Minutes a hidden pane idles before it hibernates (0: never).
 	#[side(host)]
-	pub idle_minutes:         u32 = 15,
+	pub idle_minutes:         u32 = 60,
 	/// Minutes a visible, unfocused pane idles before it hibernates (0:
 	/// never).
 	#[side(host)]
-	pub visible_idle_minutes: u32 = 45,
+	pub visible_idle_minutes: u32 = 60,
 	/// The process-tree resident memory (MiB) a pane must use before idling
 	/// hibernates it.
 	#[side(host)]

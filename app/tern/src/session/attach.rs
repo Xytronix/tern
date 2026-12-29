@@ -47,7 +47,8 @@ use stencil_kit::{
 	ToastLevel,
 	browser::{Page, Tabs},
 };
-use stencil_math::{DSize, DVec2};
+use stencil_math::DSize;
+use stencil_platform::WindowAnchor;
 #[cfg(native)]
 use stencil_thread::Wake;
 use stencil_webview::WebProfile;
@@ -165,9 +166,8 @@ impl StartupWindows {
 struct WindowGeometry {
 	/// The window's content size in points, as the structure keeps it.
 	size:        Option<(u32, u32)>,
-	/// The window frame's top-left corner in screen points, as the
-	/// structure keeps it.
-	at:          Option<(i32, i32)>,
+	/// The window's anchor, as the structure keeps it.
+	at:          Option<WindowAnchor>,
 	/// Whether the window is maximized (zoomed), as the structure keeps
 	/// it.
 	zoomed:      bool,
@@ -176,7 +176,7 @@ struct WindowGeometry {
 	open_size:   Option<(u32, u32)>,
 	/// Where the saved structure opens the window (its frame's top-left
 	/// corner), until the view applies it.
-	open_at:     Option<(i32, i32)>,
+	open_at:     Option<WindowAnchor>,
 	/// Whether the saved structure opens the window maximized, until the
 	/// view applies it.
 	open_zoomed: bool,
@@ -199,7 +199,7 @@ impl WindowGeometry {
 	/// The saved structure opens the window at content size `size`, its
 	/// frame's top-left corner at `at`, maximized when `zoomed`, once the
 	/// view applies it ([`Self::take_open`]).
-	const fn opens_at(&mut self, size: Option<(u32, u32)>, at: Option<(i32, i32)>, zoomed: bool) {
+	const fn opens_at(&mut self, size: Option<(u32, u32)>, at: Option<WindowAnchor>, zoomed: bool) {
 		self.open_size = size;
 		self.open_at = at;
 		self.open_zoomed = zoomed;
@@ -216,7 +216,12 @@ impl WindowGeometry {
 	/// (`None`: size update only); true when that changed what the structure
 	/// keeps. A size below the smallest, or one before the view applied the
 	/// opening geometry, is not kept.
-	fn remember(&mut self, size: (u32, u32), at: Option<(i32, i32)>, zoomed: Option<bool>) -> bool {
+	fn remember(
+		&mut self,
+		size: (u32, u32),
+		at: Option<WindowAnchor>,
+		zoomed: Option<bool>,
+	) -> bool {
 		if !self.fits(size) || self.opening() {
 			return false;
 		}
@@ -246,11 +251,7 @@ impl WindowGeometry {
 		if zoomed {
 			self.zoomed = true;
 		}
-		Place {
-			size: size.map(|(w, h)| DSize::new(f64::from(w), f64::from(h))),
-			at: at.map(|(x, y)| DVec2::new(f64::from(x), f64::from(y))),
-			zoomed,
-		}
+		Place { size: size.map(|(w, h)| DSize::new(f64::from(w), f64::from(h))), at, zoomed }
 	}
 
 	/// The content size the structure keeps: the opening one until the
@@ -264,7 +265,7 @@ impl WindowGeometry {
 
 	/// The frame's top-left corner the structure keeps: the opening one
 	/// until the view applies it, else the window's.
-	const fn kept_at(&self) -> Option<(i32, i32)> {
+	const fn kept_at(&self) -> Option<WindowAnchor> {
 		match self.open_at {
 			Some(at) => Some(at),
 			None => self.at,
@@ -625,9 +626,11 @@ pub struct Structure {
 	/// only): the next launch opens there while a display shows it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) window_at:     Option<(i32, i32)>,
+	/// The Windows outer frame in virtual-screen pixels (local only).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	window_frame_px:          Option<[i32; 4]>,
 	/// The window was maximized (zoomed; local structure only): the next
-	/// launch opens it at [`Self::window`] and [`Self::window_at`], where it
-	/// restores to, then maximizes it.
+	/// launch opens it at its normal bounds, then maximizes it.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) window_zoomed: bool,
 	/// Saved window chrome (local only); absent chrome uses settings defaults.
@@ -1692,7 +1695,7 @@ impl Session {
 			if host == LOCAL && !rejoin {
 				self.attached.geometry.opens_at(
 					structure.window,
-					structure.window_at,
+					structure.window_anchor(),
 					structure.window_zoomed,
 				);
 				if let Some(chrome) = structure.chrome.take() {
@@ -2120,6 +2123,14 @@ impl Session {
 				})
 			})
 			.flatten();
+		let (window_at, window_frame_px) = match (host == LOCAL)
+			.then(|| self.attached.geometry.kept_at())
+			.flatten()
+		{
+			Some(WindowAnchor::ScreenPoints(at)) => (Some(at), None),
+			Some(WindowAnchor::WindowsPixels(frame)) => (None, Some(frame)),
+			None => (None, None),
+		};
 		Structure {
 			spaces: self
 				.spaces
@@ -2196,9 +2207,8 @@ impl Session {
 			window: (host == LOCAL)
 				.then(|| self.attached.geometry.kept_size())
 				.flatten(),
-			window_at: (host == LOCAL)
-				.then(|| self.attached.geometry.kept_at())
-				.flatten(),
+			window_at,
+			window_frame_px,
 			window_zoomed: host == LOCAL && self.attached.geometry.kept_zoomed(),
 			chrome: (host == LOCAL).then(|| self.window_chrome.clone()),
 			windows: Vec::new(),
@@ -3232,6 +3242,11 @@ impl Session {
 						}
 						#[cfg(native)]
 						daemon.set_plugin_locale(&self.plugin.locale);
+						// Auto-reconnect keeps the host entry, including
+						// settings read from the previous daemon connection.
+						if host != LOCAL {
+							let _ = self.request_host_prefs(host, None);
+						}
 						self.relist(host);
 					}
 				},
@@ -4010,11 +4025,9 @@ impl Session {
 		dropped
 	}
 
-	/// Keeps the window's content `size` (points) and, given `at`, its
-	/// frame's top-left corner (screen points) and, given `zoomed`, whether
-	/// it is maximized for the structure: the next launch opens there,
-	/// maximized again when it was (a maximized window gives the size and
-	/// corner it restores to). True when any changed. A size below the
+	/// Keeps the window's content `size` (points), its `at` anchor and its
+	/// `zoomed` state for the next launch. A maximized window gives the
+	/// size and anchor it restores to. True when any changed. A size below the
 	/// window's smallest ([`MIN_WINDOW`] unless [`Session::set_min_window`]
 	/// says otherwise) is no window's and keeps neither: a minimized window
 	/// measures 0×0 (on Windows it also sits far off screen). Nothing is kept
@@ -4023,7 +4036,7 @@ impl Session {
 	pub fn set_window_place(
 		&mut self,
 		size: DSize,
-		at: Option<DVec2>,
+		at: Option<WindowAnchor>,
 		zoomed: Option<bool>,
 	) -> bool {
 		#[expect(
@@ -4032,18 +4045,13 @@ impl Session {
 			reason = "whole points; the window never exceeds `u32`"
 		)]
 		let size = (size.w.max(0.0).round() as u32, size.h.max(0.0).round() as u32);
-		#[expect(
-			clippy::cast_possible_truncation,
-			reason = "whole points; screens never reach `i32`'s limits"
-		)]
-		let at = at.map(|p| (p.x.round() as i32, p.y.round() as i32));
 		self.attached.geometry.remember(size, at, zoomed)
 	}
 
 	/// Where the saved structure opens the window, once: its content size
-	/// (points) and its frame's top-left corner (screen points), for the view
-	/// to apply before the window settles on its own. No size when the
-	/// structure kept none, or one below [`MIN_WINDOW`] (an older build saved
+	/// (points) and its anchor, to apply before the window settles on its
+	/// own. No size when the structure kept none or one below
+	/// [`MIN_WINDOW`] (an older build saved
 	/// one for a window that was minimized): the window opens at its default
 	/// size and keeps its own from then on. No corner when the structure kept
 	/// none (an older build's): the window opens where the system puts it.
@@ -4060,14 +4068,24 @@ impl Session {
 	}
 }
 
+impl Structure {
+	/// The native anchor, falling back to screen points for older saves.
+	fn window_anchor(&self) -> Option<WindowAnchor> {
+		self
+			.window_frame_px
+			.map(WindowAnchor::WindowsPixels)
+			.or_else(|| self.window_at.map(WindowAnchor::ScreenPoints))
+	}
+}
+
 /// Where the saved structure opens the window
 /// ([`Session::take_open_place`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Place {
 	/// Its content size in points.
 	pub size:   Option<DSize>,
-	/// Its frame's top-left corner in screen points.
-	pub at:     Option<DVec2>,
+	/// The saved window's anchor.
+	pub at:     Option<WindowAnchor>,
 	/// It was maximized (zoomed): `size` and `at` are where it restores to.
 	pub zoomed: bool,
 }

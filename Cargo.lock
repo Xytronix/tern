@@ -10128,6 +10128,7 @@ name = "tern-player"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "js-sys",
  "serde_json",
  "stencil-cfg",
  "stencil-checkout",
@@ -10219,7 +10220,7 @@ dependencies = [
 
 [[package]]
 name = "tern-sdk"
-version = "1.0.6"
+version = "1.0.7"
 dependencies = [
  "base64 0.23.1",
  "libc",
