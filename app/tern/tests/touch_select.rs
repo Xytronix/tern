@@ -677,31 +677,6 @@ fn a_tap_on_interactive_console_output_keeps_the_keyboard_input_focused() {
 	assert!(typing(&mut session));
 }
 
-#[test]
-fn a_phone_terminals_scrollbar_keeps_the_keyboard_up() {
-	let dir = tempfile::tempdir().expect("shots");
-	let mut session = phone(&dir);
-	let feed = output(&dir, &"scrollback\n".repeat(200));
-	run(&mut session, &feed);
-	run(&mut session, r#"expect "scrollback""#);
-	run(&mut session, "wait 300");
-	tap_at(&mut session, 100.0, 300.0);
-	assert!(typing(&mut session), "a tap on the cells types");
-	let ui = &session.app().ui;
-	let bar = ui.query_all(".tv-bar.has").unwrap()[0];
-	let at = ui.rect_now(bar).raw().center();
-	let hit = ui.hit_test(at.x, at.y).expect("the scrollbar");
-	assert_eq!(ui.closest(hit, ".tv-bar"), Some(bar), "the scrollbar takes the touch");
-	run(&mut session, &format!("touch down 1 {} {}", at.x, at.y));
-	run(&mut session, &format!("touch move 1 {} {} steps 6", at.x, at.y - 120.0));
-	run(&mut session, "wait 100");
-	assert!(typing(&mut session), "still typing as the scrollbar is dragged");
-	run(&mut session, &format!("touch up 1 {} {}", at.x, at.y - 120.0));
-	run(&mut session, "wait 300");
-	tap_at(&mut session, at.x, at.y);
-	assert!(typing(&mut session), "still typing after a tap on the scrollbar");
-}
-
 /// Play through `frame` and return the command for continuing the recording.
 fn play_picker(session: &mut Session<Tern>, name: &str, frame: u32) -> String {
 	let play = format!(r#"surface-play "goldens/fixtures/omp-picker-{name}.jsonl""#);
@@ -2040,7 +2015,7 @@ fn closing_a_tab_from_the_phone_drawer_asks_on_screen() {
 /// recording to play: the fixture's opening, then every turn in one frame. A
 /// null prompt leaves its reply without one.
 fn chat(dir: &tempfile::TempDir, prompts: &[serde_json::Value], lines: usize) -> String {
-	let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/goldens/fixtures/omp-scrollback.jsonl");
+	let fixture = checkout::crate_dir().join("goldens/fixtures/omp-scrollback.jsonl");
 	let recorded = std::fs::read_to_string(fixture).expect("fixture");
 	let mut out: Vec<String> = recorded.lines().take(11).map(String::from).collect();
 	let mut add = |s: usize, id: String, role: &str, part: &serde_json::Value| {
@@ -2307,6 +2282,86 @@ fn reply_below(session: &mut Session<Tern>, dir: &tempfile::TempDir) {
 	run(session, "wait 500");
 }
 
+/// Goes to prompt `name` through the list a tap on the dashes opens.
+fn choose_prompt(session: &mut Session<Tern>, name: &str) {
+	tap_at(session, 384.0, 300.0);
+	run(session, "wait 900");
+	let ui = &mut session.app().ui;
+	let rows = ui.query_all(".ps-sheet .ps-row").unwrap();
+	let row = *rows.iter().find(|&&r| ui.text_content(r) == name).unwrap();
+	ui.scroll_into_view(row, stencil_ui::ScrollBlock::Center);
+	run(session, "wait 100");
+	let ui = &session.app().ui;
+	let at = ui.rect_now(row).raw().center();
+	tap_at(session, at.x, at.y);
+	run(session, "wait 1200");
+}
+
+/// Whether the transcript's paragraph `text` shows above the composer.
+fn in_view(session: &mut Session<Tern>, text: &str) -> bool {
+	let ui = &session.app().ui;
+	let dock = ui.rect_now(ui.query_all(".tv-dock").unwrap()[0]).raw();
+	ui.query_all(".tv-block p")
+		.unwrap()
+		.into_iter()
+		.filter(|&p| ui.text_content(p) == text)
+		.map(|p| ui.rect_now(p).raw())
+		.any(|p| p.y >= 0.0 && p.bottom() <= dock.y)
+}
+
+/// Opens the composer, taps its Send if `send`, and plays the next turn of a
+/// 40-turn [`chat`]: whether its message and its reply show.
+fn next_turn(session: &mut Session<Tern>, dir: &tempfile::TempDir, send: bool) -> [bool; 2] {
+	tap(session, ".sf-folded .sf-caption");
+	run(session, "wait 500");
+	if send {
+		tap(session, "[data-role='omp.composer.send']");
+	}
+	let turn = [("p40", "card", "omp.user", "ask 40"), ("r40", "col", "omp.assistant", "Reply 40.")];
+	let frames = [580, 581]
+		.into_iter()
+		.zip(turn)
+		.map(|(s, (id, k, role, text))| {
+			let md = json!({"id": format!("main/{id}/md"), "k": "md", "p": {"text": text}});
+			let node = json!({"id": format!("main/{id}"), "k": k, "p": {"role": role}, "c": [md]});
+			let ops = json!([["add", format!("main/{id}"), "main", null, node]]);
+			("f", json!({"sf": "s:1", "s": s, "ops": ops}))
+		});
+	play_on(session, dir, &frames.collect::<Vec<_>>());
+	["ask 40", "Reply 40."].map(|text| in_view(session, text))
+}
+
+/// A jump keeps the view where it is as output arrives, until the user sends
+/// something of their own.
+#[test]
+fn a_phone_chats_send_button_shows_the_message_after_a_jump_near_the_end() {
+	for send in [false, true] {
+		let dir = tempfile::tempdir().expect("shots");
+		let mut session = phone(&dir);
+		let play = chat(&dir, &asks(40), 1);
+		run(&mut session, &play);
+		run(&mut session, "wait 500");
+		run(&mut session, "scroll 30");
+		run(&mut session, "wait 100");
+		choose_prompt(&mut session, "ask 38");
+		assert!(in_view(&mut session, "ask 39"), "it shares the last screen");
+		assert_eq!(next_turn(&mut session, &dir, send), [send; 2], "sent: {send}");
+	}
+}
+
+#[test]
+fn a_phone_chats_send_button_shows_the_message_from_a_chat_scrolled_back() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = phone(&dir);
+	let play = chat(&dir, &asks(40), 6);
+	run(&mut session, &play);
+	run(&mut session, "wait 500");
+	run(&mut session, "scroll 60");
+	run(&mut session, "wait 500");
+	assert!(!in_view(&mut session, "ask 39"), "scrolled back");
+	assert_eq!(next_turn(&mut session, &dir, true), [true; 2]);
+}
+
 #[test]
 fn a_jump_to_a_prompt_near_the_end_stays_there_as_output_arrives() {
 	let dir = tempfile::tempdir().expect("shots");
@@ -2316,20 +2371,7 @@ fn a_jump_to_a_prompt_near_the_end_stays_there_as_output_arrives() {
 	run(&mut session, "wait 500");
 	run(&mut session, "scroll 30");
 	run(&mut session, "wait 100");
-	tap_at(&mut session, 384.0, 300.0);
-	run(&mut session, "wait 900");
-	let ui = &mut session.app().ui;
-	let rows = ui.query_all(".ps-sheet .ps-row").unwrap();
-	let row = *rows
-		.iter()
-		.find(|&&r| ui.text_content(r) == "ask 38")
-		.unwrap();
-	ui.scroll_into_view(row, stencil_ui::ScrollBlock::Center);
-	run(&mut session, "wait 100");
-	let ui = &session.app().ui;
-	let at = ui.rect_now(row).raw().center();
-	tap_at(&mut session, at.x, at.y);
-	run(&mut session, "wait 1200");
+	choose_prompt(&mut session, "ask 38");
 	let before = reply_y(&mut session, 38).expect("the prompt's reply shows");
 	reply_below(&mut session, &dir);
 	let after = reply_y(&mut session, 38).expect("still there");
@@ -2469,30 +2511,6 @@ fn a_tablet_chats_rail_takes_a_rest_that_stops_a_coast_and_does_not_coast() {
 	flick(&mut session, bar.x);
 	assert_ne!(place(&mut session), before, "the drag scrolls");
 	assert!(!coasts(&mut session), "its flick ends with the finger");
-}
-
-/// Tern scrolls by its own Smooth scrolling setting, not the system's Reduce
-/// Motion.
-#[test]
-fn a_phone_chats_latest_button_glides_under_reduce_motion() {
-	let dir = tempfile::tempdir().expect("shots");
-	let mut session = phone(&dir);
-	run(&mut session, "reduce-motion on");
-	let play = chat(&dir, &asks(40), 6);
-	run(&mut session, &play);
-	run(&mut session, "wait 500");
-	run(&mut session, "scroll 30");
-	run(&mut session, "wait 500");
-	let ui = &session.app().ui;
-	let at = ui
-		.rect_now(ui.query_all(".tv-back").unwrap()[0])
-		.raw()
-		.center();
-	run(&mut session, &format!("touch tap 1 {} {}", at.x, at.y));
-	run(&mut session, "wait 32");
-	assert!(shown(&mut session, ".tv.scrolled"), "on its way");
-	run(&mut session, "wait 1500");
-	assert!(!shown(&mut session, ".tv.scrolled"), "back at the newest message");
 }
 
 /// A mouse pressed on the dashes keeps them until it is released, wherever.

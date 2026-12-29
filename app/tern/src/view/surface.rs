@@ -892,12 +892,29 @@ fn wakes(event: &Value) -> bool {
 
 /// Whether `event` of surface `key` presses its prompt composer's Send.
 fn sends(surfaces: &stencil_term::Surfaces, key: SurfaceId, event: &Value) -> bool {
-	event.get("ev").and_then(Value::as_str) == Some("action")
-		&& event
-			.get("id")
-			.and_then(Value::as_str)
-			.and_then(|id| surfaces.get(key)?.doc().get(id))
-			.is_some_and(|node| node.role() == Some("omp.composer.send"))
+	pressed_send(surfaces, key, event).is_some()
+}
+
+/// Whether a press on Send is answered at the live end, as [`sends`] but for
+/// a composer whose plain Return keeps the view too ([`View::sends_stay`]).
+fn sends_to_end(surfaces: &stencil_term::Surfaces, key: SurfaceId, event: &Value) -> bool {
+	pressed_send(surfaces, key, event)
+		.is_some_and(|(doc, send)| !part::in_staying_composer(doc, send))
+}
+
+/// The prompt composer's Send that `event` of surface `key` presses, and the
+/// document it is in.
+fn pressed_send<'a>(
+	surfaces: &'a stencil_term::Surfaces,
+	key: SurfaceId,
+	event: &Value,
+) -> Option<(&'a stencil_term::surface::Document, &'a stencil_term::surface::Node)> {
+	if event.get("ev").and_then(Value::as_str) != Some("action") {
+		return None;
+	}
+	let doc = surfaces.get(key)?.doc();
+	let node = doc.get(event.get("id")?.as_str()?)?;
+	(node.role() == Some("omp.composer.send")).then_some((doc, node))
 }
 
 /// The ask of a media output of surface `key` of pane `pane`
@@ -1495,6 +1512,7 @@ impl Views {
 		let mut typed = String::new();
 		let mut escape = false;
 		let mut presses = Vec::new();
+		let mut sent = false;
 		for m in &mut self.mounted {
 			let Some(surface) = term.screen().surfaces().get(m.key) else {
 				continue;
@@ -1553,6 +1571,13 @@ impl Views {
 			};
 			let outs = m.held.drain(..).chain(m.view.take());
 			for out in outs.chain(send.map(Output::Event)) {
+				if cx.look.phone
+					&& !waits
+					&& !block
+					&& let Output::Event(event) = &out
+				{
+					sent |= sends_to_end(term.screen().surfaces(), m.key, event);
+				}
 				match out {
 					Output::Event(event) if waits && sends(term.screen().surfaces(), m.key, &event) => {
 						m.send = Some(event);
@@ -1802,6 +1827,11 @@ impl Views {
 			for event in events {
 				self.hear(event);
 			}
+		}
+		// What a phone's Send sent shows, as after a plain Return: a jump to a
+		// prompt leaves the view where it is until then ([`Grid::follows`]).
+		if sent {
+			grid.scroll_to_end(ui, term);
 		}
 		for (key, id, span, at) in reveals {
 			self.reveal(ui, grid, term, key, &id, span, match at {

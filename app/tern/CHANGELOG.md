@@ -37,6 +37,7 @@ versions (`src/changelog.rs`).
 #### iOS & Android
 
 - The button for returning to the latest message on a phone was missing when you scrolled back less than a screen; it is now a small round arrow
+- Tapping Send on a phone while scrolled back left your message and its reply out of view
 
 ## 1.0.7
 
