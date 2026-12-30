@@ -99,7 +99,7 @@ pub struct Tab {
 	/// The message pane's text after its last run.
 	pub message: results::Message,
 	/// The block document on its file.
-	handle: Option<DocHandle>,
+	pub(super) handle: Option<DocHandle>,
 	/// The document's `disk_seq` last seen.
 	disk_seq: u64,
 	/// Waits for the document's text (edits are refused meanwhile).
@@ -328,8 +328,9 @@ fn find_mut(app: &mut Tern, id: u64, key: u32) -> Option<&mut Tab> {
 }
 
 /// Closes document `h` of block `id` unless a tab still reads or writes
-/// it (tabs on the same file share it).
-fn release(app: &mut Tern, id: u64, h: DocHandle) {
+/// it (tabs on the same file share it). `close`: [`file::close_document`]
+/// for a tab's own file, [`file::drop_document`] for one it only saved to.
+fn release(app: &mut Tern, id: u64, h: DocHandle, close: fn(&mut Tern, DocHandle)) {
 	let used = app
 		.stage
 		.registered::<crate::view::sqlite::SqliteView>(id)
@@ -340,7 +341,7 @@ fn release(app: &mut Tern, id: u64, h: DocHandle) {
 				.any(|t| t.handle == Some(h) || t.saving.as_ref().is_some_and(|s| s.handle == h))
 		});
 	if !used {
-		file::close_document(app, h);
+		close(app, h);
 	}
 }
 
@@ -773,7 +774,12 @@ pub fn answer_unsaved(app: &mut Tern, id: u64, key: u32, button: usize) {
 			}
 			save(app, id, Some(key), false);
 		},
-		1 => close(app, id, key),
+		1 => {
+			if let Some(h) = find(app, id, key).and_then(|t| t.handle) {
+				file::forgo_document(app, h);
+			}
+			close(app, id, key);
+		},
 		_ => {},
 	}
 }
@@ -795,7 +801,7 @@ pub fn close_after_stop(app: &mut Tern, id: u64, key: u32) {
 /// fresh `SQL 1`.
 pub fn close(app: &mut Tern, id: u64, key: u32) {
 	complete::close(app, id);
-	let (last, docs) = {
+	let (last, own, saving) = {
 		let Tern { ui, stage, .. } = app;
 		let Some(view) = stage.registered_mut::<crate::view::sqlite::SqliteView>(id) else {
 			return;
@@ -809,10 +815,14 @@ pub fn close(app: &mut Tern, id: u64, key: u32) {
 		if x.current > i || x.current >= x.tabs.len() {
 			x.current = x.current.saturating_sub(1);
 		}
-		(x.tabs.is_empty(), [tab.handle, tab.saving.map(|s| s.handle)])
+		let saving = tab.saving.map(|s| s.handle);
+		(x.tabs.is_empty(), tab.handle, saving.filter(|h| tab.handle != Some(*h)))
 	};
-	for h in docs.into_iter().flatten() {
-		release(app, id, h);
+	if let Some(h) = own {
+		release(app, id, h, file::close_document);
+	}
+	if let Some(h) = saving {
+		release(app, id, h, file::drop_document);
 	}
 	if last {
 		if let Some(view) = app
@@ -1038,7 +1048,7 @@ pub fn save_to(app: &mut Tern, id: u64, key: u32, path: PathBuf) -> bool {
 		tab.saving = Some(Saving { handle: h, path, text });
 	}
 	if let Some(old) = pending.filter(|old| *old != h) {
-		release(app, id, old);
+		release(app, id, old, file::drop_document);
 	}
 	app.render();
 	true
@@ -1093,7 +1103,7 @@ fn saved(app: &mut Tern, id: u64, key: u32, state: SaveState) {
 					(close, old)
 				});
 			if let Some(old) = old {
-				release(app, id, old);
+				release(app, id, old, file::close_document);
 			}
 			stencil_kit::toast_level(
 				&mut app.ui,
@@ -1120,7 +1130,7 @@ fn saved(app: &mut Tern, id: u64, key: u32, state: SaveState) {
 			{
 				x.close_after_save = None;
 			}
-			release(app, id, s.handle);
+			release(app, id, s.handle, file::drop_document);
 			stencil_kit::toast_level(
 				&mut app.ui,
 				ToastLevel::Error,

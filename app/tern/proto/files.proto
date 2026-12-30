@@ -283,9 +283,9 @@ message Request {
     // The window's replica (`Reply.Meta.replica`): that copy alone closes.
     // 0 (an older window): not named, every copy it shows closes.
     uint64 replica = 2;
-    // The hub may hold unsaved changes the window never showed (the text had
-    // not all come, or the window was catching up with the hub): its user was
-    // not asked about them, so they stay.
+    // The hub may hold unsaved changes the window's user was not asked about
+    // (the text had not all come, the window was catching up with the hub, or
+    // it opened the file with them and only showed it): they stay.
     bool unseen = 3;
   }
   // What a path is: `Reply.Stat`.

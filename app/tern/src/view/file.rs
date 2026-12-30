@@ -242,8 +242,8 @@ pub use format::{format_document, format_selection};
 pub(super) use gitfiles::{parse_runs, set_synthetic_runs};
 use handles::*;
 pub use handles::{
-	change_document, close_document, document, document_save_state, open_document, replace_document,
-	revert_document, save_document,
+	change_document, close_document, document, document_save_state, drop_document, forgo_document,
+	open_document, replace_document, revert_document, save_document,
 };
 use loading::*;
 pub(crate) use lsp::request_format;

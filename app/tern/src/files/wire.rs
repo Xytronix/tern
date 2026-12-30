@@ -440,9 +440,9 @@ pub enum Request {
 		/// The replica id [`Reply::Meta`] gave it (0: an older window names
 		/// none).
 		replica: u64,
-		/// The hub may hold unsaved changes the window never showed (the text
-		/// had not all come, or the window was catching up with the hub):
-		/// nobody was asked about them, so they stay.
+		/// The hub may hold unsaved changes nobody was asked about (the text
+		/// had not all come, the window was catching up with the hub, or it
+		/// opened the file with them and only showed it): they stay.
 		unseen:  bool,
 	},
 	/// What `path` is: [`Reply::Stat`].

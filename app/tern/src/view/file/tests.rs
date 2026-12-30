@@ -2641,3 +2641,128 @@ fn a_waiting_path_click_ends_at_the_next_press_or_key() {
 	}
 	assert!(wrong.is_empty(), "opened, or did not, against the rule: {wrong:?}");
 }
+
+/// `:q!` drops unsaved text without a question, text a restart kept too.
+#[test]
+fn a_forced_vim_quit_discards_restored_text() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let journals = dir.path().join("buffers");
+	let file = file_in(dir.path(), "a.txt", "saved\n");
+	let start = || Arc::new(crate::files::hub::Hub::start(Some(journals.clone())).expect("hub"));
+	let old = start();
+	let mut before = client::Files::new();
+	before.in_process(LOCAL, &old);
+	let doc = before.open(&file, true);
+	hear(&mut before, "the load", |e| matches!(e, FileEvent::Loaded { .. }));
+	before.edit(doc, &ChangeSet::insert(6, 0, "typed "));
+	drop(before);
+	drop(old);
+
+	let (mut app, _) = window_on(&start(), dir.path());
+	for shown in ["typed saved\n", "saved\n"] {
+		let block = open(&mut app, Open::new(file.clone(), Where::Beside)).expect("a block");
+		until(&mut app, "the text", |app| load(app, block) == Some(Load::Ready));
+		assert_eq!(text(&app, block).as_deref(), Some(shown));
+		code_host::vim_ex(&mut app, block, stencil_vim::ExCommand::Quit { force: true });
+		assert!(app.session.pane(block).is_none(), "it closes");
+	}
+}
+
+/// A notebook's checkpoint is read for a revert and written by a save, and no
+/// question is about its file: unsaved text a restart kept for it goes.
+#[test]
+fn a_notebook_checkpoint_leaves_no_restored_text() {
+	use crate::view::{keymap::NotebookChord, notebook};
+
+	let play = |app: &mut Tern, what: &str, done: &mut dyn FnMut(&mut Tern) -> bool| {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !done(app) {
+			assert!(Instant::now() < deadline, "gave up on {what}: {}", notebook::state(app));
+			poll(app);
+			notebook::poll(app);
+			app.render();
+			thread::sleep(Duration::from_millis(5));
+		}
+	};
+	let cell = |source: &str| {
+		serde_json::json!({
+			"cells": [{
+				"cell_type": "markdown", "id": "one", "metadata": {}, "source": [source],
+			}],
+			"metadata": {}, "nbformat": 4, "nbformat_minor": 5,
+		})
+		.to_string()
+	};
+	for chord in [NotebookChord::RevertCheckpoint, NotebookChord::Save] {
+		let dir = tempfile::tempdir().expect("tmp");
+		let journals = dir.path().join("buffers");
+		let file = file_in(dir.path(), "a.ipynb", &cell("notebook"));
+		let checkpoint = crate::notebook::checkpoint(&file.path);
+		std::fs::create_dir(checkpoint.parent().expect("a folder")).expect("the folder");
+		let saved = cell("checkpoint");
+		std::fs::write(&checkpoint, &saved).expect("the checkpoint");
+		let checkpoint = FileRef::local(checkpoint);
+		let start = || Arc::new(crate::files::hub::Hub::start(Some(journals.clone())).expect("hub"));
+		let old = start();
+		let mut before = client::Files::new();
+		before.in_process(LOCAL, &old);
+		let doc = before.open(&checkpoint, true);
+		hear(&mut before, "the load", |e| matches!(e, FileEvent::Loaded { .. }));
+		before.edit(doc, &ChangeSet::replace(saved.len(), 0..saved.len(), cell("typed")));
+		drop(before);
+		drop(old);
+		// Changed since: the save of the checkpoint is refused.
+		let disk = cell("changed");
+		std::fs::write(&checkpoint.path, &disk).expect("the checkpoint");
+
+		let hub = start();
+		let (mut app, _) = window_on(&hub, dir.path());
+		let id = notebook::open_file(&mut app, file, Where::Beside).expect("a notebook");
+		play(&mut app, "the notebook", &mut |app| {
+			notebook::state(app).to_string().contains("notebook\"")
+		});
+		let reverts = chord == NotebookChord::RevertCheckpoint;
+		if reverts {
+			// Asks once it knows of the checkpoint.
+			play(&mut app, "the question", &mut |app| {
+				notebook::run_chord(app, chord);
+				app.system.dialogs().next().is_some()
+			});
+			let question = app.system.dialogs().next().expect("the question");
+			let revert = DialogResult::Message { button: 0, checked: false };
+			stencil_window::system::answer_dialog(&mut app, question, revert);
+			play(&mut app, "the revert", &mut |app| {
+				notebook::state(app).to_string().contains("typed")
+			});
+		} else {
+			app.session.focus(id);
+			notebook::run_chord(&mut app, chord);
+			play(&mut app, "the checkpoint opening", &mut |app| {
+				app.files.handles.iter().any(|b| b.file == checkpoint)
+			});
+		}
+		play(&mut app, "the checkpoint closing", &mut |app| {
+			!app.files.handles.iter().any(|b| b.file == checkpoint)
+		});
+
+		let mut other = client::Files::new();
+		other.in_process(LOCAL, &hub);
+		let doc = other.open(&checkpoint, true);
+		let mut left = String::new();
+		let deadline = Instant::now() + Duration::from_secs(10);
+		let mut loaded = false;
+		while !loaded {
+			assert!(Instant::now() < deadline, "gave up waiting for the checkpoint");
+			for event in other.poll() {
+				match event {
+					FileEvent::Chunk { doc: d, text, .. } if d == doc => {
+						left.push_str(&text.to_string());
+					},
+					FileEvent::Loaded { .. } => loaded = true,
+					_ => {},
+				}
+			}
+		}
+		assert_eq!(left, disk, "reverts: {reverts}");
+	}
+}

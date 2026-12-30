@@ -670,6 +670,8 @@ struct Doc {
 	resuming: Option<u64>,
 	/// The hub refused its changes.
 	refused:  bool,
+	/// Its user let go of its unsaved changes ([`Files::forgo`]).
+	forgone:  bool,
 }
 
 /// The window's file contents on every host (see the [module docs](self)).
@@ -857,6 +859,7 @@ impl Files {
 			settling: false,
 			resuming: None,
 			refused: false,
+			forgone: false,
 		});
 		self.tickets.insert(doc, Ticket::Open);
 		self.ask(file.host, doc, Request::Open { id: doc, path, create });
@@ -1521,7 +1524,16 @@ impl Files {
 	/// Drops `doc`'s unsaved changes: its text becomes the disk's (as an
 	/// [`FileEvent::Edited`] from [`Origin::Disk`]).
 	pub fn revert(&mut self, doc: u64) {
+		self.forgo(doc);
 		self.hold(doc, Held::Revert);
+	}
+
+	/// The user was asked about `doc`'s unsaved changes and does not save
+	/// them: closing it may drop them, those it was opened with included.
+	pub fn forgo(&mut self, doc: u64) {
+		if let Some(d) = self.docs.get_mut(&doc) {
+			d.forgone = true;
+		}
 	}
 
 	/// Reads `doc`'s file again in `encoding` (an `encoding_rs` label),
@@ -1531,7 +1543,8 @@ impl Files {
 	}
 
 	/// The window no longer shows `doc`: the last window closing a file
-	/// drops its buffer, saved or not (ask before closing a dirty one).
+	/// drops its buffer, saved or not (ask before closing a dirty one), unless
+	/// it holds unsaved changes nobody was asked about ([`Self::unseen`]).
 	pub fn close(&mut self, doc: u64) {
 		if let Some(Ticket::Watch(host, ..)) = self.tickets.get(&doc) {
 			if let Some(link) = self.links.get(host) {
@@ -1557,15 +1570,15 @@ impl Files {
 		self.let_go(doc);
 	}
 
-	/// Whether the hub of `doc` may hold unsaved changes this window never
-	/// showed, so did not ask about: its text has not all come, or it had none
-	/// when its link went and has not heard from the hub since.
+	/// Whether the hub of `doc` may hold unsaved changes nobody here was asked
+	/// about: its text has not all come, it had none when its link went and has
+	/// not heard from the hub since, or it came with them ([`Doc::unasked`]).
 	fn unseen(&self, doc: u64) -> bool {
 		matches!(self.tickets.get(&doc), Some(Ticket::Open))
 			|| self
 				.docs
 				.get(&doc)
-				.is_some_and(|d| d.resuming.is_some() && !d.dirty())
+				.is_some_and(|d| d.resuming.is_some() && !d.dirty() || d.unasked())
 	}
 
 	/// Drops closed document `doc` and the requests it has in flight.
@@ -1658,7 +1671,7 @@ impl Files {
 		if !d.sync.is_synced() || d.keeps() && link.recovers() || d.settling {
 			return;
 		}
-		let unseen = matches!(self.tickets.get(&doc), Some(Ticket::Open));
+		let unseen = matches!(self.tickets.get(&doc), Some(Ticket::Open)) || d.unasked();
 		let mut closed = false;
 		for held in std::mem::take(&mut d.held) {
 			closed |= matches!(held, Held::Close);
@@ -2313,6 +2326,8 @@ impl Doc {
 		}
 		self.sync = ot::Client::new(version);
 		self.clean = meta.clean.then_some(version);
+		// The answer was about the text before, unless only the close is left.
+		self.forgone &= self.held.iter().any(|h| matches!(h, Held::Close));
 		self.base = meta.disk;
 		self.loaded = false;
 		self.latest = None;
@@ -2330,6 +2345,13 @@ impl Doc {
 		} else {
 			self.settling = true;
 		}
+	}
+
+	/// Whether its text came with unsaved changes (left by a restart or another
+	/// window) that were neither saved nor let go of since. A hover card or a
+	/// notebook shows them without asking about them as it closes.
+	fn unasked(&self) -> bool {
+		self.clean.is_none() && !self.forgone && !self.is_note()
 	}
 
 	/// Whether the user has text to save: never in a note.

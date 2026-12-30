@@ -16,7 +16,7 @@ use stencil_window::system::{MessageBox, MessageKind};
 use super::{Asked, run, tabs};
 use crate::{
 	session::{Pane, sqlite::Target},
-	view::{Tern, ask::Question, sqlite::project},
+	view::{Tern, ask::Question, file, sqlite::project},
 };
 
 /// One question before the close.
@@ -317,6 +317,7 @@ pub fn cancel(app: &mut Tern, id: u64) {
 /// Don't Save: closing may lose the tabs the question was about, as they
 /// were when it asked; the close goes on.
 fn let_go(app: &mut Tern, id: u64) {
+	let mut files = Vec::new();
 	if let Some(x) = app
 		.stage
 		.registered_mut::<crate::view::sqlite::SqliteView>(id)
@@ -326,8 +327,12 @@ fn let_go(app: &mut Tern, id: u64) {
 		for (key, version) in std::mem::take(&mut guard.asked) {
 			if let Some(i) = x.index(key) {
 				x.tabs[i].let_go = Some(version);
+				files.extend(x.tabs[i].handle);
 			}
 		}
+	}
+	for h in files {
+		file::forgo_document(app, h);
 	}
 	next(app, id);
 }

@@ -115,7 +115,7 @@ fn start_io(app: &mut Tern, id: u64, path: PathBuf, job: Job) {
 		.registered_mut::<crate::view::sqlite::SqliteView>(id)
 		.and_then(|v| v.project_io.replace(Io { handle, path, job }));
 	if let Some(old) = old.filter(|o| o.handle != handle) {
-		file::close_document(app, old.handle);
+		file::drop_document(app, old.handle);
 	}
 }
 
@@ -175,7 +175,7 @@ pub fn poll(app: &mut Tern, id: u64) -> bool {
 	else {
 		return false;
 	};
-	file::close_document(app, handle);
+	file::drop_document(app, handle);
 	match job {
 		Job::Read { open } => {
 			if let Some(view) = app

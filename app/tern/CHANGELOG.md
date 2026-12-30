@@ -19,6 +19,7 @@ versions (`src/changelog.rs`).
 - A file closed while it was still opening and then opened again could stay empty or never finish saving
 - Closing a file while it was still opening, or as its host came back, could delete unsaved changes to it that Tern had kept
 - Unsaved changes you discarded by closing a file as its host came back could show again the next time you opened it
+- Previewing a file in the Files pane, or opening it as a notebook, board or SQL file, could delete unsaved changes kept from before a restart
 
 ## 1.0.7
 

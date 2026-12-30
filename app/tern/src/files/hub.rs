@@ -5497,11 +5497,13 @@ mod tests {
 	}
 
 	/// A window closes a file whose unsaved text no window shows, the hub
-	/// having sent all of it: before the window hears of it or has its end, the
-	/// text stays; once it has all, the text goes with the window.
+	/// having sent all of it: the text stays, whether the window heard of it,
+	/// has its end or not, unless its user was asked and let go of it.
 	#[test]
-	fn unsaved_text_stays_when_a_window_closes_before_it_came() {
-		let kept = [(false, false), (true, true), (true, false)].map(|(heard, cut)| {
+	fn unsaved_text_stays_when_a_window_closes_it_unasked() {
+		let cases =
+			[(false, false, false), (true, true, false), (true, false, false), (true, false, true)];
+		let kept = cases.map(|(heard, cut, asked)| {
 			let (_dir, file) = five_bytes();
 			let mut hub = Stepped::new(true);
 			hub.cut = cut;
@@ -5518,6 +5520,9 @@ mod tests {
 				hub.handle(text);
 			}
 			window.poll().for_each(drop);
+			if asked {
+				window.forgo(doc);
+			}
 			if heard {
 				window.close(doc);
 			}
@@ -5527,7 +5532,7 @@ mod tests {
 			lingers(&mut hub.state);
 			hub.state.files.contains_key(&SHOWN)
 		});
-		assert_eq!(kept, [true, true, false]);
+		assert_eq!(kept, [true, true, true, false]);
 	}
 
 	/// The hub restarts with a file's unsaved text, and the window closes the

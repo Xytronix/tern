@@ -381,6 +381,9 @@ pub(in crate::view) fn vim_ex(app: &mut Tern, id: u64, cmd: stencil_vim::ExComma
 			}
 		},
 		ExCommand::Quit { force: true } => {
+			if let Some(doc) = app.files.doc_of_block(id).map(|d| d.id) {
+				app.files.client.forgo(doc);
+			}
 			close_now(app, id);
 		},
 		ExCommand::Quit { force: false } => {

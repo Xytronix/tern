@@ -186,6 +186,14 @@ pub fn revert_document(app: &mut Tern, h: DocHandle) {
 	}
 }
 
+/// The user answered Don't Save about handle `h`'s document: closing it may
+/// drop its unsaved changes. Another block showing it keeps them.
+pub fn forgo_document(app: &mut Tern, h: DocHandle) {
+	if let Some(doc) = app.files.doc_of_handle(h).map(|d| d.id) {
+		app.files.client.forgo(doc);
+	}
+}
+
 /// Closes handle `h` once the text and save it gave before the document
 /// loaded are sent; the document closes when no file block shows it and
 /// no other handle binds it.
@@ -199,6 +207,25 @@ pub fn close_document(app: &mut Tern, h: DocHandle) {
 		app.files.remove_handle(h);
 	}
 	app.files.close_unused();
+}
+
+/// [`close_document`] for a file read or written in passing.
+///
+/// No later question is about it: its unsaved changes go with it, those it
+/// was opened with included, unless a file block or another handle has the
+/// document.
+pub fn drop_document(app: &mut Tern, h: DocHandle) {
+	if let Some(doc) = app.files.doc_of_handle(h).map(|d| d.id)
+		&& !app.files.blocks.iter().any(|s| s.doc == doc)
+		&& !app
+			.files
+			.handles
+			.iter()
+			.any(|b| b.handle != h && b.doc == Some(doc))
+	{
+		app.files.client.forgo(doc);
+	}
+	close_document(app, h);
 }
 
 /// Hands a change already in document `doc`'s text to its hub and marks

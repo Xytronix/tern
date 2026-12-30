@@ -723,7 +723,7 @@ fn poll_checkpoint(app: &mut Tern, id: u64) -> bool {
 			None
 		},
 	};
-	file::close_document(app, h);
+	file::drop_document(app, h);
 	if let Some(f) = file_mut(app, id) {
 		f.writing = None;
 		if stamp.is_some() {
@@ -837,7 +837,8 @@ fn save_as(app: &mut Tern, id: u64, path: &Path, rename: bool) {
 			.registered_mut::<crate::view::notebook::NotebookView>(id)
 			.and_then(|v| v.file.take())
 		{
-			file::close_document(app, f.handle);
+			// A save there failed: what it wrote is no change to that file.
+			file::drop_document(app, f.handle);
 		}
 		if let Some(view) = app
 			.stage
@@ -933,7 +934,7 @@ fn poll_revert(app: &mut Tern, id: u64) -> bool {
 	if let Some(f) = file_mut(app, id) {
 		f.revert = None;
 	}
-	file::close_document(app, h);
+	file::drop_document(app, h);
 	let waker = crate::view::file::editor_host::waker(app);
 	match result {
 		Ok(nb) => {
@@ -1474,6 +1475,9 @@ fn answer_close(app: &mut Tern, blocks: &[(u64, u64)], then: Then, button: usize
 		{
 			view.let_go = Some(asked);
 			view.closing = None;
+			if let Some(h) = view.file.as_ref().map(|f| f.handle) {
+				file::forgo_document(app, h);
+			}
 		}
 	}
 	if saves.is_empty() {
