@@ -568,7 +568,11 @@ pub enum Update {
 	},
 	/// Tern restarts ([`wire::Reply::Relaunch`]; for a window that said it
 	/// starts again when asked, [`Client::offer_relaunch`]).
-	Relaunch,
+	Relaunch {
+		/// A command line asked, not the tray: Tern comes to the front
+		/// again only if it was there.
+		background: bool,
+	},
 	/// The restart a [`Update::Relaunch`] announced failed, with why
 	/// ([`wire::Reply::RestartFailed`]): the window stays.
 	RestartFailed(String),

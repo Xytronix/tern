@@ -40,10 +40,11 @@ impl Session {
 	}
 
 	/// Host `host`'s daemon asked for a restart: only this machine's
-	/// restarts the window.
-	pub(super) const fn hear_relaunch(&mut self, host: HostId) {
+	/// restarts the window. `background`: a command line asked, not the
+	/// tray.
+	pub(super) const fn hear_relaunch(&mut self, host: HostId, background: bool) {
 		if host == LOCAL && self.daemon.relaunches {
-			self.out.relaunch = true;
+			self.out.relaunch = Some(background);
 		}
 	}
 

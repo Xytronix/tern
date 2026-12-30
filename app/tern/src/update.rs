@@ -173,6 +173,10 @@ const RESTART_FROM_ENV: &str = "TERN_RESTARTED_FROM";
 /// numbers, the first window's empty), for [`restored_windows`].
 const RESTART_WINDOWS_ENV: &str = "TERN_RESTARTED_WINDOWS";
 
+/// Set on the Tern [`relaunch`] starts when its windows open behind the
+/// app in front ([`Place::behind`]), for [`restarted_behind`].
+const RESTART_BEHIND_ENV: &str = "TERN_RESTARTED_BEHIND";
+
 /// Restart to Update started this process and nothing took that yet
 /// ([`restarted`]).
 static RESTARTED: AtomicBool = AtomicBool::new(false);
@@ -184,6 +188,10 @@ static RESTARTED_FROM: OnceLock<Option<u32>> = OnceLock::new();
 /// The window keys of the windows that restarted into this process
 /// ([`RESTART_WINDOWS_ENV`]); unset for a Tern an older build started.
 static RESTARTED_WINDOWS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// The windows this process restores open behind the app in front
+/// ([`restarted_behind`]).
+static RESTARTED_BEHIND: AtomicBool = AtomicBool::new(false);
 
 /// This process has started Tern again ([`relaunch`]).
 static RELAUNCHED: AtomicBool = AtomicBool::new(false);
@@ -2558,28 +2566,35 @@ pub enum Relaunch {
 	Update,
 }
 
-/// Where the windows of the Tern a restart starts open ([`relaunch`]): on
-/// Linux under Hyprland, the special workspace (a scratchpad, a drop-down
-/// console) this process's windows are on; elsewhere, and for windows on
-/// regular workspaces, where the system puts a new window.
+/// Where the windows of the Tern a restart starts open ([`relaunch`]).
+///
+/// Behind the app in front when the restart must not interrupt it (macOS),
+/// and on Linux under Hyprland, the special workspace (a scratchpad, a
+/// drop-down console) this process's windows are on; else where the system
+/// puts a new window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Place {
 	/// The special workspace ([`hyprland::special_workspace`]).
 	#[cfg(target_os = "linux")]
 	workspace: Option<String>,
+	/// Behind the app in front, without taking the front from it. Only
+	/// macOS heeds it.
+	behind:    bool,
 }
 
 impl Place {
 	/// Where this process's windows are now: ask while they are open (it
-	/// asks the window manager).
+	/// asks the window manager). `behind`: the new ones open behind the app
+	/// in front.
 	#[cfg_attr(
 		not(target_os = "linux"),
 		expect(clippy::missing_const_for_fn, reason = "only Linux asks the window manager")
 	)]
-	pub fn current() -> Self {
+	pub fn current(behind: bool) -> Self {
 		Self {
 			#[cfg(target_os = "linux")]
-			workspace:                             hyprland::special_workspace(std::process::id()),
+			workspace: hyprland::special_workspace(std::process::id()),
+			behind,
 		}
 	}
 }
@@ -2629,6 +2644,9 @@ pub fn relaunch(why: Relaunch, windows: &[String], place: &Place) -> Result<(), 
 	if !windows.is_empty() {
 		command.env(RESTART_WINDOWS_ENV, windows.join(","));
 	}
+	if place.behind {
+		command.env(RESTART_BEHIND_ENV, "1");
+	}
 	// Home, where launchers start Tern: on Linux any other directory is a
 	// file manager's folder, which would get a tab beside the sessions the
 	// relaunch reopens.
@@ -2653,8 +2671,6 @@ pub fn relaunch(why: Relaunch, windows: &[String], place: &Place) -> Result<(), 
 			),
 		}
 	}
-	#[cfg(not(target_os = "linux"))]
-	let _ = place;
 	#[cfg(unix)]
 	{
 		use std::os::unix::process::CommandExt as _;
@@ -2693,10 +2709,10 @@ pub fn relaunch(why: Relaunch, windows: &[String], place: &Place) -> Result<(), 
 /// Remembers whether, and from which window, a restart started this
 /// process.
 ///
-/// Takes [`RESTARTED_ENV`], [`RESTART_FROM_ENV`] and
-/// [`RESTART_WINDOWS_ENV`] out of its environment, so the daemon, windows
-/// and shells it starts don't inherit them. `main` calls it first, before
-/// any other thread runs.
+/// Takes [`RESTARTED_ENV`], [`RESTART_FROM_ENV`],
+/// [`RESTART_WINDOWS_ENV`] and [`RESTART_BEHIND_ENV`] out of its
+/// environment, so the daemon, windows and shells it starts don't inherit
+/// them. `main` calls it first, before any other thread runs.
 pub fn take_restart_marker() {
 	let from = std::env::var(RESTART_FROM_ENV)
 		.ok()
@@ -2711,11 +2727,15 @@ pub fn take_restart_marker() {
 	if restarted || from.is_some() {
 		let _ = RESTARTED_FROM.set(from);
 	}
+	if std::env::var_os(RESTART_BEHIND_ENV).is_some() {
+		RESTARTED_BEHIND.store(true, Ordering::Relaxed);
+	}
 	// SAFETY: `main` calls this before any other thread runs.
 	unsafe {
 		std::env::remove_var(RESTARTED_ENV);
 		std::env::remove_var(RESTART_FROM_ENV);
 		std::env::remove_var(RESTART_WINDOWS_ENV);
+		std::env::remove_var(RESTART_BEHIND_ENV);
 	}
 }
 
@@ -2728,6 +2748,19 @@ pub fn take_restart_marker() {
 /// `None` for a Tern nobody restarted, or one an older build started.
 pub fn restored_windows() -> Option<Vec<String>> {
 	RESTARTED_WINDOWS.get().cloned()
+}
+
+/// Whether the windows this process restores open behind the app in front:
+/// a restart nobody at the screen asked for started it, and nothing asked
+/// for Tern since ([`come_forward`]).
+pub fn restarted_behind() -> bool {
+	RESTARTED_BEHIND.load(Ordering::Relaxed)
+}
+
+/// The user asked for one of this process's windows: those it opens from
+/// now on come to the front.
+pub fn come_forward() {
+	RESTARTED_BEHIND.store(false, Ordering::Relaxed);
 }
 
 /// Whether another Tern already took over for the window this process

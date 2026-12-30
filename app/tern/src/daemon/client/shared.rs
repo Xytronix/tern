@@ -1423,7 +1423,7 @@ impl Shared {
 				let conn = self.meta.conn.load(Ordering::Relaxed);
 				self.push(Update::LiveCall { pane, call, ask, conn });
 			},
-			Reply::Relaunch => self.push(Update::Relaunch),
+			Reply::Relaunch { background } => self.push(Update::Relaunch { background }),
 			Reply::RestartFailed { error } => self.push(Update::RestartFailed(error)),
 			// A tray reading its summaries hears through their feed ending,
 			// as when the connection does.

@@ -48,6 +48,10 @@ versions (`src/changelog.rs`).
 - Switching to or away from Tern's window, or starting a performance report, stuttered with a long chat open
 - Very long chats with thousands of thoughts no longer stutter with every new message
 
+#### macOS
+
+- `tern restart` run by a script or an agent no longer brings Tern in front of the app you are using
+
 ## 1.0.7
 
 ### Changed

@@ -52,6 +52,27 @@ pub fn user_idle() -> Option<Duration> {
 	}
 }
 
+/// Whether the app is the active one: the user works in it, whichever of its
+/// windows, sheets or panels has the keyboard.
+///
+/// A document's focus does not tell: a sheet over its window takes that
+/// away. Ask on the main thread. Only macOS says; elsewhere false.
+#[must_use]
+#[cfg_attr(
+	not(target_os = "macos"),
+	expect(clippy::missing_const_for_fn, reason = "the macOS body asks the system")
+)]
+pub fn app_active() -> bool {
+	#[cfg(target_os = "macos")]
+	{
+		crate::mac::app_active()
+	}
+	#[cfg(not(target_os = "macos"))]
+	{
+		false
+	}
+}
+
 /// The longest gap between the presses of a double click: the user's setting
 /// on macOS and Windows, elsewhere the one this crate counts clicks by (iOS
 /// counts taps itself and tells no interval).

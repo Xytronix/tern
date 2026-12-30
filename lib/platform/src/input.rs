@@ -291,7 +291,9 @@ pub enum Event {
 	Fullscreen(bool),
 	/// The window left the screen: covered, minimized or its app hidden. No
 	/// frame may run until it is back (a display link stops with it), so
-	/// what a frame would let go of goes now.
+	/// what a frame would let go of goes now. Only a window that opened
+	/// behind the others and still starts gets frames meanwhile
+	/// ([`WindowOptions::behind`](crate::WindowOptions::behind)).
 	#[cfg(target_os = "macos")]
 	OutOfSight,
 	/// The system is short of memory: the window lets go of the GPU caches it

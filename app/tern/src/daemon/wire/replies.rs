@@ -560,7 +560,12 @@ pub enum Reply {
 	},
 	/// Tern restarts ([`Request::Restart`]): quit and start again as
 	/// installed, as Restart Tern does.
-	Relaunch,
+	Relaunch {
+		/// A command line asked, not the tray: Tern comes to the front
+		/// again only if it was there (level 105; false from an older
+		/// daemon).
+		background: bool,
+	},
 	/// The answer to [`Request::Restart`] `id`.
 	Restart {
 		/// The request.

@@ -191,6 +191,9 @@ pub struct DocWindow<D: Doc> {
 	/// Where the window's GPU setup stands: an error in it refuses the
 	/// window ([`Self::refuse`]).
 	setup:                  Setup,
+	/// It opened behind the others ([`paints`]).
+	#[cfg(target_os = "macos")]
+	behind:                 bool,
 	/// Its place among the windows told of refused ones, from attach.
 	told:                   Option<Told>,
 	/// A document update still eligible to paint if a drawable comes back
@@ -760,6 +763,18 @@ const fn on_screen(_: &Host) -> bool {
 	true
 }
 
+/// Whether a window's frame paints: while the window shows `on_screen`, and
+/// until its first frame presented (`setup`) when it opened `behind` the
+/// others ([`WindowOptions::behind`]).
+///
+/// The launch turns interactive with that frame ([`perf::interactive`]),
+/// which must not wait until the user uncovers the window. The surface takes
+/// a window's first frame wherever the window is.
+#[cfg(any(test, target_os = "macos"))]
+const fn paints(on_screen: bool, behind: bool, setup: &Setup) -> bool {
+	on_screen || (behind && matches!(setup, Setup::Pending))
+}
+
 /// Lets go of what `renderer` keeps out of sight and unused too long, all of
 /// it when the system is `short` of memory, and asks for the frame that does
 /// so next. Turns that draw nothing run it too, in idle windows and in
@@ -978,6 +993,8 @@ impl<D: Doc> DocWindow<D> {
 			trim_waits: false,
 			lost: false,
 			setup,
+			#[cfg(target_os = "macos")]
+			behind: options.behind,
 			told: None,
 			held: None,
 			prepared: None,
@@ -2567,6 +2584,8 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		self.perf.set_refresh_ms((time.target - time.now) * 1000.0);
 		self.sync_locale();
 		let visible = on_screen(host);
+		#[cfg(target_os = "macos")]
+		let visible = paints(visible, self.behind, &self.setup);
 		// Do not queue more work behind two GPU frames. A full drawable
 		// pool alone does not imply the GPU is behind: the display can be
 		// a refresh deeper even after all the GPU work has finished.
@@ -2996,6 +3015,16 @@ mod pacing_tests {
 		assert!(!unpaced_hold(&mut since, 1.031, true), "ready again: draws");
 		assert_eq!(since, None);
 		assert!(unpaced_hold(&mut since, 2.0, false), "a new hold starts afresh");
+	}
+
+	/// A launch behind a covering window turns interactive with its first
+	/// frame; from then on it paints only in sight, like any window.
+	#[test]
+	fn a_covered_window_that_opened_behind_paints_its_first_frame_only() {
+		assert!(paints(false, true, &Setup::Pending), "its first frame");
+		assert!(!paints(false, true, &Setup::Done), "covered since");
+		assert!(paints(true, true, &Setup::Done), "uncovered");
+		assert!(!paints(false, false, &Setup::Pending), "a window that opened in front");
 	}
 
 	#[test]

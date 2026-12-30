@@ -27,7 +27,8 @@ use objc2_app_kit::{
 	NSMenu, NSMenuItem, NSResponder, NSScreen, NSTextCursorAccessoryPlacement, NSTextInputClient,
 	NSTouch, NSTouchPhase, NSTouchTypeMask, NSTrackingArea, NSTrackingAreaOptions, NSView,
 	NSViewFrameDidChangeNotification, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
-	NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+	NSWindowOcclusionState, NSWorkspace,
+	NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 #[cfg(feature = "tray")]
 use objc2_app_kit::{NSCellImagePosition, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
@@ -58,7 +59,7 @@ use super::{
 use crate::Tray;
 use crate::{
 	App, Chrome, Cursor, DRect, DSize, DVec2, Decorations, DragData, DragOps, DropOp, EditCommand,
-	Event, FrameTime, Image, Key, Menu, Modifiers, Pointer, PointerButton, Vec2,
+	Event, FrameTime, Image, Key, Menu, Modifiers, Pointer, PointerButton, Vec2, behind::Behind,
 	input::utf16_to_byte,
 };
 
@@ -82,6 +83,9 @@ pub struct ViewConfig {
 	pub translucent:      bool,
 	/// Whether AppKit displays caret accessories for this text input client.
 	pub text_accessories: bool,
+	/// Whether the window opened behind the others and still starts: a timer
+	/// runs its frames out of sight then ([`StencilView::follows_display`]).
+	pub behind:           Behind,
 }
 
 /// The app together with the host handle it is called with.
@@ -127,8 +131,9 @@ const RESIZE_STREAM: u64 = 2;
 const FALLBACK_HZ: f64 = 60.0;
 
 /// The view's vsync clock, paused while no frame is requested: the view's
-/// `CADisplayLink` (macOS 14 and later), or on macOS 13, whose views have no
-/// display link, a repeating `NSTimer` at the screen's refresh rate.
+/// `CADisplayLink`, or where that would not do
+/// ([`StencilView::follows_display`]) a repeating `NSTimer` at the screen's
+/// refresh rate.
 enum Clock {
 	/// The display link.
 	Link(Retained<CADisplayLink>),
@@ -156,17 +161,21 @@ impl Clock {
 		Self::Timer { timer, interval, paused: Cell::new(true), next: Cell::new(0.0) }
 	}
 
-	/// Replaces a display link or a timer whose interval changed, carrying
-	/// over its running state and any request made while creating the clock.
+	/// Replaces a display link, a timer whose interval changed or one a
+	/// display link takes over from, carrying over its running state and any
+	/// request made while creating the clock. `timer_hz`: the rate the new
+	/// clock's timer ticks at; `None` for a display link.
 	fn rebuild(
 		slot: &RefCell<Option<Self>>,
-		hz: f64,
+		timer_hz: Option<f64>,
 		frame_requested: &Cell<bool>,
 		make_clock: impl FnOnce() -> Self,
 	) -> bool {
 		let Some(old) = slot.borrow_mut().take_if(|clock| match clock {
 			Self::Link(_) => true,
-			Self::Timer { interval, .. } => (*interval - 1.0 / hz).abs() > 1e-6,
+			Self::Timer { interval, .. } => {
+				timer_hz.is_none_or(|hz| (*interval - 1.0 / hz).abs() > 1e-6)
+			},
 		}) else {
 			return false;
 		};
@@ -186,7 +195,7 @@ impl Clock {
 
 	/// Caps the link's ticks at `hz` a second (`None`: the display's own
 	/// rate), so a variable-refresh display can refresh slower while the
-	/// app's frames need no more. The timer (macOS 13) keeps its interval.
+	/// app's frames need no more. The timer keeps its interval.
 	fn set_rate(&self, hz: Option<f64>) {
 		let Self::Link(link) = self else {
 			return;
@@ -2357,13 +2366,57 @@ impl StencilView {
 		}
 	}
 
+	/// Whether the view's display link runs its frames, not a timer: `NSView`
+	/// has no link before macOS 14, and macOS may stop the link of a window
+	/// out of sight, whose app must finish starting all the same when it
+	/// opened behind the others ([`Behind`]).
+	fn follows_display(&self) -> bool {
+		self.respondsToSelector(sel!(displayLinkWithTarget:selector:))
+			&& (!self.ivars().config.behind.starting()
+				|| self.window().is_some_and(|window| {
+					window
+						.occlusionState()
+						.contains(NSWindowOcclusionState::Visible)
+				}))
+	}
+
+	/// The window went out of sight: a timer takes over the frames of one
+	/// that opened behind the others and still starts
+	/// ([`Self::follows_display`]).
+	pub(crate) fn out_of_sight(&self) {
+		if self.ivars().config.behind.starting() {
+			self.rebuild_clock();
+		}
+		self.dispatch(Event::OutOfSight);
+	}
+
+	/// The window came into sight: its display link takes over, bound to the
+	/// live display.
+	pub(crate) fn in_sight(&self) {
+		self.ivars().config.behind.seen();
+		self.rebuild_clock();
+	}
+
+	/// The launch finished: in sight, a window that opened behind the others
+	/// needs no timer any more.
+	pub(crate) fn launched(&self) {
+		let visible = self.window().is_some_and(|window| {
+			window
+				.occlusionState()
+				.contains(NSWindowOcclusionState::Visible)
+		});
+		if self.ivars().config.behind.launched(visible) {
+			self.rebuild_clock();
+		}
+	}
+
 	/// Creates the paused vsync clock on the main run loop: the view's
-	/// display link, or where `NSView` has none (macOS 13) a timer at the
-	/// screen's refresh rate.
+	/// display link, or a timer at the screen's refresh rate
+	/// ([`Self::follows_display`]).
 	fn make_clock(&self, hz: f64) -> Clock {
 		let target: &AnyObject = self;
 		self.ivars().screen_hz.set(hz);
-		if self.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
+		if self.follows_display() {
 			// SAFETY: the target implements `stencilDisplayTick:` taking the
 			// CADisplayLink.
 			let link =
@@ -2379,7 +2432,7 @@ impl StencilView {
 			Clock::Link(link)
 		} else {
 			let interval = 1.0 / hz;
-			tracing::debug!(hz, "no display link (before macOS 14): frames follow a timer");
+			tracing::debug!(hz, "frames follow a timer, not a display link");
 			// SAFETY: the target implements `stencilClockTimerTick:` taking
 			// the NSTimer, and the timer retains it until invalidated
 			// (`detach`).
@@ -2397,15 +2450,16 @@ impl StencilView {
 	}
 
 	/// Rebinds the display link to the live display after wake or a screen
-	/// change. The macOS 13 timer only needs replacing if its interval
-	/// changed. A detached view has no clock to replace.
+	/// change. A timer only needs replacing if its interval changed or the
+	/// display link takes over. A detached view has no clock to replace.
 	pub(crate) fn rebuild_clock(&self) {
 		let iv = self.ivars();
 		if iv.clock.borrow().is_none() {
 			return;
 		}
 		let hz = self.screen_hz();
-		if Clock::rebuild(&iv.clock, hz, &iv.frame_requested, || self.make_clock(hz)) {
+		let timer_hz = (!self.follows_display()).then_some(hz);
+		if Clock::rebuild(&iv.clock, timer_hz, &iv.frame_requested, || self.make_clock(hz)) {
 			self.apply_frame_rate();
 		}
 	}
@@ -2964,7 +3018,7 @@ mod tests {
 
 			FRAME_PENDING.with(|pending| {
 				pending.set(true);
-				Clock::rebuild(&slot, 60.0, pending, || make_timer(60.0));
+				Clock::rebuild(&slot, Some(60.0), pending, || make_timer(60.0));
 				{
 					let current = slot.borrow();
 					let Some(Clock::Timer { timer, .. }) = current.as_ref() else {
@@ -2972,7 +3026,7 @@ mod tests {
 					};
 					assert_eq!(timer.fireDate().timeIntervalSinceReferenceDate(), deadline);
 				}
-				Clock::rebuild(&slot, 120.0, pending, || make_timer(120.0));
+				Clock::rebuild(&slot, Some(120.0), pending, || make_timer(120.0));
 			});
 
 			let run_loop = NSRunLoop::currentRunLoop();

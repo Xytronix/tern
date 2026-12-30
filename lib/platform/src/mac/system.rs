@@ -316,6 +316,11 @@ pub fn idle_seconds() -> f64 {
 	)
 }
 
+/// Whether the app is the active one; false off the main thread.
+pub fn app_active() -> bool {
+	MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
+}
+
 /// The longest gap between the clicks of a double click (System Settings ›
 /// Mouse › Double-click speed).
 pub fn double_click_time() -> Duration {

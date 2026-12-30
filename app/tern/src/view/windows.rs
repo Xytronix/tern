@@ -1057,6 +1057,8 @@ fn toggle(app: &mut Tern) {
 pub fn tray_asked(app: &mut Tern, what: crate::daemon::wire::Show) {
 	use crate::{daemon::wire::Show, session::hosts};
 
+	// Windows still to be restored behind another app come forward too.
+	crate::update::come_forward();
 	match what {
 		Show::Front => super::notices::bring_forward(app, None),
 		Show::Pane(pane) => {
@@ -1541,6 +1543,10 @@ fn show(
 		Open::Launch(launch) => launch.dir.clone(),
 		Open::Restore | Open::Quick => owner.session.settings.start_folder_dir(),
 	};
+	// Only a restart's own windows stay behind, and only until the user
+	// comes to Tern.
+	let behind =
+		matches!(action, Open::Restore) && crate::update::restarted_behind() && !any_focused(owner);
 	let mut session = crate::session::Session::new(crate::settings::Settings::load(), dir, false);
 	session.set_window_key(key);
 	if matches!(action, Open::Quick) {
@@ -1599,7 +1605,8 @@ fn show(
 		},
 		_ => {},
 	}
-	let _ = stencil_window::open_app(host, app, &super::window::options(), TARGET);
+	let options = stencil_platform::WindowOptions { behind, ..super::window::options() };
+	let _ = stencil_window::open_app(host, app, &options, TARGET);
 }
 
 /// What window `app` does about quitting now; `asked`: the last window

@@ -271,6 +271,8 @@ mod android_refresh;
 mod associations;
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(any(test, target_os = "macos"))]
+mod behind;
 #[cfg(feature = "camera")]
 pub mod camera;
 #[cfg(not(target_os = "android"))]
@@ -485,8 +487,8 @@ pub use stencil_math::{Rect, Size, Vec2};
 pub use system::OpenTarget;
 pub use system::{
 	AppPhase, Display, HapticCapability, HapticFeedback, HapticOutcome, HostError, KeepAwake,
-	PowerEvent, Progress, REVEAL, WindowAnchor, double_click_time, in_file_manager_label,
-	reveal_label, user_idle,
+	PowerEvent, Progress, REVEAL, WindowAnchor, app_active, double_click_time,
+	in_file_manager_label, reveal_label, user_idle,
 };
 #[cfg(feature = "notifications")]
 pub use system::{
@@ -664,6 +666,14 @@ pub struct WindowOptions {
 	/// Whether macOS shows its caret accessories in the window's own text input.
 	#[cfg(target_os = "macos")]
 	pub text_accessories: bool,
+	/// The window first shows behind every other window, without becoming key
+	/// or activating the app (macOS): for one nobody at the screen asked for.
+	/// The app hears a false [`Event::WindowFocus`] first, since a window
+	/// takes itself for focused until told otherwise. If the user switched
+	/// to the app before the window shows, it shows in front. Until it was
+	/// seen with its launch finished, its frames keep coming while other
+	/// windows cover it, so the app finishes starting. Elsewhere: no effect.
+	pub behind:           bool,
 }
 
 /// Who draws a window's title bar, controls and borders (`Host::decorations`,
@@ -866,6 +876,7 @@ impl Default for WindowOptions {
 			position: None,
 			#[cfg(target_os = "macos")]
 			text_accessories: true,
+			behind: false,
 		}
 	}
 }

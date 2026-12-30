@@ -643,7 +643,11 @@ impl<D: Doc, F: FnOnce(Rc<Gpu>, &WindowOptions) -> DocWindow<D>> Launch<D, F> {
 		window.attached(host);
 		#[cfg(target_os = "macos")]
 		if self.show_when_ready {
-			host.window().show(true);
+			if options.behind {
+				host.window().show_behind();
+			} else {
+				host.window().show(true);
+			}
 		}
 	}
 

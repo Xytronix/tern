@@ -933,7 +933,9 @@ impl From<&Reply> for pb::Reply {
 			Reply::Control { id, reply } => {
 				Kind::Control(reply::Control { id: *id, reply: reply.clone() })
 			},
-			Reply::Relaunch => Kind::Relaunch(reply::Relaunch {}),
+			Reply::Relaunch { background } => {
+				Kind::Relaunch(reply::Relaunch { background: *background })
+			},
 			Reply::RestartFailed { error } => {
 				Kind::RestartFailed(reply::RestartFailed { error: error.clone() })
 			},
@@ -1202,7 +1204,7 @@ impl TryFrom<pb::Reply> for Reply {
 			Kind::Open(m) => Self::Open { id: m.id, reply: m.reply },
 			Kind::ControlCall(m) => Self::ControlCall { call: m.call, line: m.line },
 			Kind::Control(m) => Self::Control { id: m.id, reply: m.reply },
-			Kind::Relaunch(_) => Self::Relaunch,
+			Kind::Relaunch(m) => Self::Relaunch { background: m.background },
 			Kind::RestartFailed(m) => Self::RestartFailed { error: m.error },
 			Kind::Restart(m) => {
 				Self::Restart { id: m.id, windows: m.windows, failed: m.failed, kept: m.kept }

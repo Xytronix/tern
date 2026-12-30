@@ -138,6 +138,9 @@ pub fn options() -> WindowOptions {
 		// Avoid the macOS input-source popup implicated in keyboard freezes.
 		#[cfg(target_os = "macos")]
 		text_accessories: false,
+		// The first window's: the others say for themselves (`windows::show`).
+		#[cfg(desktop)]
+		behind: crate::update::restarted_behind(),
 		..WindowOptions::default()
 	}
 }

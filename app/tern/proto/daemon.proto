@@ -1760,7 +1760,11 @@ message Reply {
   }
   // Tern restarts (`Request.Restart`): quit and start again as installed,
   // as Restart Tern does.
-  message Relaunch {}
+  message Relaunch {
+    // A command line asked, not the tray: Tern comes to the front again
+    // only if it was there (level 105; false from an older daemon).
+    bool background = 1;
+  }
   // The answer to `Request.Restart`: how many windows told to start again
   // left to do so (before level 58: were told), how many were still there
   // once the wait passed, their processes ended (level 58), and why the

@@ -539,24 +539,30 @@ fn direct_pane_reconnect_restores_model_and_rebuilds_browser_without_vt_replay()
 }
 
 /// A raw connection, for requests [`Client`] has no call for.
-struct Raw(UnixStream);
+pub struct Raw(UnixStream);
 
 impl Raw {
 	/// Connects to `socket` as a CLI of the first window's key, waiting for
 	/// the daemon to listen.
 	fn cli(socket: &Path) -> Self {
+		Self::connect(socket, ClientKind::Cli)
+	}
+
+	/// Connects to `socket` as `kind` for the first window's key, waiting
+	/// for the daemon to listen.
+	pub fn connect(socket: &Path, kind: ClientKind) -> Self {
 		let mut stream = eventually("the daemon's socket", || UnixStream::connect(socket).ok());
 		stream
 			.set_read_timeout(Some(Duration::from_secs(10)))
 			.expect("a timeout");
 		let hello = Request::Hello {
-			version:  wire::VERSION,
+			version: wire::VERSION,
 			identity: None,
-			kind:     ClientKind::Cli,
-			window:   String::new(),
-			fresh:    false,
-			every:    false,
-			native:   false,
+			kind,
+			window: String::new(),
+			fresh: false,
+			every: false,
+			native: false,
 		};
 		wire::write_frame(&mut stream, &hello.frame().expect("frame")).expect("hello");
 		let mut raw = Self(stream);
@@ -565,12 +571,12 @@ impl Raw {
 	}
 
 	/// Sends `request`.
-	fn send(&mut self, request: &Request) {
+	pub fn send(&mut self, request: &Request) {
 		wire::write_frame(&mut self.0, &request.frame().expect("frame")).expect("sent");
 	}
 
 	/// Reads replies until `want` takes one.
-	fn recv<T>(&mut self, mut want: impl FnMut(Reply) -> Option<T>) -> T {
+	pub fn recv<T>(&mut self, mut want: impl FnMut(Reply) -> Option<T>) -> T {
 		loop {
 			let frame = wire::read_frame(&mut self.0).expect("a reply in time");
 			let reply = Reply::decode(Bytes::from(frame)).expect("decodes");

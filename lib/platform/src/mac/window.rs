@@ -41,7 +41,9 @@ use super::{
 	menu, system,
 	view::{StencilView, ViewConfig},
 };
-use crate::{App, Chrome, DRect, DVec2, Event, Level, Material, Vec2, WindowOptions};
+use crate::{
+	App, Chrome, DRect, DVec2, Event, Level, Material, Vec2, WindowOptions, behind::Behind,
+};
 
 /// An open window and its delegate (the window only weakly references its
 /// delegate).
@@ -429,12 +431,12 @@ define_class!(
 				.window()
 				.is_some_and(|window| window.occlusionState().contains(NSWindowOcclusionState::Visible))
 			{
-				view.rebuild_clock();
+				view.in_sight();
 				#[cfg(feature = "webview")]
 				super::wpe::retry_display_link(self.mtm());
 				view.request_frame();
 			} else {
-				view.dispatch(Event::OutOfSight);
+				view.out_of_sight();
 			}
 		}
 
@@ -761,6 +763,7 @@ pub fn open_window(mtm: MainThreadMarker, options: &WindowOptions, app: Box<dyn 
 		chrome:           options.chrome,
 		translucent:      options.translucent(),
 		text_accessories: options.text_accessories,
+		behind:           Behind::new(options.behind),
 	});
 	let effect = material.map(|material| {
 		let (container, effect) = vibrancy(mtm, content, material, &view);
@@ -804,8 +807,15 @@ pub fn open_window(mtm: MainThreadMarker, options: &WindowOptions, app: Box<dyn 
 	);
 	crate::launch_mark("window");
 	view.attach(app, Host::new(window, view.clone(), layer, effect), options.visible);
+	if options.behind {
+		view.dispatch(Event::WindowFocus(false));
+	}
 	if options.visible {
-		handle.show(true);
+		if options.behind {
+			handle.show_behind();
+		} else {
+			handle.show(true);
+		}
 	}
 	handle
 }

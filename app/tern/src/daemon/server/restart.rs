@@ -204,8 +204,14 @@ impl Daemon {
 			.filter(|(_, c)| c.conn.ready && c.offers.relaunches)
 			.map(|(&conn, _)| conn)
 			.collect();
+		// A script or an agent runs the command line while its user may work
+		// in another app; the tray's row is a click.
+		let background = self
+			.clients
+			.get(&from)
+			.is_some_and(|c| c.conn.kind == ClientKind::Cli);
 		for &window in &windows {
-			self.send(window, &Reply::Relaunch);
+			self.send(window, &Reply::Relaunch { background });
 		}
 		let installed = self.life.installed();
 		tracing::info!(windows = windows.len(), kept = ?installed.as_ref().err(), "restarting Tern");
@@ -897,6 +903,20 @@ mod tests {
 		assert!(daemon.life.stopping);
 	}
 
+	/// A click on the tray's Restart to Update brings Tern forward; a
+	/// command line's restart leaves the app in front alone.
+	#[test]
+	fn a_restart_tells_windows_whether_a_command_line_asked() {
+		for (kind, background) in [(ClientKind::Cli, true), (ClientKind::Tray, false)] {
+			let dir = tempfile::tempdir().expect("temp dir");
+			let (_wakeup, mut daemon) = daemon_in(dir.path());
+			let window = client(&mut daemon, 1, ClientKind::Window, None, true);
+			let _asker = client(&mut daemon, 2, kind, None, false);
+			daemon.note(Note::Request(2, Request::Restart { id: 1 }));
+			assert_eq!(heard(&window), [Reply::Relaunch { background }]);
+		}
+	}
+
 	#[test]
 	#[cfg(unix)]
 	fn a_stop_is_refused_while_a_restart_is_under_way() {
@@ -912,7 +932,7 @@ mod tests {
 		std::fs::rename(&staged, &path).expect("rename");
 		daemon.note(Note::Request(2, Request::Restart { id: 1 }));
 		assert!(heard(&script).is_empty(), "it answers once the window left");
-		assert_eq!(heard(&window), [Reply::Relaunch]);
+		assert_eq!(heard(&window), [Reply::Relaunch { background: true }]);
 
 		// The windows it told start Tern again, which would start the
 		// daemon again: the restart goes on, and nothing is held.
@@ -1047,7 +1067,7 @@ mod tests {
 		// In process the daemon has nothing to become: the windows restart
 		// alone, and the command line hears once the window left.
 		daemon.note(Note::Request(4, Request::Restart { id: 8 }));
-		assert_eq!(heard(&relaunching), [Reply::Relaunch]);
+		assert_eq!(heard(&relaunching), [Reply::Relaunch { background: true }]);
 		assert!(heard(&staying).is_empty(), "it never said it relaunches");
 		assert!(heard(&network).is_empty(), "another machine's window");
 		daemon.note(Note::Request(4, Request::Restart { id: 9 }));
@@ -1074,7 +1094,7 @@ mod tests {
 			std::fs::write(&staged, b"new build").expect("write");
 			std::fs::rename(&staged, &path).expect("rename");
 			daemon.note(Note::Request(4, Request::Restart { id: 10 }));
-			assert_eq!(heard(&relaunching), [Reply::Relaunch]);
+			assert_eq!(heard(&relaunching), [Reply::Relaunch { background: true }]);
 			daemon.restart_due(Instant::now());
 			assert!(heard(&cli).is_empty(), "the window is still there");
 			daemon.note(Note::Gone(5));
@@ -1111,8 +1131,8 @@ mod tests {
 			.expect("sleep starts");
 		daemon.clients.get_mut(&2).expect("window 2").conn.pid = Some(stuck.id());
 		daemon.note(Note::Request(3, Request::Restart { id: 4 }));
-		assert_eq!(heard(&leaving), [Reply::Relaunch]);
-		assert_eq!(heard(&hung), [Reply::Relaunch]);
+		assert_eq!(heard(&leaving), [Reply::Relaunch { background: true }]);
+		assert_eq!(heard(&hung), [Reply::Relaunch { background: true }]);
 		daemon.note(Note::Gone(1));
 		daemon.restart_due(Instant::now());
 		assert!(heard(&cli).is_empty(), "window 2 still has time");

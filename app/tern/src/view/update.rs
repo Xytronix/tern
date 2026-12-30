@@ -69,6 +69,9 @@ pub struct View {
 	/// Restart Tern or Restart to Update (which installed the build): the
 	/// quit starts Tern again ([`quitting`]).
 	relaunch:   Option<Relaunch>,
+	/// That restart came from a command line while another app was in front
+	/// ([`relaunch_asked`]): the new Tern opens behind it.
+	behind:     bool,
 	/// Automatic checks as the updater was last told.
 	auto:       bool,
 	/// The way back to the build the installed one replaced (or a
@@ -554,8 +557,24 @@ fn skipping(skipped: &Release) -> String {
 /// to them.
 pub fn relaunch(app: &mut Tern) {
 	app.desktop.update.relaunch = Some(Relaunch::Restart);
+	app.desktop.update.behind = false;
 	app.quit = true;
 	app.render();
+}
+
+/// Restart Tern as the session daemon asks.
+///
+/// `background`: `tern restart` asked, which a script or an agent may run
+/// while the user works in another app, so Tern takes the front again only
+/// if it has it now: it is the `active` app
+/// ([`stencil_platform::app_active`]; a sheet or a window without a document
+/// may hold the keyboard), or one of its windows has focus (the quick
+/// terminal takes it without activating Tern).
+pub fn relaunch_asked(app: &mut Tern, background: bool, active: bool) {
+	let behind = background && !active && !super::windows::any_focused(app);
+	relaunch(app);
+	app.desktop.update.behind = behind;
+	tracing::info!(background, behind, "restart asked through the session daemon");
 }
 
 /// Handles updates and relaunch when the window quits.
@@ -570,9 +589,10 @@ pub fn quitting(app: &Tern) {
 	let finish = Finish {
 		auto:     !app.desktop.update.recovering && app.session.settings.auto_update,
 		relaunch: app.desktop.update.relaunch.map(|why| {
+			let place = update::Place::current(app.desktop.update.behind);
 			if app.desktop.update.recovering {
 				// This window has no saved key of its own to pass on.
-				return (why, update::restored_windows().unwrap_or_default(), update::Place::current());
+				return (why, update::restored_windows().unwrap_or_default(), place);
 			}
 			// The windows the new Tern shows: every window of this process
 			// still open as it quits, or this one alone when none could be
@@ -581,7 +601,7 @@ pub fn quitting(app: &Tern) {
 			if windows.is_empty() {
 				windows.push(app.session.window_key().to_owned());
 			}
-			(why, windows, update::Place::current())
+			(why, windows, place)
 		}),
 	};
 	let job = finish.clone();
@@ -1224,5 +1244,34 @@ mod tests {
 		installed(&mut app);
 		assert!(app.quit);
 		assert_eq!(app.desktop.update.relaunch, Some(Relaunch::Update));
+	}
+
+	/// `tern restart` run while the user works in another app must not put
+	/// Tern over it; one run in Tern, and the tray's, bring it forward. A
+	/// sheet over Tern's window takes the focus from its document while Tern
+	/// stays the active app.
+	#[test]
+	fn a_restart_comes_forward_unless_a_command_line_asked_behind_another_app() {
+		let behind = |background: bool, active: bool, focused: bool| {
+			let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+			app.ui
+				.handle_input(stencil_ui::InputEvent::WindowFocus(focused));
+			relaunch_asked(&mut app, background, active);
+			assert!(app.quit);
+			assert_eq!(app.desktop.update.relaunch, Some(Relaunch::Restart));
+			app.desktop.update.behind
+		};
+		assert!(behind(true, false, false), "another app is in front");
+		assert!(!behind(true, true, true), "Tern is in front");
+		assert!(!behind(true, true, false), "a sheet of Tern's has the keyboard");
+		assert!(!behind(true, false, true), "the quick terminal has the keyboard");
+		assert!(!behind(false, false, false), "the tray asked");
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.ui
+			.handle_input(stencil_ui::InputEvent::WindowFocus(false));
+		relaunch_asked(&mut app, true, false);
+		relaunch(&mut app);
+		assert!(!app.desktop.update.behind, "the user's own Restart Tern came last");
 	}
 }

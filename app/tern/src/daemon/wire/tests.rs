@@ -922,7 +922,6 @@ fn every_message_round_trips_through_a_frame() {
 		Reply::Open { id: 6, reply: String::from("{\"unrouted\":true}") },
 		Reply::ControlCall { call: 8, line: String::from("click #ü") },
 		Reply::Control { id: 4, reply: String::from("{\"ok\":false,\"error\":\"x\"}") },
-		Reply::Relaunch,
 		Reply::Restart { id: 5, windows: 2, failed: 1, kept: None },
 		Reply::Restart { id: 5, windows: 0, failed: 0, kept: Some(String::from("ü")) },
 		Reply::RestartFailed { error: String::from("cannot start ü") },
@@ -961,6 +960,19 @@ fn every_message_round_trips_through_a_frame() {
 		};
 		assert_eq!(message.route(), route, "routing {message:?}");
 		assert_eq!(Reply::decode(Bytes::from(message.encode())), Ok(message));
+	}
+}
+
+/// Whether a command line asked for a restart is the message's field 1; a
+/// daemon before it sends none.
+#[test]
+fn a_restart_says_on_the_wire_whether_a_command_line_asked() {
+	let tray: &[u8] = &[0xea, 0x02, 0x00];
+	let command_line: &[u8] = &[0xea, 0x02, 0x02, 0x08, 0x01];
+	for bytes in [tray, command_line] {
+		let reply = Reply::decode(Bytes::from_static(bytes)).expect("decodes");
+		assert!(matches!(reply, Reply::Relaunch { .. }), "{reply:?}");
+		assert_eq!(reply.encode(), bytes);
 	}
 }
 

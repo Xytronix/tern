@@ -44,9 +44,10 @@ pub struct Outbox {
 	#[cfg(native)]
 	pub(super) relayed_opens:  Vec<(hosts::HostId, crate::daemon::open::Incoming)>,
 	/// This machine's daemon asked for a restart since the view last
-	/// looked ([`Self::take_relaunch`]).
+	/// looked, and whether a command line had it do so
+	/// ([`Self::take_relaunch`]).
 	#[cfg(native)]
-	pub(super) relaunch:       bool,
+	pub(super) relaunch:       Option<bool>,
 	/// This machine's daemon said it stops for its user since the view last
 	/// looked ([`Self::take_quit`]).
 	#[cfg(native)]
@@ -236,11 +237,12 @@ impl Outbox {
 		std::mem::take(&mut self.plugin_effects)
 	}
 
-	/// Whether a restart was asked since the last call: the view starts
-	/// Tern again.
+	/// The restart asked since the last call, if any: the view starts Tern
+	/// again. True when a command line asked, not the tray: Tern then comes
+	/// to the front again only if it was there.
 	#[cfg(native)]
-	pub fn take_relaunch(&mut self) -> bool {
-		std::mem::take(&mut self.relaunch)
+	pub const fn take_relaunch(&mut self) -> Option<bool> {
+		self.relaunch.take()
 	}
 
 	/// Whether this machine's daemon said it stops for its user since the

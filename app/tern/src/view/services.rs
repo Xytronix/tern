@@ -557,8 +557,8 @@ fn window_requests(app: &mut Tern) {
 	#[cfg(not(desktop))]
 	let _ = auto_updates;
 	#[cfg(desktop)]
-	if app.session.out.take_relaunch() {
-		super::update::relaunch(app);
+	if let Some(background) = app.session.out.take_relaunch() {
+		super::update::relaunch_asked(app, background, stencil_platform::app_active());
 	}
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	{

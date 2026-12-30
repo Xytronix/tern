@@ -162,6 +162,7 @@ impl Host {
 	/// ([`super::dock::after_launch`]), and the web views' host process
 	/// starts a moment later ([`super::wpe::start_ahead`]).
 	pub fn launched(&mut self) {
+		self.view.launched();
 		super::dock::after_launch();
 		#[cfg(feature = "webview")]
 		super::wpe::start_ahead();
@@ -1632,6 +1633,19 @@ impl Window {
 	/// or activating the app (Electron `showInactive`).
 	pub fn show(&self, activate: bool) {
 		self.submit(Mutation::Show(activate));
+	}
+
+	/// Shows the window behind every other, without becoming key or
+	/// activating the app ([`crate::WindowOptions::behind`]); in front when
+	/// the user switched to the app meanwhile.
+	pub fn show_behind(&self) {
+		self.mutate(|w| {
+			if NSApplication::sharedApplication(w.window.mtm()).isActive() {
+				w.show_now(true);
+			} else {
+				w.window.orderBack(None);
+			}
+		});
 	}
 
 	fn show_now(&self, activate: bool) {

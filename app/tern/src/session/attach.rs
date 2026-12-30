@@ -3091,7 +3091,7 @@ impl Session {
 					Update::BrowserCall { .. } => "browser_call",
 					Update::LiveCall { .. } => "live_call",
 					Update::ControlCall { .. } => "control_call",
-					Update::Relaunch => "relaunch",
+					Update::Relaunch { .. } => "relaunch",
 					Update::RestartFailed(_) => "restart_failed",
 					Update::Quit => "quit",
 					Update::Show(_) => "show",
@@ -3281,16 +3281,16 @@ impl Session {
 				#[cfg(wasm)]
 				Update::ControlCall { .. } => {},
 				#[cfg(native)]
-				Update::Relaunch => self.hear_relaunch(host),
+				Update::Relaunch { background } => self.hear_relaunch(host, background),
 				#[cfg(wasm)]
-				Update::Relaunch => {},
+				Update::Relaunch { .. } => {},
 				// A restart this window would have left failed: it stays, on
 				// the daemon as it was, and says so.
 				Update::RestartFailed(error) => {
 					if host == LOCAL {
 						#[cfg(native)]
 						{
-							self.out.relaunch = false;
+							self.out.relaunch = None;
 						}
 						self.out.toasts.push(Toast {
 							level: ToastLevel::Error,

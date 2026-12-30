@@ -25,7 +25,7 @@ use tern::{
 	daemon::{
 		client::{Client, Update, Welcome},
 		script::{Launch, Script},
-		wire::{ClientKind, Spawn},
+		wire::{ClientKind, Reply, Request, Spawn},
 	},
 	layout::Axis,
 	session::{Session, Tab},
@@ -34,7 +34,7 @@ use tern::{
 
 #[cfg(target_os = "macos")]
 use crate::daemon::descriptors_above_stdio;
-use crate::{checkout, daemon::clear_socket};
+use crate::{checkout, daemon::clear_socket, plugins::Raw};
 
 /// A daemon on its own socket. Dropped, it is killed, and every other
 /// daemon on its socket is ended with it ([`clear_socket`]).
@@ -520,7 +520,7 @@ fn hears_relaunch(window: &Client) {
 		window
 			.updates()
 			.into_iter()
-			.any(|u| matches!(u, Update::Relaunch))
+			.any(|u| matches!(u, Update::Relaunch { .. }))
 			.then_some(())
 	});
 }
@@ -617,6 +617,49 @@ fn restart_tells_the_windows_and_hands_the_daemon_a_build_installed_over_its_own
 	let again = json_of(&d.socket, &["restart", "--json"]);
 	assert_eq!(again["windows"], 0, "{again}");
 	assert_eq!(again["kept"], kept["kept"], "the installed executable is unchanged: {again}");
+}
+
+/// A window told of a restart must know that a command line asked: a script
+/// or an agent may run `tern restart` while its user works in another app,
+/// which Tern then stays behind. The tray's restart is a click, which brings
+/// Tern forward.
+#[test]
+fn a_command_line_restart_stays_behind_the_app_in_front() {
+	/// The message a window gets for the restart `ask` asks for on the
+	/// daemon it is given.
+	fn told(name: &str, ask: impl FnOnce(&Path) -> Box<dyn FnOnce()>) -> Vec<u8> {
+		let d = daemon(name);
+		let mut window = Raw::connect(&d.socket, ClientKind::Window);
+		window.send(&Request::Relaunches);
+		// The daemon took the offer before another connection asks.
+		window.send(&Request::Inspect { id: 1 });
+		window.recv(|reply| matches!(reply, Reply::Inspect { .. }).then_some(()));
+		let answered = ask(&d.socket);
+		let told =
+			window.recv(|reply| matches!(reply, Reply::Relaunch { .. }).then(|| reply.encode()));
+		// It leaves, as one starting Tern again does: the daemon ends the
+		// process of one that stays.
+		drop(window);
+		answered();
+		told
+	}
+
+	let command_line = told("restart-cli", |socket| {
+		let restart = command(socket, &["restart", "--json"])
+			.stdout(Stdio::piped())
+			.spawn()
+			.expect("tern runs");
+		Box::new(move || {
+			let output = restart.wait_with_output().expect("tern restart ends");
+			assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		})
+	});
+	let tray = told("restart-tray", |socket| {
+		let mut tray = Raw::connect(socket, ClientKind::Tray);
+		tray.send(&Request::Restart { id: 2 });
+		Box::new(move || tray.recv(|reply| matches!(reply, Reply::Restart { .. }).then_some(())))
+	});
+	assert_ne!(command_line, tray, "the window cannot tell that a command line asked");
 }
 
 /// One frame of a window: apply what its daemon sent, then publish its
