@@ -83,8 +83,14 @@ pub mod ink {
 	pub const BLAME: u8 = 26;
 	/// Gutter git blame text (`--ed-blame-gutter`).
 	pub const BLAME_GUTTER: u8 = 27;
+	/// Hex view: null bytes (`--ed-hex-null`).
+	pub const HEX_NULL: u8 = 28;
+	/// Hex view: ASCII control bytes (`--ed-hex-control`).
+	pub const HEX_CONTROL: u8 = 29;
+	/// Hex view: bytes outside ASCII (`--ed-hex-high`).
+	pub const HEX_HIGH: u8 = 30;
 	/// Number of ink slots.
-	pub const COUNT: usize = 28;
+	pub const COUNT: usize = 31;
 }
 
 /// The ink of a highlight token.
@@ -142,6 +148,9 @@ const INK_VARS: [&str; ink::COUNT] = [
 	"--ed-inlay-fg",
 	"--ed-blame",
 	"--ed-blame-gutter",
+	"--ed-hex-null",
+	"--ed-hex-control",
+	"--ed-hex-high",
 ];
 
 /// Fill slots.

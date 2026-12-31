@@ -133,6 +133,7 @@ versions (`src/changelog.rs`).
 - Tern uses less CPU and GPU while its window is in the background: working tabs and chats hold their animations still
 - Newly opened windows use less video memory at many sizes until enlarged, and idle windows on macOS use less memory, most noticeably after scrolling or animations
 - Terminal notifications sent in many pieces use less memory, especially when they include a large icon
+- The hex view uses matching colors for bytes in the hex and decoded columns, so null bytes, control characters, and bytes outside ASCII are easier to tell apart
 
 #### omp & agent chats
 
@@ -178,6 +179,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Long paths and other details stay inside the binary file preview instead of spilling past its edges
 - Connections to remote hosts stayed on the relay when one side used IPv6 or sat behind a strict router, or the computer had just woken or changed networks
 - Blank screenshot tiles in agent chats when a picture's middle is empty, and dark transparent pictures vanishing on dark themes
 - The window could freeze shortly after launch or while Carly saved task history on a slow disk, or when a window plugin listed panes as a remote pane processed output
