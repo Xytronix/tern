@@ -54,6 +54,7 @@ versions (`src/changelog.rs`).
 - Full-screen windows on macOS and Windows came back from an update or restart out of full screen, sometimes on another display and too large to move; windows also no longer jump from the default position when their saved one is ready at launch
 - Edit predictions could linger after Select All, a caret jump or typing over them on a phone, letting Tab insert text at the old spot, and could appear in unfocused editors or after being turned off in Settings
 - Edit predictions could take over Tab in a snippet or fail to appear after an IME or the Command Palette; they and inline AI could trigger from rendered Markdown's hidden source or include snippets from closed files
+- In Nushell, external commands written with a caret, such as `^ls` or `^git log`, showed plain output instead of their native view
 - The cursor takes the color a program or shell sets for it, and keeps it when a window reattaches
 - Bold and light text in Chinese, Japanese, Korean and other scripts your font lacks no longer draws at regular weight
 - Terminal programs that listen for keys being let go, such as games, never heard it, nor repeats, bare Shift, Ctrl and Alt, or the keypad's own keys
