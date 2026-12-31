@@ -256,7 +256,8 @@ use super::*;
 /// `stencil_git::ops::Op`; [`GIT_DESKTOP_LEVEL`]).
 /// 115: windows hear which of them asked for a project replace or a language
 /// server's edit (`crate::files::wire::Reply::Edited`'s `seq`,
-/// [`ASKER_LEVEL`]).
+/// [`ASKER_LEVEL`]), and may let unsaved text expire
+/// (`crate::files::wire::Request::Discard`'s `expires`).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve

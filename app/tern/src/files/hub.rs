@@ -99,7 +99,7 @@
 //! restored buffer (clean again if the disk already holds its text; in
 //! conflict if the disk changed since the journal's base). Buffers nobody
 //! shows linger: a clean one for [`LINGER`] (a window reconnecting picks it
-//! up), as does unsaved text the last window showing it let go of
+//! up), as does unsaved text the last window showing it let expire
 //! ([`Request::Discard`]), any other dirty one until it is closed. Restored
 //! text nobody changed or let go of ([`Request::Discard`]) stays when it is
 //! closed too: no user was asked.
@@ -1523,7 +1523,7 @@ struct Entry {
 	/// ([`Request::Discard`]): it closes as any other.
 	answered:    bool,
 	/// The version whose unsaved text the user of the only window showing it
-	/// let go of ([`State::discard`]), if no window went showing it since.
+	/// let go of ([`State::expire`]), if no window went showing it since.
 	let_go:      Option<u64>,
 	/// This user may not write the file.
 	read_only:   bool,
@@ -2518,9 +2518,12 @@ impl State {
 					self.check(handle, CheckKind::Revert(None));
 				}
 			},
-			Request::Discard { handle } => {
+			Request::Discard { handle, expires } => {
 				if self.may_edit(conn, handle) {
-					self.discard(conn, handle);
+					self.answer(handle);
+					if expires {
+						self.expire(conn, handle);
+					}
 				}
 			},
 			Request::Reopen { handle, encoding } => {
@@ -4481,11 +4484,10 @@ impl State {
 		}
 	}
 
-	/// The user of `conn` does not save `handle`'s unsaved text. Windows that
-	/// went may never close it, so it expires, unless another one shows it now
+	/// `handle`'s unsaved text, which the user of `conn` does not save, expires:
+	/// windows that went may never close it. Not when another one shows it now
 	/// or a save of it is not done.
-	fn discard(&mut self, conn: u64, handle: u64) {
-		self.answer(handle);
+	fn expire(&mut self, conn: u64, handle: u64) {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
@@ -5837,7 +5839,8 @@ pub(crate) mod tests {
 	fn text_let_go_of_goes_once_no_window_comes_back_for_it() {
 		type Step = fn(&mut State, &flume::Receiver<Msg>);
 		const LEAVES: Step = |state, _| state.handle(Msg::Leave(1));
-		const LETS_GO: Step = |state, _| state.request(2, Request::Discard { handle: SHOWN });
+		const LETS_GO: Step =
+			|state, _| state.request(2, Request::Discard { handle: SHOWN, expires: true });
 		const COMES_BACK: Step = |state, _| {
 			state.handle(Msg::Join(1, Access::Edit, Sink::Values(Arc::new(|_| {}))));
 			let replica = state.files[&SHOWN].replicas[0].id;
@@ -5954,7 +5957,7 @@ pub(crate) mod tests {
 			assert!(matches!(written, Msg::Journaled { version: Some(1), .. }));
 			state.handle(written);
 			state.handle(Msg::Leave(1));
-			state.request(2, Request::Discard { handle: SHOWN });
+			state.request(2, Request::Discard { handle: SHOWN, expires: true });
 			state.request(2, Request::Close { handle: SHOWN, replica, unseen: false });
 			if expires {
 				lingers(&mut state);

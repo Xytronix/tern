@@ -1452,7 +1452,7 @@ fn a_disconnected_thumbnail_wakes_files_and_completes_without_a_pane() {
 }
 
 /// A file `name` holding `text` in `dir`, by its canonical path.
-fn file_in(dir: &Path, name: &str, text: &str) -> FileRef {
+pub(super) fn file_in(dir: &Path, name: &str, text: &str) -> FileRef {
 	let path = dir.join(name);
 	std::fs::write(&path, text).expect("fixture");
 	FileRef::local(path.canonicalize().expect("canonical"))
@@ -1460,7 +1460,7 @@ fn file_in(dir: &Path, name: &str, text: &str) -> FileRef {
 
 /// A window whose files on this machine go to `hub` in process, and a
 /// file block in it (on `block.md`) for documents to belong to.
-fn window_on(hub: &Arc<crate::files::hub::Hub>, dir: &Path) -> (Tern, u64) {
+pub(super) fn window_on(hub: &Arc<crate::files::hub::Hub>, dir: &Path) -> (Tern, u64) {
 	let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
 	let mut app = Tern::new(Session::new(settings, dir.to_path_buf(), true));
 	app.ui.set_viewport(1280.0, 800.0, 1.0);
@@ -1616,7 +1616,7 @@ fn set_code_head(app: &mut Tern, id: u64, at: usize) {
 }
 
 /// A hub without journals.
-fn hub() -> Arc<crate::files::hub::Hub> {
+pub(super) fn hub() -> Arc<crate::files::hub::Hub> {
 	Arc::new(crate::files::hub::Hub::start(None).expect("hub"))
 }
 
@@ -5433,7 +5433,7 @@ fn a_file_block_keeps_no_text_another_window_discards() {
 }
 
 /// Polls the window, its blocks' files too, until `done`.
-fn play(app: &mut Tern, what: &str, done: impl Fn(&Tern) -> bool) {
+pub(super) fn play(app: &mut Tern, what: &str, done: impl Fn(&Tern) -> bool) {
 	let deadline = Instant::now() + Duration::from_secs(20);
 	while !done(app) {
 		assert!(Instant::now() < deadline, "gave up waiting for {what}");
@@ -5445,7 +5445,7 @@ fn play(app: &mut Tern, what: &str, done: impl Fn(&Tern) -> bool) {
 
 /// Answers the one question that is open.
 #[track_caller]
-fn press(app: &mut Tern, button: usize) {
+pub(super) fn press(app: &mut Tern, button: usize) {
 	let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
 		panic!("one question is open");
 	};
@@ -5889,65 +5889,4 @@ fn dont_save_drops_text_typed_here_while_another_window_is_away() {
 	press(&mut app, DONT_SAVE);
 	until(&mut app, "the close", |app| app.session.pane(here).is_none());
 	shown(&mut app, &file, Where::Tab);
-}
-
-/// A window that lost its link has the text typed there still, though the hub
-/// dropped it after Don't Save here: it puts it back once linked again, and
-/// still asks about it.
-#[test]
-fn dont_save_leaves_text_to_a_window_back_after_the_hub_dropped_it() {
-	use crate::files::hub::tests::Stepped;
-
-	const DONT_SAVE: usize = 1;
-	let until = |hub: &mut Stepped, app: &mut Tern, what: &str, done: &dyn Fn(&Tern) -> bool| {
-		let hub = std::cell::RefCell::new(hub);
-		until(app, what, |app| {
-			hub.borrow_mut().step();
-			done(app)
-		});
-	};
-	let shows = |app: &Tern, id: u64, want: &str| {
-		app.files
-			.doc_of_block(id)
-			.is_some_and(|d| d.load == Load::Ready && app.files.client.lsp_synced(d.id))
-			&& text(app, id).as_deref() == Some(want)
-	};
-	let dir = tempfile::tempdir().expect("tmp");
-	let mut hub = Stepped::new(true);
-	// Each window's own block opens before the test steps the hub.
-	let own = self::hub();
-	let (mut away, _) = window_on(&own, dir.path());
-	let (mut app, _) = window_on(&own, dir.path());
-	for app in [&mut away, &mut app] {
-		app.files.client.in_process(LOCAL, &hub.hub);
-	}
-	let file = file_in(dir.path(), "typed.txt", "saved\n");
-	let [there, here] = [&mut away, &mut app].map(|app| {
-		let id = open(app, Open::new(file.clone(), Where::Tab)).expect("a file block");
-		until(&mut hub, app, "the text", &|app| shows(app, id, "saved\n"));
-		id
-	});
-	insert_snippet(&mut away, there, "typed ");
-	until(&mut hub, &mut away, "the hub's answer", &|app| shows(app, there, "typed saved\n"));
-	until(&mut hub, &mut app, "the text typed there", &|app| shows(app, here, "typed saved\n"));
-	away.files.client.disconnect(LOCAL);
-
-	assert_eq!(guard::close(&mut app, guard::Target::Pane(here)), guard::Closing::Asking);
-	press(&mut app, DONT_SAVE);
-	until(&mut hub, &mut app, "the close", &|app| app.files.doc_of(&file).is_none());
-	assert!(!hub.outlasts(&file), "the hub keeps text nobody may come back for");
-
-	away.files.client.in_process(LOCAL, &hub.hub);
-	until(&mut hub, &mut away, "the text put back", &|app| {
-		shows(app, there, "typed saved\n")
-			&& app
-				.files
-				.doc_of_block(there)
-				.is_some_and(|d| d.mine.is_none())
-	});
-	assert!(hub.outlasts(&file), "the window shows it");
-	let again = open(&mut app, Open::new(file.clone(), Where::Tab)).expect("a file block");
-	until(&mut hub, &mut app, "the text again", &|app| shows(app, again, "typed saved\n"));
-	assert_eq!(guard::close(&mut away, guard::Target::Pane(there)), guard::Closing::Asking);
-	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "saved\n");
 }

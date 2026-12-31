@@ -219,7 +219,7 @@ pub fn unsaved_text(app: &Tern, h: DocHandle) -> Option<Rope> {
 /// does not save them ([`client::Files::discard`]).
 pub fn discard_document(app: &mut Tern, h: DocHandle) {
 	if let Some(doc) = app.files.doc_of_handle(h).map(|d| d.id) {
-		app.files.client.discard(doc);
+		app.files.client.discard(doc, false);
 	}
 }
 
