@@ -7,7 +7,7 @@
 @scope (.ed-hex) {
 	:scope {
 		/* Shared by the painted desktop rows and the touch cells. */
-		--ed-hex-null: var(--t3);
+		--ed-hex-null: color-mix(in srgb, var(--ed-fg) 48%, var(--tv-bg, var(--bg-4)));
 		--ed-hex-control: var(--tk-number, var(--warn-ink));
 		--ed-hex-high: var(--tk-function, var(--accent-ink));
 	}
