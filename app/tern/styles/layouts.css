@@ -881,8 +881,12 @@
 			gap: 10px;
 			margin-right: 10px;
 			border-radius: 10px;
+			/* the margins take back the clear edge round its tiles (deck.css .tn-dk-c) */
+			.tn-tab-icon {
+				margin-inline: -1px;
+			}
 			.tn-dk {
-				--dk: 20px;
+				--dk: 28px;
 			}
 			/* the title and path give way last: see the side list's .keys (tabs.css) */
 			.tx {
