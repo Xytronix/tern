@@ -132,6 +132,14 @@ impl ParseTarget<'_> {
 			},
 		}
 	}
+
+	fn read_blobs(&self, screen: &mut Screen, ids: Vec<String>) {
+		match self {
+			Self::Owner(_) => screen.read_blobs(ids),
+			#[cfg(native)]
+			Self::Worker => screen.defer_surface_work(|screen| screen.read_blobs(ids)),
+		}
+	}
 }
 
 impl Parsed {
@@ -145,16 +153,14 @@ impl Parsed {
 		}
 	}
 
-	/// Whether output taken from the inbox waits to be parsed or applied.
+	/// Whether output taken from the inbox waits to be parsed or applied, or
+	/// blobs the screen names wait for a pump to have them looked up.
 	const fn backlogged(&self) -> bool {
 		#[cfg(native)]
-		{
-			!self.backlog.is_empty() || self.deferred_in_flight
-		}
+		let in_flight = self.deferred_in_flight;
 		#[cfg(not(native))]
-		{
-			!self.backlog.is_empty()
-		}
+		let in_flight = false;
+		!self.backlog.is_empty() || in_flight || self.screen.has_unread_blobs()
 	}
 
 	/// Takes the next batch without copying or holding the inbox lock while
@@ -223,6 +229,10 @@ impl Parsed {
 					},
 					Some(Output::Image(image)) => {
 						self.screen.queue_relayed_image(image);
+					},
+					Some(Output::Unread(ids)) => {
+						target.read_blobs(&mut self.screen, ids);
+						changed = true;
 					},
 					_ => unreachable!("byte chunks are handled above"),
 				},

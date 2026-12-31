@@ -192,6 +192,45 @@ impl Screen {
 			.collect()
 	}
 
+	/// Looks up blobs `ids`, which nodes name, or notes them for
+	/// [`Self::take_unread_blobs`] when that would read the disk on the
+	/// thread of a mirror's owner ([`crate::Config::defer_blobs`]).
+	fn seek_blobs(&mut self, ids: Vec<String>) {
+		#[cfg(native)]
+		let on_worker = self.tsp.defer_surface_work;
+		#[cfg(wasm)]
+		let on_worker = false;
+		if self.config.defer_blobs && self.config.blob_cache.is_some() && !on_worker {
+			self.tsp.unread_blobs.extend(ids);
+		} else {
+			self.resolve_blobs(BlobLookup::referenced(ids));
+		}
+	}
+
+	/// Whether blobs wait for [`Self::take_unread_blobs`].
+	pub(crate) const fn has_unread_blobs(&self) -> bool {
+		!self.tsp.unread_blobs.is_empty()
+	}
+
+	/// Takes the ids of the blobs nodes named that are still to be looked up
+	/// ([`crate::Config::defer_blobs`]), for [`Self::read_blobs`].
+	pub(crate) fn take_unread_blobs(&mut self) -> Vec<String> {
+		std::mem::take(&mut self.tsp.unread_blobs)
+	}
+
+	/// Looks up blobs `ids` that [`Self::take_unread_blobs`] gave. The owner
+	/// may have drawn their nodes without them, so those found redraw.
+	pub(crate) fn read_blobs(&mut self, ids: Vec<String>) {
+		if self.outlined {
+			return;
+		}
+		let stored = self.tsp.surfaces.blobs_in;
+		self.resolve_blobs(BlobLookup::referenced(ids));
+		if self.tsp.surfaces.blobs_in != stored {
+			self.open_surfaces_changed();
+		}
+	}
+
 	/// Resolves blobs in stream order. Only one cache read is in flight, so
 	/// even a query naming many large blobs obeys the screen's blob budget.
 	fn resolve_blobs(&mut self, mut lookup: BlobLookup) {
@@ -741,7 +780,7 @@ impl Screen {
 		} else {
 			self.tsp.surfaces.insert(surface);
 		}
-		self.resolve_blobs(BlobLookup::referenced(blobs));
+		self.seek_blobs(blobs);
 		self.events.extend(media.into_iter().map(Event::MediaNamed));
 		self.surface_changed(key);
 		key
@@ -798,7 +837,7 @@ impl Screen {
 		}
 		let media = named_media(surface, key, &named.media);
 		self.touch();
-		self.resolve_blobs(BlobLookup::referenced(named.blobs));
+		self.seek_blobs(named.blobs);
 		self.events.extend(media.into_iter().map(Event::MediaNamed));
 		self.surface_changed(key);
 		true
@@ -1575,7 +1614,7 @@ impl Screen {
 		} else {
 			named_media(surface, key, &named.media)
 		};
-		self.resolve_blobs(BlobLookup::referenced(named.blobs));
+		self.seek_blobs(named.blobs);
 		self.events.extend(media.into_iter().map(Event::MediaNamed));
 		for (op, msg) in errors {
 			self.surface_reply("e", &json!({"ev": "error", "sf": sf, "s": seq, "op": op, "msg": msg}));
@@ -2106,6 +2145,7 @@ impl Screen {
 		self.tsp.acks.clear();
 		self.tsp.relayed_blobs = Vec::new();
 		self.tsp.missing_blobs = Vec::new();
+		self.tsp.unread_blobs = Vec::new();
 	}
 
 	/// Evicts under the retention budget: closed surfaces whole (lens blocks
@@ -2414,7 +2454,7 @@ impl Screen {
 	pub(super) fn restore_surfaces(&mut self, next: u32, bytes: &[u8], resume: bool) {
 		self.tsp.surfaces.alt = self.alt_screen();
 		// Snapshots carry documents, not blobs: the replayed frames look
-		// their images' blobs up in the blob cache (`seek_blobs`).
+		// their images' blobs up in the blob cache (`Self::seek_blobs`).
 		self.tsp.surfaces_restoring = true;
 		self.feed(bytes);
 		self.tsp.surfaces_restoring = false;
