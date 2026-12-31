@@ -342,6 +342,7 @@ versions (`src/changelog.rs`).
 - A web page in a plugin's block could load again and lose its work when a phone or remote window caught up with its host
 - Disabling or reloading a plugin with stylesheets could leave scrolling and toggling slow until Tern restarted
 - On long lists, plugin styles could stay out of date after a class or attribute changed, and many rows changing at once could freeze the window when stylesheets had many rules for what is inside a row
+- Showing thousands of rows at once in a list could freeze the window, and new content could miss styles that depend on what is inside it
 - SDK programs on Windows no longer crash reading non-ASCII input into small buffers, and Tern and Rust SDK apps no longer stall sending large messages with very long unbroken words
 - Stylesheets with heavily nested or repeated selectors, nested `light-dark()` colors or self-resizing `@container` rules, and content beside a floating element, could freeze or crash Tern
 
