@@ -7,11 +7,12 @@ use std::{
 	net::Shutdown,
 	os::unix::net::{UnixListener, UnixStream},
 	path::{Path, PathBuf},
-	sync::{Arc, Mutex, mpsc},
+	sync::Arc,
 	thread,
 	time::{Duration, Instant},
 };
 
+use parking_lot::Mutex;
 use stencil_editor::Load;
 use stencil_textbuf::ChangeSet;
 use stencil_window::{
@@ -170,9 +171,9 @@ impl Daemon {
 /// Holds the removal a window asks a daemon for ([`Daemon::holding`]).
 pub struct Removal {
 	/// Hears that it was asked.
-	pub asked: mpsc::Receiver<()>,
+	pub asked: flume::Receiver<()>,
 	/// Lets it go on; dropped, the connection ends without it.
-	pub go:    mpsc::Sender<()>,
+	pub go:    flume::Sender<()>,
 }
 
 impl Daemon {
@@ -182,8 +183,8 @@ impl Daemon {
 		let socket = self.socket.with_added_extension("holding");
 		let listener = UnixListener::bind(&socket).expect("the socket");
 		let near = self.socket.clone();
-		let (tell, asked) = mpsc::channel();
-		let (go, wait) = mpsc::channel::<()>();
+		let (tell, asked) = flume::unbounded();
+		let (go, wait) = flume::unbounded::<()>();
 		stencil_thread::Builder::new("tern-test-holding", stencil_thread::Qos::User)
 			.spawn(move || {
 				let (mut window, _) = listener.accept().expect("the window");
@@ -210,33 +211,27 @@ impl Daemon {
 						if let Some(wait) = wait.take() {
 							// What the window asks next goes past it.
 							let daemon = Arc::clone(&daemon);
-							thread::spawn(move || {
-								let mut daemon = if wait.recv().is_ok() {
-									daemon.lock().expect("the daemon")
-								} else {
-									daemon
-										.lock()
-										.expect("the daemon")
-										.shutdown(Shutdown::Both)
-										.ok();
-									return;
-								};
-								daemon.write_all(&len).expect("the daemon hears it");
-								daemon.write_all(&frame).expect("the daemon hears it");
-							});
+							stencil_thread::Builder::new("tern-test-held", stencil_thread::Qos::User)
+								.spawn(move || {
+									let go = wait.recv().is_ok();
+									let mut daemon = daemon.lock();
+									if go {
+										daemon.write_all(&len).expect("the daemon hears it");
+										daemon.write_all(&frame).expect("the daemon hears it");
+									} else {
+										daemon.shutdown(Shutdown::Both).ok();
+									}
+								})
+								.expect("a thread");
 							continue;
 						}
 					}
-					let mut daemon = daemon.lock().expect("the daemon");
+					let mut daemon = daemon.lock();
 					if daemon.write_all(&len).is_err() || daemon.write_all(&frame).is_err() {
 						break;
 					}
 				}
-				daemon
-					.lock()
-					.expect("the daemon")
-					.shutdown(Shutdown::Both)
-					.ok();
+				daemon.lock().shutdown(Shutdown::Both).ok();
 				window.shutdown(Shutdown::Both).ok();
 			})
 			.expect("a thread");
