@@ -1730,3 +1730,150 @@ fn side_tabs_read_over_a_desktop_at_every_opacity() {
 		}
 	}
 }
+
+/// The palette's scopes, group names, labels, matched letters, details and
+/// keys read at 4.5:1 or better on the pixels drawn under them, over dark,
+/// light and striped panes, with Glass frost at 0. Not covered: the text
+/// hint that trails a Git row (`.ck-hint`), which keeps its quiet ink on the
+/// selected row and falls short there.
+#[cfg(native)]
+#[test]
+fn palette_text_stays_legible_over_any_pane() {
+	use stencil_ui::{
+		Tag,
+		color::Rgba,
+		css::{Keyword, Property},
+		gfx::{Gpu, Renderer},
+		headless::{self, Phase},
+	};
+
+	use super::{Tern, palette};
+	use crate::{
+		session::Session,
+		settings::{Settings, ThemePref},
+	};
+
+	const SIZE: (u32, u32) = (900, 620);
+	const STRIPE: f32 = 20.0;
+	const TEXT: [&str; 7] = [
+		"#pal .tn-pl-scope",
+		"#pal .ck-foot .kbd",
+		"#pal .ck-list .ck-group",
+		"#pal .ck-list .ck-label",
+		"#pal .ck-list .ck-label mark",
+		"#pal .ck-list .ck-sub",
+		"#pal .ck-list .kbd",
+	];
+
+	let gpu = Gpu::new().expect("GPU");
+	let mut renderer = Renderer::new(&gpu);
+	let mut app = Tern::new(Session::new(
+		Settings { glass_frost: 0, ..Settings::default() },
+		std::env::temp_dir(),
+		true,
+	));
+	app.ui.set_viewport(SIZE.0 as f32, SIZE.1 as f32, 1.0);
+	let body = app.ui.body();
+	let stripes: Vec<_> = (0..SIZE.1.div_ceil(STRIPE as u32))
+		.map(|row| {
+			let stripe = app.ui.create(Tag::Div);
+			app.ui
+				.style(stripe)
+				.set(Property::Position, Keyword::Fixed)
+				// Over the shell, under the palette.
+				.set(Property::ZIndex, 90)
+				.set(Property::Left, 0.0)
+				.set(Property::Top, row as f32 * STRIPE)
+				.set(Property::Width, SIZE.0 as f32)
+				.set(Property::Height, STRIPE);
+			app.ui.append(body, stripe);
+			stripe
+		})
+		.collect();
+	palette::open(&mut app);
+
+	let mut now = 0.0;
+	// Unasked, the first row carries a detail; asked, its matched letters are
+	// marked.
+	for (query, appearance) in [
+		("", ThemePref::Light),
+		("", ThemePref::Dark),
+		("split", ThemePref::Light),
+		("split", ThemePref::Dark),
+	] {
+		palette::set_query(&mut app, query);
+		app.session.set_appearance(appearance);
+		app.apply_theme(false);
+		super::picker::sync_style(&mut app);
+		for (pane, [even, odd]) in [
+			("dark", [Rgba::BLACK; 2]),
+			("light", [Rgba::WHITE; 2]),
+			("striped", [Rgba::BLACK, Rgba::WHITE]),
+		] {
+			for (row, &stripe) in stripes.iter().enumerate() {
+				let color = if row % 2 == 0 { even } else { odd };
+				app.ui.style(stripe).set(Property::BackgroundColor, color);
+			}
+			// Past the theme's and the rows' transitions.
+			for _ in 0..3 {
+				now += 500.0;
+				app.ui.update(now);
+				while headless::settle(Phase::Render) {}
+			}
+			let clear = app.ui.canvas_color();
+			app.ui.scene(&gpu, &mut renderer);
+			let (scene, glyphs) = app.ui.last_frame();
+			let frame = renderer.render_to_image(&gpu, scene, glyphs, SIZE.0, SIZE.1, 1.0, clear);
+
+			// The pane shows beside the card, dimmed.
+			let beside = |row: u32| {
+				Rgba::from(frame.pixel(4, row * STRIPE as u32 + 10))
+					.to_rgba8()
+					.rgb()
+					.contrast(Rgba::BLACK.to_rgba8().rgb())
+			};
+			for (row, color) in [(0, even), (1, odd)] {
+				assert_eq!(beside(row) > 4.5, color == Rgba::WHITE, "{appearance:?}: {pane} pane");
+			}
+
+			let list = app.ui.query_all("#pal .ck-list").unwrap()[0];
+			let list = app.ui.rect(list).raw();
+			for selector in TEXT {
+				let mut seen = 0;
+				for node in app.ui.query_all(selector).unwrap() {
+					let rect = app.ui.rect(node).raw();
+					let listed = selector.contains(".ck-list");
+					// The list's last 24 px fade out.
+					if rect.w < 4.0
+						|| rect.h < 4.0
+						|| listed && (rect.y < list.y || rect.y + rect.h > list.y + list.h - 24.0)
+					{
+						continue;
+					}
+					seen += 1;
+					let ink = app.ui.node(node).style().computed.color(Property::Color);
+					// The ground is the median of each 10 px of the text's box:
+					// glyphs cover less than half.
+					let (top, bottom) = (rect.y.ceil() as u32, (rect.y + rect.h).floor() as u32);
+					let (left, right) = (rect.x.ceil() as u32, (rect.x + rect.w).floor() as u32);
+					for x in (left..right).step_by(10) {
+						let mut pixels: Vec<_> = (top..bottom)
+							.flat_map(|y| (x..(x + 10).min(right)).map(move |x| (x, y)))
+							.map(|(x, y)| Rgba::from(frame.pixel(x, y)).to_rgba8().rgb())
+							.collect();
+						let black = Rgba::BLACK.to_rgba8().rgb();
+						pixels.sort_by(|a, b| a.contrast(black).total_cmp(&b.contrast(black)));
+						let ground = pixels[pixels.len() / 2];
+						let contrast = ink.to_rgba8().rgb().contrast(ground);
+						assert!(
+							contrast >= 4.5,
+							"{appearance:?} over a {pane} pane: {selector} {:?} reads at {contrast:.2}:1",
+							app.ui.text_content(node)
+						);
+					}
+				}
+				assert!(seen > 0 || query.is_empty(), "{appearance:?}: no {selector} in sight");
+			}
+		}
+	}
+}
