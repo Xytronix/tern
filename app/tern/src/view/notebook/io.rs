@@ -31,7 +31,7 @@ use crate::{
 		client::Client,
 		notebook::{NotebookReply, NotebookRequest},
 	},
-	files::wire::EntryKind,
+	files::wire::{EntryKind, Unsaved},
 	notebook::checkpoint,
 	session::{
 		Pane,
@@ -129,8 +129,8 @@ pub struct Again {
 	/// Rename: the old file, removed with its checkpoint once saved.
 	rename:     Option<FileRef>,
 	/// The document another window has unsaved changes in at `to`, when the
-	/// user chose to overwrite them: it takes up what was saved.
-	replaces:   Option<DocHandle>,
+	/// user chose to overwrite them, and those they were asked about.
+	replaces:   Option<(DocHandle, Option<Unsaved>)>,
 }
 
 /// A save in flight.
@@ -152,6 +152,20 @@ pub struct Target {
 	asked: bool,
 	/// They are overwritten: the user chose so.
 	over:  bool,
+	/// Those they were asked about.
+	about: Option<Unsaved>,
+}
+
+/// What the file a rename left behind waits for ([`remove_left`]).
+pub enum Leaving {
+	/// Its host, to tell whether it is another file than the new one.
+	Asked,
+	/// A worker here removing it, which drops the other end when done.
+	#[cfg(desktop)]
+	Here(flume::Receiver<()>),
+	/// Its host's daemon removing it, while this says the connection it was
+	/// asked on stands.
+	There(Box<dyn Fn() -> bool>),
 }
 
 impl Target {
@@ -239,7 +253,9 @@ pub fn has_checkpoint(app: &Tern, id: u64) -> bool {
 pub fn saving(app: &Tern, id: u64) -> bool {
 	app.stage
 		.registered::<crate::view::notebook::NotebookView>(id)
-		.is_some_and(|v| v.target.is_some() || v.file.as_ref().is_some_and(|f| f.saving.is_some()))
+		.is_some_and(|v| {
+			v.looking || v.target.is_some() || v.file.as_ref().is_some_and(|f| f.saving.is_some())
+		})
 }
 
 /// Whether closing block `id` waits: for a save of it to end, or for the
@@ -249,7 +265,7 @@ pub fn holds_close(app: &Tern, id: u64) -> bool {
 		|| app
 			.stage
 			.registered::<crate::view::notebook::NotebookView>(id)
-			.is_some_and(|v| v.leaving)
+			.is_some_and(|v| v.leaving.is_some())
 }
 
 /// Block `id`'s document on `file`, opened unless it is open.
@@ -486,6 +502,24 @@ fn write(app: &mut Tern, id: u64, again: Again, over: Option<u64>) -> bool {
 	else {
 		return false;
 	};
+	let (h, at) = if again
+		.replaces
+		.as_ref()
+		.is_some_and(|(theirs, _)| *theirs == h)
+	{
+		// That document may go elsewhere with its text: one of its own, at a
+		// name no file has, is saved there instead.
+		let mut name = at.into_os_string();
+		name.push(format!(".{id}.new"));
+		let new = FileRef { host: host_of(id), path: name.into() };
+		let h = file::open_document(app, id, &new, true);
+		if let Some(f) = file_mut(app, id) {
+			*f = File::new(h, new.clone());
+		}
+		(h, new.path)
+	} else {
+		(h, at)
+	};
 	let json = nb.to_json();
 	let _span = tracing::debug_span!("notebook_save", id, bytes = json.len()).entered();
 	let to = again.to.clone().filter(|to| !again.own && *to != at);
@@ -545,8 +579,10 @@ fn saved(app: &mut Tern, id: u64, state: SaveState) {
 			if let Some(f) = file_mut(app, id) {
 				f.text = Some(json);
 			}
-			if let Some(theirs) = again.replaces {
-				file::revert_document(app, theirs);
+			if let Some((theirs, about)) = again.replaces {
+				if let Some(about) = about {
+					file::overwritten_document(app, theirs, about);
+				}
 				file::close_document(app, theirs);
 			}
 			tracing::info!(id, path = %target.path.display(), checkpoint = again.checkpoint, "notebook saved");
@@ -556,7 +592,7 @@ fn saved(app: &mut Tern, id: u64, state: SaveState) {
 		},
 		SaveState::Failed(message) => {
 			file::move_back(app, h);
-			if let Some(theirs) = again.replaces {
+			if let Some((theirs, _)) = again.replaces {
 				file::close_document(app, theirs);
 			}
 			unsaved(app, id, json);
@@ -625,15 +661,17 @@ fn moved(app: &mut Tern, id: u64, to: PathBuf, rename: Option<FileRef>) {
 
 /// Removes `old`, which block `id`'s rename to `to` left behind, unless both
 /// name one file (through a linked folder): only its host can tell, now that
-/// `to` exists. Closing the block waits for the answer ([`holds_close`]), as
-/// the window has to be there to take it.
+/// `to` exists. Closing the block waits until it is gone ([`holds_close`]),
+/// as the window has to be there to take the answers, and so does the next
+/// Save As or Rename ([`poll_target`]), which may go to `old`.
 fn remove_left(app: &mut Tern, id: u64, old: FileRef, to: PathBuf) {
-	set_leaving(app, id, true);
+	set_leaving(app, id, Some(Leaving::Asked));
 	let to = FileRef { host: old.host, path: to };
 	file::locate(app, &old.clone(), move |app, was| {
 		file::locate(app, &to, move |app, now| {
+			set_leaving(app, id, None);
 			match was.zip(now) {
-				Some((was, now)) if was != now => remove(app, old),
+				Some((was, now)) if was != now => remove(app, id, old),
 				Some(_) => {},
 				None => tracing::warn!(
 					id,
@@ -641,13 +679,13 @@ fn remove_left(app: &mut Tern, id: u64, old: FileRef, to: PathBuf) {
 					"renamed notebook not removed: its host did not find both names"
 				),
 			}
-			set_leaving(app, id, false);
 		});
 	});
 }
 
-/// Notes whether the file block `id`'s rename left behind is still to go.
-fn set_leaving(app: &mut Tern, id: u64, leaving: bool) {
+/// Notes what the file block `id`'s rename left behind waits for (`None`: it
+/// is gone, or stays).
+fn set_leaving(app: &mut Tern, id: u64, leaving: Option<Leaving>) {
 	if let Some(view) = app
 		.stage
 		.registered_mut::<crate::view::notebook::NotebookView>(id)
@@ -656,26 +694,51 @@ fn set_leaving(app: &mut Tern, id: u64, leaving: bool) {
 	}
 }
 
-/// Removes the notebook a rename left behind, with its checkpoint: on a
-/// worker here, by its host's daemon elsewhere.
-fn remove(app: &mut Tern, old: FileRef) {
+/// Goes on once the file block `id`'s rename left behind was removed here, or
+/// its host cannot answer any more; whether it did. The host's answer comes to
+/// [`poll_hosts`].
+fn poll_leaving(app: &mut Tern, id: u64) -> bool {
+	let done = app
+		.stage
+		.registered::<crate::view::notebook::NotebookView>(id)
+		.and_then(|v| v.leaving.as_ref())
+		.is_some_and(|leaving| match leaving {
+			Leaving::Asked => false,
+			#[cfg(desktop)]
+			Leaving::Here(working) => working.is_disconnected(),
+			Leaving::There(stands) => !stands(),
+		});
+	if done {
+		set_leaving(app, id, None);
+	}
+	done
+}
+
+/// Removes the notebook block `id`'s rename left behind, with its checkpoint:
+/// on a worker here, by its host's daemon elsewhere.
+fn remove(app: &mut Tern, id: u64, old: FileRef) {
 	#[cfg(desktop)]
 	if kernel::runs_here(old.host) {
+		let (working, done) = flume::bounded(0);
+		let wake = app.notebooks.wake();
 		let spawned =
 			stencil_thread::Builder::new("notebook-remove", stencil_thread::Qos::Background).spawn(
 				move || {
 					if let Err(e) = host::remove(&old.path) {
 						tracing::warn!(path = %old.path.display(), error = %e, "renamed notebook not removed");
 					}
+					drop(working);
+					wake.wake();
 				},
 			);
 		if let Err(e) = spawned {
 			tracing::warn!(error = %e, "renamed notebook not removed");
 		}
+		set_leaving(app, id, Some(Leaving::Here(done)));
 		return;
 	}
 	let path = old.path.to_string_lossy().into_owned();
-	ask_host(app, old.host, HostAsk::Remove(old.path), |ticket| NotebookRequest::Remove {
+	ask_host(app, old.host, HostAsk::Remove(id, old.path), |ticket| NotebookRequest::Remove {
 		ticket,
 		path,
 	});
@@ -687,8 +750,9 @@ pub enum HostAsk {
 	Interpreters(u64),
 	/// An export to this file was written (or not).
 	Export(PathBuf),
-	/// A renamed notebook left behind at this path was removed (or not).
-	Remove(PathBuf),
+	/// The notebook block `id`'s rename left behind at this path was removed
+	/// (or not).
+	Remove(u64, PathBuf),
 	/// A new notebook on this host gets the name.
 	Untitled(HostId),
 }
@@ -703,7 +767,7 @@ pub(super) fn ask_host(
 	ask: HostAsk,
 	request: impl FnOnce(u64) -> NotebookRequest,
 ) -> bool {
-	let Tern { session, notebooks, ui, .. } = app;
+	let Tern { session, notebooks, ui, stage, .. } = app;
 	let name = if let Some(host) = session.host(host) {
 		std::borrow::Cow::Borrowed(host.name.as_str())
 	} else {
@@ -729,7 +793,15 @@ pub(super) fn ask_host(
 		.or_insert_with(|| client.notebook_session(0));
 	notebooks.ticket += 1;
 	let ticket = notebooks.ticket;
-	asks.send(&request(ticket));
+	if let HostAsk::Remove(id, _) = ask {
+		// Sent after a reconnect, it could remove what was saved there since.
+		let stands = asks.send_once(&request(ticket));
+		if let Some(view) = stage.registered_mut::<crate::view::notebook::NotebookView>(id) {
+			view.leaving = Some(Leaving::There(stands));
+		}
+	} else {
+		asks.send(&request(ticket));
+	}
 	notebooks.tickets.insert(ticket, ask);
 	true
 }
@@ -762,8 +834,11 @@ pub fn poll_hosts(app: &mut Tern) -> bool {
 					(Some(HostAsk::Export(path)), result) => {
 						exported(app, &path, result.map(drop).map_err(std::io::Error::other));
 					},
-					(Some(HostAsk::Remove(path)), Err(e)) => {
-						tracing::warn!(path = %path.display(), error = %e, "renamed notebook not removed");
+					(Some(HostAsk::Remove(id, path)), result) => {
+						if let Err(e) = result {
+							tracing::warn!(path = %path.display(), error = %e, "renamed notebook not removed");
+						}
+						set_leaving(app, id, None);
 					},
 					(Some(HostAsk::Untitled(host)), Ok(Some(path))) => {
 						open_untitled(app, FileRef { host, path: PathBuf::from(path) });
@@ -779,6 +854,16 @@ pub fn poll_hosts(app: &mut Tern) -> bool {
 			},
 			NotebookReply::Failed(why) => {
 				tracing::warn!(host, error = %why, "notebook asks refused");
+				// The session was, so nothing asked through it is answered.
+				let refused = app
+					.notebooks
+					.tickets
+					.extract_if(|_, ask| matches!(ask, HostAsk::Remove(id, _) if host_of(*id) == host));
+				for (_, ask) in refused.collect::<Vec<_>>() {
+					if let HostAsk::Remove(id, _) = ask {
+						set_leaving(app, id, None);
+					}
+				}
 				stencil_kit::toast_level(
 					&mut app.ui,
 					ToastLevel::Error,
@@ -931,7 +1016,7 @@ pub fn ask_save_as(app: &mut Tern, id: u64, rename: bool) {
 /// file (and its checkpoint) instead of leaving it. Another window's unsaved
 /// changes to `path` ask first, once its document loaded ([`poll_target`]).
 fn save_as(app: &mut Tern, id: u64, path: &Path, rename: bool) {
-	let Some((old, untitled)) = file_of(app, id) else {
+	let Some((old, _)) = file_of(app, id) else {
 		return;
 	};
 	let ready = app
@@ -946,8 +1031,33 @@ fn save_as(app: &mut Tern, id: u64, path: &Path, rename: bool) {
 	} else {
 		path.to_path_buf()
 	};
+	let host = old.host;
+	if !on_this_machine(host) {
+		let path = file::resolve_at(host, &path, PathBuf::new);
+		return open_target(app, id, path, rename);
+	}
 	// The name other blocks here have the file by: they share its document.
-	let path = file::resolve_at(old.host, &path, PathBuf::new);
+	// Its hub looks it up, as the disk may be slow.
+	set_looking(app, id, true);
+	file::locate(app, &FileRef { host, path: path.clone() }, move |app, found| {
+		set_looking(app, id, false);
+		let ready = app
+			.stage
+			.registered::<crate::view::notebook::NotebookView>(id)
+			.is_some_and(|v| v.phase == Phase::Ready);
+		if ready {
+			open_target(app, id, found.unwrap_or_else(|| file::normalize(&path)), rename);
+		}
+		app.render();
+	});
+}
+
+/// Opens `path`, where block `id`'s Save As or Rename goes, to see whether it
+/// holds unsaved changes ([`poll_target`]).
+fn open_target(app: &mut Tern, id: u64, path: PathBuf, rename: bool) {
+	let Some((old, untitled)) = file_of(app, id) else {
+		return;
+	};
 	let file = FileRef { host: old.host, path: path.clone() };
 	let rename = (rename && !untitled && old.path != path).then_some(old);
 	let again = Again { checkpoint: true, to: Some(path), rename, ..Again::default() };
@@ -976,6 +1086,7 @@ fn save_as(app: &mut Tern, id: u64, path: &Path, rename: bool) {
 			again,
 			asked: false,
 			over: false,
+			about: None,
 		});
 	}
 	poll_target(app, id);
@@ -989,7 +1100,7 @@ fn poll_target(app: &mut Tern, id: u64) -> bool {
 	let Some(view) = app
 		.stage
 		.registered::<crate::view::notebook::NotebookView>(id)
-		.filter(|v| !v.leaving && v.file.as_ref().is_none_or(|f| f.saving.is_none()))
+		.filter(|v| v.leaving.is_none() && v.file.as_ref().is_none_or(|f| f.saving.is_none()))
 	else {
 		return false;
 	};
@@ -1004,18 +1115,20 @@ fn poll_target(app: &mut Tern, id: u64) -> bool {
 	if let Some(own) = &view.file
 		&& file::same_document(app, own.handle, target.file.handle)
 	{
-		let (own, theirs) = (own.handle, theirs(app, own));
-		if let Some(target) = take_target(app, id) {
-			save_own(app, id, target, own, theirs);
+		if target.over || !theirs(app, own) {
+			let own = own.handle;
+			if let Some(target) = take_target(app, id) {
+				save_own(app, id, target, own);
+			}
+			return true;
 		}
-		return true;
-	}
-	if target.over || !theirs(app, &target.file) {
+	} else if target.over || !theirs(app, &target.file) {
 		if let Some(target) = take_target(app, id) {
 			save_to(app, id, target);
 		}
 		return true;
 	}
+	let about = file::unsaved_document(app, target.file.handle);
 	let message = overwrite_message(
 		target.file.at.name(),
 		&tr!("blocks.notebook.has_unsaved_changes_in_another_view_of_it"),
@@ -1026,6 +1139,7 @@ fn poll_target(app: &mut Tern, id: u64) -> bool {
 		.and_then(|v| v.target.as_mut())
 	{
 		target.asked = true;
+		target.about = about;
 	}
 	ask_message(app, message, Ask::Replace(id));
 	true
@@ -1053,40 +1167,65 @@ fn cancel_target(app: &mut Tern, id: u64) {
 }
 
 /// Saves block `id` to `target`, the file it has as `own`, maybe by another
-/// name, which it takes. `theirs`: that holds another window's unsaved
-/// changes, so it asks as Save does.
-fn save_own(app: &mut Tern, id: u64, target: Target, own: DocHandle, theirs: bool) {
+/// name, which it takes.
+fn save_own(app: &mut Tern, id: u64, target: Target, own: DocHandle) {
 	let Target { file, mut again, .. } = target;
 	again.own = true;
 	if file.handle != own {
 		file::close_document(app, file.handle);
 	}
-	if theirs {
-		cancel_close(app, id);
-		ask_overwrite(
-			app,
-			id,
-			again,
-			None,
-			&tr!("blocks.notebook.has_unsaved_changes_in_another_view_of_it"),
-		);
-	} else {
-		write(app, id, again, None);
-	}
+	write(app, id, again, None);
 }
 
 /// Saves block `id` to `target`, another file than it has.
 fn save_to(app: &mut Tern, id: u64, target: Target) {
-	let Target { file, mut again, over, .. } = target;
+	let Target { file, mut again, over, about, .. } = target;
+	let (h, at) = (file.handle, file.at.clone());
+	if over {
+		again.replaces = Some((h, about));
+	}
 	if file_of(app, id).is_some_and(|(_, untitled)| untitled) {
 		// Nothing was open: the document is the new file's.
 		set_file(app, id, file);
-	} else if over {
-		again.replaces = Some(file.handle);
-	} else {
-		file::close_document(app, file.handle);
+		if over {
+			return save_new_over(app, id, at, h, again);
+		}
+	} else if !over {
+		file::close_document(app, h);
 	}
 	write(app, id, again, None);
+}
+
+/// Saves new notebook `id` over the unsaved changes document `h` has in the
+/// file `at`; asks first when another program changed that file too.
+fn save_new_over(app: &mut Tern, id: u64, at: FileRef, h: DocHandle, again: Again) {
+	set_looking(app, id, true);
+	file::stat(app, &at, move |app, stat| {
+		set_looking(app, id, false);
+		if stat.is_ok_and(|stat| file::changed_on_disk(app, h, &stat)) {
+			cancel_close(app, id);
+			ask_overwrite(
+				app,
+				id,
+				again,
+				None,
+				&tr!("blocks.notebook.changed_on_disk_since_it_was_opened"),
+			);
+		} else {
+			write(app, id, again, None);
+		}
+		app.render();
+	});
+}
+
+/// Notes whether a file block `id`'s save goes to is being looked up.
+fn set_looking(app: &mut Tern, id: u64, looking: bool) {
+	if let Some(view) = app
+		.stage
+		.registered_mut::<crate::view::notebook::NotebookView>(id)
+	{
+		view.looking = looking;
+	}
 }
 
 /// Makes `file` block `id`'s, closing the document it had.
@@ -1605,12 +1744,13 @@ pub fn poll_file(app: &mut Tern, id: u64) -> bool {
 	else {
 		return false;
 	};
+	let mut landed = poll_leaving(app, id);
 	match phase {
-		Phase::Loading => return load(app, id),
-		Phase::Failed(_) => return false,
+		Phase::Loading => return load(app, id) | landed,
+		Phase::Failed(_) => return landed,
 		Phase::Ready => {},
 	}
-	let mut landed = poll_target(app, id);
+	landed |= poll_target(app, id);
 	let Some((h, in_flight)) = app
 		.stage
 		.registered::<crate::view::notebook::NotebookView>(id)
@@ -1657,6 +1797,9 @@ fn poll_disk(app: &mut Tern, id: u64, h: DocHandle) -> bool {
 	else {
 		return false;
 	};
+	if view.looking {
+		return false;
+	}
 	let dirty = view.dirty();
 	let Some(f) = &mut view.file else {
 		return false;
@@ -2030,7 +2173,15 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 		(Ask::Replace(block), DialogResult::Message { button: 1, .. }) => {
 			if let Some(target) = take_target(app, block) {
 				cancel_close(app, block);
-				show_target(app, block, target);
+				let own = file_mut(app, block).map(|f| f.handle);
+				if own.is_some_and(|own| file::same_document(app, own, target.file.handle)) {
+					if own != Some(target.file.handle) {
+						file::close_document(app, target.file.handle);
+					}
+					reload(app, block);
+				} else {
+					show_target(app, block, target);
+				}
 			}
 		},
 		(Ask::Replace(block), _) => cancel_target(app, block),

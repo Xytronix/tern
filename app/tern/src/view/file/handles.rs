@@ -195,6 +195,32 @@ pub fn revert_document(app: &mut Tern, h: DocHandle) {
 	}
 }
 
+/// Whether another program changed the file of handle `h`'s document, now
+/// `stat`, under its unsaved text.
+pub fn changed_on_disk(app: &Tern, h: DocHandle, stat: &wire::Stat) -> bool {
+	app.files.doc_of_handle(h).is_some_and(|d| {
+		d.bar == Bar::Conflict
+			|| d
+				.disk
+				.is_none_or(|disk| (disk.mtime, disk.size) != (stat.mtime, stat.size))
+	})
+}
+
+/// Handle `h`'s text as the user is asked about it
+/// ([`overwritten_document`]).
+pub fn unsaved_document(app: &Tern, h: DocHandle) -> Option<wire::Unsaved> {
+	app.files.client.unsaved(app.files.doc_of_handle(h)?.id)
+}
+
+/// A Save As the user chose wrote over `unsaved`, the text handle `h`'s
+/// document had as they were asked: its hub drops that, not what was typed
+/// since, nor the text of a file renamed since.
+pub fn overwritten_document(app: &Tern, h: DocHandle, unsaved: wire::Unsaved) {
+	if let Some(doc) = app.files.doc_of_handle(h) {
+		app.files.client.overwritten(doc.id, unsaved);
+	}
+}
+
 /// [`revert_document`], reading the file in `encoding` (an `encoding_rs`
 /// label) rather than the one the document had.
 pub fn reopen_document(app: &mut Tern, h: DocHandle, encoding: &str) {

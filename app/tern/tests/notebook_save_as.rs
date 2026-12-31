@@ -10,7 +10,7 @@ use stencil_ui::InputEvent;
 use stencil_window::{Doc, system::DialogResult};
 use tern::{
 	daemon::client::{Client, Welcome},
-	files::client::Files,
+	files::client::{FileEvent, Files},
 	view::{
 		Tern,
 		commands::Command,
@@ -24,7 +24,7 @@ use tern::{
 	},
 };
 
-use crate::daemon_window::{Daemon, Held, Window, cell, edit, leave_unsaved, read, until};
+use crate::daemon_window::{Daemon, Held, Removal, Window, cell, edit, leave_unsaved, read, until};
 
 /// Save, in the close question.
 const SAVE: usize = 0;
@@ -726,4 +726,155 @@ fn save_as_asks_when_it_goes_where_one_failed() {
 	window.lands(&path);
 	other.is_clean();
 	assert_eq!(disk(&window.path), cell("mine"));
+}
+
+/// Another window renames the picked file while the question is open: what it
+/// typed goes along, and the notebook is saved at the picked name.
+fn keeps_text_renamed_during_the_question(window: &mut Window) {
+	let (path, mut other) = window.target();
+	window.app.session.focus(window.id);
+	window.save_as(&path);
+	window.play("the overwrite question", |app| app.system.dialogs().next());
+	let to = window.root.join("c.ipynb");
+	std::fs::rename(&path, &to).expect("the rename");
+	other
+		.files
+		.moved(&FileRef::local(&path), &FileRef::local(&to));
+	until("the other window's file to follow", || {
+		other
+			.files
+			.poll()
+			.any(|e| matches!(&e, FileEvent::Moved { to: at, .. } if Path::new(at) == to))
+			.then_some(())
+	});
+	window.settle();
+	window.press(OVERWRITE);
+	window.lands(&path);
+	window.settle();
+	assert_eq!(disk(&to), cell("saved"));
+	assert_eq!(Other::open(&window.daemon, &to).held.text, cell("typed"));
+	assert_eq!(Other::open(&window.daemon, &path).held.text, disk(&path));
+}
+
+#[test]
+fn overwrite_keeps_text_renamed_during_the_question() {
+	keeps_text_renamed_during_the_question(&mut Window::with_notebook());
+}
+
+#[test]
+fn overwrite_by_a_new_notebook_keeps_text_renamed_during_the_question() {
+	let mut window = Window::with_notebook();
+	window.start_new();
+	keeps_text_renamed_during_the_question(&mut window);
+}
+
+impl Window {
+	/// One with `a.ipynb` of another machine renamed to `b.ipynb`, whose old
+	/// file is about to be removed there.
+	fn removing() -> (Self, PathBuf, Removal) {
+		let mut window = Self::on_daemon("a.ipynb", |root, _| {
+			std::fs::write(root.join("a.ipynb"), cell("mine")).expect("the notebook");
+		});
+		let (host, removal) = window.daemon.holding();
+		window.open_on_host(host, window.path.clone());
+		let path = window.root.join("b.ipynb");
+		std::fs::write(&path, cell("saved")).expect("the target");
+		window.ask_rename();
+		window.replace_on_host(&path);
+		window.play("the removal", |_| removal.asked.try_recv().ok());
+		(window, path, removal)
+	}
+
+	/// Renames the notebook back to `a.ipynb`, which still has to wait.
+	fn rename_back(&mut self) {
+		self.app.session.focus(self.id);
+		self.type_in_cell();
+		let path = self.path.clone();
+		self.ask_rename();
+		self.replace_on_host(&path);
+		for _ in 0..3 {
+			self.settle();
+		}
+		assert_eq!(disk(&path), cell("mine"), "it waits for the removal");
+	}
+}
+
+#[test]
+fn a_rename_back_waits_until_the_old_file_is_gone() {
+	let (mut window, _, removal) = Window::removing();
+	window.rename_back();
+	removal.go.send(()).expect("the removal");
+	let path = window.path.clone();
+	window.lands(&path);
+	assert_saved(&path);
+}
+
+/// The old file went by another hand meanwhile.
+#[test]
+fn a_rename_back_goes_on_when_the_removal_fails() {
+	let (mut window, _, removal) = Window::removing();
+	window.rename_back();
+	let path = window.path.clone();
+	std::fs::remove_file(&path).expect("the old file");
+	removal.go.send(()).expect("the removal");
+	window.lands(&path);
+	assert_saved(&path);
+}
+
+#[test]
+fn a_lost_link_ends_the_wait_for_the_removal() {
+	let (mut window, path, removal) = Window::removing();
+	let id = window.id;
+	assert_eq!(guard::close(&mut window.app, Target::Pane(id)), Closing::Asking);
+	window.settle();
+	assert!(window.app.session.pane(id).is_some(), "it waits for the removal");
+	drop(removal.go);
+	window.play("the block closing", |app| app.session.pane(id).is_none().then_some(()));
+	assert_saved(&path);
+	assert_eq!(disk(&window.path), cell("mine"));
+}
+
+/// Auto-save saves the same way.
+#[test]
+fn a_save_while_the_question_about_its_own_file_is_open_asks_nothing() {
+	let mut window = Window::with_notebook();
+	let mut other = window.typed_over();
+	window.app.session.focus(window.id);
+	let path = window.path.clone();
+	window.save_as(&path);
+	window.play("the overwrite question", |app| app.system.dialogs().next());
+	assert!(Script::Save.run(&mut window.app).is_ok());
+	window.settle();
+	assert_eq!(window.app.system.dialogs().count(), 1);
+	assert_eq!(disk(&path), cell("mine"));
+	window.press(OVERWRITE);
+	window.lands(&path);
+	other.is_clean();
+}
+
+#[test]
+fn canceling_one_of_two_overwrites_saves_neither_and_closes_nothing() {
+	let mut window = Window::with_notebook();
+	let _first = window.typed_over();
+	let first = window.id;
+	let path = window.root.join("b.ipynb");
+	std::fs::write(&path, cell("mine")).expect("the second notebook");
+	window.open_notebook(FileRef::local(&path));
+	window.type_in_cell();
+	let mut second = Other::open(&window.daemon, &path);
+	second.type_over(&cell("typed"));
+	window.settle();
+	assert_eq!(guard::close(&mut window.app, Target::Window), Closing::Asking);
+	window.press(SAVE);
+	window.asked(OVERWRITE);
+	window.asked(CANCEL);
+	window.settle();
+	assert_eq!(window.app.system.dialogs().count(), 0);
+	assert!(!window.app.close_window);
+	for (id, path) in [(first, &window.path), (window.id, &path)] {
+		assert_eq!(disk(path), cell("mine"));
+		assert!(window.app.session.pane(id).is_some());
+		assert_eq!(state_of(&window.app, id)["dirty"], true);
+		assert_eq!(Other::open(&window.daemon, path).held.text, cell("typed"));
+	}
 }

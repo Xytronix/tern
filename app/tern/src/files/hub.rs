@@ -165,8 +165,8 @@ use super::{
 	journal,
 	wire::{
 		CHUNK, DISK, Disk, DiskChange, EntryKind, Error, GitBases, MAX_NOTE_IMAGE_BYTES, Meta,
-		NOTE_PREFIX, REPLACE, ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, image_owner,
-		is_note_image, linked_image, note_id,
+		NOTE_PREFIX, REPLACE, ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, Unsaved,
+		image_owner, is_note_image, linked_image, note_id,
 	},
 };
 use crate::{daemon::outbox::Outbox, pb};
@@ -1531,6 +1531,9 @@ struct Entry {
 	save_next:   VecDeque<SaveRequest>,
 	/// The save running is a Save As of a note.
 	exporting:   bool,
+	/// A Save As by another buffer found no file here: this one's was removed,
+	/// or renamed and the hub has yet to hear of it.
+	gone:        bool,
 	/// Images workers are keeping with this note.
 	images_due:  usize,
 	/// Images kept with this note that no text of it linked to yet: their
@@ -1608,6 +1611,7 @@ impl Entry {
 			saving: false,
 			save_next: VecDeque::new(),
 			exporting: false,
+			gone: false,
 			images_due: 0,
 			images_new: Vec::new(),
 			unsaid: false,
@@ -2249,7 +2253,11 @@ impl State {
 				}
 				self.tell_stat(conn, id, &path);
 			},
-			Msg::Checked { handle, version, path, kind, check } => {
+			Msg::Checked { handle, version, path, kind, mut check } => {
+				if matches!(kind, CheckKind::Overwritten) && !self.renames.is_empty() {
+					// Its file may be elsewhere, with the text.
+					check = Check::Unchanged;
+				}
 				if let Some(entry) = self.files.get_mut(&handle) {
 					if entry.path == path {
 						self.checked(handle, version, check);
@@ -2493,6 +2501,15 @@ impl State {
 			Request::Discard { handle } => {
 				if self.may_edit(conn, handle) {
 					self.answer(handle);
+				}
+			},
+			Request::Overwritten(Unsaved { handle, path, version }) => {
+				let asked = self
+					.files
+					.get(&handle)
+					.is_some_and(|e| e.public() == path && e.version() == version && !e.gone);
+				if asked && self.renames.is_empty() && self.may_edit(conn, handle) {
+					self.check(handle, CheckKind::Overwritten);
 				}
 			},
 			Request::Reopen { handle, encoding } => {
@@ -3809,6 +3826,12 @@ impl State {
 					}
 					// Another buffer of the new path follows the disk as its
 					// watch tells it.
+					if written.how == disk::How::Created
+						&& let Some(other) = self.paths.get(&to)
+						&& let Some(other) = self.files.get_mut(other)
+					{
+						other.gone = other.disk.is_some();
+					}
 					self.paths.insert(to, handle);
 					self.broadcast_meta(handle);
 					// Another path: maybe another repository.
@@ -4205,6 +4228,7 @@ impl State {
 			return;
 		};
 		let from = std::mem::replace(&mut entry.path, to.clone());
+		entry.gone = false;
 		entry.settling = None;
 		if entry.seen == Some(Outside::Deleted) {
 			entry.seen = None;
@@ -5073,6 +5097,9 @@ enum CheckKind {
 	/// Revert (or reopen in this encoding): follow the file whatever the
 	/// buffer holds.
 	Revert(Option<&'static Encoding>),
+	/// A Save As wrote the file over the buffer's text: follow it, unless the
+	/// buffer has another path or text by the time it was read.
+	Overwritten,
 }
 
 /// A comparison to run on a worker.
@@ -5104,6 +5131,7 @@ impl CheckJob {
 		};
 		match self.kind {
 			CheckKind::Revert(encoding) => self.reload(encoding.unwrap_or(self.text.encoding)),
+			CheckKind::Overwritten => self.reload(self.text.encoding),
 			CheckKind::Restore => {
 				let (stat, hash) = match disk::hash(&self.path) {
 					Ok(value) => value,
@@ -5228,7 +5256,7 @@ mod tests {
 	use super::{
 		Access, ChangeSet, Check, CheckKind, Disk, Entry, Error, Going, Hub, Landed, Msg, Notes,
 		Pool, Rename, Replica, Reply, Request, Rope, SaveFailure, SaveRequest, Sink, State, TextMeta,
-		creatable, resolve, search_root,
+		Unsaved, creatable, resolve, search_root,
 	};
 	use crate::{
 		files::client::{FileEvent, Files},
@@ -5816,6 +5844,66 @@ mod tests {
 			let left: Vec<_> = entry.replicas.iter().map(|r| (r.id, r.conn)).collect();
 			assert_eq!(left, [(replica, Some(1))], "arrived: {arrived}");
 			assert!(entry.idle_since.is_none(), "arrived: {arrived}");
+		}
+	}
+
+	/// The text a Save As wrote over goes only as its user was asked about it:
+	/// not once typed in, renamed, or in the way of a rename the hub hears of
+	/// later, before or while the file is read.
+	#[test]
+	fn overwritten_text_goes_only_as_it_was_asked_about() {
+		for case in ["same", "typed", "renamed", "gone", "typed later", "renaming later"] {
+			let (mut state, told, _) = unshown();
+			let dir = tempfile::tempdir().expect("a folder");
+			let path = dir.path().canonicalize().expect("canonical").join("b.txt");
+			std::fs::write(&path, "written").expect("the file");
+			let entry = state.files.get_mut(&SHOWN).expect("the buffer");
+			entry.path.clone_from(&path);
+			entry.rope = Rope::from("typed");
+			entry.server.commit(ChangeSet::insert(0, 0, "typed"));
+			entry.clean = None;
+			let asked = Unsaved { handle: SHOWN, path: entry.public(), version: entry.version() };
+			let types = |state: &mut State| {
+				let entry = state.files.get_mut(&SHOWN).expect("the buffer");
+				entry.server.commit(ChangeSet::insert(5, 5, "!"));
+				entry.rope = Rope::from("typed!");
+			};
+			match case {
+				"typed" => types(&mut state),
+				"renamed" => state.rekey(SHOWN, path.with_file_name("c.txt"), None),
+				"gone" => state.files.get_mut(&SHOWN).expect("the buffer").gone = true,
+				_ => {},
+			}
+			state.request(1, Request::Overwritten(asked));
+			let reads = matches!(case, "same" | "typed later" | "renaming later");
+			assert_eq!(state.files[&SHOWN].checking, reads, "{case}");
+			if reads {
+				match case {
+					"typed later" => types(&mut state),
+					"renaming later" => state.renames.push_back(Rename {
+						conn:   1,
+						id:     9,
+						key:    5,
+						fresh:  true,
+						from:   path.clone(),
+						to:     path.with_file_name("c.txt"),
+						placed: false,
+					}),
+					_ => {},
+				}
+				let read = told
+					.iter()
+					.find(|msg| matches!(msg, Msg::Checked { .. }))
+					.expect("the file");
+				state.handle(read);
+			}
+			let text = match case {
+				"same" => "written",
+				"typed" | "typed later" => "typed!",
+				_ => "typed",
+			};
+			assert_eq!(state.files[&SHOWN].rope.to_string(), text, "{case}");
+			assert_eq!(state.files[&SHOWN].is_clean(), case == "same", "{case}");
 		}
 	}
 

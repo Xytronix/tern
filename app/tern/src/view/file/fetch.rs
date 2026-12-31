@@ -431,6 +431,8 @@ pub fn stat(
 	let ticket = app.files.client.stat(file);
 	let reply: StatReply = Box::new(move |app, found| reply(app, found.map(|(_, stat)| stat)));
 	app.files.stats.push((ticket, reply));
+	// One that fails at once (no link) is heard on the next poll.
+	app.files.waker.wake();
 }
 
 /// Asks `file`'s hub for its canonical path (a remote `~` expanded); `reply`

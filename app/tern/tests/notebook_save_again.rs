@@ -148,8 +148,11 @@ fn a_cancelled_first_save_can_go_to_the_same_path_again() {
 	desk.press(CANCEL);
 	assert_eq!(std::fs::read_to_string(&path).expect("their file"), "theirs");
 	desk.save_to(&path);
-	desk.asks_overwrite();
-	desk.press(OVERWRITE);
+	// Nothing was written, so the typing is still there to ask about.
+	for _ in 0..2 {
+		desk.asks_overwrite();
+		desk.press(OVERWRITE);
+	}
 	desk.lands(&path);
 }
 

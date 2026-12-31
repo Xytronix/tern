@@ -7,7 +7,7 @@ use std::{
 	net::Shutdown,
 	os::unix::net::{UnixListener, UnixStream},
 	path::{Path, PathBuf},
-	sync::Arc,
+	sync::{Arc, Mutex, mpsc},
 	thread,
 	time::{Duration, Instant},
 };
@@ -164,6 +164,83 @@ impl Daemon {
 			})
 			.expect("a thread");
 		Client::connect_to(&socket).expect("the far daemon")
+	}
+}
+
+/// Holds the removal a window asks a daemon for ([`Daemon::holding`]).
+pub struct Removal {
+	/// Hears that it was asked.
+	pub asked: mpsc::Receiver<()>,
+	/// Lets it go on; dropped, the connection ends without it.
+	pub go:    mpsc::Sender<()>,
+}
+
+impl Daemon {
+	/// A client of it as of another machine, which gets the first request to
+	/// remove a notebook only once the test lets it.
+	pub fn holding(&self) -> ((Client, Welcome), Removal) {
+		let socket = self.socket.with_added_extension("holding");
+		let listener = UnixListener::bind(&socket).expect("the socket");
+		let near = self.socket.clone();
+		let (tell, asked) = mpsc::channel();
+		let (go, wait) = mpsc::channel::<()>();
+		stencil_thread::Builder::new("tern-test-holding", stencil_thread::Qos::User)
+			.spawn(move || {
+				let (mut window, _) = listener.accept().expect("the window");
+				let daemon = UnixStream::connect(near).expect("the daemon");
+				let mut said = daemon.try_clone().expect("its other half");
+				let daemon = Arc::new(Mutex::new(daemon));
+				let mut wait = Some(wait);
+				let mut hears = window.try_clone().expect("its other half");
+				stencil_thread::Builder::new("tern-test-says", stencil_thread::Qos::User)
+					.spawn(move || {
+						io::copy(&mut said, &mut hears).ok();
+						hears.shutdown(Shutdown::Both).ok();
+					})
+					.expect("a thread");
+				// A frame is its length, then as many bytes.
+				let mut len = [0; 4];
+				while window.read_exact(&mut len).is_ok() {
+					let mut frame = vec![0; u32::from_le_bytes(len) as usize];
+					if window.read_exact(&mut frame).is_err() {
+						break;
+					}
+					if frame.windows(9).any(|part| part == b"{\"Remove\"") {
+						tell.send(()).ok();
+						if let Some(wait) = wait.take() {
+							// What the window asks next goes past it.
+							let daemon = Arc::clone(&daemon);
+							thread::spawn(move || {
+								let mut daemon = if wait.recv().is_ok() {
+									daemon.lock().expect("the daemon")
+								} else {
+									daemon
+										.lock()
+										.expect("the daemon")
+										.shutdown(Shutdown::Both)
+										.ok();
+									return;
+								};
+								daemon.write_all(&len).expect("the daemon hears it");
+								daemon.write_all(&frame).expect("the daemon hears it");
+							});
+							continue;
+						}
+					}
+					let mut daemon = daemon.lock().expect("the daemon");
+					if daemon.write_all(&len).is_err() || daemon.write_all(&frame).is_err() {
+						break;
+					}
+				}
+				daemon
+					.lock()
+					.expect("the daemon")
+					.shutdown(Shutdown::Both)
+					.ok();
+				window.shutdown(Shutdown::Both).ok();
+			})
+			.expect("a thread");
+		(Client::connect_to(&socket).expect("the daemon"), Removal { asked, go })
 	}
 }
 

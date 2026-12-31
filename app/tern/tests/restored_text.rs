@@ -326,9 +326,9 @@ fn a_notebook_saved_as_another_leaves_no_restored_text() {
 /// A new notebook first saved over a file with restored text, which changed on
 /// disk since: the save asks about each, and the notebook goes to another file
 /// instead.
-/// Its text does not stay behind as the first file's.
+/// Nothing was written over the first file, which keeps its restored text.
 #[test]
-fn a_new_notebook_saved_elsewhere_leaves_no_unsaved_text() {
+fn a_new_notebook_saved_elsewhere_leaves_the_restored_text() {
 	use notebook::world::{Script, Text};
 
 	let mut window = Window::with_restored("a.ipynb", Some(&cell("saved")), &cell("typed"));
@@ -353,8 +353,8 @@ fn a_new_notebook_saved_elsewhere_leaves_no_unsaved_text() {
 		(notebook::state(app)[0]["path"].as_str() == second.to_str()).then_some(())
 	});
 
-	assert_eq!(window.left(), changed, "the file is as on disk");
-	assert_eq!(window.journals(), 0);
+	assert_eq!(std::fs::read_to_string(&first).expect("the file"), changed);
+	assert_eq!(window.left(), cell("typed"), "the restored text");
 }
 
 #[test]

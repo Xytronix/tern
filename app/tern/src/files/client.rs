@@ -67,7 +67,7 @@ use stencil_thread::Wake;
 use super::hub::{Access, Hub, Sink};
 use super::wire::{
 	DISK, Disk, DiskChange, Error, GitBases, LspDiagnostic, Meta, NOTE_PREFIX, REPLACE,
-	ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, Stat as WireStat,
+	ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, Stat as WireStat, Unsaved,
 };
 use crate::{
 	daemon::{
@@ -718,6 +718,9 @@ struct Doc {
 	/// Texts still to come for copies that went by this document, from a hub
 	/// too old to say which copy a text is for: passed over.
 	extra:         u32,
+	/// One of those came while this one's own text did: neither can be used,
+	/// and the file is read again once all have ended.
+	mixed:         bool,
 	/// The size loading, for progress.
 	total:         u64,
 	/// Requests waiting for the window's changes to be acknowledged.
@@ -926,6 +929,7 @@ impl Files {
 			create,
 			joins,
 			extra: 0,
+			mixed: false,
 			total: 0,
 			held: Vec::new(),
 			settling: false,
@@ -1639,6 +1643,20 @@ impl Files {
 		self.hold(doc, Held::Revert);
 	}
 
+	/// `doc`'s text as its user is asked about it ([`Self::overwritten`]).
+	pub fn unsaved(&self, doc: u64) -> Option<Unsaved> {
+		let d = self.docs.get(&doc)?;
+		Some(Unsaved { handle: d.handle?, path: d.path.clone(), version: d.sync.version() })
+	}
+
+	/// The user had `unsaved`, once the text of `doc`, overwritten by a Save As
+	/// that landed: its hub drops that text, and no other.
+	pub fn overwritten(&self, doc: u64, unsaved: Unsaved) {
+		if let Some(link) = self.docs.get(&doc).and_then(|d| self.links.get(&d.host)) {
+			link.send(Request::Overwritten(unsaved));
+		}
+	}
+
 	/// The user does not save `doc`'s unsaved changes: those restored after a
 	/// restart go too once the last window closes it. Until then every window
 	/// keeps its text, unlike [`Self::revert`].
@@ -1886,6 +1904,7 @@ impl Files {
 				lost.given = false;
 			}
 			d.extra = 0;
+			d.mixed = false;
 		}
 		let docs: Vec<u64> = self
 			.docs
@@ -2058,8 +2077,11 @@ impl Files {
 					if let Some(link) = link.filter(|l| l.names_copies()) {
 						link.send(Request::Close { handle, replica, unseen: true });
 					} else if let Some(d) = self.docs.get_mut(&with) {
-						// An older hub would close both copies.
+						// An older hub would close both copies. It takes changes
+						// as from the one asked for first.
+						d.replica = d.replica.min(replica);
 						d.extra += 1;
+						d.mixed |= !d.loaded;
 					}
 					return;
 				}
@@ -2080,7 +2102,9 @@ impl Files {
 					self.by_handle.remove(&(host, old));
 				}
 				let dirty = d.restart(old.unwrap_or_default(), &meta, version, recovers);
-				d.replica = replica;
+				if !std::mem::take(&mut d.mixed) {
+					d.replica = replica;
+				}
 				if follows && resumed.is_some() && d.path != meta.path && !d.is_note() {
 					self
 						.events
@@ -2113,8 +2137,15 @@ impl Files {
 				if replica != 0 && replica != d.replica {
 					return;
 				}
-				if d.loaded && d.extra > 0 {
-					d.extra -= u32::from(last);
+				if d.mixed || d.loaded && d.extra > 0 {
+					if last && d.extra > 0 {
+						d.extra -= 1;
+					} else if last {
+						// Read again without closing it: that could drop unsaved
+						// text at a hub this old.
+						self.part(doc);
+						self.ask_open(doc);
+					}
 					return;
 				}
 				if offset == 0
@@ -2754,6 +2785,80 @@ mod tests {
 			assert_eq!(asked(|r| matches!(r, Request::Close { replica: 10, .. })), usize::from(named));
 			assert_eq!(asked(|r| matches!(r, Request::Close { .. })), usize::from(named));
 		}
+	}
+
+	/// An older hub does not say which of two copies a piece of text is for:
+	/// neither is used when they come in turn, and the file is read again.
+	#[cfg(desktop)]
+	#[test]
+	fn two_copies_an_older_hub_sends_in_turn_are_not_mixed() {
+		use crate::daemon::{client::recording, wire};
+
+		let (hub, sent) = recording(COPIES_LEVEL - 1, None);
+		let mut files = Files::new();
+		files.connect(LOCAL, &hub);
+		let opened = |id, replica| Reply::Meta {
+			id,
+			handle: 7,
+			replica,
+			meta: Meta {
+				path:      String::from("/real/a.txt"),
+				text:      stencil_textbuf::encoding::Meta::default(),
+				lossy:     false,
+				read_only: false,
+				clean:     true,
+				restored:  false,
+				disk:      None,
+			},
+			version: 0,
+			size: 4,
+		};
+		let half = |offset: u64| Reply::Chunk {
+			handle: 7,
+			offset,
+			text: Rope::from(if offset == 0 { "te" } else { "xt" }),
+			done: offset + 2,
+			last: offset > 0,
+			replica: 0,
+		};
+		let first = files.open(&FileRef::local("/link/a.txt"), true);
+		let second = files.open_joining(&FileRef::local("/real/a.txt"), true);
+		files.reply(LOCAL, opened(first, 9));
+		files.reply(LOCAL, half(0));
+		files.reply(LOCAL, opened(second, 10));
+		files.events.clear();
+		for offset in [0, 2, 2] {
+			files.reply(LOCAL, half(offset));
+		}
+		assert!(files.events.is_empty(), "{:?}", files.events);
+
+		let again = {
+			let sent = sent.lock();
+			assert!(
+				!sent
+					.iter()
+					.any(|r| matches!(r, wire::Request::File(Request::Close { .. })))
+			);
+			let Some(wire::Request::File(Request::Open { id, .. })) = sent.last() else {
+				panic!("it is read again");
+			};
+			*id
+		};
+		files.reply(LOCAL, opened(again, 11));
+		files.reply(LOCAL, half(0));
+		files.reply(LOCAL, half(2));
+		let text: String = files
+			.events
+			.iter()
+			.filter_map(|e| match e {
+				FileEvent::Chunk { text, .. } => Some(text.to_string()),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(text, "text");
+		assert!(files.events.contains(&FileEvent::Loaded { doc: first }));
+		// That hub takes changes as from the copy asked for first.
+		assert_eq!(files.docs[&first].replica, 9);
 	}
 
 	/// A hub too old to follow a rename (level 101) hears nothing of it, told
