@@ -253,7 +253,8 @@ pub(super) fn save_block(app: &mut Tern, block: u64) -> Option<u64> {
 
 /// Don't Save, as block `block` closes: text this window changed, typed or not
 /// ([`Doc::rewritten`]), goes from every window. Any other goes only with the
-/// last window that has the file ([`crate::files::client::Files::discard`]).
+/// last window that has the file, or a while after it when others went without
+/// closing it ([`crate::files::client::Files::discard`]).
 pub(super) fn discard(app: &mut Tern, block: u64) {
 	let Some((doc, changed_here)) = app
 		.files

@@ -2083,6 +2083,54 @@ fn an_older_daemon_fails_a_notes_image_without_waiting_for_a_reply() {
 	);
 }
 
+/// An older hub does not say who asked for a project replace: this window may
+/// have.
+#[test]
+fn a_replace_an_older_daemon_reports_may_be_this_windows() {
+	use crate::daemon::{client::Client, wire as daemon};
+
+	let asked = [daemon::ASKER_LEVEL - 1, daemon::ASKER_LEVEL].map(|level| {
+		let client = Client::replaying(level);
+		let mut files = Files::new();
+		files.connect(LOCAL, &client);
+		let doc = files.open(&FileRef::local("/d/a.txt"), true);
+		let meta = super::wire::Meta {
+			path:      String::from("/d/a.txt"),
+			text:      stencil_textbuf::encoding::Meta::default(),
+			lossy:     false,
+			read_only: false,
+			clean:     true,
+			restored:  false,
+			disk:      None,
+		};
+		for reply in [
+			Reply::Meta { id: doc, handle: 7, replica: 9, meta, version: 0, size: 5 },
+			Reply::Chunk {
+				handle:  7,
+				offset:  0,
+				text:    Rope::from("saved"),
+				done:    5,
+				last:    true,
+				replica: 9,
+			},
+			Reply::Edited {
+				handle:  7,
+				version: 1,
+				origin:  super::wire::REPLACE,
+				seq:     0,
+				changes: ChangeSet::replace(5, 0..5, "swapped"),
+			},
+		] {
+			client.replay(daemon::Reply::File(reply));
+		}
+		files.poll().find_map(|e| match e {
+			FileEvent::Edited { origin: Origin::Replace, asked, .. } => Some(asked),
+			_ => None,
+		})
+	});
+	assert_eq!(asked, [Some(true), Some(false)]);
+}
+
 #[test]
 fn a_structure_names_its_notes() {
 	let json = r#"{"a":{"path":"note:0a1b"},"b":{"path":"/tmp/note:x.md"},"c":"note:../etc","d":{"path":"note:ff_2"}}"#;

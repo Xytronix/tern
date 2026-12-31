@@ -5890,3 +5890,64 @@ fn dont_save_drops_text_typed_here_while_another_window_is_away() {
 	until(&mut app, "the close", |app| app.session.pane(here).is_none());
 	shown(&mut app, &file, Where::Tab);
 }
+
+/// A window that lost its link has the text typed there still, though the hub
+/// dropped it after Don't Save here: it puts it back once linked again, and
+/// still asks about it.
+#[test]
+fn dont_save_leaves_text_to_a_window_back_after_the_hub_dropped_it() {
+	use crate::files::hub::tests::Stepped;
+
+	const DONT_SAVE: usize = 1;
+	let until = |hub: &mut Stepped, app: &mut Tern, what: &str, done: &dyn Fn(&Tern) -> bool| {
+		let hub = std::cell::RefCell::new(hub);
+		until(app, what, |app| {
+			hub.borrow_mut().step();
+			done(app)
+		});
+	};
+	let shows = |app: &Tern, id: u64, want: &str| {
+		app.files
+			.doc_of_block(id)
+			.is_some_and(|d| d.load == Load::Ready && app.files.client.lsp_synced(d.id))
+			&& text(app, id).as_deref() == Some(want)
+	};
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut hub = Stepped::new(true);
+	// Each window's own block opens before the test steps the hub.
+	let own = self::hub();
+	let (mut away, _) = window_on(&own, dir.path());
+	let (mut app, _) = window_on(&own, dir.path());
+	for app in [&mut away, &mut app] {
+		app.files.client.in_process(LOCAL, &hub.hub);
+	}
+	let file = file_in(dir.path(), "typed.txt", "saved\n");
+	let [there, here] = [&mut away, &mut app].map(|app| {
+		let id = open(app, Open::new(file.clone(), Where::Tab)).expect("a file block");
+		until(&mut hub, app, "the text", &|app| shows(app, id, "saved\n"));
+		id
+	});
+	insert_snippet(&mut away, there, "typed ");
+	until(&mut hub, &mut away, "the hub's answer", &|app| shows(app, there, "typed saved\n"));
+	until(&mut hub, &mut app, "the text typed there", &|app| shows(app, here, "typed saved\n"));
+	away.files.client.disconnect(LOCAL);
+
+	assert_eq!(guard::close(&mut app, guard::Target::Pane(here)), guard::Closing::Asking);
+	press(&mut app, DONT_SAVE);
+	until(&mut hub, &mut app, "the close", &|app| app.files.doc_of(&file).is_none());
+	assert!(!hub.outlasts(&file), "the hub keeps text nobody may come back for");
+
+	away.files.client.in_process(LOCAL, &hub.hub);
+	until(&mut hub, &mut away, "the text put back", &|app| {
+		shows(app, there, "typed saved\n")
+			&& app
+				.files
+				.doc_of_block(there)
+				.is_some_and(|d| d.mine.is_none())
+	});
+	assert!(hub.outlasts(&file), "the window shows it");
+	let again = open(&mut app, Open::new(file.clone(), Where::Tab)).expect("a file block");
+	until(&mut hub, &mut app, "the text again", &|app| shows(app, again, "typed saved\n"));
+	assert_eq!(guard::close(&mut away, guard::Target::Pane(there)), guard::Closing::Asking);
+	assert_eq!(std::fs::read_to_string(&file.path).expect("the file"), "saved\n");
+}
