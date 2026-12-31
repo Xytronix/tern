@@ -145,7 +145,7 @@ pub struct Notebooks {
 	tickets:     HashMap<u64, io::HostAsk>,
 	/// The last ticket given.
 	ticket:      u64,
-	/// A close or quit waiting for these blocks' saves to end.
+	/// A close or quit waiting for these blocks' saves and renames to end.
 	after_saves: Option<(Vec<u64>, io::Then)>,
 }
 
@@ -188,6 +188,10 @@ pub struct NotebookView {
 	file:        Option<io::File>,
 	/// A question about the file changing on disk is open.
 	asking_disk: bool,
+	/// The file a Save As or Rename waits for.
+	target:      Option<io::Target>,
+	/// A rename landed, and whether its old file goes is not decided yet.
+	leaving:     bool,
 	/// The kernel.
 	pub kernel:  kernel::Runner,
 	/// The cells' views, by key.
@@ -992,6 +996,8 @@ fn mount(doc: &mut Document, body: NodeId, id: u64, block: &NotebookBlock) -> No
 		phase: Phase::Loading,
 		file: None,
 		asking_disk: false,
+		target: None,
+		leaving: false,
 		kernel: kernel::Runner::default(),
 		views: Views::default(),
 		folds: ops::FoldCache::default(),
@@ -1982,7 +1988,8 @@ pub fn guard_quit(app: &mut Tern) -> bool {
 }
 
 /// Whether the window's quit waits for saves here that can end: not one to
-/// a host out of reach, which waits for it to come back.
+/// a host out of reach, which waits for it to come back. A rename's old file
+/// is asked about once: that fails as the link drops.
 pub fn quit_waits(app: &Tern) -> bool {
 	matches!(&app.notebooks.after_saves, Some((blocks, io::Then::Quit)) if blocks
 		.iter()
@@ -1994,11 +2001,11 @@ pub fn poll_close(app: &mut Tern) -> bool {
 	io::poll_close(app)
 }
 
-/// Whether [`guard_quit`] would ask, or wait for a save.
+/// Whether [`guard_quit`] would ask, or wait for a save or rename.
 pub fn quit_loses(app: &Tern) -> bool {
 	app.stage
 		.registered_views::<crate::view::notebook::NotebookView>()
-		.any(|v| v.loses() || io::saving(app, v.id))
+		.any(|v| v.loses() || io::holds_close(app, v.id))
 }
 
 /// File menu item ids.
@@ -2316,6 +2323,8 @@ pub fn settled(app: &Tern) -> bool {
 			&& v.kernel.chip_state() != kernel::Chip::Starting
 			&& !sheets::waiting(v)
 			&& !phone::waiting(v)
+			&& v.target.as_ref().is_none_or(io::Target::asked)
+			&& !v.leaving
 			&& v.file.as_ref().is_none_or(io::File::idle)
 		})
 		&& !app.notebooks.images.loading(|host| app.files.reaches(host))

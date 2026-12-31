@@ -79,6 +79,7 @@ pub fn open_document(app: &mut Tern, block: u64, file: &FileRef, create: bool) -
 		text: None,
 		saving: None,
 		closing: false,
+		before: None,
 	});
 	files.bind_handles();
 	handle
@@ -102,6 +103,13 @@ pub fn document(app: &Tern, h: DocHandle) -> Option<DocState> {
 		});
 	};
 	Some(state_of(doc, &app.files.client))
+}
+
+/// Whether handles `a` and `b` have the same document: one file, whatever
+/// names they were opened by. Known once both are past [`Load::Opening`].
+pub fn same_document(app: &Tern, a: DocHandle, b: DocHandle) -> bool {
+	let doc = |h| app.files.doc_of_handle(h).map(|d| d.id);
+	doc(a).is_some_and(|a| doc(b) == Some(a))
 }
 
 /// Puts `changes`, made against version `version` of handle `h`'s text,
@@ -162,6 +170,7 @@ pub fn save_document(
 	if let Some(b) = app.files.bound_mut(h) {
 		b.saving = Some((to, over, create_dirs));
 		b.save = SaveState::Saving;
+		b.before = None;
 	}
 	flush_handles(app);
 }
@@ -236,6 +245,28 @@ pub fn close_document(app: &mut Tern, h: DocHandle) {
 		app.files.remove_handle(h);
 	}
 	app.files.close_unused();
+}
+
+/// Handle `h`'s Save As failed: its document, which [`save_document`] moved to
+/// the new path, is where it was again, or where a rename put it meanwhile.
+pub fn move_back(app: &mut Tern, h: DocHandle) {
+	let Some((doc, to, before)) = app
+		.files
+		.bound_mut(h)
+		.and_then(|b| Some((b.doc?, b.file.clone(), b.before.take()?)))
+	else {
+		return;
+	};
+	let Some(now) = app.files.doc(doc).map(|d| d.file.clone()) else {
+		return;
+	};
+	let file = if now == to { before } else { now };
+	doc_moved(app, doc, &file.path.to_string_lossy());
+	for b in &mut app.files.handles {
+		if b.doc == Some(doc) {
+			b.file = file.clone();
+		}
+	}
 }
 
 /// Hands a change already in document `doc`'s text to its hub and marks
@@ -337,6 +368,7 @@ pub(super) fn save_handle(
 	let Some(path) = to else {
 		return;
 	};
+	app.files.handles[at].before = app.files.doc(doc).map(|d| d.file.clone());
 	let from = app.files.handles[at].file.clone();
 	let to = FileRef { host: from.host, path };
 	follow(app, &from, &to);

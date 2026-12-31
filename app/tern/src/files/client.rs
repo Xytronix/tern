@@ -28,6 +28,10 @@
 //! Save, revert and reopen wait until the window's own changes are
 //! acknowledged, so the hub writes (or drops) exactly what the window has.
 //!
+//! A hub serves a window one copy of a buffer. A document opened with
+//! [`Files::open_joining`] on a file the window has open by another name (a
+//! linked folder) goes by the document there ([`FileEvent::Joined`]).
+//!
 //! What the window renamed ([`Files::moved`]) it tells the host's hub, again
 //! after a dropped link until the hub answered; a document's path is the one
 //! its hub last named ([`FileEvent::Moved`]). A hub too old to follow has the
@@ -68,7 +72,7 @@ use super::wire::{
 use crate::{
 	daemon::{
 		client::Client,
-		wire::{MOVED_LEVEL, RECOVER_LEVEL},
+		wire::{COPIES_LEVEL, MOVED_LEVEL, RECOVER_LEVEL},
 	},
 	session::{file::FileRef, hosts::HostId},
 };
@@ -130,6 +134,14 @@ pub enum FileEvent {
 		size:    u64,
 		/// The answer to the open: the text follows as `Chunk`s.
 		first:   bool,
+	},
+	/// `doc`, opened with [`Files::open_joining`], is of the buffer `with`
+	/// has: it is gone, and what showed it shows that one.
+	Joined {
+		/// The new document.
+		doc:  u64,
+		/// The one the window had.
+		with: u64,
 	},
 	/// `doc`'s file is at another path now, its text and unsaved changes with
 	/// it: renamed, or saved elsewhere, by any window.
@@ -464,6 +476,16 @@ impl Link {
 		}
 	}
 
+	/// Whether its hub tells a window's copies of a buffer apart
+	/// ([`Request::Close`]).
+	fn names_copies(&self) -> bool {
+		match self {
+			Self::Daemon { client, .. } => client.level() >= COPIES_LEVEL,
+			#[cfg(native)]
+			Self::Hub { .. } => true,
+		}
+	}
+
 	/// Whether its hub takes [`Request::Recover`].
 	fn recovers(&self) -> bool {
 		match self {
@@ -690,6 +712,12 @@ struct Doc {
 	lost:          Vec<Lost>,
 	/// Asked to create the file when missing.
 	create:        bool,
+	/// It goes by the document the window has of its buffer, if any
+	/// ([`Files::open_joining`]).
+	joins:         bool,
+	/// Texts still to come for copies that went by this document, from a hub
+	/// too old to say which copy a text is for: passed over.
+	extra:         u32,
 	/// The size loading, for progress.
 	total:         u64,
 	/// Requests waiting for the window's changes to be acknowledged.
@@ -868,6 +896,17 @@ impl Files {
 	/// buffer). The ticket names the document from now on; its
 	/// [`FileEvent::Meta`] and `Chunk`s follow, or [`FileEvent::Failed`].
 	pub fn open(&mut self, file: &FileRef, create: bool) -> u64 {
+		self.open_as(file, create, false)
+	}
+
+	/// [`Self::open`], unless the window has the file open by another name:
+	/// then the new document goes by that one once the hub answers
+	/// ([`FileEvent::Joined`]).
+	pub fn open_joining(&mut self, file: &FileRef, create: bool) -> u64 {
+		self.open_as(file, create, true)
+	}
+
+	fn open_as(&mut self, file: &FileRef, create: bool, joins: bool) -> u64 {
 		let doc = self.ticket();
 		let path = path_string(&file.path);
 		self.docs.insert(doc, Doc {
@@ -885,6 +924,8 @@ impl Files {
 			astray: false,
 			lost: Vec::new(),
 			create,
+			joins,
+			extra: 0,
 			total: 0,
 			held: Vec::new(),
 			settling: false,
@@ -1844,6 +1885,7 @@ impl Files {
 			for lost in &mut d.lost {
 				lost.given = false;
 			}
+			d.extra = 0;
 		}
 		let docs: Vec<u64> = self
 			.docs
@@ -1913,6 +1955,17 @@ impl Files {
 	/// The document `host`'s `handle` names.
 	fn doc_of(&self, host: HostId, handle: u64) -> Option<u64> {
 		self.by_handle.get(&(host, handle)).copied()
+	}
+
+	/// The document the window has of buffer `handle`, at `path`, when new
+	/// document `doc` goes by it.
+	fn joined(&self, doc: u64, handle: u64, path: &str) -> Option<u64> {
+		let new = self.docs.get(&doc).filter(|d| d.joins && !d.astray)?;
+		let with = self.doc_of(new.host, handle).filter(|with| *with != doc)?;
+		let d = self.docs.get(&with)?;
+		// One closing only waits for its last changes to arrive.
+		let closing = d.held.iter().any(|held| matches!(held, Held::Close));
+		(!closing && same_path(&d.path, path)).then_some(with)
 	}
 
 	/// Applies one reply of `host`'s hub.
@@ -1996,6 +2049,20 @@ impl Files {
 				let link = self.links.get(&host);
 				let recovers = link.is_some_and(Link::recovers);
 				let follows = link.is_some_and(Link::follows);
+				if resumed.is_none()
+					&& let Some(with) = self.joined(doc, handle, &meta.path)
+				{
+					self.tickets.remove(&doc);
+					self.docs.remove(&doc);
+					self.events.push(FileEvent::Joined { doc, with });
+					if let Some(link) = link.filter(|l| l.names_copies()) {
+						link.send(Request::Close { handle, replica, unseen: true });
+					} else if let Some(d) = self.docs.get_mut(&with) {
+						// An older hub would close both copies.
+						d.extra += 1;
+					}
+					return;
+				}
 				let Some(d) = self.docs.get_mut(&doc) else {
 					return;
 				};
@@ -2044,6 +2111,10 @@ impl Files {
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
 				// Of a copy closed before it came (an older hub does not say).
 				if replica != 0 && replica != d.replica {
+					return;
+				}
+				if d.loaded && d.extra > 0 {
+					d.extra -= u32::from(last);
 					return;
 				}
 				if offset == 0
@@ -2611,6 +2682,78 @@ mod tests {
 			}
 		}
 		assert_eq!(taken, ["bz", "cz"]);
+	}
+
+	/// The document there goes on hearing its hub, and only the new copy is
+	/// closed: by an older hub neither, as it would close both.
+	#[cfg(desktop)]
+	#[test]
+	fn a_second_document_of_a_buffer_goes_by_the_first() {
+		use crate::daemon::{client::recording, wire};
+
+		for named in [true, false] {
+			let (hub, sent) = recording(COPIES_LEVEL - u32::from(!named), None);
+			let mut files = Files::new();
+			files.connect(LOCAL, &hub);
+			let opened = |id, replica| Reply::Meta {
+				id,
+				handle: 7,
+				replica,
+				meta: Meta {
+					path:      String::from("/real/a.txt"),
+					text:      stencil_textbuf::encoding::Meta::default(),
+					lossy:     false,
+					read_only: false,
+					clean:     true,
+					restored:  false,
+					disk:      None,
+				},
+				version: 0,
+				size: 4,
+			};
+			let text = |replica| Reply::Chunk {
+				handle:  7,
+				offset:  0,
+				text:    Rope::from("text"),
+				done:    4,
+				last:    true,
+				replica: if named { replica } else { 0 },
+			};
+			let first = files.open(&FileRef::local("/link/a.txt"), true);
+			files.reply(LOCAL, opened(first, 9));
+			files.reply(LOCAL, text(9));
+			let second = files.open_joining(&FileRef::local("/real/a.txt"), true);
+			files.reply(LOCAL, opened(second, 10));
+			files.reply(LOCAL, text(10));
+			assert!(
+				files
+					.events
+					.contains(&FileEvent::Joined { doc: second, with: first })
+			);
+			let texts = |e: &&FileEvent| matches!(e, FileEvent::Chunk { .. });
+			assert_eq!(files.events.iter().filter(texts).count(), 1, "named: {named}");
+
+			files.edit(first, &ChangeSet::insert(4, 0, "new "));
+			files.save(first, None, None);
+			let seq = files.docs[&first].sync.inflight_seq().expect("sent");
+			files.reply(LOCAL, Reply::Edited {
+				handle: 7,
+				version: 1,
+				origin: 9,
+				seq,
+				changes: ChangeSet::insert(4, 0, "new "),
+			});
+			let sent = sent.lock();
+			let asked = |wanted: fn(&Request) -> bool| {
+				sent
+					.iter()
+					.filter(|r| matches!(r, wire::Request::File(r) if wanted(r)))
+					.count()
+			};
+			assert_eq!(asked(|r| matches!(r, Request::Save { .. })), 1, "named: {named}");
+			assert_eq!(asked(|r| matches!(r, Request::Close { replica: 10, .. })), usize::from(named));
+			assert_eq!(asked(|r| matches!(r, Request::Close { .. })), usize::from(named));
+		}
 	}
 
 	/// A hub too old to follow a rename (level 101) hears nothing of it, told

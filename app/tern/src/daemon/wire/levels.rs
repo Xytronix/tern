@@ -300,6 +300,10 @@ pub const PLUGIN_UI_ACK_LEVEL: u32 = 106;
 /// (`crate::files::wire::Request::Moved`). An older one is told nothing.
 pub const MOVED_LEVEL: u32 = 102;
 
+/// The first level whose file hubs name the copy a text is for and close one
+/// copy of two a window has (`crate::files::wire::Request::Close`).
+pub const COPIES_LEVEL: u32 = 107;
+
 /// The first level whose daemons weigh a note's text a window gives back
 /// against the note's file (`crate::files::wire::Request::Recover`).
 pub const RECOVER_LEVEL: u32 = 101;
