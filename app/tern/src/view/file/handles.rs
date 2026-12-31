@@ -132,7 +132,7 @@ pub fn change_document(
 		check_change(&text, version, changes)?;
 		text.apply_remote(changes);
 	}
-	remote_edit(app, id, changes);
+	own_edit(app, id, changes);
 	Ok(())
 }
 
@@ -238,6 +238,14 @@ pub fn close_document(app: &mut Tern, h: DocHandle) {
 	app.files.close_unused();
 }
 
+/// [`remote_edit`] of a change this window made ([`Doc::rewritten`]).
+fn own_edit(app: &mut Tern, doc: u64, changes: &ChangeSet) {
+	if let Some(d) = app.files.doc_mut(doc) {
+		d.rewritten = true;
+	}
+	remote_edit(app, doc, changes);
+}
+
 /// Hands a change already in document `doc`'s text to its hub and marks
 /// the blocks showing it.
 pub(super) fn remote_edit(app: &mut Tern, doc: u64, changes: &ChangeSet) {
@@ -295,7 +303,7 @@ pub(super) fn flush_handles(app: &mut Tern) -> bool {
 				changes
 			};
 			if !changes.is_empty() {
-				remote_edit(app, id, &changes);
+				own_edit(app, id, &changes);
 				changed = true;
 			}
 		}

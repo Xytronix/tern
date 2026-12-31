@@ -251,6 +251,24 @@ pub(super) fn save_block(app: &mut Tern, block: u64) -> Option<u64> {
 	Some(doc)
 }
 
+/// Don't Save, as block `block` closes: text this window changed, typed or not
+/// ([`Doc::rewritten`]), goes from every window. Any other goes only with the
+/// last window that has the file ([`crate::files::client::Files::discard`]).
+pub(super) fn discard(app: &mut Tern, block: u64) {
+	let Some((doc, changed_here)) = app
+		.files
+		.doc_of_block(block)
+		.map(|d| (d.id, d.edited || d.rewritten))
+	else {
+		return;
+	};
+	if changed_here {
+		app.files.client.revert(doc);
+	} else {
+		app.files.client.discard(doc);
+	}
+}
+
 /// Writes block `block`'s text; once written, the block leaves as `leave`
 /// says.
 pub(super) fn save_then(app: &mut Tern, block: u64, leave: Leave) {
@@ -281,9 +299,7 @@ pub(super) fn answer_close(app: &mut Tern, blocks: &[u64], target: guard::Target
 		},
 		1 => {
 			for &id in blocks {
-				if let Some(doc) = app.files.doc_of_block(id).map(|d| d.id) {
-					app.files.client.revert(doc);
-				}
+				discard(app, id);
 			}
 			app.files.settling.discarded.extend_from_slice(blocks);
 			go_on(app, target);
@@ -377,10 +393,7 @@ pub(super) fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			save_then(app, block, Leave::Close);
 		},
 		(Ask::Close(block), DialogResult::Message { button: 1, .. }) => {
-			// Don't Save: the unsaved text goes with the block.
-			if let Some(doc) = app.files.doc_of_block(block).map(|d| d.id) {
-				app.files.client.revert(doc);
-			}
+			discard(app, block);
 			app.session.close_pane(block);
 		},
 		// Save, then the table once it is written.
@@ -388,9 +401,7 @@ pub(super) fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			save_then(app, block, Leave::Table);
 		},
 		(Ask::Table(block), DialogResult::Message { button: 1, .. }) => {
-			if let Some(doc) = app.files.doc_of_block(block).map(|d| d.id) {
-				app.files.client.revert(doc);
-			}
+			discard(app, block);
 			swap_to_table(app, block);
 		},
 		(Ask::Overwrite(block, hash), DialogResult::Message { button: 0, .. }) => {

@@ -706,7 +706,9 @@ pub enum Reply {
 		version: u64,
 		/// Whose change it is.
 		origin:  u64,
-		/// The origin's sequence number (0 from the disk).
+		/// The origin's sequence number. From [`DISK`] or [`REPLACE`], the
+		/// replica of the window that asked for the change (a project replace, a
+		/// language server's edit); 0 when none that has the file did.
 		seq:     u64,
 		/// The change, in the previous version's byte offsets.
 		changes: ChangeSet,

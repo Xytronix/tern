@@ -505,7 +505,9 @@ message Reply {
     uint64 handle = 1;
     uint64 version = 2;
     uint64 origin = 3;
-    // The origin's sequence number (0 from the disk).
+    // The origin's sequence number. From the disk or a project replace, the
+    // replica of the window that asked for the change (level 115); 0 when none
+    // that has the file did.
     uint64 seq = 4;
     ChangeSet changes = 5;
   }

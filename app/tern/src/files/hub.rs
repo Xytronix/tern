@@ -1388,7 +1388,7 @@ struct Logged {
 	version: u64,
 	/// Its origin.
 	origin:  u64,
-	/// The origin's sequence number.
+	/// As [`Reply::Edited`]'s.
 	seq:     u64,
 	/// The change.
 	changes: ChangeSet,
@@ -1775,6 +1775,16 @@ impl Entry {
 	/// The replica connection `conn` shows.
 	fn replica_of(&mut self, conn: u64) -> Option<&mut Replica> {
 		self.replicas.iter_mut().find(|r| r.conn == Some(conn))
+	}
+
+	/// The replica of connection `conn`, which asked the hub to change the
+	/// text, one still on its way included; 0 when it has none.
+	fn asker(&self, conn: u64) -> u64 {
+		self
+			.replicas
+			.iter()
+			.rfind(|r| r.conn == Some(conn) || r.opening == Some(conn))
+			.map_or(0, |r| r.id)
 	}
 
 	/// Whether a window shows it.
@@ -2673,12 +2683,13 @@ impl State {
 										continue;
 									};
 									let version = entry.server.commit(changes.clone());
-									entry.apply(&self.lsp, version, REPLACE, 0, changes.clone());
+									let seq = entry.asker(conn);
+									entry.apply(&self.lsp, version, REPLACE, seq, changes.clone());
 									self.broadcast_edit(handle, &Reply::Edited {
 										handle,
 										version,
 										origin: REPLACE,
-										seq: 0,
+										seq,
 										changes,
 									});
 									files_changed += 1;
@@ -2958,12 +2969,13 @@ impl State {
 				let changes = stencil_lsp::position::text_edits_to_changeset(&entry.rope, &edits);
 				if !changes.is_empty() {
 					let version = entry.server.commit(changes.clone());
-					entry.apply(&self.lsp, version, DISK, 0, changes.clone());
+					let seq = entry.asker(conn);
+					entry.apply(&self.lsp, version, DISK, seq, changes.clone());
 					self.broadcast_edit(handle, &Reply::Edited {
 						handle,
 						version,
 						origin: DISK,
-						seq: 0,
+						seq,
 						changes,
 					});
 				}

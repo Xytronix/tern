@@ -68,7 +68,7 @@ use super::wire::{
 use crate::{
 	daemon::{
 		client::Client,
-		wire::{MOVED_LEVEL, RECOVER_LEVEL},
+		wire::{ASKER_LEVEL, MOVED_LEVEL, RECOVER_LEVEL},
 	},
 	session::{file::FileRef, hosts::HostId},
 };
@@ -130,6 +130,8 @@ pub enum FileEvent {
 		size:    u64,
 		/// The answer to the open: the text follows as `Chunk`s.
 		first:   bool,
+		/// The replica matches the disk (`meta` tells only of the hub's text).
+		clean:   bool,
 	},
 	/// `doc`'s file is at another path now, its text and unsaved changes with
 	/// it: renamed, or saved elsewhere, by any window.
@@ -231,6 +233,9 @@ pub enum FileEvent {
 		changes: ChangeSet,
 		/// Whose it is.
 		origin:  Origin,
+		/// This window asked its hub for it (a project replace, a language
+		/// server's edit), or may have: an older hub does not say who did.
+		asked:   bool,
 		/// It acknowledges the window's own change.
 		ack:     bool,
 	},
@@ -468,6 +473,15 @@ impl Link {
 	fn recovers(&self) -> bool {
 		match self {
 			Self::Daemon { client, .. } => client.level() >= RECOVER_LEVEL,
+			#[cfg(native)]
+			Self::Hub { .. } => true,
+		}
+	}
+
+	/// Whether its hub says which window asked for a change it made itself.
+	fn names_askers(&self) -> bool {
+		match self {
+			Self::Daemon { client, .. } => client.level() >= ASKER_LEVEL,
 			#[cfg(native)]
 			Self::Hub { .. } => true,
 		}
@@ -1972,9 +1986,10 @@ impl Files {
 				if d.loaded {
 					d.latest = Some((meta.clone(), version, size));
 				}
+				let clean = !d.dirty();
 				self
 					.events
-					.push(FileEvent::Meta { doc, meta, version, size, first: false });
+					.push(FileEvent::Meta { doc, meta, version, size, first: false, clean });
 			},
 			Reply::Meta { id, handle, replica, meta, version, size } => {
 				let resumed = match self.tickets.get(&id) {
@@ -2025,7 +2040,8 @@ impl Files {
 				d.refused = false;
 				self.by_handle.insert((host, handle), doc);
 				self.events.push(if resumed.is_none() {
-					FileEvent::Meta { doc, meta, version, size, first: true }
+					let clean = !d.dirty();
+					FileEvent::Meta { doc, meta, version, size, first: true, clean }
 				} else {
 					d.hold_back();
 					FileEvent::Reopened { doc, meta, version, size, dirty }
@@ -2147,14 +2163,17 @@ impl Files {
 				let Some(doc) = self.doc_of(host, handle) else {
 					return;
 				};
+				let names_askers = self.links.get(&host).is_some_and(Link::names_askers);
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
-				if origin == d.replica && origin != DISK && origin != REPLACE {
+				let by_hub = origin == DISK || origin == REPLACE;
+				if origin == d.replica && !by_hub {
 					if d.sync.inflight_seq() == Some(seq) {
 						d.sync.ack(version);
 						self.events.push(FileEvent::Edited {
 							doc,
 							changes: ChangeSet::default(),
 							origin: Origin::Local,
+							asked: false,
 							ack: true,
 						});
 						self.pump(doc);
@@ -2171,6 +2190,7 @@ impl Files {
 					return;
 				};
 				d.at_checkpoint = false;
+				let asked = by_hub && (!names_askers || seq == d.replica);
 				let origin = if origin == DISK {
 					Origin::Disk
 				} else if origin == REPLACE {
@@ -2180,7 +2200,7 @@ impl Files {
 				};
 				self
 					.events
-					.push(FileEvent::Edited { doc, changes, origin, ack: false });
+					.push(FileEvent::Edited { doc, changes, origin, asked, ack: false });
 			},
 			Reply::Saved { handle, version, disk } => {
 				let Some(doc) = self.doc_of(host, handle) else {
