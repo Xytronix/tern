@@ -106,7 +106,7 @@ pub(in crate::view) static FACTORY: super::block::Factory = super::block::Factor
 		let policy: stencil_editor::EditorPolicy = cx.prepared();
 		let id = cx.pane.id;
 		let block = cx.pane.file().expect("a file block");
-		cx.chrome(block.glyph().icon(), "file");
+		cx.chrome(block.icon(), "file");
 		let rendered = cx.session.settings.files.markdown_rendered;
 		let ui = cx.ui;
 		// FileView reads its policy when mounting and lends the same source

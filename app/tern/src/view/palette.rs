@@ -3192,7 +3192,7 @@ fn file_items(app: &Tern, query: &str) -> Vec<Item> {
 			let item = Item {
 				action: Action::OpenFile(n, false),
 				group:  group.into(),
-				icon:   stencil_code::Kind::guess(&file.path).icon().any(),
+				icon:   stencil_icons::Icon::for_path(&file.path).any(),
 				label:  file.name().to_owned(),
 				sub:    rel
 					.rsplit_once('/')
@@ -3241,6 +3241,7 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	}
 	let file = FileRef { host, path: full };
 	let name = file.name().to_owned();
+	let icon = stencil_icons::Icon::for_path(&file.path).any();
 	let at = line.map_or_default(|l| format!(":{l}"));
 	set_targets(app, vec![(file, line, col)]);
 	let split_key: Shortcut = "cmd+enter".parse().expect("palette chords parse");
@@ -3264,7 +3265,7 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	.map(|(split, label)| Item {
 		action: Action::OpenFile(0, split),
 		group: "Open".into(),
-		icon: Icon::File.any(),
+		icon,
 		label,
 		sub: if exists {
 			String::new()
@@ -3421,7 +3422,7 @@ fn search_items(app: &Tern) -> Vec<Item> {
 			let lines = &file.lines[..file.lines.len().min(room)];
 			let light = light.get_or_init(|| Light::start(&file.path, lines, &app.palette.landed));
 			let path = stencil_files::proto::join(root, file.path.as_bytes());
-			let icon = stencil_code::Kind::guess(&path).icon().any();
+			let icon = stencil_icons::Icon::for_path(&path).any();
 			for line in lines {
 				marks.push(HitMarks {
 					matches: line
@@ -3622,7 +3623,7 @@ fn workspace_symbol_items(app: &Tern) -> Vec<Item> {
 		let root = Path::new(root);
 		for sym in &ws.symbols {
 			let path = stencil_files::proto::join(root, sym.path.as_bytes());
-			let icon = stencil_code::Kind::guess(&path).icon().any();
+			let icon = stencil_icons::Icon::for_path(&path).any();
 			let kind_label = sym.symbol.kind.label();
 			let sub = match &sym.symbol.container {
 				Some(container) => {

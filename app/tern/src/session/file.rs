@@ -579,8 +579,18 @@ impl FileBlock {
 		}
 	}
 
+	/// The one-color icon tabs, lists and headers show for it: a note's, or
+	/// the one the Files pane gives its file.
+	pub fn icon(&self) -> tern_icons::Icon {
+		if self.is_note() {
+			tern_icons::Icon::Note
+		} else {
+			stencil_icons::Icon::for_path(&self.file.path).into()
+		}
+	}
+
 	/// What its file is to the eye: a note, or the file's type from its
-	/// settled kind and its name (tabs, rows and headers show its icon).
+	/// settled kind and its name (Deck cards show its tile).
 	pub fn glyph(&self) -> FileGlyph {
 		if self.is_note() {
 			return FileGlyph::Note;
@@ -649,7 +659,7 @@ impl FileBlock {
 	}
 }
 
-/// What a file block shows, as its icon says it ([`FileBlock::glyph`]).
+/// What a file block shows, as its tile says it ([`FileBlock::glyph`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileGlyph {
 	/// A note (New Note).
@@ -707,38 +717,6 @@ pub enum FileGlyph {
 }
 
 impl FileGlyph {
-	/// Its icon (the file tree's for the same kinds of file).
-	pub const fn icon(self) -> tern_icons::Icon {
-		use tern_icons::Icon;
-		match self {
-			Self::Note => Icon::Note,
-			Self::Markdown => Icon::Markdown,
-			Self::Image => Icon::Image,
-			Self::Vector => Icon::Vector,
-			Self::Diagram => Icon::Diagram,
-			Self::Model => Icon::Cube,
-			Self::Code | Self::Script => Icon::FileCode,
-			Self::Python => Icon::AppPython,
-			Self::Go => Icon::AppGo,
-			Self::Node => Icon::AppNode,
-			Self::Data => Icon::Braces,
-			Self::Lock => Icon::Lock,
-			Self::Docker => Icon::AppDocker,
-			Self::Build => Icon::AppHammer,
-			Self::Git => Icon::Branch,
-			Self::Text => Icon::Doc,
-			Self::Archive => Icon::Box,
-			Self::Pdf => Icon::FilePdf,
-			Self::Document => Icon::Doc,
-			Self::Slides => Icon::Layers,
-			Self::Font => Icon::Type,
-			Self::Video => Icon::Play,
-			Self::Audio => Icon::Wave,
-			Self::Binary => Icon::Binary,
-			Self::Other => Icon::File,
-		}
-	}
-
 	/// Its full-color app icon (`tile-*`), the one a file block's Deck card
 	/// shows: a language's own where it has one, else the kind of file's.
 	pub const fn tile(self) -> tern_icons::Icon {
@@ -1663,6 +1641,23 @@ mod tests {
 	fn open(s: &mut Session, path: &str, how: Where) -> Opened {
 		s.open_file(&Open::new(FileRef::local(path), how))
 			.expect("this machine is attached")
+	}
+
+	/// A tab's flat icon is its file's in Files, following the block to the
+	/// next file; a note, a Markdown file by path, stays a note.
+	#[test]
+	fn a_file_block_wears_the_icon_files_gives_its_file() {
+		use tern_icons::Icon;
+		let mut s = session();
+		let id = open(&mut s, "/tmp/src/main.rs", Where::Pip).id;
+		let worn = |s: &Session| crate::program::Program::of(s.pane(id).unwrap()).glyph();
+		assert_eq!(worn(&s), Icon::MiRust);
+		let block = s.pane_mut(id).unwrap().file_mut().unwrap();
+		block.show(FileRef::local("/tmp/AGENTS.md"), true);
+		assert_eq!(worn(&s), Icon::MiRobots);
+		let block = s.pane_mut(id).unwrap().file_mut().unwrap();
+		block.show(FileRef::note(HostId::default(), "n1"), true);
+		assert_eq!(worn(&s), Icon::Note);
 	}
 
 	#[test]
