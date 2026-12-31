@@ -23,6 +23,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Reload notebook from disk could empty a notebook that was never saved; it is now unavailable until the first save
 - Blank screenshot tiles in agent chats when a picture's middle is empty, and dark transparent pictures vanishing on dark themes
 - Connections to remote hosts stayed on the relay when one side used IPv6 or sat behind a strict router, or the computer had just woken or changed networks
 

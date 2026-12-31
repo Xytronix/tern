@@ -30,6 +30,7 @@ mod markdown_contents;
 mod math_input;
 mod mission_blocks;
 mod monochrome;
+mod new_notebook;
 mod notebook_touch;
 mod pane_resize;
 mod park_blocks;
