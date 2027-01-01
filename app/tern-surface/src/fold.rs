@@ -1186,12 +1186,12 @@ struct Step {
 	/// A thought still streaming: it shows whole, folding into no line until
 	/// it ends ([`Projection::update`]).
 	live:   bool,
-	/// A thought's bodies: what the head counts it by and holds of it while
-	/// thoughts read inline ([`Projection::update`]), and the rails it seats as
-	/// one ([`Seat`]).
+	/// A thought's bodies, in block order: what the head counts it by and
+	/// holds of it while thoughts read inline ([`Projection::update`]), and
+	/// the rails it seats as one ([`Seat`]).
 	bodies: Vec<Body>,
-	/// The single-job waits it took in ([`Self::take_wait`]), indices into
-	/// [`Self::ids`].
+	/// The single-job waits it took in ([`Self::take_wait`]), ascending
+	/// indices into [`Self::ids`].
 	waits:  Vec<usize>,
 }
 
@@ -2844,6 +2844,7 @@ fn apply(ui: &mut UiDocument, st: &mut State, key: &str, model: bool) {
 		// A thought shown in part: its rails' first steps stay out of sight,
 		// and a block whose every rail they cover folds with them.
 		let held = if show == Show::Inline { held } else { 0 };
+		let covered = step.covered(held);
 		let mut closing = false;
 		for (j, id) in step.ids.iter().enumerate() {
 			let el = st.nodes.get(id).map(|m| m.el);
@@ -2852,7 +2853,7 @@ fn apply(ui: &mut UiDocument, st: &mut State, key: &str, model: bool) {
 			}
 			let folded = !show.blocks()
 				|| notes.contains(id)
-				|| step.covers(j, held)
+				|| step.covers(j, covered)
 				|| step.hides(j, &head.opened);
 			let (mut was, mut closes) = (false, false);
 			if let Some(el) = el {
@@ -3600,20 +3601,35 @@ impl Step {
 		self.bodies.iter().map(|b| b.steps).sum::<usize>().max(1)
 	}
 
-	/// Whether its block `block` (an index into [`Self::ids`]) folds into
-	/// the head's line while the head holds the first `held` steps of its
-	/// rails (a thought shown in part): every rail the block reads is among
-	/// them.
-	fn covers(&self, block: usize, held: usize) -> bool {
-		let mut end = None;
-		let mut sum = 0;
-		for body in &self.bodies {
-			sum += body.steps;
-			if body.block == block {
-				end = Some(sum);
-			}
+	/// How many of its first bodies the head holds whole while it holds the
+	/// first `held` steps of its rails (a thought shown in part).
+	fn covered(&self, held: usize) -> usize {
+		if held == 0 {
+			return 0;
 		}
-		held > 0 && end.is_some_and(|end| end <= held)
+		let mut left = held;
+		self
+			.bodies
+			.iter()
+			.take_while(|body| {
+				let rest = left.checked_sub(body.steps);
+				left = rest.unwrap_or(0);
+				rest.is_some()
+			})
+			.count()
+	}
+
+	/// Whether its block `block` (an index into [`Self::ids`]) folds into
+	/// the head's line: the block reads rails, all among the first `covered`
+	/// bodies ([`Self::covered`]). A step can have thousands of blocks, each
+	/// asked about in turn, so this searches the bodies, kept in block order
+	/// ([`bodies`]).
+	fn covers(&self, block: usize, covered: usize) -> bool {
+		let end = self.bodies.partition_point(|body| body.block <= block);
+		end <= covered
+			&& self.bodies[..end]
+				.last()
+				.is_some_and(|body| body.block == block)
 	}
 
 	/// Whether `wait` is a single-job wait on the job this step's call
@@ -3636,7 +3652,7 @@ impl Step {
 	/// it took in ([`Self::take_wait`]) until the step is in `opened`, even
 	/// while it shows whole as the growing run's last step.
 	fn hides(&self, block: usize, opened: &HashSet<String>) -> bool {
-		self.waits.contains(&block) && !opened.contains(&self.ids[0])
+		self.waits.binary_search(&block).is_ok() && !opened.contains(&self.ids[0])
 	}
 
 	/// Its icon: the tool's, a brain for thoughts, an event's own.
@@ -4025,7 +4041,31 @@ mod tests {
 	use serde_json::{Value, json};
 	use stencil_term::{Config, Document, Screen};
 
-	use super::{Stat, Stats, compact, saved};
+	use super::{Act, Body, Stat, Stats, Step, compact, saved};
+
+	#[test]
+	fn a_thought_shown_in_part_folds_only_the_blocks_whose_every_rail_is_held() {
+		// Block 1 reads no rail, block 2 two of them, block 3 an empty one.
+		let bodies = [(0, 2), (2, 1), (2, 3), (3, 0), (4, 1)];
+		let step = Step {
+			bodies: bodies
+				.map(|(block, steps)| Body { md: String::new(), block, steps, live: false })
+				.into(),
+			..Step::new("a", None, Act::Thoughts)
+		};
+		let folded = |held: usize| {
+			let covered = step.covered(held);
+			(0..6)
+				.filter(|&block| step.covers(block, covered))
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(folded(0), [0; 0], "nothing held folds nothing");
+		assert_eq!(folded(1), [0; 0], "a rail held in part still shows");
+		assert_eq!(folded(2), [0]);
+		assert_eq!(folded(3), [0], "block 2 still shows its second rail");
+		assert_eq!(folded(6), [0, 2, 3]);
+		assert_eq!(folded(7), [0, 2, 3, 4]);
+	}
 
 	/// A surface's screen fed `ops` as its frame `seq`.
 	fn feed(screen: &mut Screen, seq: u64, ops: &Value) {
