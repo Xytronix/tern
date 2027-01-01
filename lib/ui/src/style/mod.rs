@@ -78,8 +78,9 @@ use self::{
 	elements::ElementIndex,
 	groups::Values,
 	matching::{
-		ActiveSubject, AncestorDeps, Bloom, Feature, Finder, HasChange, HasReach, Placement, STATES,
-		activate_subjects, element_bounds, matches_any, push_subject, reach_below, subject_classes,
+		ActiveSubject, AncestorDeps, Bloom, Feature, Finder, HasChange, HasMemo, HasReach, Placement,
+		STATES, activate_subjects, element_bounds, matches_any, push_subject, reach_below,
+		subject_classes,
 	},
 	sheet::{Matched, Rule, RuleIndex, SheetRecord},
 };
@@ -857,6 +858,8 @@ pub struct Styles {
 	deps_stale: bool,
 	/// The elements by what `deps` finds its subjects with.
 	elements: ElementIndex,
+	/// The `:has()` answers of the walk in progress ([`Styles::has_memo`]).
+	has_memo: RefCell<HasMemo>,
 	/// Longhands some rule sets to `inherit` explicitly (a compiled sheet's
 	/// rule counts once it first matches, [`sheet::note`]).
 	explicit_inherit: Cell<Longhands>,
@@ -942,6 +945,7 @@ impl Default for Styles {
 			deps: AncestorDeps::default(),
 			deps_stale: false,
 			elements: ElementIndex::default(),
+			has_memo: RefCell::default(),
 			explicit_inherit: Cell::new([0; WORDS]),
 			uses_position: false,
 			uses_siblings: false,
@@ -1040,6 +1044,13 @@ impl Styles {
 	/// again.
 	pub(super) const fn scopes_settled(&self) -> bool {
 		self.walking || !self.dirty
+	}
+
+	/// Where the `:has()` tests of a running walk share their answers; `None`
+	/// outside one and in an extension hook, where the tree may change
+	/// between two tests.
+	fn has_memo(&self) -> Option<&RefCell<HasMemo>> {
+		self.walking.then_some(&self.has_memo)
 	}
 
 	/// Schedules a full re-match and recompute.
@@ -1634,6 +1645,7 @@ pub(crate) fn extension_hook<R>(doc: &mut Document, hook: impl FnOnce(&mut Docum
 	doc.styles.walking = true;
 	if doc.generation() != generation {
 		doc.styles.index.clear_scope_cache();
+		doc.styles.has_memo.get_mut().clear();
 	}
 	result
 }
@@ -1675,6 +1687,7 @@ fn begin_walk(doc: &mut Document, full: bool) -> Walk {
 		walk.forget_viewport_shared();
 		walk.shared_viewport = doc.viewport;
 	}
+	doc.styles.has_memo.get_mut().clear();
 	walk.bloom.ensure(doc.styles.deps.bloom_values);
 	walk.subjects.clear();
 	walk.subject_classes = 0;

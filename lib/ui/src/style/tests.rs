@@ -7033,3 +7033,175 @@ fn a_scoped_sheets_change_reaches_a_root_that_just_left() {
 		}
 	}
 }
+
+/// Every rule, invalidation entry, row and nested anchor testing a `:has()`
+/// shares one search of what is below it: a restyle reads each element a
+/// bounded number of times, not once per row and anchor around it.
+#[test]
+fn rows_rules_and_nested_anchors_share_one_has_search() {
+	const ROWS: usize = 300;
+	const DEPTH: usize = 20;
+	let mut doc = doc_with(
+		".pane:has([data-run]) .row { margin-left:1px }
+		 .pane:has([data-run]) .cell { margin-left:2px }
+		 .pane:has([data-run]) .tail { margin-left:3px }",
+	);
+	let mut at = doc.body();
+	for _ in 0..DEPTH {
+		at = el(&mut doc, at, Tag::Div, "pane");
+	}
+	let rows: Vec<(NodeId, NodeId)> = (0..ROWS)
+		.map(|_| {
+			let row = el(&mut doc, at, Tag::Div, "row");
+			(row, el(&mut doc, row, Tag::Span, "cell"))
+		})
+		.collect();
+	let tail = el(&mut doc, at, Tag::Div, "tail");
+	let elements = DEPTH + 2 * ROWS + 1;
+	let restyled = |doc: &mut Document, on: bool| {
+		super::matching::HAS_SEARCHED.set(0);
+		restyle(doc);
+		let read = super::matching::HAS_SEARCHED.get();
+		assert!(read <= 4 * elements, "on {on}: {elements} elements read {read} times");
+		let left = |node: NodeId| px(&doc.nodes[node].style.computed, Property::MarginLeft);
+		for &(row, cell) in &rows {
+			assert_eq!([left(row), left(cell)], if on { [1.0, 2.0] } else { [0.0; 2] });
+		}
+		assert_eq!(left(tail), if on { 3.0 } else { 0.0 });
+	};
+	restyled(&mut doc, false);
+	doc.set_attr(tail, "data-run", "yes");
+	restyled(&mut doc, true);
+	doc.remove_attr(tail, "data-run");
+	restyled(&mut doc, false);
+}
+
+/// The answers a walk shares between anchors are those of each anchor
+/// searched by itself, whichever of them it tests first.
+#[test]
+fn shared_has_answers_agree_with_a_search_of_each_anchor() {
+	for selector in [
+		".a:has(.x)",
+		".a:has(.x) .leaf",
+		".a:not(:has(.x)) > .leaf",
+		".a:has([data-k]) .leaf",
+		".a:has(.a .x) .leaf",
+		".a:has(.a > .x) .leaf",
+		".a:has(> .a .x) .leaf",
+		".a:has(> .x) > .leaf",
+		".a:has(.leaf + .x) > .leaf",
+		".a:has(~ .a .x) > .leaf",
+		".a:has(+ .a > .x) > .leaf",
+		".a:has(:is(.b .x)) > .leaf",
+		".a:has(.x, .y) > .leaf",
+	] {
+		let mut doc = doc_with(&format!("{selector} {{ margin-left:1px }}"));
+		let body = doc.body();
+		let b = el(&mut doc, body, Tag::Div, "b");
+		// Three levels of anchors, each with a leaf and then a mark of its own.
+		let mut nodes = Vec::new();
+		let mut marks = Vec::new();
+		let mut level = vec![b];
+		for _ in 0..3 {
+			let mut next = Vec::new();
+			for parent in level {
+				for _ in 0..2 {
+					let a = el(&mut doc, parent, Tag::Div, "a");
+					let leaf = el(&mut doc, a, Tag::Span, "leaf");
+					let mark = el(&mut doc, a, Tag::Span, "");
+					nodes.extend([a, leaf, mark]);
+					marks.push(mark);
+					next.push(a);
+				}
+			}
+			level = next;
+		}
+		// A chain of anchors its one leaf tests from the innermost out.
+		let mut inner = b;
+		for _ in 0..3 {
+			inner = el(&mut doc, inner, Tag::Div, "a");
+			nodes.push(inner);
+		}
+		let leaf = el(&mut doc, inner, Tag::Span, "leaf");
+		let mark = el(&mut doc, inner, Tag::Span, "");
+		nodes.extend([leaf, mark]);
+		marks.push(mark);
+		let check = |doc: &mut Document, step: &str| {
+			restyle(doc);
+			for (i, &node) in nodes.iter().enumerate() {
+				let styled = px(&doc.nodes[node].style.computed, Property::MarginLeft) == 1.0;
+				assert_eq!(styled, doc.matches(node, selector), "{selector} {step}: node {i}");
+			}
+		};
+		check(&mut doc, "without marks");
+		for (i, &mark) in marks.iter().enumerate() {
+			doc.add_class(mark, "x");
+			doc.set_attr(mark, "data-k", "");
+			check(&mut doc, &format!("mark {i} alone"));
+			doc.add_class(marks[(i * 5 + 3) % marks.len()], "x");
+			doc.styles.invalidate_all();
+			check(&mut doc, &format!("mark {i} and another"));
+			for &mark in &marks {
+				doc.remove_class(mark, "x");
+				doc.remove_attr(mark, "data-k");
+			}
+		}
+		check(&mut doc, "marks gone");
+	}
+}
+
+/// A `:has()` naming `:scope` is answered for each scope root by itself.
+#[test]
+fn a_has_naming_the_scope_is_searched_for_each_root() {
+	let mut doc = doc_with("@scope (.card) { .pane:has(> :scope.on) .leaf { margin-left:1px } }");
+	let body = doc.body();
+	let pane = el(&mut doc, body, Tag::Div, "pane");
+	let leaves = ["card on", "card", "card on"].map(|classes| {
+		let card = el(&mut doc, pane, Tag::Div, classes);
+		el(&mut doc, card, Tag::Span, "leaf")
+	});
+	assert_eq!(leaves.map(|leaf| px(&style(&mut doc, leaf), Property::MarginLeft)), [1.0, 0.0, 1.0]);
+}
+
+/// What an extension hook changes inside a walk decides the `:has()`s the
+/// rest of that walk tests.
+#[test]
+fn a_hooks_change_inside_a_walk_reaches_later_has_tests() {
+	use crate::{ElementExtension, ExtensionDesc, Interest, register_extension};
+
+	struct Marker(Option<NodeId>);
+	impl ElementExtension for Marker {
+		fn style_changed(
+			&mut self,
+			doc: &mut Document,
+			_node: NodeId,
+			_style: &ComputedStyle,
+		) -> Interest {
+			if let Some(mark) = self.0.take() {
+				doc.add_class(mark, "x");
+			}
+			Interest::Ignore
+		}
+	}
+
+	let id = register_extension(ExtensionDesc {
+		name:       "test-has-marker",
+		properties: Vec::new(),
+		paints:     None,
+		transforms: None,
+		prepare:    None,
+		finish:     None,
+		create:     |_| Box::new(Marker(None)),
+	});
+	// `.old` keeps the class bits from ruling the argument out before a search.
+	let mut doc = doc_with(".a:has(.x:not(.old)) .leaf { margin-left:1px }");
+	let body = doc.body();
+	let a = el(&mut doc, body, Tag::Div, "a");
+	let [first, next] = [(); 2].map(|()| el(&mut doc, a, Tag::Span, "leaf"));
+	el(&mut doc, a, Tag::Span, "x old");
+	let mark = el(&mut doc, a, Tag::Span, "");
+	doc.track_extension(id, first);
+	doc.with_extension::<Marker, _>(id, |marker, _| marker.0 = Some(mark));
+	restyle(&mut doc);
+	assert_eq!(px(&base(&doc, next), Property::MarginLeft), 1.0);
+}
