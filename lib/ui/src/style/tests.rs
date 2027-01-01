@@ -17,7 +17,8 @@ use super::{
 	ComputedStyle, SELECTION_PRUNE_MIN, font_smoothing, paragraph_style, restyle, text_style,
 };
 use crate::{
-	Dirty, Document, ElementState, NodeId, NodeKind, Retention, SheetOrigin, SvgElement, Tag,
+	Dirty, Document, ElementState, NodeId, NodeKind, Retention, SCOPE_ATTR, SheetOrigin, SvgElement,
+	Tag,
 	anim::{Keyframe, Timing},
 	css::{DeclValue, Declaration, Keyword, Length, Property, PseudoElement, Scheme, Value},
 	retention::{Recording, Styling},
@@ -6614,6 +6615,59 @@ fn changed_rows_do_not_test_the_carriers_in_every_other_row() {
 	let tested = super::matching::CARRIERS_TESTED.get();
 	// The list's own lookups test every leaf once per rule.
 	assert!(tested <= 2 * ROWS * RULES, "{ROWS} rows tested {tested} carriers");
+}
+
+/// Every pane's program brings a copy of its sheet: an element is tested
+/// against the rules of its own program only, however many others are open.
+#[test]
+fn scoped_sheets_do_not_test_the_rules_of_other_scopes() {
+	const ROWS: usize = 10;
+	// More scopes than the index tells apart exactly (128).
+	const MANY: usize = 150;
+	let view = |doc: &mut Document, v: usize| {
+		let scope = format!("s{v}");
+		let body = doc.body();
+		let region = el(doc, body, Tag::Div, "");
+		doc.set_attr(region, SCOPE_ATTR, scope.clone());
+		let rows = [(); ROWS].map(|()| el(doc, region, Tag::Div, "row"));
+		let mut css = format!(".row {{ margin-left:{v}px }}");
+		for i in 0..20 {
+			css += &format!(".k{i} .row {{ margin-left:1000px }}");
+		}
+		assert!(doc.replace_scoped_sheet(&scope, &css, &scope).is_empty());
+		(region, rows[0])
+	};
+	let tested = |doc: &mut Document| {
+		doc.styles.invalidate_all();
+		let root = doc.root();
+		doc.mark_style(root);
+		super::sheet::ENTRIES_TESTED.set(0);
+		restyle(doc);
+		super::sheet::ENTRIES_TESTED.get()
+	};
+	let margin =
+		|doc: &Document, id: NodeId| px(&doc.nodes[id].style.computed, Property::MarginLeft);
+
+	let mut doc = Document::new();
+	let mut views = vec![view(&mut doc, 0)];
+	let one = tested(&mut doc);
+	views.extend((1..MANY).map(|v| view(&mut doc, v)));
+	let many = tested(&mut doc);
+	// Two scopes may share a bit past 128: at most twice the work for each.
+	assert!(many <= 2 * MANY * one, "one view tested {one} entries, {MANY} views {many}");
+	for (v, &(_, row)) in views.iter().enumerate() {
+		assert_eq!(margin(&doc, row), v as f32);
+	}
+
+	// A region that changes its scope takes the other scope's rules, and a
+	// scope that takes a removed one's place in the index only its own.
+	doc.set_attr(views[1].0, SCOPE_ATTR, "s2");
+	assert_eq!(doc.remove_sheet("s3"), 1);
+	let (_, late) = view(&mut doc, MANY);
+	restyle(&mut doc);
+	assert_eq!(margin(&doc, views[1].1), 2.0);
+	assert_eq!(margin(&doc, views[3].1), 0.0);
+	assert_eq!(margin(&doc, late), MANY as f32);
 }
 
 /// A scope that starts at a small changed element re-matches a rule whose
