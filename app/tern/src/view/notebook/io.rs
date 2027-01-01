@@ -508,10 +508,11 @@ fn write(app: &mut Tern, id: u64, again: Again, over: Option<u64>) -> bool {
 		.is_some_and(|(theirs, _)| *theirs == h)
 	{
 		// That document may go elsewhere with its text: one of its own, at a
-		// name no file has, is saved there instead.
-		let mut name = at.into_os_string();
-		name.push(format!(".{id}.new"));
-		let new = FileRef { host: host_of(id), path: name.into() };
+		// name no file has, is saved there instead. The name is short, as the
+		// file's may be as long as names get.
+		let key = stencil_hash::stable_hash(at.as_os_str().as_encoded_bytes());
+		let path = at.with_file_name(format!(".{key:016x}-{id}.new"));
+		let new = FileRef { host: host_of(id), path };
 		let h = file::open_document(app, id, &new, true);
 		if let Some(f) = file_mut(app, id) {
 			*f = File::new(h, new.clone());

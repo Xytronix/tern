@@ -1532,7 +1532,8 @@ struct Entry {
 	/// The save running is a Save As of a note.
 	exporting:   bool,
 	/// A Save As by another buffer found no file here: this one's was removed,
-	/// or renamed and the hub has yet to hear of it.
+	/// or renamed and the hub has yet to hear of it. Until the buffer matches
+	/// the file at its path again.
 	gone:        bool,
 	/// Images workers are keeping with this note.
 	images_due:  usize,
@@ -3772,6 +3773,7 @@ impl State {
 				});
 				entry.saved_text = Some(text);
 				entry.restored = false;
+				entry.gone = false;
 				entry.seen = None;
 				if entry.is_clean() {
 					entry.journal_at = None;
@@ -3786,6 +3788,8 @@ impl State {
 				let moved = to.filter(|to| *to != entry.path);
 				if let Some(to) = moved {
 					let from = std::mem::replace(&mut entry.path, to.clone());
+					// It was just written there, whatever held for the old path.
+					entry.read_only &= written.disk.size > MAX_EDITABLE;
 					let note = entry.note.take().is_some();
 					if note {
 						entry.save_at = None;
@@ -4336,6 +4340,7 @@ impl State {
 			Check::Touched(disk) => {
 				if entry.disk.is_some_and(|d| d.hash == disk.hash) {
 					entry.follows(disk);
+					entry.gone &= !entry.is_clean();
 				}
 			},
 			Check::Holds(disk) => {
@@ -4351,6 +4356,7 @@ impl State {
 					entry.clean = Some(version);
 					entry.saved_text = Some(entry.rope.snapshot());
 					entry.restored = false;
+					entry.gone = false;
 					entry.seen = None;
 					entry.journal_at = None;
 					if entry.journaled.take().is_some()
@@ -4447,6 +4453,7 @@ impl State {
 		entry.clean = Some(version);
 		entry.saved_text = Some(entry.rope.snapshot());
 		entry.restored = false;
+		entry.gone = false;
 		entry.seen = None;
 		entry.journal_at = None;
 		if entry.journaled.take().is_some()
@@ -5904,6 +5911,82 @@ mod tests {
 			};
 			assert_eq!(state.files[&SHOWN].rope.to_string(), text, "{case}");
 			assert_eq!(state.files[&SHOWN].is_clean(), case == "same", "{case}");
+		}
+	}
+
+	/// Another buffer's Save As made the file of [`SHOWN`] anew. Once the
+	/// buffer matches that file, text typed later is over it, and goes as its
+	/// user was asked about it.
+	#[test]
+	fn text_typed_over_a_file_made_anew_goes_as_it_was_asked_about() {
+		const OTHER: u64 = SHOWN + 1;
+		for case in ["saved", "read", "same text", "same file"] {
+			let (mut state, told, _) = unshown();
+			let dir = tempfile::tempdir().expect("a folder");
+			let path = dir.path().canonicalize().expect("canonical").join("b.txt");
+			let hears = |state: &mut State, awaited: fn(&Msg) -> bool| loop {
+				let msg = told
+					.recv_timeout(Duration::from_secs(10))
+					.expect("a worker's report");
+				let last = awaited(&msg);
+				state.handle(msg);
+				if last {
+					break;
+				}
+			};
+			let saves = |state: &mut State, handle, to: Option<&Path>, over| {
+				let to = to.map(|to| to.to_str().expect("a name").to_owned());
+				state.request(1, Request::Save { handle, version: 0, to, over, create_dirs: false });
+				hears(state, |msg| matches!(msg, Msg::Saved { .. }));
+			};
+
+			let entry = state.files.get_mut(&SHOWN).expect("the buffer");
+			entry.path.clone_from(&path);
+			let text = if case.starts_with("same") {
+				"anew"
+			} else {
+				"old"
+			};
+			entry.rope = Rope::from(text);
+			entry.server.commit(ChangeSet::insert(0, 0, text));
+			entry.clean = None;
+			state.paths.insert(path.clone(), SHOWN);
+			let from = path.with_file_name("a.txt");
+			let other = Entry::new(from, Rope::from("anew"), TextMeta::default());
+			state.files.insert(OTHER, other);
+			saves(&mut state, OTHER, Some(&path), None);
+			assert!(state.files[&SHOWN].gone, "{case}");
+			if case == "same file" {
+				let hash = state.files[&OTHER].disk.expect("just saved").hash;
+				let entry = state.files.get_mut(&SHOWN).expect("the buffer");
+				entry.disk = Some(Disk { hash, ..at(1) });
+				entry.clean = Some(entry.version());
+			}
+
+			if case == "saved" {
+				let over = state.files[&OTHER].disk.map(|disk| disk.hash);
+				saves(&mut state, SHOWN, None, over);
+			} else {
+				let read = if case == "read" {
+					CheckKind::Revert(None)
+				} else {
+					CheckKind::Watch
+				};
+				state.check(SHOWN, read);
+				hears(&mut state, |msg| matches!(msg, Msg::Checked { .. }));
+			}
+			let entry = state.files.get_mut(&SHOWN).expect("the buffer");
+			assert!(entry.is_clean(), "{case}");
+			let len = entry.rope.len();
+			entry.server.commit(ChangeSet::insert(len, 0, "typed "));
+			entry.rope = Rope::from(format!("typed {}", entry.rope).as_str());
+			let asked = Unsaved { handle: SHOWN, path: entry.public(), version: entry.version() };
+
+			std::fs::write(&path, "written").expect("the file");
+			state.request(1, Request::Overwritten(asked));
+			assert!(state.files[&SHOWN].checking, "{case}");
+			hears(&mut state, |msg| matches!(msg, Msg::Checked { .. }));
+			assert_eq!(state.files[&SHOWN].rope.to_string(), "written", "{case}");
 		}
 	}
 

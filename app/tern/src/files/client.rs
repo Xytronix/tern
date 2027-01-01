@@ -1621,6 +1621,12 @@ impl Files {
 		self.hold(doc, Held::Save { to: to.map(|p| path_string(&p)), over, create_dirs: false });
 	}
 
+	/// Whether `doc`'s hub refused its changes ([`FileEvent::Refused`]): it is
+	/// sent no more of them, and no saves.
+	pub fn refused(&self, doc: u64) -> bool {
+		self.docs.get(&doc).is_some_and(|d| d.refused)
+	}
+
 	/// Whether `doc`'s hub says which save failed ([`FileEvent::SaveFailed`]).
 	pub fn names_failed_saves(&self, doc: u64) -> bool {
 		let link = self.docs.get(&doc).and_then(|d| self.links.get(&d.host));

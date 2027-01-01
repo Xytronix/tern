@@ -2,7 +2,11 @@
 //! Rename and Save in the close question ask before they overwrite them.
 #![cfg(all(unix, hosts))]
 
-use std::path::{Path, PathBuf};
+use std::{
+	fs::Permissions,
+	os::unix::fs::PermissionsExt as _,
+	path::{Path, PathBuf},
+};
 
 use stencil_editor::Load;
 use stencil_textbuf::ChangeSet;
@@ -452,6 +456,70 @@ fn a_new_notebook_saved_over_unsaved_text_asks_too() {
 	window.save_as(&path);
 	window.asked(OVERWRITE);
 	window.lands(&path);
+	other.is_clean();
+}
+
+/// A new notebook takes the place of what another window typed in `path`, and
+/// goes on saving there.
+fn overwrites_from_a_new_notebook(window: &mut Window, path: &Path) {
+	let mut other = Other::open(&window.daemon, path);
+	other.type_over(&cell("typed"));
+	window.start_new();
+	window.save_as(path);
+	window.asked(OVERWRITE);
+	window.lands(path);
+	other.is_clean();
+	window.saves_again(path);
+}
+
+/// Only the file itself can be written, not its folder.
+#[test]
+fn a_new_notebook_overwrites_a_file_in_a_folder_that_takes_no_new_ones() {
+	let mut window = Window::with_notebook();
+	let folder = window.root.join("shared");
+	let path = folder.join("b.ipynb");
+	std::fs::create_dir(&folder).expect("the folder");
+	std::fs::write(&path, cell("saved")).expect("the target");
+	let allow = |mode| {
+		std::fs::set_permissions(&folder, Permissions::from_mode(mode)).expect("the folder's mode");
+	};
+	allow(0o555);
+	overwrites_from_a_new_notebook(&mut window, &path);
+	allow(0o755);
+}
+
+/// No longer name fits in the folder.
+#[test]
+fn a_new_notebook_overwrites_a_file_with_the_longest_name() {
+	let mut window = Window::with_notebook();
+	let path = window.root.join(format!("{}.ipynb", "b".repeat(249)));
+	std::fs::write(&path, cell("saved")).expect("the target");
+	overwrites_from_a_new_notebook(&mut window, &path);
+}
+
+/// The other window's file was deleted and saved anew here; what it typed is
+/// in another file by now.
+#[test]
+fn overwrite_drops_text_saved_as_another_file_since_its_own_was_replaced() {
+	let mut window = Window::with_notebook();
+	let (path, mut other) = window.target();
+	std::fs::remove_file(&path).expect("the target");
+	window.save_as(&path);
+	window.asked(OVERWRITE);
+	window.lands(&path);
+
+	let to = window.root.join("c.ipynb");
+	other.files.save(other.held.doc, Some(to.clone()), None);
+	other.is_clean();
+	assert_eq!(disk(&to), cell("typed"));
+	let typed = ChangeSet::insert(cell("typed").len(), 0, " ");
+	edit(&mut other.files, other.held.doc, &typed);
+
+	window.app.session.focus(window.id);
+	window.type_in_cell();
+	window.save_as(&to);
+	window.asked(OVERWRITE);
+	window.lands(&to);
 	other.is_clean();
 }
 

@@ -318,6 +318,11 @@ pub(super) fn flush_handles(app: &mut Tern) -> bool {
 			continue;
 		};
 		let id = doc.id;
+		// Nothing is written at a new file's own name by a Save As: whether its
+		// folder takes one does not matter.
+		let elsewhere = doc.disk.is_none()
+			&& matches!(b.saving, Some((Some(_), ..)))
+			&& !app.files.client.refused(id);
 		// Why it cannot take them, if it cannot.
 		let refused = match &doc.load {
 			Load::Opening | Load::Loading { .. } => continue,
@@ -330,7 +335,7 @@ pub(super) fn flush_handles(app: &mut Tern) -> bool {
 			Load::Ready if doc.text.is_none() => {
 				Some(stencil_i18n::tr!("files_carly.file_handles.the_file_is_not_text").into_owned())
 			},
-			Load::Ready => doc.read_only.clone(),
+			Load::Ready => doc.read_only.clone().filter(|_| !elsewhere),
 		};
 		let text = doc.text.clone();
 		if let Some(why) = refused {
