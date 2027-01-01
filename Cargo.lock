@@ -7898,6 +7898,7 @@ dependencies = [
  "stencil-i18n",
  "stencil-image",
  "stencil-math",
+ "stencil-os",
  "stencil-svg",
  "stencil-thread",
  "stencil-xml",
