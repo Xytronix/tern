@@ -1053,12 +1053,14 @@ pub(in crate::view) fn install(app: &mut Tern) {
 /// starts, decoded images, the files' loads, saves and changes on disk;
 /// re-renders when anything did.
 pub fn poll(app: &mut Tern) {
+	// First: a Save As or Rename may wait for a host's answer, and nothing
+	// polls again for it.
+	let mut landed = io::poll_hosts(app);
 	let ids: Vec<u64> = app
 		.stage
 		.registered_views::<crate::view::notebook::NotebookView>()
 		.map(|v| v.id)
 		.collect();
-	let mut landed = false;
 	for id in ids {
 		landed |= kernel::poll(app, id);
 		landed |= io::poll_file(app, id);
@@ -1067,7 +1069,6 @@ pub fn poll(app: &mut Tern) {
 		landed |= next_input::apply(app, id);
 	}
 	landed |= io::poll_exports(app);
-	landed |= io::poll_hosts(app);
 	landed |= io::poll_close(app);
 	fetch_images(app);
 	if app.notebooks.images.poll() {

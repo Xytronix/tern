@@ -865,6 +865,38 @@ impl Window {
 		}
 		assert_eq!(disk(&path), cell("mine"), "it waits for the removal");
 	}
+
+	/// Saves the notebook as `c.ipynb`, which waits for the removal, and lets
+	/// that go on: its answer is all the window hears, and the save lands.
+	fn saves_once_removed(&mut self, removal: &Removal) {
+		let path = self.root.join("c.ipynb");
+		std::fs::write(&path, cell("saved")).expect("the target");
+		self.app.session.focus(self.id);
+		self.type_in_cell();
+		assert!(notebook::menu_action(&mut self.app, "notebook.save_as"));
+		self.replace_on_host(&path);
+		for _ in 0..3 {
+			self.settle();
+		}
+		assert_eq!(disk(&path), cell("saved"), "it waits for the removal");
+		removal.go.send(()).expect("the removal");
+		self.hear("the save", |_| disk(&path).contains("new ").then_some(()));
+		self.lands(&path);
+	}
+}
+
+#[test]
+fn a_save_as_goes_on_as_soon_as_the_old_file_is_gone() {
+	let (mut window, _, removal) = Window::removing();
+	window.saves_once_removed(&removal);
+	assert!(!window.path.exists());
+}
+
+#[test]
+fn a_save_as_goes_on_as_soon_as_the_removal_fails() {
+	let (mut window, _, removal) = Window::removing();
+	std::fs::remove_file(&window.path).expect("the old file");
+	window.saves_once_removed(&removal);
 }
 
 #[test]

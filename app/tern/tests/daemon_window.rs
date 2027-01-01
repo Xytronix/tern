@@ -339,6 +339,15 @@ impl Window {
 		})
 	}
 
+	/// Waits until `done` answers, as in a window out of sight: only what was
+	/// woken runs, where [`Self::play`] polls everything in each frame.
+	pub fn hear<T>(&mut self, what: &str, mut done: impl FnMut(&mut Tern) -> Option<T>) -> T {
+		until(what, || {
+			Doc::refresh(&mut self.app);
+			done(&mut self.app)
+		})
+	}
+
 	/// Waits until the hub did what the window asked so far, and the window has
 	/// what it sent: it answers a window in order.
 	pub fn settle(&mut self) {
