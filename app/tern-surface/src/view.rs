@@ -140,6 +140,7 @@ use crate::{
 	},
 	props::{Extent, Props},
 	text, thoughts,
+	times::MessageTimes,
 };
 
 mod acts;
@@ -445,6 +446,9 @@ pub struct Env<'a> {
 	/// (`.sf-wrap-code` on the regions) instead of scrolling sideways. A
 	/// program's explicit `wrap` wins.
 	pub wrap_code:         bool,
+	/// Tern's "Message times" setting: which messages show their footer, with
+	/// the time, without a hover or a tap.
+	pub times:             MessageTimes,
 	/// Tern's "Chat style": how a transcript reads (the regions' `sf-chat-*`
 	/// class; `omp-chat-*.css` draw each). Command blocks take none.
 	pub chat:              Chat,
@@ -1876,6 +1880,8 @@ pub(crate) struct Look {
 	pub(crate) skin: Option<Chat>,
 	/// [`Env::chat_width`] the DOM was drawn with.
 	chat_width: ChatWidth,
+	/// [`Env::times`] the messages' footers show by.
+	times: MessageTimes,
 	/// [`Env::intro`] the DOM was drawn with.
 	intro: Intro,
 	/// [`Env::settings_window`] the DOM was drawn with.
@@ -1893,7 +1899,7 @@ pub(crate) struct Look {
 #[derive(Default)]
 struct Synced {
 	/// The flags, chat skin, width and intro classes on all three regions.
-	classes:        [Option<&'static str>; 16],
+	classes:        [Option<&'static str>; 17],
 	/// The `o` role the regions carry as `data-surface`.
 	role:           Option<String>,
 	/// The program's `hello` name (`omp`, `hermes`) the regions carry as
@@ -2338,6 +2344,8 @@ pub(crate) struct Chrome {
 	pub(crate) press:          Option<crate::hold::Press>,
 	/// The open hold menu.
 	pub(crate) hold:           Option<crate::hold::Hold>,
+	/// The messages whose footer shows unhovered ([`crate::times`]).
+	pub(crate) told:           crate::times::Told,
 	/// The open full-screen page ([`crate::page`]).
 	pub(crate) page:           Option<crate::page::Page>,
 	/// The `drag` containers and `drop` targets, the drag under way and the

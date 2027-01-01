@@ -85,6 +85,7 @@ fn env(surfaces: &Surfaces, now: f64) -> Env<'_> {
 		dir: "",
 		tags: Tags::default(),
 		chat_width: ChatWidth::default(),
+		times: crate::MessageTimes::default(),
 		intro: Intro::default(),
 		settings_window: false,
 		native_editing: true,
