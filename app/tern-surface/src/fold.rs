@@ -1197,13 +1197,15 @@ struct Step {
 
 /// A thought step's body (an `md` right under a thought section, which
 /// draws on a rail, [`kinds::md`]): its id, the step's block holding it
-/// (an index into [`Step::ids`]), how many steps its rail reads and whether
-/// its thought still streams (it joins no rail of the step until it ends).
+/// (an index into [`Step::ids`]) and whether its thought still streams (it
+/// joins no rail of the step until it ends).
 #[derive(PartialEq)]
 struct Body {
 	md:    String,
 	block: usize,
-	steps: usize,
+	/// One unit per rail step when the fold can split it; otherwise only
+	/// whether the rail has a step, so it can join its neighbors.
+	units: usize,
 	live:  bool,
 }
 
@@ -1925,6 +1927,7 @@ fn rescan_runs(cx: &mut Cx<'_>, main: &Node) {
 	};
 	let (runs, waiting) = if fold {
 		let archived = cx.surface.role() == Some("omp.session.archive");
+		let inline = cx.st.look.expand_thoughts;
 		let doc = cx.doc();
 		let transcript = &mut cx.st.transcript;
 		project_suffix(
@@ -1933,7 +1936,7 @@ fn rescan_runs(cx: &mut Cx<'_>, main: &Node) {
 			kept,
 			resume,
 			archived,
-			&mut transcript.rail_lens,
+			inline.then_some(&mut transcript.rail_lens),
 			&mut transcript.fold_stats,
 		)
 	} else {
@@ -2146,9 +2149,13 @@ fn draw_run(cx: &mut Cx<'_>, key: &str, run: Run) {
 }
 
 /// The bodies of thought step blocks `ids` (thought-only replies, or the
-/// thought sections opening an answer), their rails' steps counted
-/// ([`kinds::md::rail_len`], remembered in `lens`).
-fn bodies(doc: &Document, ids: &[String], lens: &mut HashMap<String, Derived<usize>>) -> Vec<Body> {
+/// thought sections opening an answer). Only a finished step reading inline
+/// needs exact rail lengths; a whole rail can be seated without parsing it.
+fn bodies(
+	doc: &Document,
+	ids: &[String],
+	mut lens: Option<&mut HashMap<String, Derived<usize>>>,
+) -> Vec<Body> {
 	let mut out = Vec::new();
 	for (block, id) in ids.iter().enumerate() {
 		let Some(node) = doc.get(id) else {
@@ -2161,8 +2168,11 @@ fn bodies(doc: &Document, ids: &[String], lens: &mut HashMap<String, Derived<usi
 		for section in sections {
 			let live = part::live(section);
 			for md in doc.children(section).filter(|k| k.kind() == Kind::Md) {
-				let steps = kinds::md::rail_len(lens, doc, md);
-				out.push(Body { md: md.id().to_owned(), block, steps, live });
+				let units = match lens.as_deref_mut() {
+					Some(lens) => kinds::md::rail_len(lens, doc, md),
+					None => usize::from(Props(md.props()).str("text").is_some_and(|s| !s.is_empty())),
+				};
+				out.push(Body { md: md.id().to_owned(), block, units, live });
 			}
 		}
 	}
@@ -2893,10 +2903,10 @@ fn apply(ui: &mut UiDocument, st: &mut State, key: &str, model: bool) {
 			// The last finished rail shown so far, which the next one joins.
 			let mut above: Option<usize> = None;
 			for body in &step.bodies {
-				let skip = left.min(body.steps);
+				let skip = left.min(body.units);
 				left -= skip;
 				let mut seat = Seat { skip, ..Seat::default() };
-				if rail && skip < body.steps {
+				if rail && skip < body.units {
 					if body.live {
 						above = None;
 					} else {
@@ -3302,13 +3312,14 @@ fn project_suffix(
 	kept: usize,
 	resume: Resume,
 	archived: bool,
-	lens: &mut HashMap<String, Derived<usize>>,
+	mut lens: Option<&mut HashMap<String, Derived<usize>>>,
 	stats: &mut Stats,
 ) -> (Vec<Run>, usize) {
 	stats.prune(doc);
 	let (mut suffix, waiting) = runs(doc, main, kept, resume, archived, stats);
 	for step in suffix.iter_mut().flat_map(|run| &mut run.steps) {
 		if matches!(step.act, Act::Thoughts) {
+			let lens = if step.live { None } else { lens.as_deref_mut() };
 			step.bodies = bodies(doc, &step.ids, lens);
 		}
 	}
@@ -3597,7 +3608,7 @@ impl Step {
 	/// What the head counts it as ([`Projection::update`]): its bodies' rail
 	/// steps, at least one.
 	fn units(&self) -> usize {
-		self.bodies.iter().map(|b| b.steps).sum::<usize>().max(1)
+		self.bodies.iter().map(|b| b.units).sum::<usize>().max(1)
 	}
 
 	/// Whether its block `block` (an index into [`Self::ids`]) folds into
@@ -3605,15 +3616,18 @@ impl Step {
 	/// rails (a thought shown in part): every rail the block reads is among
 	/// them.
 	fn covers(&self, block: usize, held: usize) -> bool {
+		if held == 0 {
+			return false;
+		}
 		let mut end = None;
 		let mut sum = 0;
 		for body in &self.bodies {
-			sum += body.steps;
+			sum += body.units;
 			if body.block == block {
 				end = Some(sum);
 			}
 		}
-		held > 0 && end.is_some_and(|end| end <= held)
+		end.is_some_and(|end| end <= held)
 	}
 
 	/// Whether `wait` is a single-job wait on the job this step's call
@@ -4025,7 +4039,7 @@ mod tests {
 	use serde_json::{Value, json};
 	use stencil_term::{Config, Document, Screen};
 
-	use super::{Stat, Stats, compact, saved};
+	use super::{Resume, Stat, Stats, compact, project_suffix, saved};
 
 	/// A surface's screen fed `ops` as its frame `seq`.
 	fn feed(screen: &mut Screen, seq: u64, ops: &Value) {
@@ -4141,6 +4155,45 @@ mod tests {
 		);
 		stats.prune(doc(&screen));
 		assert_eq!(stats.0.len(), 1, "the card still a call is left");
+	}
+
+	#[test]
+	fn folded_thoughts_do_not_parse_hidden_rail_steps() {
+		let mut screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+		screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\"}\x1b\\");
+		let text = "Checking the inputs.\nThe inputs are ready.\n\nReading the output.\nThe output \
+		            matches.\n\n"
+			.repeat(6_000);
+		let main = json!({"id": "main", "k": "col", "c": [
+			{"id": "reply", "k": "col", "p": {"role": "omp.assistant"}, "c": [
+				{"id": "thought", "k": "section", "p": {"role": "omp.thinking"}, "c": [
+					{"id": "md", "k": "md", "p": {"text": text}}
+				]}
+			]}
+		]});
+		feed(&mut screen, 1, &json!([["add", "main", "s1", null, main]]));
+		let mut lens = Default::default();
+		for (seq, live, inline, units, count) in [
+			(2, false, false, 1, None),
+			(3, true, true, 1, None),
+			(4, false, true, 12_000, Some(12_000)),
+		] {
+			feed(&mut screen, seq, &json!([["set", "thought", {"live": live}]]));
+			let doc = doc(&screen);
+			let main = doc.get("main").expect("main");
+			let (runs, _) = project_suffix(
+				doc,
+				main,
+				0,
+				Resume::default(),
+				false,
+				inline.then_some(&mut lens),
+				&mut Stats::default(),
+			);
+			assert_eq!(runs[0].steps[0].units(), units, "live: {live}, inline: {inline}");
+			let epoch = doc.node_epoch(doc.get("md").expect("thought body"));
+			assert_eq!(lens.get("md").and_then(|v| v.get(epoch)).copied(), count);
+		}
 	}
 
 	#[test]

@@ -308,6 +308,7 @@ versions (`src/changelog.rs`).
 - After an update, agent chats could reopen in the previous version of Tern, or not at all, when each version installs to its own folder (such as with Nix)
 - With `TERN_CONFIG_DIR` set, installed agent adapters and chat prompt history now live in that folder too
 - Antigravity subagent cards no longer stall on a very long log line
+- Long thoughts no longer slow down the work fold while streaming or when shown as a single folded line
 - Very long Work Tape timelines could crowd the ruler or freeze Tern, and very deeply nested tool calls could crash an ACP chat; calls past 16 levels now list side by side
 - Going back to an earlier prompt could make the agent forget earlier tool results and attachments
 - omp in a tmux pane sometimes started in plain text instead of drawing natively
