@@ -186,9 +186,10 @@
 	}
 }
 
-/* the hex view's first row clears the toolbar's hairline as the code view's does */
+/* Inset the hex grid from the toolbar and the pane's leading edge. */
 .ed-code.ed-hex > .ed-text {
 	top: 8px;
+	left: 8px;
 }
 
 /* ---------- find bar: floating glass at the top-right; drops to the

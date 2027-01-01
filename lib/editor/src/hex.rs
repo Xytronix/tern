@@ -729,7 +729,7 @@ pub struct HexView {
 	face:      Option<Value>,
 	/// Font size (px).
 	font:      u16,
-	/// Box size.
+	/// Viewport size: the painted text area on desktop, the full pane on touch.
 	size:      Size,
 	/// Drag in progress.
 	dragging:  bool,
@@ -1113,7 +1113,11 @@ impl HexView {
 			.style()
 			.computed
 			.get(Property::FontFamily);
-		let size = ui.box_size(self.root);
+		let size = if self.touch.is_some() {
+			ui.box_size(self.root)
+		} else {
+			ui.content_size(self.text_el)
+		};
 		let refaced = self.face.as_ref() != Some(face);
 		if self.metrics.is_none() || refaced {
 			let w = ui.box_size(self.probe).w / PROBE as f32;
@@ -1876,6 +1880,22 @@ mod tests {
 			momentum: ScrollPhase::None,
 			mods: Default::default(),
 		});
+	}
+
+	#[test]
+	fn scrolling_to_the_corner_keeps_the_last_hex_row_and_decoded_byte_visible() {
+		let mut app = app();
+		wheel(&mut app, 10_000.0, 10_000.0, true);
+		let view = app.view.get(&app.doc).expect("mounted");
+		let frame = view.frame.borrow();
+		let metrics = frame.metrics.expect("laid out");
+		let last = frame.rows.last().expect("last row");
+		assert_eq!(last.line, 99);
+		let bottom = frame.top + (last.line as f64 + 1.0 - frame.first as f64) * view.row_h();
+		let right = view.cols.ascii(ROW as u32) as f32 * metrics.w - frame.scroll_x;
+		let viewport = app.doc.content_size(view.text_el);
+		assert!(bottom <= f64::from(viewport.h) + 0.001, "bottom {bottom} outside {viewport:?}");
+		assert!(right <= viewport.w + 0.001, "right edge {right} outside {viewport:?}");
 	}
 
 	#[test]
