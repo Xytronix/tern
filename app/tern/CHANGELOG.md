@@ -416,6 +416,7 @@ versions (`src/changelog.rs`).
 - In Needs you, notifications no longer cover the Ask Carly bar or open when you tap it, and Carly's answer no longer covers Back, Chat and Done when the sheet is half open
 - Programs' messages and finished commands in the phone's Needs You list, and Carly's Run in button, could hide or reorder characters; these now show as markers such as `<U+200B>`
 - With Command blocks on, a tap in a terminal on a tablet could press a copy or fold button that wasn't showing
+- After a tap with an S Pen or Apple Pencil, scrolling a chat with a finger showed the footers of replies you hadn't tapped
 
 ## 1.0.8
 

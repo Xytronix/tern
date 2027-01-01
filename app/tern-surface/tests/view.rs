@@ -13,7 +13,7 @@ use stencil_markdown_view::{Answer, OnImage, Picture};
 use stencil_math::{Size, Vec2};
 use stencil_ui::{
 	Document, EditCommand, HostText, InputEvent, Modifiers, NodeId, Pointer, PointerButton,
-	ScrollBehavior, ScrollPhase, SvgElement, Tag, TextPos,
+	PointerType, ScrollBehavior, ScrollPhase, SvgElement, Tag, TextPos,
 	a11y::{
 		self,
 		accesskit::{Action, Role},
@@ -18213,6 +18213,66 @@ fn a_prompts_hover_buttons_never_take_clicks_on_the_work_head_below() {
 			Some(head),
 			"{chat:?}: the head takes clicks from its top edge"
 		);
+	}
+}
+
+/// A pen taps one reply of a chat on a screen it touches, then a finger
+/// scrolls: no reply shows its footer, which only a resting pointer reveals.
+#[test]
+fn a_pen_tap_leaves_no_reply_footer_to_scrolling() {
+	let mut pane = Pane::new();
+	let mut config = *pane.app.ui.host_config();
+	config.caps.direct_pens = true;
+	pane.app.ui.set_host_config(config);
+	let replies: Vec<Value> = (0..12)
+		.map(|i| {
+			json!({"id": format!("a{i}"), "k": "col", "p": {"role": "omp.assistant"}, "c": [
+				{"id": format!("a{i}.md"), "k": "md", "p": {"text": "Because.\n\n".repeat(4)}},
+				{"id": format!("a{i}.tu"), "k": "row", "p": {"role": "omp.turn.usage"}, "c": [
+					{"id": format!("a{i}.tu.t"), "k": "text", "p": {"text": "6.2s this turn"}},
+				]},
+			]})
+		})
+		.collect();
+	pane.main(&replies);
+	pane.sync_range(0.0, 400.0);
+	let revealed = |pane: &mut Pane| -> Vec<String> {
+		pane.app.ui.update_hover();
+		// Past the footer's rest delay and fade.
+		for _ in 0..10 {
+			pane.pass(100.0);
+		}
+		(0..12)
+			.map(|i| format!("a{i}.tu"))
+			.filter(|id| {
+				pane.el(id).is_some_and(|el| {
+					let style = &pane.app.ui.node(el).style().computed;
+					style.number(Property::Opacity).unwrap_or(1.0) > 0.0
+				})
+			})
+			.collect()
+	};
+	let reply = pane.el("a1").expect("drawn");
+	let at = pane.middle(reply);
+	let pen = Pointer { kind: PointerType::Pen, id: 7, pressure: 0.4, ..Pointer::MOUSE };
+	let (button, mods) = (PointerButton::Primary, Modifiers::default());
+	let ui = &mut pane.app.ui;
+	ui.handle_input(InputEvent::PointerDown {
+		x: at.x,
+		y: at.y,
+		button,
+		clicks: 1,
+		pointer: pen,
+		mods,
+	});
+	ui.handle_input(InputEvent::PointerUp { x: at.x, y: at.y, button, pointer: pen, mods });
+	assert!(revealed(&mut pane).is_empty(), "the lifted pen points at nothing");
+	for _ in 0..6 {
+		pane.touch_down(Vec2::new(200.0, 350.0));
+		pane.drag_to(Vec2::new(200.0, 150.0));
+		pane.lift(Vec2::new(200.0, 150.0));
+		let shown = revealed(&mut pane);
+		assert!(shown.is_empty(), "scrolled to {}: {shown:?}", pane.scroll_top());
 	}
 }
 
