@@ -319,6 +319,10 @@ versions (`src/changelog.rs`).
 - A code block indented slightly under a list in a reply lost the lines after its first blank line
 - Chats of other programs that call themselves omp offered omp-only actions such as Copy link to chat
 
+#### Carly
+
+- Long Carly conversations could reopen empty after a restart with “RPC response exceeded the transport limit”.
+
 #### Tabs
 
 - In a crowded tab bar, selecting a tab at the edge made every tab jump sideways, and scrolling back right after opening a tab left the bar empty for a moment
