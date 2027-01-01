@@ -289,6 +289,11 @@ What `jit` can and cannot tell you:
 
 Use it for diagnostics, not to choose between code paths.
 
+Plugin views are separate from plugin halves. Their scripts run in the
+interpreter when mounted in a native window, so loading the entry and its
+modules does not trigger native compilation on the UI thread. Views hosted
+for browser clients can still use JIT.
+
 ## Numbers and ids
 
 Luau's `number` is a 64-bit float: integers are exact up to 2<sup>53</sup>.
