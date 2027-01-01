@@ -733,7 +733,7 @@ pub struct Frame {
 	/// The visual row `glide` and `fx` count y from.
 	pub fx_row:         u64,
 	/// The view has keyboard focus in a focused window (else carets are
-	/// hollow and no line is current).
+	/// dimmed or outlined and no line is current).
 	pub focused:        bool,
 	/// Bracket boxes: (visual row, display column, columns).
 	pub brackets:       SmallVec<[(u64, u32, u32); 2]>,
@@ -1569,7 +1569,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>) {
 	if !fx.is_empty() {
 		caret::draw(cx.scene, fx, caret, [origin_x, fx_y].into());
 	}
-	let fill_a = (1.0 - *blink) * crate::cursor::fill_alpha(*shape);
+	let fill_a = crate::cursor::fill_alpha(*shape, *focused, *blink);
 	for (k, c) in carets.iter().enumerate() {
 		let gliding = glide.filter(|(to, _)| k == 0 && to == c);
 		let b = if let Some((_, at)) = gliding {
@@ -1585,7 +1585,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>) {
 			);
 			gfx::Rect::from_origin_size(b.origin().map(snap), b.size())
 		};
-		if *focused {
+		if let Some(fill_a) = fill_a {
 			if fill_a > 0.0 {
 				let ink = if fill_a < 1.0 {
 					caret.with_alpha(caret.a() * fill_a)
