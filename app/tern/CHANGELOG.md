@@ -321,6 +321,8 @@ versions (`src/changelog.rs`).
 
 #### Tabs
 
+- The hover highlight of the tab bar's buttons no longer slides in from the far end when you move between Settings and its neighbors
+- Holding or right-clicking **+** in a full tab bar no longer shifts the tabs; its blocks open leftward over them, so Terminal stays under the pointer
 - In a crowded tab bar, selecting a tab at the edge made every tab jump sideways, and scrolling back right after opening a tab left the bar empty for a moment
 - Side tabs showed stray dots beside a long computer name
 - Muting a tab from a notification banner, a card that needs you or the Notification Center had no Undo
