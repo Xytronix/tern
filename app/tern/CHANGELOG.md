@@ -170,6 +170,7 @@ versions (`src/changelog.rs`).
 #### Tabs
 
 - Inactive colored tabs show a tint instead of a dot on desktop; selected tabs in Rail and the vertical list keep their dot, as does the phone drawer
+- The Shell tab icon uses a dark Tern mark on a light tile in light appearance; dark appearance is unchanged
 
 #### Git
 
