@@ -151,6 +151,10 @@ struct Pop {
 	web:     Option<Browser>,
 	/// The file's kind (settled by its bytes).
 	kind:    Kind,
+	/// The file's size in bytes, once read (its card's).
+	size:    Option<u64>,
+	/// When it last changed, for a kind shown as its card.
+	changed: Option<String>,
 	/// The file loaded or failed.
 	loaded:  bool,
 	/// The bytes read for it being made ready off the UI thread
@@ -533,6 +537,8 @@ pub fn open(app: &mut Tern, owner: u64, target: &OpenTarget, at: Rect) -> bool {
 		preview: None,
 		web: None,
 		kind,
+		size: None,
+		changed: None,
 		loaded: false,
 		ready: None,
 		reading: None,
@@ -816,6 +822,8 @@ fn show_row(
 		preview: Some(preview),
 		web: None,
 		kind,
+		size: None,
+		changed: None,
 		loaded: false,
 		ready: None,
 		reading: None,
@@ -1011,12 +1019,12 @@ fn load(app: &mut Tern, n: u64, file: &FileRef) {
 			(row.text, row.git) = (true, true);
 		}
 		set_kind(app, Kind::Code);
-		present_preview(
-			app,
-			Kind::Code,
-			summary.len() as u64,
-			file::PreviewData::Bytes(summary.into_bytes()),
-		);
+		present_preview(app, file::Previewed {
+			kind:     Kind::Code,
+			size:     summary.len() as u64,
+			modified: None,
+			data:     file::PreviewData::Bytes(summary.into_bytes()),
+		});
 		return;
 	}
 	if let Some((text, meta)) = file::open_text(app, file) {
@@ -1049,7 +1057,7 @@ fn load(app: &mut Tern, n: u64, file: &FileRef) {
 					(row.text, row.git) = (true, true);
 				}
 				match result {
-					Ok((kind, size, data)) => present_preview(app, kind, size, data),
+					Ok(found) => present_preview(app, found),
 					Err(err) => status(app, Load::Failed(err), None),
 				}
 			}
@@ -1066,10 +1074,13 @@ fn wants_held(app: &Tern) -> bool {
 }
 
 /// The inspected file is ready for its player or decoder.
-fn present_preview(app: &mut Tern, kind: Kind, size: u64, data: file::PreviewData) {
+fn present_preview(app: &mut Tern, found: file::Previewed) {
+	let file::Previewed { kind, size, modified, data } = found;
 	let Some(pop) = app.quicklook.pop.as_mut() else {
 		return;
 	};
+	pop.size = Some(size);
+	pop.changed = modified;
 	let Target::File(file, ..) = &pop.target else {
 		return;
 	};
@@ -1097,6 +1108,13 @@ fn present_preview(app: &mut Tern, kind: Kind, size: u64, data: file::PreviewDat
 				});
 			}
 			return status(app, Load::Ready, None);
+		},
+		file::PreviewData::Pages(pages) => {
+			status(app, Load::Ready, None);
+			if let Some(handle) = editor(app) {
+				handle.with_view(&mut app.ui, |ui, view| view.show_pages(ui, &pages));
+			}
+			return;
 		},
 		file::PreviewData::TooLarge => {
 			let reason = tr!("stage.quicklook.is_too_large_to_peek_at", human_size = human(size));
@@ -1280,6 +1298,8 @@ fn status(app: &mut Tern, load: Load, note: Option<String>) {
 			path: file.path.to_string_lossy().into_owned(),
 			load,
 			read_only: Some(tr!("stage.quicklook.peek").into_owned()),
+			size: pop.size,
+			modified: pop.changed.clone(),
 			..Status::default()
 		};
 		preview

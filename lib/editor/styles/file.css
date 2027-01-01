@@ -665,9 +665,13 @@
 		position: absolute;
 		inset: 0;
 		z-index: 4;
-		align-items: center;
+		/* one wrapped line, for `align-content`: taller than the view, it starts at the top and scrolls */
+		flex-wrap: wrap;
+		align-content: safe center;
 		justify-content: center;
 		padding: 16px;
+		overflow: hidden auto;
+		scrollbar-width: thin;
 		&.on {
 			display: flex;
 		}
@@ -675,7 +679,7 @@
 		&.skeleton {
 			align-items: flex-start;
 			justify-content: flex-start;
-			flex-direction: column;
+			flex-flow: column nowrap;
 			gap: 0;
 			padding: 10px 0 0 63px;
 			opacity: 0;
