@@ -128,7 +128,8 @@ pub enum Context {
 	/// The host half: blocks, lenses and pane hooks, on a worker thread.
 	Host,
 	/// The window half: commands, keys, routes, chrome and window hooks, on
-	/// the UI thread.
+	/// the UI thread. Always interpreted: generating native code takes several
+	/// times as long as compiling, and no interrupt stops it.
 	Window,
 }
 
@@ -673,7 +674,7 @@ impl Vm {
 			disk::merge(&mut bundle, &locale, entries);
 		}
 		let sources = sources.map(Rc::new);
-		let jit = codegen();
+		let jit = setup.context == Context::Host && codegen();
 		// Its own until the owner shares the plugin's (`Vm::join`).
 		let children = Children::default();
 		let finished = Arc::default();
@@ -723,6 +724,8 @@ impl Vm {
 		});
 
 		let lua = Lua::new();
+		#[cfg(all(feature = "luau-jit", not(target_os = "ios")))]
+		lua.enable_jit(jit);
 		lua.set_app_data(Rc::downgrade(&state));
 		os_time::install(&lua).map_err(lua_error)?;
 		lua.sandbox(true).map_err(lua_error)?;
@@ -771,8 +774,6 @@ impl Vm {
 				.map_err(lua_error)?;
 			globals.set("print", info).map_err(lua_error)?;
 		}
-		#[cfg(all(feature = "luau-jit", not(target_os = "ios")))]
-		lua.enable_jit(true);
 		Ok(Self { api, state, jit, lua })
 	}
 
@@ -1270,7 +1271,7 @@ fn message(error: &mlua::Error) -> String {
 	}
 }
 
-/// Whether Luau generates native code here: the build has the code generator
+/// Whether Luau can generate native code here: the build has the code generator
 /// (`luau-jit`), the target allows executable memory and the CPU is one
 /// Luau's code generator supports.
 #[cfg(all(feature = "luau-jit", not(target_os = "ios")))]
@@ -1359,7 +1360,7 @@ fn requiring_chunk(lua: &Lua) -> Option<String> {
 		.find_map(|chunk| chunk)
 }
 
-/// The source of `file`: from `sources` when it is there, else the disk.
+/// What `file` loads from: `sources` when it is there, else the disk.
 fn read<'a>(sources: Option<&'a Sources>, file: &Path) -> io::Result<Cow<'a, [u8]>> {
 	match sources.and_then(|sources| sources.file(file)) {
 		Some(source) => Ok(Cow::Borrowed(source)),
