@@ -629,7 +629,7 @@ const RECORD_MS: f64 = 500.0;
 const NOTE_UNDO_MS: f64 = 6_500.0;
 
 /// How many recently opened files the Files scope remembers.
-const RECENT: usize = 24;
+const RECENT: usize = 10;
 
 /// A byte fetch in flight and what it is for.
 struct Fetch {
@@ -1175,6 +1175,19 @@ impl Files {
 		self.recent.retain(|f| f != file);
 		self.recent.insert(0, file.clone());
 		self.recent.truncate(RECENT);
+	}
+
+	/// Forgets one history entry without touching the file.
+	pub(super) fn forget_recent(&mut self, file: &FileRef) {
+		self.recent.retain(|f| f != file);
+	}
+
+	/// Forgets the history under `root` without touching other directories or
+	/// hosts.
+	pub(super) fn clear_recent(&mut self, root: &FileRef) {
+		self
+			.recent
+			.retain(|f| f.host != root.host || crate::pathlink::below(&f.path, &root.path).is_none());
 	}
 
 	/// The document showing `file`.
