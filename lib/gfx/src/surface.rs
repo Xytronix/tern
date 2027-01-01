@@ -433,8 +433,9 @@ impl Surface {
 	/// a fault of the device: for a caller that asks whether the device
 	/// presents to the surface while other threads use the device (an
 	/// [`crate::ErrorScope`] would collect their faults too). Behind a frame
-	/// the courier is slow to present, the next frame configures the surface
-	/// and raises its failure instead.
+	/// the courier is slow to present, or other work holding the Direct3D 11
+	/// context, a later frame configures the surface and raises its failure
+	/// instead.
 	///
 	/// # Errors
 	/// The backend's, when it cannot make the swapchain.
