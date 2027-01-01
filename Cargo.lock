@@ -10022,6 +10022,7 @@ dependencies = [
  "jiff",
  "onig",
  "parking_lot",
+ "prost",
  "regex",
  "rusqlite",
  "serde",
