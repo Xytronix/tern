@@ -6,7 +6,7 @@ use std::{
 		Arc, Weak,
 		atomic::{AtomicBool, Ordering},
 	},
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use parking_lot::{Mutex, MutexGuard};
@@ -59,6 +59,9 @@ const REMOVALS: [(HRESULT, &str); 4] = [
 	(DXGI_ERROR_DRIVER_INTERNAL_ERROR, "the driver failed"),
 ];
 
+/// How long after one answer [`Shared::check_later`] asks the system again.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
+
 /// Optional driver and factory capabilities detected when opening a device.
 pub(super) struct Features {
 	pub offsetting:              bool,
@@ -108,6 +111,8 @@ pub(super) struct Shared {
 	pub messages: Option<ID3D11InfoQueue>,
 	lost: AtomicBool,
 	loss: Mutex<Loss>,
+	/// When [`Self::check_later`] may ask again; `None` while it is asking.
+	next_check: Mutex<Option<Instant>>,
 }
 
 impl Shared {
@@ -141,6 +146,7 @@ impl Shared {
 			messages,
 			lost: AtomicBool::new(false),
 			loss: Mutex::default(),
+			next_check: Mutex::new(Some(Instant::now())),
 		}
 	}
 
@@ -239,6 +245,47 @@ impl Shared {
 		} else if !self.lost.swap(true, Ordering::AcqRel) {
 			self.report_loss(format!("cannot observe completion of submitted work: {error}"));
 		}
+	}
+
+	/// Asks the system whether it removed the device. The call can block for
+	/// as long as the driver resets: never make it on the UI thread.
+	fn check(&self) -> bool {
+		// SAFETY: a device method, free-threaded.
+		if !self.gone() && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+			self.lose();
+		}
+		self.gone()
+	}
+
+	/// [`Self::check`] on the blocking pool, one at a time and at most once
+	/// per [`CHECK_EVERY`]. A removal wakes the windows ([`Self::on_loss`]).
+	///
+	/// Failing calls lose the device by themselves. This finds a removal that
+	/// no call reports, as when the swapchain stops handing out frames and
+	/// nothing presents any more.
+	fn check_later(self: &Arc<Self>) {
+		let mut next = self.next_check.lock();
+		if next.is_none_or(|at| Instant::now() < at) {
+			return;
+		}
+		*next = None;
+		drop(next);
+		let shared = Arc::downgrade(self);
+		let started = stencil_thread::blocking::run(stencil_thread::Qos::User, move || {
+			if let Some(shared) = shared.upgrade() {
+				shared.check();
+				shared.rest_check();
+			}
+		});
+		if let Err(error) = started {
+			tracing::debug!(%error, "could not check for a lost Direct3D 11 device");
+			self.rest_check();
+		}
+	}
+
+	/// Lets [`Self::check_later`] ask again in [`CHECK_EVERY`].
+	fn rest_check(&self) {
+		*self.next_check.lock() = Some(Instant::now() + CHECK_EVERY);
 	}
 
 	/// Marks the device lost, with the reason the system gives, and raises
@@ -711,7 +758,7 @@ impl Device {
 				if REMOVALS.iter().any(|(removal, _)| *removal == error.code()) {
 					shared.lose();
 				}
-				if backend::Device::lost(self) {
+				if shared.check() {
 					immediate.poll_stamps(shared);
 				} else {
 					tracing::debug!(%error, "D3D11 fence wait failed; using event queries");
@@ -999,11 +1046,7 @@ impl backend::Device<Direct3D11> for Device {
 		if self.0.gone() {
 			return true;
 		}
-		// SAFETY: a device method, free-threaded.
-		if unsafe { self.0.device.GetDeviceRemovedReason() }.is_err() {
-			self.0.lose();
-			return true;
-		}
+		self.0.check_later();
 		false
 	}
 
@@ -1078,9 +1121,21 @@ impl crate::gpu::Device {
 
 #[cfg(test)]
 mod tests {
-	use std::{sync::Arc, time::Duration};
+	use std::{
+		ffi::c_void,
+		sync::{
+			Arc,
+			atomic::{AtomicU32, Ordering},
+		},
+		time::{Duration, Instant},
+	};
 
+	use parking_lot::Mutex;
 	use stencil_color::PremulRgba;
+	use windows::{
+		Win32::Graphics::Direct3D11::{ID3D11Device5, ID3D11Device5_Vtbl},
+		core::{HRESULT, Interface},
+	};
 
 	use crate::gpu::{
 		Adapter, Bind, BufferDesc, BufferUses, Cull, Device, Entry, EntryKind, Format, InstanceDesc,
@@ -1124,6 +1179,98 @@ mod tests {
 		// Attaching can race the courier finishing its last present.
 		let _late = window(4);
 		assert_eq!(wakes.try_recv(), Ok(4));
+	}
+
+	/// The device's vtable with its `GetDeviceRemovedReason` replaced, until
+	/// dropped.
+	struct Patched<'a> {
+		shared: &'a super::Shared,
+		vtable: *const c_void,
+		_copy:  Box<ID3D11Device5_Vtbl>,
+	}
+
+	impl<'a> Patched<'a> {
+		fn new(
+			shared: &'a super::Shared,
+			reason: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+		) -> Self {
+			let newest = shared.device.cast::<ID3D11Device5>().unwrap();
+			let object = shared.device.as_raw();
+			assert_eq!(object, newest.as_raw(), "one vtable serves every device interface");
+			// SAFETY: a live COM object starts with its vtable pointer, and this
+			// one's vtable holds all of `ID3D11Device5`'s methods. The copy
+			// outlives its use: `drop` puts the original back.
+			unsafe {
+				let slot = object.cast::<*const c_void>();
+				let vtable = slot.read();
+				let mut copy = Box::new(vtable.cast::<ID3D11Device5_Vtbl>().read());
+				copy
+					.base__
+					.base__
+					.base__
+					.base__
+					.base__
+					.GetDeviceRemovedReason = reason;
+				slot.write((&raw const *copy).cast());
+				Self { shared, vtable, _copy: copy }
+			}
+		}
+	}
+
+	impl Drop for Patched<'_> {
+		fn drop(&mut self) {
+			// SAFETY: the object's own vtable, read in `new`.
+			unsafe {
+				self
+					.shared
+					.device
+					.as_raw()
+					.cast::<*const c_void>()
+					.write(self.vtable);
+			}
+		}
+	}
+
+	/// The system answers `GetDeviceRemovedReason` only once the driver lets
+	/// go, which takes seconds while it resets. The UI thread asks every frame
+	/// whether the device is lost: it must not wait for that answer, and must
+	/// hear of the removal when it comes.
+	#[test]
+	fn asking_for_a_lost_device_does_not_wait_for_a_stuck_driver() {
+		/// How long the driver is stuck at most, so that waiting for it fails
+		/// the test, not hangs it.
+		const STUCK: Duration = Duration::from_secs(5);
+		static ASKED: AtomicU32 = AtomicU32::new(0);
+		static DRIVER: Mutex<()> = Mutex::new(());
+
+		unsafe extern "system" fn reason(_: *mut c_void) -> HRESULT {
+			ASKED.fetch_add(1, Ordering::Relaxed);
+			drop(DRIVER.try_lock_for(STUCK));
+			super::DXGI_ERROR_DEVICE_HUNG
+		}
+
+		let device = device();
+		let shared = &device.0.raw.0;
+		let (sent, wakes) = flume::unbounded();
+		let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || sent.send(()).unwrap());
+		shared.on_loss(&wake);
+		let patched = Patched::new(shared, reason);
+		let stuck = DRIVER.lock();
+		let start = Instant::now();
+		for _ in 0..3 {
+			assert!(!device.lost(), "lost before the system said so");
+		}
+		let waited = start.elapsed();
+		assert!(waited < STUCK, "asking waited for the driver: {waited:?}");
+		drop(stuck);
+		wakes
+			.recv_timeout(STUCK)
+			.expect("the removal wakes the window");
+		assert!(device.lost());
+		assert!(device.lost_reason().is_some());
+		// One check, however many frames asked, then one for the reason.
+		assert_eq!(ASKED.load(Ordering::Relaxed), 2);
+		drop(patched);
 	}
 
 	#[test]
