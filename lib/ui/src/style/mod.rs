@@ -1112,6 +1112,9 @@ impl Styles {
 				}
 			}
 		}
+		for sheet in removed {
+			self.index.scopes.release(sheet.program.as_slice());
+		}
 		self.index.remove_sheets(removed);
 		if removed.iter().flat_map(|sheet| &sheet.rules).any(|rule| {
 			rule
@@ -4735,7 +4738,7 @@ fn spares(doc: &Document, node: NodeId, changed: &Longhands) -> Option<Longhands
 		.matched
 		.iter()
 		.filter(|m| m.pseudo.is_none())
-		.flat_map(|m| m.rule.declarations().iter().map(|d| (d, m.rule.confined)))
+		.flat_map(|m| m.rule.declarations().iter().map(|d| (d, m.rule.confined())))
 		.chain(
 			inline
 				.map_or_default(InlineStyle::rest)

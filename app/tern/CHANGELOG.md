@@ -230,6 +230,7 @@ versions (`src/changelog.rs`).
 - The window could freeze on a slow filesystem when the Files pane and a Git view opened the same checkout through different paths
 - Windows could stutter as a pane went to sleep, closed or failed to start, or as an image arrived in a chat
 - The window could freeze when you opened a tab with a hibernated chat, or scrolled up in one, while the disk was slow to read its images
+- The window could freeze with many panes open whose programs bring their own stylesheets
 - A file reopened while still opening, or opened just as another window closed it, could stay empty, stop updating or no longer save what you typed
 - The Find box keeps the typed query visible and its buttons inside the box in narrow editor splits
 - Zooming or changing a setting could undo unrelated changes made in `settings.json` or from the tray, and another window could undo resizing the Files pane
