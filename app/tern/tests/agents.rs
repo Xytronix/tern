@@ -340,7 +340,11 @@ fn an_acp_chat_keeps_its_conversation_and_draft_when_the_anchor_is_erased() {
 		tap_composer(&mut window);
 		run(&mut window, "type kept");
 		wait_for(&mut window, "the draft before erasing", |window| {
-			chat(window.app())
+			let app = window.app();
+			// Takes the terminal back from the grid it is lent to between frames.
+			let pane = app.session.focus_id().expect("the chat");
+			app.paste_into(pane, "", Vec::new());
+			chat(app)
 				.and_then(|sf| sf.composer_draft())
 				.is_some_and(|draft| draft.text == "kept" && draft.focused)
 		});
