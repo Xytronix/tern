@@ -134,11 +134,12 @@ fn steps(home: &Path, session: &str) -> io::Result<Vec<Record>> {
 fn query(db: &Path) -> rusqlite::Result<Vec<Record>> {
 	let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
 	conn.busy_timeout(Duration::from_secs(1))?;
-	let mut stmt = conn.prepare(
-		"SELECT idx, step_type, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx",
-	)?;
+	let mut stmt =
+		conn.prepare("SELECT idx, step_type, COALESCE(metadata, X'') FROM steps ORDER BY idx")?;
 	let mut rows = stmt.query([])?;
 	let mut records = Vec::new();
+	// The steps after a prompt without a time would count as the turn before.
+	let mut undated = false;
 	while let Some(row) = rows.next()? {
 		let Ok(index) = u64::try_from(row.get::<_, i64>(0)?) else {
 			continue;
@@ -148,7 +149,13 @@ fn query(db: &Path) -> rusqlite::Result<Vec<Record>> {
 			PLANNER_RESPONSE => Kind::Reply,
 			_ => Kind::Other,
 		};
-		records.extend(record(index, kind, row.get_ref(2)?.as_blob()?));
+		let step = record(index, kind, row.get_ref(2)?.as_blob()?);
+		if kind == Kind::Prompt {
+			undated = step.is_none();
+		}
+		if !undated {
+			records.extend(step);
+		}
 	}
 	Ok(records)
 }
@@ -238,5 +245,26 @@ pub mod tests {
 			),
 			(5, Kind::Reply, "", 1_798_825_447_396, Some(1_798_825_449_441), 1_798_825_449_441, usage),
 		]);
+	}
+
+	#[test]
+	fn a_reply_to_a_prompt_without_a_time_counts_for_no_other_turn() {
+		let home = tempfile::tempdir().expect("home");
+		store(home.path());
+		let db = home
+			.path()
+			.join(".gemini/antigravity-cli/conversations")
+			.join(format!("{SESSION}.db"));
+		Connection::open(db)
+			.expect("the store")
+			.execute_batch(
+				"INSERT INTO steps SELECT 8, step_type, metadata FROM steps WHERE idx = 5;
+				INSERT INTO steps SELECT 9, step_type, metadata FROM steps WHERE idx = 2;
+				INSERT INTO steps SELECT 10, step_type, metadata FROM steps WHERE idx = 5;",
+			)
+			.expect("two more turns");
+		let steps = steps(home.path(), SESSION).expect("the steps");
+		let read: Vec<_> = steps.iter().map(|s| s.index).collect();
+		assert_eq!(read, [2, 3, 4, 5, 9, 10], "8 answers 6, which has no time");
 	}
 }

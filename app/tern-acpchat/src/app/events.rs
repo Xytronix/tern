@@ -66,6 +66,7 @@ impl App {
 	/// Takes the agent's events.
 	pub(super) fn poll(&mut self, ui: &mut Ui) {
 		let Some(client) = &mut self.agent.client else {
+			self.date_replay();
 			return;
 		};
 		let events = client.poll();
