@@ -17,6 +17,10 @@ versions (`src/changelog.rs`).
 
 - Stop recording now says whether it also uploads the clip, including in the pane menu, palette, and Stop button
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
