@@ -35775,6 +35775,15 @@ vi = "Tác nhân"
 zh-Hans = "智能体"
 zh-Hant = "智慧代理"
 
+[core.palette.clear_recent]
+en = "Clear Recent"
+
+[core.palette.remove_from_recent]
+en = "Remove “{name}” from Recent"
+
+[core.palette.remove_from_recent_key]
+en = "Remove from Recent  {chord}"
+
 [core.palette_group.recent]
 en = "Recent"
 ar = "الأخيرة"
@@ -48149,3 +48158,21 @@ ur = "ایجنٹ انسپیکٹر چھپائیں"
 vi = "Ẩn Trình kiểm tra tác nhân"
 zh-Hans = "隐藏智能体检查器"
 zh-Hant = "隱藏智慧代理檢閱器"
+
+[core.commands.keyboard_shortcuts]
+en = "Keyboard shortcuts"
+
+[core.command_keywords.keyboard_shortcuts]
+en = "keybindings|cheatsheet|hotkeys|keys|help"
+
+[core.shortcuts.title]
+en = "Keyboard shortcuts"
+
+[core.shortcuts.search_placeholder]
+en = "Filter shortcuts…"
+
+[core.shortcuts.customize]
+en = "Customize…"
+
+[core.shortcuts.no_matches]
+en = "No matching shortcuts"
