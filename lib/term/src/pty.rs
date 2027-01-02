@@ -1347,7 +1347,7 @@ impl Terminal {
 		}
 		self.poll_history();
 		// A lens view the tick held back shows though no more output comes.
-		changed |= self.state.screen_mut().lens_fed();
+		changed |= self.state.lens_fed();
 		self.lens_at = self
 			.screen()
 			.lens_wait()

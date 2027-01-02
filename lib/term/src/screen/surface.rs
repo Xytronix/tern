@@ -40,6 +40,8 @@ use serde_json::{Map, Value, json};
 use stencil_encoding::base64::{Engine as _, STANDARD};
 
 use super::Screen;
+#[cfg(native)]
+use super::lens::LensRead;
 #[cfg(any(native, test))]
 use crate::surface::{Document, doc::PreparedOp, wire::Message};
 use crate::{
@@ -1054,8 +1056,18 @@ impl Screen {
 	}
 
 	/// Applies the off-lock result, then defers any follow-up cache read.
+	/// Gives back what a reset or outline since `generation` made stale, to
+	/// drop off the lock; a lens read is never stale, as it may hold the end
+	/// of the command.
 	#[cfg(native)]
-	pub(crate) fn apply_prepared_surface(&mut self, prepared: PreparedSurface) {
+	pub(crate) fn apply_prepared_surface(
+		&mut self,
+		prepared: PreparedSurface,
+		generation: u64,
+	) -> Option<PreparedSurface> {
+		if generation != self.tsp.generation && !matches!(prepared, PreparedSurface::Lens(_)) {
+			return Some(prepared);
+		}
 		self.defer_surface_work(|screen| match prepared {
 			PreparedSurface::Frame(frame) => screen.apply_prepared_frame(frame),
 			PreparedSurface::Blob(mut result) => {
@@ -1068,7 +1080,9 @@ impl Screen {
 				}
 				screen.resolve_blobs(result.lookup);
 			},
+			PreparedSurface::Lens(read) => screen.apply_lens_read(read),
 		});
+		None
 	}
 
 	/// Applies a frame parsed and pre-built off the screen lock by
@@ -2646,6 +2660,8 @@ pub(crate) enum DeferredSurface {
 	Frame(Message),
 	/// Read and validate a cached blob.
 	Blob(BlobRead),
+	/// Have a command lens read a long output.
+	Lens(LensRead),
 }
 
 #[cfg(native)]
@@ -2658,6 +2674,7 @@ impl DeferredSurface {
 				let cached = blob_cache::load(&dir, &id);
 				PreparedSurface::Blob(ReadBlob { id, cached, lookup })
 			},
+			Self::Lens(read) => PreparedSurface::Lens(read.prepare()),
 		}
 	}
 }
@@ -2669,6 +2686,8 @@ pub(crate) enum PreparedSurface {
 	Frame(PreparedSurfaceFrame),
 	/// Cache hit or miss.
 	Blob(ReadBlob),
+	/// Capture whose lens read its output.
+	Lens(LensRead),
 }
 
 /// Minimum JSON body size (bytes) of a TSP `f` message that the background

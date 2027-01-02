@@ -1102,7 +1102,7 @@ impl Screen {
 		let consumed = self.defer_surface_work(|screen| parser.advance_yielding(screen, bytes));
 		self.parser = parser;
 		self.end_batch();
-		self.lens_fed();
+		self.defer_surface_work(Self::lens_fed);
 		self.sweep_surface_anchors();
 		consumed
 	}
