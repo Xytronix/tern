@@ -15,11 +15,12 @@
 //! budget of the thread's CPU time in all (time the thread waits, blocked in a
 //! native call or starved by the system, does not count), and
 //! [`WALL_FACTOR`] times it of wall time as a backstop for a call blocked in
-//! native calls. Timer, process
-//! and fetch callbacks never run on other threads: they surface through
-//! [`Vm::ready`] and the owner runs each under [`Vm::call`]. Timers, sleeps
-//! and `tern.now` read the VM's [`Clock`] ([`Setup::clock`]); budgets and
-//! pauses always run on real time.
+//! native calls. Synchronous window calls also cap that backstop at
+//! [`WINDOW_WALL_LIMIT`]; an interrupt can only stop a call when Luau runs
+//! again. Timer, process and fetch callbacks surface through [`Vm::ready`]
+//! and the owner runs each under [`Vm::call`]. Timers, sleeps and `tern.now`
+//! read the VM's [`Clock`] ([`Setup::clock`]); budgets and pauses always run
+//! on real time.
 //! Carly chunks use persistent globals and sliced root coroutines instead;
 //! async operations share awaitable results with ordinary plugin callbacks.
 
@@ -81,6 +82,11 @@ const CPU_FACTOR: u32 = 10;
 /// reads) without spending CPU, far above [`CPU_FACTOR`] so scheduling alone
 /// never reaches it.
 const WALL_FACTOR: u32 = 100;
+
+/// Maximum wall budget for a synchronous window call. Repeated short waits
+/// must not keep the UI thread in the VM for the freeze watchdog's five
+/// seconds.
+const WINDOW_WALL_LIMIT: Duration = Duration::from_millis(500);
 
 /// How long a hook pauses after its first trip ([`Vm::call`]).
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
@@ -151,6 +157,15 @@ impl Context {
 			Self::Host if cfg!(test) => Duration::from_millis(250),
 			Self::Host => Duration::from_secs(2),
 			Self::Window => Duration::from_millis(50),
+		}
+	}
+
+	/// Wall budget of a synchronous call in this context.
+	fn wall_budget(self, budget: Duration) -> Duration {
+		let wall = budget * WALL_FACTOR;
+		match self {
+			Self::Host => wall,
+			Self::Window => wall.min(WINDOW_WALL_LIMIT),
 		}
 	}
 }
@@ -330,8 +345,8 @@ pub struct Vm {
 struct Frame {
 	/// The hook whose deadline applies.
 	hook:    String,
-	/// Its budget in ms.
-	ms:      u128,
+	/// Its Lua time budget.
+	budget:  Duration,
 	/// When its Lua time runs out: [`State::lua_time`] reaching this.
 	lua_end: Duration,
 	/// When its CPU and wall time run out.
@@ -340,8 +355,7 @@ struct Frame {
 	owner:   bool,
 }
 
-/// A call's or slice's limits on time with native calls: [`CPU_FACTOR`]
-/// budgets of the thread's CPU time, [`WALL_FACTOR`] of wall time.
+/// A call's or slice's limits on time with native calls.
 #[derive(Clone, Debug)]
 struct Limit {
 	/// When the thread's CPU time ([`cpu::thread_cpu`]) runs out.
@@ -364,13 +378,13 @@ enum Over {
 }
 
 impl Limit {
-	/// Limits for `budget` from `now`.
-	fn new(now: Instant, budget: Duration) -> Self {
+	/// Limits for the Lua and wall time budgets from `now`.
+	fn new(now: Instant, budget: Duration, wall: Duration) -> Self {
 		let cpu = budget * CPU_FACTOR;
 		Self {
 			cpu_end:   cpu::thread_cpu() + cpu,
 			cpu_check: Cell::new(now + cpu),
-			deadline:  now + budget * WALL_FACTOR,
+			deadline:  now + wall,
 		}
 	}
 
@@ -628,7 +642,7 @@ impl State {
 			return Err(mlua::Error::runtime(tr!(
 				"vm.lua_budget",
 				hook = top.hook.as_str(),
-				ms = top.ms.to_string()
+				ms = top.budget.as_millis().to_string()
 			)));
 		}
 		match top.limit.over(now) {
@@ -638,7 +652,7 @@ impl State {
 				return Err(mlua::Error::runtime(tr!(
 					"vm.cpu_budget",
 					hook = top.hook.as_str(),
-					ms = (top.ms * u128::from(CPU_FACTOR)).to_string()
+					ms = (top.budget.as_millis() * u128::from(CPU_FACTOR)).to_string()
 				)));
 			},
 			Some(Over::Wall) => {
@@ -646,7 +660,7 @@ impl State {
 				return Err(mlua::Error::runtime(tr!(
 					"vm.wall_budget",
 					hook = top.hook.as_str(),
-					ms = (top.ms * u128::from(WALL_FACTOR)).to_string()
+					ms = self.context.wall_budget(top.budget).as_millis().to_string()
 				)));
 			},
 		}
@@ -858,7 +872,7 @@ impl Vm {
 			thread:  thread.clone(),
 			soft:    started + slice.soft,
 			lua_end: self.state.lua_time.get() + slice.hard,
-			limit:   Limit::new(started, slice.hard),
+			limit:   Limit::new(started, slice.hard, slice.hard * WALL_FACTOR),
 			ms:      slice.hard.as_millis(),
 		});
 		self.state.preempted.set(false);
@@ -1014,8 +1028,9 @@ impl Vm {
 
 	/// Runs `f` under `budget` of Lua time, [`CPU_FACTOR`] budgets of the
 	/// thread's CPU time with native calls, and [`WALL_FACTOR`] budgets of
-	/// wall time with blocked native calls. Nested calls keep the outer
-	/// (earlier) deadline. A paused hook returns `Err(Failure { disabled: true,
+	/// wall time with blocked native calls (at most [`WINDOW_WALL_LIMIT`]
+	/// in the window context). Nested calls keep the outer (earlier)
+	/// deadline. A paused hook returns `Err(Failure { disabled: true,
 	/// .. })` without running. A tripped budget errors with `"tern: <hook>
 	/// exceeded <n> ms"` and pauses `hook`: [`FIRST_PAUSE`], or twice the
 	/// last pause (at most [`MOST_PAUSE`]) when it tripped again within
@@ -1044,14 +1059,14 @@ impl Vm {
 		// What ran before this call is the caller's, not this budget's.
 		self.state.checked.set(now);
 		let lua_end = self.state.lua_time.get() + budget;
-		let limit = Limit::new(now, budget);
+		let limit = Limit::new(now, budget, self.state.context.wall_budget(budget));
 		let owner = {
 			let mut frames = self.state.frames.borrow_mut();
 			let frame = match frames.last() {
 				Some(outer) if outer.lua_end <= lua_end => Frame { owner: false, ..outer.clone() },
 				outer => Frame {
 					hook: hook.to_owned(),
-					ms: budget.as_millis(),
+					budget,
 					lua_end,
 					limit: match outer {
 						Some(o) => limit.within(&o.limit),

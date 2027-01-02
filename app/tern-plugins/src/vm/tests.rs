@@ -24,11 +24,15 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 }
 
 fn fixture_profile(files: &[(&str, &str)], profile: Profile) -> Fixture {
-	fixture_on(files, profile, Clock::default())
+	fixture_with(files, Context::Host, profile, Clock::default())
 }
 
-/// A fixture whose timers read `clock`.
-fn fixture_on(files: &[(&str, &str)], profile: Profile, clock: Clock) -> Fixture {
+fn fixture_with(
+	files: &[(&str, &str)],
+	context: Context,
+	profile: Profile,
+	clock: Clock,
+) -> Fixture {
 	let tmp = tempfile::tempdir().unwrap();
 	let dir = tmp.path().join("plugin");
 	fs::create_dir_all(&dir).unwrap();
@@ -52,7 +56,7 @@ fn fixture_on(files: &[(&str, &str)], profile: Profile, clock: Clock) -> Fixture
 	let wakes = Arc::new(AtomicUsize::new(0));
 	let counter = Arc::clone(&wakes);
 	let vm = Vm::new(Setup {
-		context: Context::Host,
+		context,
 		owner: Owner::from(&package),
 		profile,
 		data: tmp.path().join("data/test"),
@@ -438,6 +442,46 @@ fn native_calls_do_not_count_against_the_budget_but_end_at_the_wall_limit() {
 	);
 }
 
+#[test]
+fn a_window_timer_with_repeated_native_waits_is_cut_short() {
+	let f = fixture_with(&[], Context::Window, Profile::Plugin, Clock::default());
+	let calls = Rc::new(Cell::new(0));
+	let count = Rc::clone(&calls);
+	let wait = f
+		.vm
+		.lua
+		.create_function(move |_, ()| {
+			count.update(|n| n + 1);
+			thread::sleep(Duration::from_millis(60));
+			Ok(())
+		})
+		.unwrap();
+	f.vm
+		.call("load", Context::Window.budget(), |lua| {
+			lua.load(
+				r#"
+				local wait = ...
+				local t = setmetatable({}, { __index = function() wait(); return 1 end })
+				tern.timer(0, function()
+					local sum = 0
+					for i = 1, 100 do sum += t.value end
+					return sum
+				end)
+				"#,
+			)
+			.call::<()>(wait)
+		})
+		.unwrap();
+
+	let ready = f.vm.ready().pop().unwrap();
+	let failure = f
+		.vm
+		.call(ready.hook, Context::Window.budget(), |_| ready.func.call::<()>(()))
+		.unwrap_err();
+	assert!(failure.tripped, "{failure:?}");
+	assert!(calls.get() < 20, "timer made {} slow native calls before pausing", calls.get());
+}
+
 /// A native call that spins the CPU for `ms`.
 fn burn(lua: &Lua, ms: u64) -> Function {
 	lua.create_function(move |_, ()| {
@@ -618,7 +662,7 @@ fn timer_delays_past_the_clock_raise_and_negative_ones_fire_at_once() {
 #[test]
 fn a_manual_clock_fires_due_timers_in_order_and_none_early() {
 	let clock = Clock::manual();
-	let f = fixture_on(&[], Profile::Plugin, clock.clone());
+	let f = fixture_with(&[], Context::Host, Profile::Plugin, clock.clone());
 	run(
 		&f,
 		r#"
