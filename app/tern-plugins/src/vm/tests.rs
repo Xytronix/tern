@@ -1518,6 +1518,94 @@ fn a_stream_returning_false_stops_its_request() {
 	worker.join().unwrap();
 }
 
+/// Files compiled ahead run as their source does, down to the lines errors
+/// name.
+#[test]
+fn a_package_compiled_ahead_runs_as_its_source_does() {
+	let tmp = tempfile::tempdir().unwrap();
+	let dir = tmp.path().join("plugin");
+	fs::create_dir_all(&dir).unwrap();
+	for (name, text) in [
+		(
+			"window.luau",
+			"local util = require('./util')\nfunction greet() return util.greet('Ada') end\nfunction \
+			 fail() util.fail() end\nfunction broken() require('./broken') end",
+		),
+		(
+			"util.luau",
+			"return {\n\tgreet = function(name) return `Hello {name}` end,\n\tfail = function() \
+			 error('no') end,\n}",
+		),
+		("broken.luau", "local x = 1\nlocal = 2"),
+	] {
+		fs::write(dir.join(name), text).unwrap();
+	}
+	let package = Package {
+		dir,
+		manifest: Manifest { id: "test".into(), ..Manifest::default() },
+		..Package::default()
+	};
+	let paths = Paths { plugins: tmp.path().to_path_buf(), data: tmp.path().join("data") };
+	let outcomes = |compile: bool| {
+		let mut sources = Sources::read(&package, "window.luau", &paths).unwrap();
+		if compile {
+			sources.compile();
+		}
+		let entry = sources.entry().to_owned();
+		let vm = Vm::new(Setup {
+			context: Context::Window,
+			owner:   Owner { sources: Some(sources), ..Owner::from(&package) },
+			profile: Profile::Plugin,
+			data:    package.data_dir(&paths),
+			wake:    Wake::Noop,
+			clock:   Clock::default(),
+		})
+		.unwrap();
+		vm.run(&entry).unwrap();
+		["return greet()", "fail()", "broken()"].map(|code| {
+			vm.call("test", Duration::from_secs(5), |lua| lua.load(code).eval::<Option<String>>())
+				.map_err(|failure| failure.message)
+		})
+	};
+	let compiled = outcomes(true);
+	assert_eq!(compiled[0], Ok(Some("Hello Ada".to_owned())));
+	assert!(
+		compiled[1]
+			.as_ref()
+			.is_err_and(|e| e.contains("util.luau:3: no")),
+		"{compiled:?}"
+	);
+	assert!(
+		compiled[2]
+			.as_ref()
+			.is_err_and(|e| e.contains("broken.luau:2:")),
+		"{compiled:?}"
+	);
+	assert_eq!(compiled, outcomes(false));
+}
+
+/// Generating native code blocks the thread for as long as the chunk is large,
+/// with no interrupt to stop it: a window's VM, on the UI thread, never does.
+#[test]
+fn only_host_vms_generate_native_code() {
+	let tmp = tempfile::tempdir().unwrap();
+	let vm = |context| {
+		Vm::new(Setup {
+			context,
+			owner: Owner { dir: tmp.path().to_path_buf(), ..Owner::default() },
+			profile: Profile::Plugin,
+			data: tmp.path().join("data"),
+			wake: Wake::Noop,
+			clock: Clock::default(),
+		})
+		.unwrap()
+	};
+	let window = vm(Context::Window);
+	assert!(!window.jit());
+	assert!(!eval::<bool>(&window, "return tern.runtime.jit").unwrap());
+	assert_eq!(vm(Context::Host).jit(), codegen(), "a worker may take the time");
+}
+
 #[test]
 fn runtime_reports_jit() {
 	let f = fixture(&[]);
