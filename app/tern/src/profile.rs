@@ -35,8 +35,8 @@ use stencil_kit::{
 };
 use stencil_math::Vec2;
 use stencil_os::user::Env;
-use stencil_term::{Config, Lenses, TermProgram, Theme};
-use stencil_termview::{Keyboard, Options, Pointer, RightClick, Scrollbar};
+use stencil_term::{Config, Lenses, TermProgram, Theme, URL_PREFIXES};
+use stencil_termview::{BidiMode, Keyboard, Options, Pointer, RightClick, Scrollbar};
 use stencil_ui::text::{Family, FontSystem, LineHeight, TextStyle};
 use stencil_window::grammar::Grammar;
 
@@ -281,6 +281,28 @@ impl FontStyle {
 		}
 	}
 
+	/// Whether its text draws in it: a style turned off draws as regular
+	/// text. Regular text always does.
+	pub const fn drawn(self, s: &Settings) -> bool {
+		match self {
+			Self::Regular => true,
+			Self::Bold => s.font_style_bold,
+			Self::Italic => s.font_style_italic,
+			Self::BoldItalic => s.font_style_bold_italic,
+		}
+	}
+
+	/// [`Self::drawn`]'s setting, to change; `None` for regular text, which
+	/// has none.
+	pub const fn drawn_mut(self, s: &mut Settings) -> Option<&mut bool> {
+		match self {
+			Self::Regular => None,
+			Self::Bold => Some(&mut s.font_style_bold),
+			Self::Italic => Some(&mut s.font_style_italic),
+			Self::BoldItalic => Some(&mut s.font_style_bold_italic),
+		}
+	}
+
 	/// The CSS weight and italic its faces are matched at, over the
 	/// regular weight 400 (the grid draws bold 300 heavier, at least 700).
 	const fn matched(self) -> (f32, bool) {
@@ -361,6 +383,7 @@ pub const GRID: Options = Options {
 	pointer:        Pointer::Text,
 	scrollbar:      Scrollbar::Auto,
 	right_click:    RightClick::Paste,
+	bidi:           BidiMode::Auto,
 	command_blocks: false,
 };
 
@@ -458,6 +481,7 @@ pub fn daemon_config(theme: Theme, scrollback_lines: usize, lenses: Arc<dyn Lens
 /// ([`stencil_term::Config::fold_long_output`], past the length the
 /// "Fold output longer than" setting gives [`stencil_term::SurfaceEnv`]),
 /// so a `seq 1 10000000` no longer pushes everything before it out.
+/// `tern://` links in output open as web links do.
 pub fn config(theme: Theme, scrollback_lines: usize, lenses: Arc<dyn Lenses>) -> Config {
 	Config {
 		scrollback_lines,
@@ -466,6 +490,11 @@ pub fn config(theme: Theme, scrollback_lines: usize, lenses: Arc<dyn Lenses>) ->
 		blob_cache: blob_cache(),
 		lenses: Some(lenses),
 		fold_long_output: true,
+		url_prefixes: URL_PREFIXES
+			.into_iter()
+			.chain(["tern"])
+			.map(str::to_owned)
+			.collect(),
 		term_program: Some(TermProgram {
 			name:    String::from("tern"),
 			version: String::from(crate::VERSION),

@@ -201,8 +201,9 @@ pub struct NotebookView {
 	twice:       Option<(Twice, f64)>,
 	/// When the next autosave is due (document ms).
 	autosave_at: Option<f64>,
-	/// Closing was settled (saved, or its loss accepted).
-	settled:     bool,
+	/// Closing was settled (saved, or its loss accepted) for the notebook at
+	/// this [`Model::stamp`]: editing it asks again.
+	let_go:      Option<u64>,
 	/// A close waits on this block's question.
 	closing:     Option<io::Then>,
 	/// A gutter drag.
@@ -537,6 +538,7 @@ impl RetainedComponent for NotebookPane {
 								on:click={NotebookAction::Append(CellKind::Markdown)}><i:plus/>{tr!("blocks.notebook.markdown")}</button>
 						</div>
 					</div>
+					<div class="kit-bar-host"/>
 					<aside class="nb-sheet" aria-label={tr!("blocks.notebook.sheet")}
 						on:keydown={|doc, ev| {
 							let m = ev.mods;
@@ -753,6 +755,14 @@ impl NotebookView {
 		self.model.as_ref().is_some_and(Model::dirty)
 	}
 
+	/// Whether closing loses changes its user did not let go of.
+	fn loses(&self) -> bool {
+		self
+			.model
+			.as_ref()
+			.is_some_and(|model| model.dirty() && self.let_go != Some(model.stamp()))
+	}
+
 	/// Whether the kernel runs or waits on something (world commands wait
 	/// for it).
 	pub fn busy(&self) -> bool {
@@ -851,7 +861,7 @@ pub(super) fn wire_code_editor(doc: &mut Document, code: CodeHandle, block: u64,
 		let action = action.clone();
 		crate::view::defer(doc, move |app| match action {
 			CodeAction::Edited(tx) => edited(app, id, &tx),
-			CodeAction::SelectionChanged => selection_changed(app, id),
+			CodeAction::SelectionChanged | CodeAction::SelectionSynced => selection_changed(app, id),
 			CodeAction::Menu { x, y, at } => {
 				editor_menu_at(app, code, block, !properties::owns(key), x, y, &at);
 			},
@@ -868,6 +878,7 @@ pub(super) fn wire_code_editor(doc: &mut Document, code: CodeHandle, block: u64,
 			| CodeAction::LspHover(_)
 			| CodeAction::LspTyped(_)
 			| CodeAction::LspBlur
+			| CodeAction::Preedit
 			| CodeAction::InlineAiSubmit(_)
 			| CodeAction::InlineAiCancel
 			| CodeAction::VimEx(_)
@@ -935,8 +946,13 @@ fn mount(doc: &mut Document, body: NodeId, id: u64, block: &NotebookBlock) -> No
 		note: None,
 	};
 	let root = doc.mount_component::<NotebookPane>(body, initial);
+	let main = slot(doc, root, "nb-main");
+	let nb_scroll = NotebookPane::scroll(doc, root);
+	let nb_cells = slot(doc, nb_scroll, "nb-cells");
+	let bar_host = slot(doc, main, "kit-bar-host");
+	let _ = stencil_kit::Scrollbar::attach(doc, bar_host, nb_scroll).observe_content(doc, nb_cells);
 	// The keyboard and its accessories resize the page, not the editor.
-	doc.observe_size(NotebookPane::scroll(doc, root), |doc, page, size| {
+	doc.observe_size(nb_scroll, |doc, page, size| {
 		if size.h > 0.0 && size.w > 0.0 {
 			CodeHandle::reveal_in_page(doc, page);
 		}
@@ -982,7 +998,7 @@ fn mount(doc: &mut Document, body: NodeId, id: u64, block: &NotebookBlock) -> No
 		font: None,
 		twice: None,
 		autosave_at: None,
-		settled: false,
+		let_go: None,
 		closing: None,
 		drag: None,
 		grip: None,
@@ -1063,26 +1079,10 @@ pub fn poll(app: &mut Tern) {
 /// Reads the image files other hosts' panes name through their hubs, and
 /// hands the cache what arrived.
 ///
-/// A pane asks as itself, whether a notebook's Markdown or a chat's
-/// ([`crate::view::surface::Cx::images`]): the bytes come back under the pane
-/// and show in whatever names them, panes out of sight included.
+/// A notebook and a chat can share an image even after the first pane closes.
 fn fetch_images(app: &mut Tern) {
-	// The pane's other file reads (a surface's) come back under it too:
-	// the images' keys say which are theirs.
-	const IMAGE: &str = "image:";
-	for (block, path) in app.notebooks.images.wanted() {
-		let key = format!("{IMAGE}{}", path.to_string_lossy());
-		let file = FileRef { host: hosts::host_of(block), path };
-		super::file::fetch_bytes(app, block, &file, key);
-	}
-	let panes: Vec<u64> = app.session.panes.iter().map(|p| p.id).collect();
-	for id in panes {
-		for (key, bytes) in super::file::fetched_bytes_under(app, id, IMAGE) {
-			let path = &key[IMAGE.len()..];
-			app.notebooks
-				.images
-				.arrived(hosts::host_of(id), path, bytes);
-		}
+	for file in app.notebooks.images.wanted(|host| app.files.reaches(host)) {
+		super::file::fetch_image(app, file);
 	}
 	// A browser tab decodes in the cooperative work queue.
 	stencil_code::work::drive(&mut app.ui);
@@ -1944,6 +1944,14 @@ pub fn find(app: &mut Tern) -> bool {
 	true
 }
 
+/// Block `id`'s find bar while it is open.
+pub fn find_bar(app: &Tern, id: u64) -> Option<NodeId> {
+	app.stage
+		.registered::<crate::view::notebook::NotebookView>(id)?
+		.find
+		.open_root()
+}
+
 /// The guard's notebook part: asks Save / Don't Save / Cancel before
 /// closing `target` drops unsaved changes. True while it asks (the answer
 /// goes on with the close).
@@ -1952,14 +1960,45 @@ pub fn guard_close(app: &mut Tern, target: guard::Target) -> bool {
 	io::ask_close(app, &blocks, io::Then::Close(target))
 }
 
-/// [`guard_close`] for quitting: true while it asks (the answer quits).
-pub fn guard_quit(app: &mut Tern) -> bool {
-	let blocks: Vec<u64> = app
-		.stage
+/// Every notebook block of the window.
+fn all_blocks(app: &Tern) -> Vec<u64> {
+	app.stage
 		.registered_views::<crate::view::notebook::NotebookView>()
 		.map(|v| v.id)
-		.collect();
+		.collect()
+}
+
+/// A quit begins: what earlier closes settled is asked about again.
+pub fn start_quit(app: &mut Tern) {
+	let blocks = all_blocks(app);
+	io::start_over(app, &blocks);
+}
+
+/// [`guard_close`] for quitting: true while it asks (the answer goes on
+/// with the quit [`start_quit`] began).
+pub fn guard_quit(app: &mut Tern) -> bool {
+	let blocks = all_blocks(app);
 	io::ask_close(app, &blocks, io::Then::Quit)
+}
+
+/// Whether the window's quit waits for saves here that can end: not one to
+/// a host out of reach, which waits for it to come back.
+pub fn quit_waits(app: &Tern) -> bool {
+	matches!(&app.notebooks.after_saves, Some((blocks, io::Then::Quit)) if blocks
+		.iter()
+		.all(|&id| !io::saving(app, id) || app.session.reaches(hosts::host_of(id))))
+}
+
+/// Goes on with a close whose saves ended ([`io::poll_close`]).
+pub fn poll_close(app: &mut Tern) -> bool {
+	io::poll_close(app)
+}
+
+/// Whether [`guard_quit`] would ask, or wait for a save.
+pub fn quit_loses(app: &Tern) -> bool {
+	app.stage
+		.registered_views::<crate::view::notebook::NotebookView>()
+		.any(|v| v.loses() || io::saving(app, v.id))
 }
 
 /// File menu item ids.
@@ -2279,7 +2318,7 @@ pub fn settled(app: &Tern) -> bool {
 			&& !phone::waiting(v)
 			&& v.file.as_ref().is_none_or(io::File::idle)
 		})
-		&& !app.notebooks.images.loading()
+		&& !app.notebooks.images.loading(|host| app.files.reaches(host))
 }
 
 /// The editor id of cell `key` of block `block`.
@@ -2532,8 +2571,48 @@ pub fn code_exit(app: &mut Tern, id: u64, exit: stencil_code::Exit) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+	#[cfg(desktop)]
+	use super::{HostId, Tern};
 	use super::{code_id, code_of};
+
+	/// A new notebook in window `app`, with an unsaved cell.
+	#[cfg(desktop)]
+	pub(in crate::view) fn draft(app: &mut super::Tern) -> u64 {
+		super::new_notebook(app);
+		app.render();
+		let id = app.session.focus_id().expect("the notebook");
+		assert!(app.session.pane(id).is_some_and(|p| p.notebook().is_some()));
+		let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
+		while app
+			.stage
+			.registered::<super::NotebookView>(id)
+			.is_none_or(|view| view.model.is_none())
+		{
+			assert!(web_time::Instant::now() < deadline, "the notebook never opened");
+			app.poll();
+			app.render();
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
+		add_cell(app, id);
+		id
+	}
+
+	/// Collapses the input of notebook `id`'s selected cell.
+	#[cfg(desktop)]
+	pub(in crate::view) fn collapse_cell(app: &mut super::Tern, id: u64) {
+		let view = app.stage.registered::<super::NotebookView>(id).unwrap();
+		let key = view.model.as_ref().unwrap().selection.active;
+		super::ops::toggle_input(app, id, key);
+	}
+
+	/// Edits notebook `id`: a new cell.
+	#[cfg(desktop)]
+	pub(in crate::view) fn add_cell(app: &mut super::Tern, id: u64) {
+		use stencil_notebook::CellKind;
+
+		super::ops::insert(app, id, super::ops::Place::Below, CellKind::Code, false);
+	}
 
 	#[test]
 	fn editor_ids_round_trip_and_stay_out_of_sqlite_s() {
@@ -2551,6 +2630,283 @@ mod tests {
 			assert_eq!(code_of(code_id(block, 3)), Some((block, 3)));
 			let sqlite = crate::view::sqlite::code_id(block, 9);
 			assert_eq!(crate::view::sqlite::code_of(sqlite), Some((block, 9)));
+		}
+	}
+
+	/// Closing an unsaved notebook again while it asks opens no second
+	/// question; once cancelled, closing asks again.
+	#[cfg(desktop)]
+	#[test]
+	fn closing_an_unsaved_notebook_again_keeps_its_one_question() {
+		use crate::{
+			session::Session,
+			settings::{ConfirmClose, Settings},
+			view::{Tern, guard},
+		};
+
+		let dir = tempfile::tempdir().expect("tmp");
+		let settings = Settings {
+			shell: String::from("/bin/sh"),
+			confirm_close: ConfirmClose::Never,
+			..Settings::default()
+		};
+		let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		let id = draft(&mut app);
+
+		for (button, closes) in [(2, false), (1, true)] {
+			for _ in 0..3 {
+				let asked = guard::close(&mut app, guard::Target::Pane(id));
+				assert_eq!(asked, guard::Closing::Asking);
+			}
+			let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+				panic!("one question for three requests");
+			};
+			let result = stencil_window::system::DialogResult::Message { button, checked: false };
+			stencil_window::system::answer_dialog(&mut app, question, result);
+			assert_eq!(app.system.dialogs().count(), 0, "button {button}");
+			assert_eq!(app.session.pane(id).is_none(), closes, "button {button}");
+		}
+	}
+
+	#[cfg(desktop)]
+	fn image_host(
+		app: &mut Tern,
+		name: &str,
+		client: crate::daemon::client::Client,
+	) -> (HostId, u64) {
+		use crate::daemon::{client::Welcome, identity::Identity, wire};
+
+		let welcome = Welcome {
+			ids:      1 << 20,
+			layout:   None,
+			identity: Identity::local(),
+			conn:     1,
+			build:    None,
+			version:  wire::VERSION,
+			plugins:  None,
+			window:   None,
+		};
+		let host = app.session.attach_client(name, client, welcome).unwrap();
+		app.session.new_space_on(host, None);
+		(host, app.session.focus_id().unwrap())
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_reused_host_slot_inherits_no_image_reads() {
+		use std::path::Path;
+
+		use stencil_term::{Config, Inbox, Screen, SurfaceEnv, Terminal};
+
+		use crate::{
+			daemon::{client, wire},
+			files::wire as files,
+			session::{Session, tests::Played},
+			settings::Settings,
+		};
+
+		for render_between in [false, true] {
+			let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+			app.ui.set_viewport(1280.0, 800.0, 1.0);
+			let (first, sent) = client::recording(wire::VERSION, None);
+			let (host, pane) = image_host(&mut app, "first", first);
+			app.poll();
+			let images = app.notebooks.images.clone();
+			let show = |app: &mut Tern, pane, name: &str| {
+				images.lookup(&mut app.ui, pane, Path::new("/srv"), None, name);
+			};
+			show(&mut app, pane, "private.png");
+			app.deliver_services();
+			assert!(
+				sent
+					.lock()
+					.iter()
+					.any(|r| matches!(r, wire::Request::File(files::Request::Bytes { .. })))
+			);
+			show(&mut app, pane, "queued.png");
+			app.session.detach_host(host);
+			if render_between {
+				app.poll();
+			}
+			let (second, sent) = client::recording(wire::VERSION, None);
+			let (reused, pane) = image_host(&mut app, "second", second.clone());
+			assert_eq!(reused, host);
+			// Unlike the virtual transcript, the chat dock resolves its
+			// images during stage sync, before document bindings run.
+			let mut screen =
+				Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+			screen.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+			let open = serde_json::json!({"id": "s1", "mode": "inline", "chat": true});
+			let frame = serde_json::json!({"sf": "s1", "s": 1, "ops": [
+				["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+					{"id": "preview", "k": "md", "p": {"text": "![a](/srv/private.png) ![b](/srv/new.png)"}}
+				]}]
+			]});
+			screen.feed(format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+			app.session.pane_mut(pane).unwrap().term =
+				Some(Terminal::remote(screen, Played, &Inbox::new()));
+			app.render();
+			assert_eq!(app.ui.query_all(".md-img").unwrap().len(), 2);
+			app.deliver_services();
+			let reads = sent
+				.lock()
+				.iter()
+				.filter_map(|r| match r {
+					wire::Request::File(files::Request::Bytes { path, .. }) => Some(path.clone()),
+					_ => None,
+				})
+				.collect::<Vec<_>>();
+			assert_eq!(reads, ["/srv/private.png", "/srv/new.png"]);
+			let pulsing = |app: &Tern| app.ui.query_all(".md-img.loading").unwrap().len();
+			assert_eq!(pulsing(&app), 2);
+			second.relink(false);
+			app.deliver_services();
+			assert_eq!(pulsing(&app), 0);
+			second.relink(true);
+			app.deliver_services();
+			assert_eq!(pulsing(&app), 2);
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn remote_images_take_read_slots_in_request_order() {
+		use std::path::Path;
+
+		use crate::{
+			daemon::{client, wire},
+			files::wire as files,
+			session::Session,
+			settings::Settings,
+		};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let (client, sent) = client::recording(wire::VERSION, None);
+		let (_, pane) = image_host(&mut app, "box", client.clone());
+		app.poll();
+		for name in ["z.png", "a.png", "b.png"] {
+			app.notebooks
+				.images
+				.lookup(&mut app.ui, pane, Path::new("/srv"), None, name);
+		}
+		assert!(!super::settled(&app));
+		let reads = |app: &mut Tern| {
+			app.deliver_services();
+			std::mem::take(&mut *sent.lock())
+				.into_iter()
+				.filter_map(|r| match r {
+					wire::Request::File(files::Request::Bytes { id, path, .. }) => Some((id, path)),
+					_ => None,
+				})
+				.collect::<Vec<_>>()
+		};
+		let [(id, first), (_, second)] = &reads(&mut app)[..] else {
+			panic!("expected two reads in flight")
+		};
+		assert_eq!(first, "/srv/z.png");
+		assert_eq!(second, "/srv/a.png");
+		client.hear(wire::Reply::File(files::Reply::Failed {
+			id:    *id,
+			error: files::Error::NotFound,
+		}));
+		assert!(matches!(&reads(&mut app)[..], [(_, path)] if path == "/srv/b.png"));
+	}
+
+	/// A picture whose read a dropped connection took with it is read over
+	/// the next one, even when the window hears of both at once. One the host
+	/// has no file for is not asked for again.
+	#[cfg(desktop)]
+	#[test]
+	fn a_picture_outlasts_a_dropped_connection() {
+		use std::path::Path;
+
+		use stencil_markdown_view::Picture;
+
+		use crate::{
+			daemon::{client, wire},
+			files::wire as files,
+			session::Session,
+			settings::Settings,
+		};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let (client, sent) = client::recording(wire::VERSION, None);
+		let (host, pane) = image_host(&mut app, "box", client.clone());
+		app.poll();
+		let show = |app: &mut Tern, pane, path: &str| {
+			let images = app.notebooks.images.clone();
+			images
+				.lookup(&mut app.ui, pane, Path::new("/srv"), None, path)
+				.1
+		};
+		// Only what was woken runs, as in a window.
+		let asked = |app: &mut Tern| -> Vec<u64> {
+			app.deliver_services();
+			let sent = std::mem::take(&mut *sent.lock());
+			sent
+				.into_iter()
+				.filter_map(|request| match request {
+					wire::Request::File(files::Request::Bytes { id, .. }) => Some(id),
+					_ => None,
+				})
+				.collect()
+		};
+
+		let path = "/srv/a.svg";
+		assert_eq!(show(&mut app, pane, path), Picture::Queued);
+		assert_eq!(asked(&mut app).len(), 1);
+		app.session.new_space_on(host, None);
+		let other = app.session.focus_id().unwrap();
+		assert!(matches!(show(&mut app, other, path), Picture::Loading { .. }));
+		client.relink(false);
+		assert!(asked(&mut app).is_empty());
+		assert_eq!(show(&mut app, other, path), Picture::Queued);
+		assert!(super::settled(&app));
+		app.session.close_pane(pane);
+		assert!(app.session.pane(pane).is_none());
+		client.relink(true);
+		assert_eq!(asked(&mut app).len(), 1);
+		assert!(matches!(show(&mut app, other, path), Picture::Loading { .. }));
+		client.relink(false);
+		client.relink(true);
+		let [id] = asked(&mut app)[..] else {
+			panic!("asked for once more")
+		};
+		let (tx, rx) = flume::unbounded();
+		let images = app.notebooks.images.clone();
+		images.set_wake(stencil_thread::Wake::Channel(tx));
+		let bytes = bytes::Bytes::from_static(
+			br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><path d="M0 0H4V4Z"/></svg>"#,
+		);
+		client.hear(wire::Reply::File(files::Reply::Bytes {
+			id,
+			offset: 0,
+			size: bytes.len() as u64,
+			bytes,
+			last: true,
+		}));
+		assert!(asked(&mut app).is_empty());
+		// Only the decoder keeps a sender now: a dropped reply fails instead of
+		// hanging.
+		images.set_wake(app.notebooks.wake());
+		rx.recv().unwrap();
+		images.poll();
+		assert!(matches!(show(&mut app, other, path), Picture::Vector { .. }));
+		for (path, dropped) in [("/srv/b.png", false), ("/srv/c.png", true)] {
+			assert_eq!(show(&mut app, other, path), Picture::Queued);
+			let [id] = asked(&mut app)[..] else {
+				panic!("asked once")
+			};
+			let error = files::Error::NotFound;
+			client.hear(wire::Reply::File(files::Reply::Failed { id, error }));
+			if dropped {
+				client.relink(false);
+				client.relink(true);
+			}
+			assert!(asked(&mut app).is_empty());
+			assert!(matches!(show(&mut app, other, path), Picture::Missing));
 		}
 	}
 

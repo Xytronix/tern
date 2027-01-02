@@ -17,22 +17,24 @@
 //! added, changed or removed since the daemon started is so in each new
 //! pane.
 //!
-//! `PATH` is [`DEFAULT_PATH`] for an interactive login shell, which builds
-//! its own from the system's and the user's startup files (a longer one would
-//! come back with their entries twice). Anything else gets the `PATH` and the
-//! XDG base directories ([`CAPTURED_VARS`]) an interactive login shell builds
-//! ([`login_vars`]), and lacks those it unsets or empties, with every other
-//! variable it exports but those of its own session ([`SESSION_VARS`]): the
-//! ones a terminal's prompt has: a program run directly, a shell named
-//! without a path, and a login shell running a command (`$SHELL -l -c
-//! COMMAND`, an agent block), which reads the profile but not `.zshrc` and
-//! the like, where installers such as bun's put their directories (entries
-//! the profile adds may then come twice) and users export the API keys
-//! agents read (omp's `CLINE_API_KEY`, Copilot's `COPILOT_PROVIDER_*`);
-//! omp, for one, keeps its data under `$XDG_DATA_HOME/omp` when that is
-//! set. It is asked for once, and again until it answers ([`direct`]);
-//! until then such a program gets [`fallback_path`], which on Linux puts the
-//! Nix profiles first, where NixOS keeps nearly every program.
+//! `PATH` is [`DEFAULT_PATH`] for an interactive login shell (followed by
+//! WSL's Windows interop directories on WSL unless disabled in
+//! `/etc/wsl.conf`), which builds its own from the system's and the user's
+//! startup files (a longer one would come back with their entries twice).
+//! Anything else gets the `PATH` and the XDG base directories
+//! ([`CAPTURED_VARS`]) an interactive login shell builds ([`login_vars`]), and
+//! lacks those it unsets or empties, with every other variable it exports but
+//! those of its own session ([`SESSION_VARS`]): the ones a terminal's prompt
+//! has: a program run directly, a shell named without a path, and a login shell
+//! running a command (`$SHELL -l -c COMMAND`, an agent block), which reads the
+//! profile but not `.zshrc` and the like, where installers such as bun's put
+//! their directories (entries the profile adds may then come twice) and users
+//! export the API keys agents read (omp's `CLINE_API_KEY`, Copilot's
+//! `COPILOT_PROVIDER_*`); omp, for one, keeps its data under
+//! `$XDG_DATA_HOME/omp` when that is set. It is asked for once, and again until
+//! it answers ([`direct`]); until then such a program gets [`fallback_path`],
+//! which on Linux puts the Nix profiles first, where NixOS keeps nearly every
+//! program.
 //!
 //! On Unix an app that asks for it ([`App::own_bin`]) has the folder of its
 //! command line ([`own_bin`]: a macOS app bundle's `Contents/MacOS`, else its
@@ -56,12 +58,12 @@
 
 #[cfg(windows)]
 use std::sync::OnceLock;
-use std::{borrow::Cow, process::Command};
+use std::{borrow::Cow, collections::BTreeMap, process::Command};
 #[cfg(unix)]
 use std::{
 	env::var_os,
 	ffi::OsString,
-	io::{self, Read as _},
+	io::{self, BufRead as _, Read as _},
 	path::{Path, PathBuf},
 	process::Stdio,
 	sync::{
@@ -127,33 +129,13 @@ fn app() -> App {
 	*APP.get_or_init(App::default)
 }
 
-/// Variables a program keeps from this process's environment: locale and
-/// time zone, the per-user temporary directory, the SSH agent, the macOS
-/// session (`__CF_USER_TEXT_ENCODING`, `COMMAND_MODE`), what shell
-/// integration reads (`ZDOTDIR`, `XDG_DATA_DIRS`, `TERMINFO_DIRS`), the
-/// user's XDG base directories, the desktop session (X11, Wayland, D-Bus,
-/// and the compositor's IPC socket: Hyprland's instance, Sway's, i3's and
-/// niri's, which `hyprctl`, `swaymsg` and the like need) and the HTTP proxy
-/// (`HTTPS_PROXY`, `NO_PROXY`, … in either case, as a service or a desktop
-/// session sets them); the app's own relocations are
-/// [`App::kept`]. `XAUTHORITY` goes with `DISPLAY`: display managers keep
-/// the X server's cookie outside `~/.Xauthority` (SDDM's and GDM's under
-/// `$XDG_RUNTIME_DIR`), so X clients and `ssh -X` would find none.
-#[cfg(unix)]
-const KEPT: [&str; 32] = [
-	"LANG",
-	"TZ",
-	"TMPDIR",
-	"SSH_AUTH_SOCK",
-	"__CF_USER_TEXT_ENCODING",
-	"COMMAND_MODE",
-	"ZDOTDIR",
-	"XDG_DATA_DIRS",
-	"XDG_CONFIG_HOME",
-	"XDG_DATA_HOME",
-	"XDG_STATE_HOME",
-	"XDG_CACHE_HOME",
-	"TERMINFO_DIRS",
+/// Variables describing a Unix desktop / graphical session: X11, Wayland,
+/// D-Bus, XDG desktop/runtime directories, and compositor IPC sockets
+/// (`hyprctl`, `swaymsg`, `i3-msg`, `niri`). `XAUTHORITY` goes with
+/// `DISPLAY`: display managers keep the X server's cookie outside
+/// `~/.Xauthority` (SDDM's and GDM's under `$XDG_RUNTIME_DIR`), so X clients
+/// and `ssh -X` would find none.
+const DESKTOP_SESSION: [&str; 11] = [
 	"DISPLAY",
 	"XAUTHORITY",
 	"WAYLAND_DISPLAY",
@@ -165,6 +147,102 @@ const KEPT: [&str; 32] = [
 	"SWAYSOCK",
 	"I3SOCK",
 	"NIRI_SOCKET",
+];
+
+/// Prefixes of desktop-session variable families ([`DESKTOP_SESSION`]):
+/// `XDG_SESSION_*` (`XDG_SESSION_TYPE`, `XDG_SESSION_DESKTOP`, …) and
+/// `KDE_*` (`KDE_SESSION_VERSION`, which `xdg-open` reads, `KDE_FULL_SESSION`,
+/// …).
+const DESKTOP_SESSION_PREFIXES: [&str; 2] = ["XDG_SESSION_", "KDE_"];
+
+/// Maximum number of desktop-session variables accepted by
+/// [`filter_desktop_session`].
+const MAX_DESKTOP_SESSION_VARS: usize = 64;
+/// Maximum byte length of a desktop-session variable name.
+const MAX_DESKTOP_SESSION_KEY: usize = 128;
+/// Maximum byte length of a desktop-session variable value.
+const MAX_DESKTOP_SESSION_VALUE: usize = 4096;
+
+/// Whether `key` is an allowlisted Unix desktop-session variable name:
+/// one of [`DESKTOP_SESSION`] or a valid POSIX variable name under
+/// [`DESKTOP_SESSION_PREFIXES`].
+#[must_use]
+pub fn is_desktop_session(key: &str) -> bool {
+	DESKTOP_SESSION.contains(&key)
+		|| (key.len() <= MAX_DESKTOP_SESSION_KEY
+			&& DESKTOP_SESSION_PREFIXES
+				.iter()
+				.any(|p| key.len() > p.len() && key.starts_with(p))
+			&& key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+/// Keeps only allowlisted desktop-session entries from `vars`: valid names
+/// ([`is_desktop_session`]) with non-empty, NUL-free, bounded values, up to
+/// [`MAX_DESKTOP_SESSION_VARS`] entries.
+#[must_use]
+pub fn filter_desktop_session<I, K, V>(vars: I) -> BTreeMap<String, String>
+where
+	I: IntoIterator<Item = (K, V)>,
+	K: Into<String>,
+	V: Into<String>,
+{
+	let mut out = BTreeMap::new();
+	for (key, value) in vars {
+		if out.len() >= MAX_DESKTOP_SESSION_VARS {
+			break;
+		}
+		let key: String = key.into();
+		let value: String = value.into();
+		if is_desktop_session(&key)
+			&& !value.is_empty()
+			&& value.len() <= MAX_DESKTOP_SESSION_VALUE
+			&& !value.contains('\0')
+		{
+			out.insert(key, value);
+		}
+	}
+	out
+}
+
+/// Allowlisted desktop-session variables currently set in this process's
+/// environment ([`filter_desktop_session`]).
+#[cfg(unix)]
+#[must_use]
+pub fn desktop_session() -> BTreeMap<String, String> {
+	filter_desktop_session(
+		std::env::vars_os()
+			.filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))),
+	)
+}
+
+/// Variables a program keeps from this process's environment (besides
+/// [`DESKTOP_SESSION`]): locale and time zone, the per-user temporary
+/// directory, the SSH agent, the macOS session (`__CF_USER_TEXT_ENCODING`,
+/// `COMMAND_MODE`), the WSL session (`WSL_DISTRO_NAME`, `WSL_INTEROP`,
+/// `WSLENV`, `WSL2_GUI_APPS_ENABLED`), what shell integration reads
+/// (`ZDOTDIR`, `XDG_DATA_DIRS`, `TERMINFO_DIRS`), the user's XDG base
+/// directories, and the HTTP proxy (`HTTPS_PROXY`, `NO_PROXY`, … in either
+/// case, as a service or a desktop session sets them); the app's own
+/// relocations are [`App::kept`].
+#[cfg(unix)]
+const KEPT: [&str; 25] = [
+	"LANG",
+	"TZ",
+	"TMPDIR",
+	"SSH_AUTH_SOCK",
+	"__CF_USER_TEXT_ENCODING",
+	"COMMAND_MODE",
+	"WSL_DISTRO_NAME",
+	"WSL_INTEROP",
+	"WSLENV",
+	"WSL2_GUI_APPS_ENABLED",
+	"ZDOTDIR",
+	"XDG_DATA_DIRS",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"XDG_CACHE_HOME",
+	"TERMINFO_DIRS",
 	"HTTPS_PROXY",
 	"https_proxy",
 	"HTTP_PROXY",
@@ -175,17 +253,21 @@ const KEPT: [&str; 32] = [
 	"no_proxy",
 ];
 
-/// Prefixes of the variable families a program keeps ([`KEPT`]): the
-/// locale categories, the macOS XPC session and the desktop session (KDE's
-/// `KDE_SESSION_VERSION`, which `xdg-open` reads, among them).
+/// Prefixes of the variable families a program keeps (besides
+/// [`DESKTOP_SESSION_PREFIXES`]): the locale categories and the macOS XPC
+/// session.
 #[cfg(unix)]
-const KEPT_PREFIXES: [&str; 4] = ["LC_", "XPC_", "XDG_SESSION_", "KDE_"];
+const KEPT_PREFIXES: [&str; 2] = ["LC_", "XPC_"];
 
 /// Whether a program keeps `key` from this process's environment: one of
-/// [`KEPT`], of the app's own (`kept`) or of the [`KEPT_PREFIXES`] families.
+/// [`KEPT`], [`is_desktop_session`], of the app's own (`kept`) or of the
+/// [`KEPT_PREFIXES`] families.
 #[cfg(unix)]
 fn is_kept(key: &str, kept: &[&str]) -> bool {
-	KEPT.contains(&key) || kept.contains(&key) || KEPT_PREFIXES.iter().any(|p| key.starts_with(p))
+	KEPT.contains(&key)
+		|| is_desktop_session(key)
+		|| kept.contains(&key)
+		|| KEPT_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
 /// How long the login shell gets to report its `PATH` the first time
@@ -194,7 +276,7 @@ fn is_kept(key: &str, kept: &[&str]) -> bool {
 const FIRST_CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long the login shell gets to report its `PATH` when asked again in
-/// the background ([`direct`]), which nothing waits for.
+/// the background ([`direct`]).
 #[cfg(unix)]
 const RETRY_CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -244,6 +326,15 @@ struct Answer {
 /// from whatever its startup files print.
 #[cfg(unix)]
 const MARK: &str = "__stencil_login_env__";
+
+/// A login shell that did not report a usable path.
+#[cfg(unix)]
+const NO_PATH: &str = "the shell ended without printing a PATH";
+
+/// A capture that ran out of space before the closing mark arrived.
+#[cfg(unix)]
+const CAPTURE_LIMIT_REACHED: &str =
+	"the login environment reached the 8 MiB limit before the closing mark";
 
 /// Where nearly every Unix system has `env` (a NixOS may not), run by path
 /// so no alias or function stands in ([`env_program`]).
@@ -531,6 +622,29 @@ pub fn warm() {
 	}
 }
 
+/// The current background capture. Dropping its sender wakes all waiters.
+#[cfg(unix)]
+static RETRY: parking_lot::Mutex<Option<flume::Receiver<()>>> = parking_lot::Mutex::new(None);
+
+/// After a failed lookup, wait for the current capture or cancellation.
+/// Retry only if a login shell has supplied a different search path.
+#[cfg(unix)]
+pub fn wait_for_path(path: &std::ffi::OsStr, stop: &flume::Receiver<()>) -> bool {
+	let ready = RETRY.lock().clone();
+	if let Some(ready) = ready {
+		flume::Selector::new()
+			.recv(&ready, |_| ())
+			.recv(stop, |_| ())
+			.wait();
+	}
+	!stop.is_disconnected()
+		&& CAPTURED.get().is_some_and(|vars| {
+			with_own_bin(vars)
+				.iter()
+				.any(|(k, v)| k == "PATH" && path != std::ffi::OsStr::new(v))
+		})
+}
+
 /// The environment of a program other than an interactive login shell.
 ///
 /// It is a login shell's ([`LOGIN`]) with the `PATH` and XDG base
@@ -546,8 +660,6 @@ pub fn warm() {
 fn direct() -> &'static [(String, String)] {
 	/// Set once the first ask has been made, which the asks during it wait for.
 	static FIRST: OnceLock<()> = OnceLock::new();
-	/// Whether the login shell is being asked again in the background.
-	static RETRYING: AtomicBool = AtomicBool::new(false);
 
 	/// Asks the login shell for its environment, keeping its answer.
 	fn capture(timeout: Duration) {
@@ -560,17 +672,20 @@ fn direct() -> &'static [(String, String)] {
 	if let Some(env) = CAPTURED.get() {
 		return env;
 	}
-	if !RETRYING.swap(true, Ordering::AcqRel) {
-		let retry = Builder::new("login-path-retry", Qos::Background).spawn(|| {
+	let mut retry = RETRY.lock();
+	if retry.as_ref().is_none_or(flume::Receiver::is_disconnected) && CAPTURED.get().is_none() {
+		let (done, ready) = flume::bounded(0);
+		*retry = Some(ready);
+		let worker = Builder::new("login-path-retry", Qos::Background).spawn(move || {
 			capture(RETRY_CAPTURE_TIMEOUT);
-			RETRYING.store(false, Ordering::Release);
+			drop(done);
 		});
-		if let Err(error) = retry {
+		if let Err(error) = worker {
 			tracing::warn!(error = %error, "cannot start login environment retry");
-			RETRYING.store(false, Ordering::Release);
 		}
 	}
-	fallback()
+	drop(retry);
+	CAPTURED.get().map_or_else(fallback, Vec::as_slice)
 }
 
 /// What a program other than an interactive login shell gets until the login
@@ -590,7 +705,8 @@ fn fallback() -> &'static [(String, String)] {
 		} else {
 			Vec::new()
 		};
-		let path = path_before_default(&dirs, &|dir: &Path| dir.is_dir());
+		let base = get("PATH").unwrap_or(DEFAULT_PATH);
+		let path = path_before_base(&dirs, base, &|dir: &Path| dir.is_dir());
 		tracing::debug!(path = %path, "fallback PATH until the login shell answers");
 		(get("PATH") != Some(path.as_str())).then(|| {
 			let mut env = LOGIN.clone();
@@ -604,9 +720,10 @@ fn fallback() -> &'static [(String, String)] {
 /// The `PATH` a program other than an interactive login shell gets until it
 /// answers.
 ///
-/// [`DEFAULT_PATH`], after the Nix profiles that exist on Linux
-/// ([`nix_dirs`]): where a caller that cannot wait for [`shell_path`] looks
-/// for programs.
+/// [`LOGIN`]'s `PATH` ([`DEFAULT_PATH`], with WSL's Windows interop
+/// directories after it on WSL unless disabled in `/etc/wsl.conf`), after the
+/// Nix profiles that exist on Linux ([`nix_dirs`]): where a caller that cannot
+/// wait for [`shell_path`] looks for programs.
 #[cfg(unix)]
 pub fn fallback_path() -> &'static str {
 	fallback()
@@ -632,11 +749,15 @@ pub(crate) fn nix_dirs(home: Option<&str>, user: Option<&str>) -> Vec<PathBuf> {
 		.collect()
 }
 
-/// [`DEFAULT_PATH`] after those of `dirs` that `exists` says are there, in
-/// their order and each once; a directory already on it, or whose name holds
-/// the separator, is left out.
+/// Those of `dirs` that `exists` says are there, in their order and each
+/// once; a directory already on `base`, or whose name holds the separator, is
+/// left out.
 #[cfg(unix)]
-fn path_before_default(dirs: &[PathBuf], exists: &dyn Fn(&Path) -> bool) -> String {
+fn filter_path_dirs<'a>(
+	dirs: &'a [PathBuf],
+	base: &str,
+	exists: &dyn Fn(&Path) -> bool,
+) -> Vec<&'a str> {
 	let mut entries: Vec<&str> = Vec::new();
 	for dir in dirs {
 		let Some(name) = dir.to_str() else {
@@ -644,15 +765,190 @@ fn path_before_default(dirs: &[PathBuf], exists: &dyn Fn(&Path) -> bool) -> Stri
 		};
 		if name.contains(':')
 			|| entries.contains(&name)
-			|| DEFAULT_PATH.split(':').any(|entry| entry == name)
+			|| base.split(':').any(|entry| entry == name)
 			|| !exists(dir)
 		{
 			continue;
 		}
 		entries.push(name);
 	}
-	entries.push(DEFAULT_PATH);
+	entries
+}
+
+/// `base` after those of `dirs` that `exists` says are there, in their order
+/// and each once ([`filter_path_dirs`]).
+#[cfg(unix)]
+fn path_before_base(dirs: &[PathBuf], base: &str, exists: &dyn Fn(&Path) -> bool) -> String {
+	let mut entries = filter_path_dirs(dirs, base, exists);
+	entries.push(base);
 	entries.join(":")
+}
+
+/// `base` followed by `extra` (already filtered by [`filter_path_dirs`]).
+#[cfg(unix)]
+fn path_after_filtered(base: &str, extra: &[&str]) -> String {
+	let mut entries = Vec::with_capacity(extra.len() + 1);
+	entries.push(base);
+	entries.extend_from_slice(extra);
+	entries.join(":")
+}
+
+/// Settings from `/etc/wsl.conf` that govern WSL's Windows `PATH` interop.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WslConf {
+	/// `[automount] root`, defaulting to `/mnt/`.
+	automount_root:      PathBuf,
+	/// Whether `[interop] enabled` is not explicitly `false`/`0`.
+	interop_enabled:     bool,
+	/// Whether `[interop] appendWindowsPath` is not explicitly `false`/`0`.
+	append_windows_path: bool,
+}
+
+#[cfg(unix)]
+impl Default for WslConf {
+	fn default() -> Self {
+		Self {
+			automount_root:      PathBuf::from("/mnt/"),
+			interop_enabled:     true,
+			append_windows_path: true,
+		}
+	}
+}
+
+/// Parses a boolean value as WSL's `ParseBool` does: case-insensitive
+/// `true`/`false` as well as `1`/`0`.
+#[cfg(unix)]
+fn parse_wsl_bool(value: &str) -> Option<bool> {
+	if value.eq_ignore_ascii_case("true") || value == "1" {
+		Some(true)
+	} else if value.eq_ignore_ascii_case("false") || value == "0" {
+		Some(false)
+	} else {
+		None
+	}
+}
+
+/// Parses `[automount] root`, `[interop] enabled`, and
+/// `[interop] appendWindowsPath` from `wsl.conf` text.
+#[cfg(unix)]
+fn parse_wsl_conf(conf: &str) -> WslConf {
+	let mut out = WslConf::default();
+	let mut section = "";
+	for line in conf.lines() {
+		let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+		if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+			section = name.trim();
+			continue;
+		}
+		let Some((key, value)) = line.split_once('=') else {
+			continue;
+		};
+		let key = key.trim();
+		let value = value.trim().trim_matches('"');
+		if section.eq_ignore_ascii_case("automount") && key.eq_ignore_ascii_case("root") {
+			if !value.is_empty() {
+				out.automount_root = PathBuf::from(value);
+			}
+		} else if section.eq_ignore_ascii_case("interop") {
+			if key.eq_ignore_ascii_case("enabled")
+				&& let Some(enabled) = parse_wsl_bool(value)
+			{
+				out.interop_enabled = enabled;
+			} else if key.eq_ignore_ascii_case("appendWindowsPath")
+				&& let Some(append) = parse_wsl_bool(value)
+			{
+				out.append_windows_path = append;
+			}
+		}
+	}
+	out
+}
+
+/// Whether `dir` is under a mounted Windows drive below `automount_root`
+/// (e.g. `/mnt/c/Windows/System32`).
+#[cfg(unix)]
+fn is_wsl_drive_path(dir: &Path, automount_root: &Path) -> bool {
+	let Ok(rest) = dir.strip_prefix(automount_root) else {
+		return false;
+	};
+	let Some(drive) = rest.components().next() else {
+		return false;
+	};
+	let drive = drive.as_os_str().to_str().unwrap_or_default();
+	drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic()
+}
+
+/// `base` followed by WSL's Windows interop directories: drive-mount entries
+/// already on `parent_path` (which WSL's `/init` sets before startup files
+/// run), or, when a service such as `systemd --user` started with no Windows
+/// entries on `PATH`, Windows' core system folders under `<automount_root>/c`.
+/// Returns `base` unchanged when `[interop]` disables interop or
+/// `appendWindowsPath`. Each candidate is checked with `exists` at most once.
+#[cfg(unix)]
+fn append_wsl_interop_dirs(
+	base: &str,
+	parent_path: Option<&str>,
+	wsl_conf: &str,
+	exists: &dyn Fn(&Path) -> bool,
+) -> String {
+	let conf = parse_wsl_conf(wsl_conf);
+	if !conf.interop_enabled || !conf.append_windows_path {
+		return base.to_owned();
+	}
+	let inherited: Vec<PathBuf> = parent_path
+		.into_iter()
+		.flat_map(std::env::split_paths)
+		.filter(|dir| is_wsl_drive_path(dir, &conf.automount_root))
+		.collect();
+	let kept = filter_path_dirs(&inherited, base, exists);
+	if !kept.is_empty() {
+		return path_after_filtered(base, &kept);
+	}
+	let c_drive = conf.automount_root.join("c");
+	let fallback: Vec<PathBuf> =
+		["Windows/System32", "Windows", "Windows/System32/WindowsPowerShell/v1.0"]
+			.into_iter()
+			.map(|rel| c_drive.join(rel))
+			.collect();
+	let kept = filter_path_dirs(&fallback, base, exists);
+	path_after_filtered(base, &kept)
+}
+
+/// Whether this Linux host is WSL with Windows binary interop enabled.
+#[cfg(unix)]
+fn is_wsl_with_interop() -> bool {
+	if !cfg!(target_os = "linux") {
+		return false;
+	}
+	let is_wsl = std::fs::read_to_string("/proc/version")
+		.is_ok_and(|v| v.to_ascii_lowercase().contains("microsoft"));
+	if !is_wsl {
+		return false;
+	}
+	let Ok(entries) = std::fs::read_dir("/proc/sys/fs/binfmt_misc") else {
+		return false;
+	};
+	entries.flatten().any(|entry| {
+		entry
+			.file_name()
+			.to_string_lossy()
+			.starts_with("WSLInterop")
+			&& std::fs::read_to_string(entry.path())
+				.is_ok_and(|status| status.lines().next() == Some("enabled"))
+	})
+}
+
+/// [`DEFAULT_PATH`] with WSL's Windows interop folders appended when running
+/// on WSL with interop enabled.
+#[cfg(unix)]
+fn default_path_for_host() -> String {
+	if !is_wsl_with_interop() {
+		return String::from(DEFAULT_PATH);
+	}
+	let parent_path = std::env::var("PATH").ok();
+	let conf = std::fs::read_to_string("/etc/wsl.conf").unwrap_or_default();
+	append_wsl_interop_dirs(DEFAULT_PATH, parent_path.as_deref(), &conf, &|dir: &Path| dir.is_dir())
 }
 
 /// How the script [`login_vars`] runs in `shell` names `env`: by path
@@ -761,7 +1057,7 @@ fn block_vars(block: &[u16]) -> Vec<(String, String)> {
 		.split(|&unit| unit == 0)
 		.filter_map(|entry| {
 			let entry = String::from_utf16(entry).ok()?;
-			let at = entry.get(1..)?.find('=')? + 1;
+			let (at, _) = entry.match_indices('=').find(|&(at, _)| at != 0)?;
 			Some((entry[..at].to_owned(), entry[at + 1..].to_owned()))
 		})
 		.collect()
@@ -785,6 +1081,7 @@ fn local() -> Vec<(String, String)> {
 		},
 		|account| basics(&account),
 	);
+	set(&mut env, "PATH", default_path_for_host());
 	set(&mut env, "SHELL", shell().to_owned());
 	env.extend(
 		std::env::vars_os()
@@ -901,32 +1198,14 @@ fn login_vars(
 		})
 		.ok()?;
 	let (tx, rx) = flume::bounded(1);
-	let reader = child.stdout.take().map(|mut stdout| {
+	let reader = child.stdout.take().map(|stdout| {
 		Builder::new("login-path", Qos::User).spawn(move || {
-			let mut out = Vec::new();
-			let mut chunk = [0; 4096];
-			let vars = loop {
-				match stdout.read(&mut chunk) {
-					Ok(0) => break None,
-					Ok(read) => {
-						out.extend_from_slice(&chunk[..read]);
-						if let Some(vars) = marked(&out) {
-							break Some(vars);
-						}
-					},
-					Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
-					Err(error) => {
-						tracing::warn!(error = %error, "cannot read login environment capture");
-						break None;
-					},
-				}
-			};
-			let _ = tx.send(vars);
+			let _ = tx.send(marked(stdout));
 		})
 	});
 	let vars = match reader {
 		Some(Ok(_)) => match rx.recv_timeout(timeout) {
-			Ok(Some(mut vars)) => {
+			Ok(Ok(mut vars)) => {
 				vars
 					.exported
 					.retain(|(key, _)| Some(key.as_str()) != marker);
@@ -939,7 +1218,7 @@ fn login_vars(
 				}
 				Ok(vars)
 			},
-			Ok(None) => Err("the shell ended without printing a PATH"),
+			Ok(Err(reason)) => Err(reason),
 			Err(_) => Err("the shell took too long"),
 		},
 		Some(Err(error)) => {
@@ -969,29 +1248,49 @@ fn login_vars(
 	vars.ok()
 }
 
-/// The environment `env -0` printed after the first [`MARK`] line in `out`
-/// ([`Answer`]), once the closing mark is in and `PATH` (the first of the
-/// [`CAPTURED_VARS`]) is not empty.
+/// Reads through the closing mark without waiting for the shell to exit.
 ///
-/// Each `KEY=value` entry ends with a NUL, which no value holds, so a value
-/// keeps its newlines and spaces and the closing mark is the first entry that
-/// starts with a mark line.
+/// A startup file may print before the opening mark. Inside the environment
+/// only a NUL ends a value, so a mark on a line in a value closes nothing.
 #[cfg(unix)]
-fn marked(out: &[u8]) -> Option<Answer> {
-	let mark = MARK.as_bytes();
-	let is_mark = |line: &[u8]| {
-		line
-			.strip_prefix(mark)
-			.is_some_and(|rest| rest.starts_with(b"\n"))
+fn marked(stdout: impl io::Read) -> Result<Answer, &'static str> {
+	const CHUNK: u64 = 8 * 1024;
+	let mut reader = io::BufReader::new(stdout).take(CHUNK);
+	let mark = format!("{MARK}\n");
+	let mut out = Vec::new();
+	let mut in_env = false;
+	let env = loop {
+		let n = reader
+			.read_until(b'\n', &mut out)
+			.inspect_err(|error| {
+				tracing::warn!(error = %error, "cannot read login environment capture");
+			})
+			.map_err(|_| "cannot read login environment capture")?;
+		if n == 0 {
+			return Err(NO_PATH);
+		}
+		if !in_env {
+			if out.ends_with(mark.as_bytes()) {
+				in_env = true;
+				out.clear();
+				// Bound the environment even if its closing mark never comes.
+				reader.set_limit(8 * 1024 * 1024);
+			} else if reader.limit() == 0 {
+				// Discard startup output, keeping a possible partial mark.
+				out.drain(..out.len().saturating_sub(mark.len() - 1));
+				reader.set_limit(CHUNK);
+			}
+		} else if let Some(env) = out.strip_suffix(mark.as_bytes())
+			&& (env.is_empty() || env.ends_with(b"\0"))
+		{
+			break env;
+		} else if reader.limit() == 0 {
+			return Err(CAPTURE_LIMIT_REACHED);
+		}
 	};
-	let open = out.windows(mark.len() + 1).position(is_mark)?;
 	let mut vars: Vec<_> = CAPTURED_VARS.into_iter().map(|key| (key, None)).collect();
 	let mut exported = Vec::new();
-	for entry in out[open + mark.len() + 1..].split(|&byte| byte == 0) {
-		if is_mark(entry) {
-			vars[0].1.as_ref()?;
-			return Some(Answer { vars, exported });
-		}
+	for entry in env.split(|&byte| byte == 0) {
 		let Some(eq) = entry.iter().position(|&byte| byte == b'=') else {
 			continue;
 		};
@@ -1006,7 +1305,8 @@ fn marked(out: &[u8]) -> Option<Answer> {
 			exported.push((key.to_owned(), String::from_utf8_lossy(value).into_owned()));
 		}
 	}
-	None
+	vars[0].1.as_ref().ok_or(NO_PATH)?;
+	Ok(Answer { vars, exported })
 }
 
 /// `env` with what a login shell answered ([`login_vars`]): the
@@ -1041,6 +1341,29 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn closing_the_last_document_cancels_a_pending_path_wait() {
+		let (capture, ready) = flume::bounded(0);
+		let previous = RETRY.lock().replace(ready);
+		let (alive, stop) = flume::bounded(0);
+		let (done, result) = flume::bounded(1);
+		let waiter = Builder::new("wait-for-login", Qos::Utility)
+			.spawn(move || done.send(wait_for_path("".as_ref(), &stop)).unwrap())
+			.unwrap();
+		// Cancel only once the production wait has subscribed to the capture.
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while capture.receiver_count() == 1 {
+			assert!(Instant::now() < deadline, "login wait never started");
+			std::thread::yield_now();
+		}
+		drop(alive);
+		let canceled = result.recv_deadline(deadline);
+		*RETRY.lock() = previous;
+		drop(capture);
+		waiter.join().unwrap();
+		assert_eq!(canceled, Ok(false));
+	}
+
+	#[test]
 	fn a_bundled_helpers_programs_run_the_apps_command_line() {
 		let root = std::env::temp_dir().join(format!("stencil-login-bin-{}", std::process::id()));
 		let app = root.join("App.app/Contents/MacOS");
@@ -1063,9 +1386,84 @@ mod tests {
 		assert!(is_kept("LANG", &[]));
 		assert!(is_kept("XAUTHORITY", &[]), "X clients need the display's cookie");
 		assert!(is_kept("HYPRLAND_INSTANCE_SIGNATURE", &[]), "hyprctl needs its instance");
+		assert!(is_kept("WSL_DISTRO_NAME", &[]), "programs in WSL read the distro name");
+		assert!(is_kept("WSL_INTEROP", &[]), "WSL interop tools read the interop socket");
+		assert!(is_kept("WSLENV", &[]));
+		assert!(is_kept("WSL2_GUI_APPS_ENABLED", &[]));
 		assert!(is_kept("TERN_HOME", &["TERN_HOME"]));
 		assert!(!is_kept("NO_COLOR", &[]));
 		assert!(!is_kept("KDEDIR", &[]));
+	}
+
+	#[test]
+	fn desktop_session_allowlist_filters_narrowly() {
+		for allowed in [
+			"DISPLAY",
+			"XAUTHORITY",
+			"WAYLAND_DISPLAY",
+			"XDG_RUNTIME_DIR",
+			"XDG_CURRENT_DESKTOP",
+			"XDG_CONFIG_DIRS",
+			"DBUS_SESSION_BUS_ADDRESS",
+			"HYPRLAND_INSTANCE_SIGNATURE",
+			"SWAYSOCK",
+			"I3SOCK",
+			"NIRI_SOCKET",
+			"XDG_SESSION_TYPE",
+			"XDG_SESSION_DESKTOP",
+			"KDE_SESSION_VERSION",
+			"KDE_FULL_SESSION",
+		] {
+			assert!(is_desktop_session(allowed), "{allowed} should be allowlisted");
+		}
+		for denied in [
+			"PATH",
+			"HOME",
+			"LD_PRELOAD",
+			"NO_COLOR",
+			"CI",
+			"SSH_AUTH_SOCK",
+			"XDG_CONFIG_HOME",
+			"KDEDIR",
+			"KDE_",
+			"XDG_SESSION_",
+			"KDE_BAD-NAME",
+			"XDG_SESSION_BAD=1",
+			"KDE_NUL\0KEY",
+		] {
+			assert!(!is_desktop_session(denied), "{denied} should be rejected");
+		}
+
+		let oversized = "x".repeat(MAX_DESKTOP_SESSION_VALUE + 1);
+		let filtered = filter_desktop_session([
+			("DISPLAY", ":0"),
+			("WAYLAND_DISPLAY", "wayland-0"),
+			("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.1"),
+			("XDG_SESSION_TYPE", "wayland"),
+			("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+			("SWAYSOCK", ""),
+			("I3SOCK", "has\0nul"),
+			("NIRI_SOCKET", oversized.as_str()),
+			("NO_COLOR", "1"),
+			("LD_PRELOAD", "/tmp/evil.so"),
+		]);
+		assert_eq!(
+			filtered,
+			BTreeMap::from([
+				(
+					String::from("DBUS_SESSION_BUS_ADDRESS"),
+					String::from("unix:path=/run/user/1000/bus")
+				),
+				(String::from("DISPLAY"), String::from(":0")),
+				(String::from("WAYLAND_DISPLAY"), String::from("wayland-0")),
+				(String::from("XAUTHORITY"), String::from("/run/user/1000/.mutter-Xwaylandauth.1")),
+				(String::from("XDG_SESSION_TYPE"), String::from("wayland")),
+			])
+		);
+
+		let many = (0..(MAX_DESKTOP_SESSION_VARS + 10))
+			.map(|i| (format!("XDG_SESSION_VAR_{i}"), String::from("1")));
+		assert_eq!(filter_desktop_session(many).len(), MAX_DESKTOP_SESSION_VARS);
 	}
 
 	/// A home holding `files` (name, contents) and the environment a capture
@@ -1100,7 +1498,7 @@ mod tests {
 			(".zprofile", "echo profile says hi\n"),
 			(
 				".zshrc",
-				"echo zshrc banner\nexport PATH=\"$HOME/rc-bin:$PATH\"\nexport \
+				"echo zshrc banner\nexport PATH=\"$HOME/rc-bin:$HOME/my tools:/usr/bin:/bin\"\nexport \
 				 XDG_DATA_HOME=\"$HOME/data\"\nexport CLINE_API_KEY=\"secret key\"\nexport \
 				 GPG_TTY=$(tty)\n",
 			),
@@ -1127,8 +1525,7 @@ mod tests {
 		let vars = &answer.vars;
 		let path = vars[0].1.as_deref().expect("a PATH");
 		assert_eq!(vars[0].0, "PATH");
-		assert!(path.starts_with(&format!("{}/rc-bin:", home.display())), "{path}");
-		assert!(!path.contains(char::is_whitespace), "{path}");
+		assert_eq!(path, format!("{0}/rc-bin:{0}/my tools:/usr/bin:/bin", home.display()));
 		// omp keeps its data under `$XDG_DATA_HOME/omp` when the shell sets it.
 		assert_eq!(vars[1..], [
 			("XDG_CONFIG_HOME", None),
@@ -1383,7 +1780,7 @@ mod tests {
 				"motd\n#\nHOME=/h\0XDG_DATA_HOME=/d\0PATH=/a:/b\0XDG_CONFIG_HOME=\0",
 				"SHLVL=1\0EMPTY=\0#\nbye\0\n",
 			)),
-			Some(Answer {
+			Ok(Answer {
 				vars:     vec![
 					("PATH", Some(String::from("/a:/b"))),
 					("XDG_CONFIG_HOME", None),
@@ -1394,13 +1791,53 @@ mod tests {
 				exported: vec![(String::from("HOME"), String::from("/h"))],
 			})
 		);
-		assert_eq!(mark("motd\n#\nPATH=/a:/b\0XDG_DATA_HOME=/d\0#"), None, "the end may still come");
-		assert_eq!(mark("#\nHOME=/h\0PATH=\0#\n"), None, "no PATH");
+		assert_eq!(mark("motd\n#\nPATH=/a:/b\0XDG_DATA_HOME=/d\0#"), Err(NO_PATH));
+		assert_eq!(mark("#\nHOME=/h\0PATH=\0#\n"), Err(NO_PATH));
 		let odd = mark("#\nPATH=/a\0F=x\n#\nPATH=/no\0XDG_DATA_HOME= /c=\n/d \0#\n").expect("closed");
 		assert_eq!(odd.vars[0].1.as_deref(), Some("/a"), "a mark inside a value closes nothing");
 		assert_eq!(odd.exported, [(String::from("F"), format!("x\n{MARK}\nPATH=/no"))]);
 		assert_eq!(odd.vars[2].1.as_deref(), Some(" /c=\n/d "), "only the framing goes");
-		assert_eq!(mark("no marks at all\n"), None);
+		assert_eq!(mark("no marks at all\n"), Err(NO_PATH));
+	}
+
+	#[test]
+	fn login_capture_handles_a_split_at_any_byte() {
+		let text = format!("banner{MARK}\nPATH=/bin\0A=x\n{MARK}\ny\0{MARK}\n");
+		for at in 0..=text.len() {
+			let (head, tail) = text.as_bytes().split_at(at);
+			let answer = marked(head.chain(tail)).expect("both marks");
+			assert_eq!(answer.vars[0].1.as_deref(), Some("/bin"));
+			assert_eq!(answer.exported, [(String::from("A"), format!("x\n{MARK}\ny"))]);
+		}
+	}
+
+	#[test]
+	fn login_capture_bounds_the_environment_after_a_long_banner() {
+		let env = format!("{MARK}\nPATH=/bin\0{MARK}\n");
+		// The opening mark straddles the end of the last chunk.
+		let banner = io::repeat(b'x').take(8 * 1024 * 1024 - 1);
+		let answer = marked(banner.chain(env.as_bytes())).expect("the banner is discarded");
+		assert_eq!(answer.vars[0].1.as_deref(), Some("/bin"));
+
+		let mut oversized = io::repeat(b'x').take(16 * 1024 * 1024);
+		let start = format!("{MARK}\nPATH=/bin\0A=");
+		assert_eq!(marked(start.as_bytes().chain(&mut oversized)), Err(CAPTURE_LIMIT_REACHED));
+		assert!(oversized.limit() > 0);
+	}
+
+	#[test]
+	fn the_capture_limit_includes_the_closing_newline() {
+		let prefix = "PWD=/";
+		let start = format!("{MARK}\n{prefix}");
+		let end = format!("\0PATH=/bin\0{MARK}\n");
+		let capture = |size: usize| {
+			let padding = io::repeat(b'x').take((size - prefix.len() - end.len()) as u64);
+			marked(start.as_bytes().chain(padding).chain(end.as_bytes()))
+		};
+		let limit = 8 * 1024 * 1024;
+		let answer = capture(limit).expect("the closing newline fits");
+		assert_eq!(answer.vars[0].1.as_deref(), Some("/bin"));
+		assert_eq!(capture(limit + 1), Err(CAPTURE_LIMIT_REACHED));
 	}
 
 	#[test]
@@ -1413,7 +1850,7 @@ mod tests {
 		]);
 		let all = |_: &Path| true;
 		assert_eq!(
-			path_before_default(&dirs, &all),
+			path_before_base(&dirs, DEFAULT_PATH, &all),
 			format!(
 				"/home/me/.nix-profile/bin:/etc/profiles/per-user/me/bin:/run/current-system/sw/bin:\
 				 {DEFAULT_PATH}"
@@ -1422,10 +1859,14 @@ mod tests {
 		// A home without a Nix profile, on a system with one.
 		let system = |dir: &Path| !dir.starts_with("/home");
 		assert_eq!(
-			path_before_default(&dirs, &system),
+			path_before_base(&dirs, DEFAULT_PATH, &system),
 			format!("/etc/profiles/per-user/me/bin:/run/current-system/sw/bin:{DEFAULT_PATH}")
 		);
-		assert_eq!(path_before_default(&dirs, &|_: &Path| false), DEFAULT_PATH, "not NixOS");
+		assert_eq!(
+			path_before_base(&dirs, DEFAULT_PATH, &|_: &Path| false),
+			DEFAULT_PATH,
+			"not NixOS"
+		);
 		// What is on it already, or would split it, comes once at most.
 		let odd = [
 			PathBuf::from("/usr/bin"),
@@ -1434,11 +1875,82 @@ mod tests {
 			PathBuf::from("/run/current-system/sw/bin"),
 		];
 		assert_eq!(
-			path_before_default(&odd, &all),
+			path_before_base(&odd, DEFAULT_PATH, &all),
 			format!("/run/current-system/sw/bin:{DEFAULT_PATH}")
 		);
 		assert_eq!(nix_dirs(None, Some("../x")), [PathBuf::from("/run/current-system/sw/bin")]);
 		assert_eq!(nix_dirs(Some(""), None), [PathBuf::from("/run/current-system/sw/bin")]);
+		// Trailing WSL Windows directories on `base` survive Nix prepending.
+		let wsl_base = format!("{DEFAULT_PATH}:/mnt/c/Windows/System32");
+		assert_eq!(
+			path_before_base(&dirs, &wsl_base, &system),
+			format!("/etc/profiles/per-user/me/bin:/run/current-system/sw/bin:{wsl_base}")
+		);
+	}
+
+	#[test]
+	fn wsl_interop_dirs_keeps_windows_path_and_falls_back_for_services() {
+		let all = |_: &Path| true;
+		// Inherited WSL PATH entries under /mnt/<drive> are preserved, deduped,
+		// and each candidate is checked with `exists` at most once.
+		let checks = std::sync::atomic::AtomicUsize::new(0);
+		let counting = |_: &Path| {
+			checks.fetch_add(1, Ordering::Relaxed);
+			true
+		};
+		assert_eq!(
+			append_wsl_interop_dirs(
+				DEFAULT_PATH,
+				Some(
+					"/usr/bin:/mnt/c/Windows/System32:/mnt/d/tools:/mnt/c/Windows/System32:/mnt/wslg/\
+					 runtime"
+				),
+				"",
+				&counting,
+			),
+			format!("{DEFAULT_PATH}:/mnt/c/Windows/System32:/mnt/d/tools")
+		);
+		assert_eq!(checks.load(Ordering::Relaxed), 2, "each unique Windows dir is statted once");
+
+		// A systemd --user service starts without Windows dirs on PATH: fall back
+		// to the core Windows system directories under the configured automount
+		// root.
+		assert_eq!(
+			append_wsl_interop_dirs(
+				DEFAULT_PATH,
+				Some("/usr/local/bin:/usr/bin:/bin"),
+				"[automount]\nroot = \"/win/\"\n",
+				&all,
+			),
+			format!(
+				"{DEFAULT_PATH}:/win/c/Windows/System32:/win/c/Windows:/win/c/Windows/System32/\
+				 WindowsPowerShell/v1.0"
+			)
+		);
+
+		// Respect [interop] appendWindowsPath and enabled for both false and 0,
+		// and let a later true/1 override an earlier false/0.
+		for disabled in [
+			"[interop]\nappendWindowsPath = false\n",
+			"[interop]\nappendWindowsPath = 0\n",
+			"[interop]\nenabled = false\n",
+			"[interop]\nenabled = 0\n",
+		] {
+			assert_eq!(
+				append_wsl_interop_dirs(DEFAULT_PATH, Some("/mnt/c/Windows/System32"), disabled, &all),
+				DEFAULT_PATH,
+				"{disabled}"
+			);
+		}
+		assert_eq!(
+			append_wsl_interop_dirs(
+				DEFAULT_PATH,
+				Some("/mnt/c/Windows/System32"),
+				"[interop]\nappendWindowsPath = 0\nappendWindowsPath = 1\n",
+				&all,
+			),
+			format!("{DEFAULT_PATH}:/mnt/c/Windows/System32")
+		);
 	}
 
 	#[test]
@@ -1468,19 +1980,24 @@ mod tests {
 			.stdin(Stdio::null())
 			.output();
 		std::fs::remove_dir_all(&home).unwrap();
-		let vars = marked(&out.expect("zsh runs").stdout)
+		let vars = marked(out.expect("zsh runs").stdout.as_slice())
 			.expect("the marked environment")
 			.vars;
 		assert!(var(&vars, "PATH").is_some_and(|path| path.contains("/usr/bin")), "{vars:?}");
 	}
+}
+
+#[cfg(test)]
+mod windows_tests {
+	use super::block_vars;
 
 	#[test]
 	fn a_windows_environment_block_reads_as_its_variables() {
-		let block: Vec<u16> = "=C:=C:\\work\0Path=C:\\a;C:\\b\0EMPTY=\0X=a=b\0noequals\0\0"
+		let block: Vec<u16> = "=C:=C:\\work\0Path=C:\\a;C:\\b\0EMPTY=\0变量=a=b\0noequals\0\0"
 			.encode_utf16()
 			.collect();
 		let vars = block_vars(&block[..block.len() - 1]);
-		let expected = [("=C:", "C:\\work"), ("Path", "C:\\a;C:\\b"), ("EMPTY", ""), ("X", "a=b")];
+		let expected = [("=C:", "C:\\work"), ("Path", "C:\\a;C:\\b"), ("EMPTY", ""), ("变量", "a=b")];
 		assert_eq!(
 			vars,
 			expected

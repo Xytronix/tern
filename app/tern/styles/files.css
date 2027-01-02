@@ -1,7 +1,8 @@
-/* Files (src/view/files): the file tree pane at the stage's left edge. The stage gives up the pane's width as an inline
-   margin-left (set from Rust, 0 while hidden or overlaid; stage.css) and the pane hangs just outside it (right:100%),
-   so it keeps the stage's top and bottom under every layout's bars (the settings sheet's mirror, prefs.css). Rows are
-   the kit's .tree-row in a virtual div.rows (kit tree.css: 24px, --d indent, guides from --d, chevrons). */
+/* Files (src/view/files): the file tree pane at the stage's left edge, or its right (html.ft-right). The stage gives up
+   the pane's width as an inline margin on that side (set from Rust, 0 while hidden or overlaid; stage.css) and the pane
+   hangs just outside it (right:100%; on the right left:100%, past the Agent Inspector's column by an inline margin), so
+   it keeps the stage's top and bottom under every layout's bars (the settings sheet's mirror, prefs.css). Rows are the
+   kit's .tree-row in a virtual div.rows (kit tree.css: 24px, --d indent, guides from --d, chevrons). */
 
 @layer defaults {
 	@scope (.ft) {
@@ -59,6 +60,15 @@
 		zoom: var(--tn-zoom, 1);
 	}
 	.ft {
+		html.ft-right & {
+			right: auto;
+			left: 100%;
+			box-shadow: inset 1px 0 0 var(--l2);
+			/* the sidebar glyph's column stands where the pane does */
+			.ft-hide .ico {
+				transform: scaleX(-1);
+			}
+		}
 		html.tn-themed & {
 			background: var(--fill-1);
 		}
@@ -106,6 +116,14 @@
 				1px 0 2px light-dark(rgb(0 0 0/7%), rgb(0 0 0/40%)),
 				12px 0 28px -9px light-dark(rgb(0 0 0/20%), rgb(0 0 0/55%));
 		}
+		html.ft-over.ft-right & {
+			right: 0;
+			left: auto;
+			box-shadow:
+				0 0 0 0.5px var(--pop-edge),
+				-1px 0 2px light-dark(rgb(0 0 0/7%), rgb(0 0 0/40%)),
+				-12px 0 28px -9px light-dark(rgb(0 0 0/20%), rgb(0 0 0/55%));
+		}
 		/* with the widget bar along the window's foot, the pane is the window's own column down to that foot and the bar
 	   starts where the stage does (#widgetbar below): the pane reaches past the cards' feet by the bar's strip (its row,
 	   lift and gutter: layouts.css), and its rows dissolve before the edge, scrolling clear of it at their end */
@@ -114,8 +132,8 @@
 				var(--tn-card-in) - 26px * var(--tn-zoom, 1) - var(--tn-wg-lift) - var(--tn-inset)
 			);
 			.ft-body {
-				padding-bottom: 28px;
-				scroll-padding-bottom: 28px;
+				--ft-end: 28px;
+				scroll-padding-bottom: var(--ft-end);
 				mask-image: linear-gradient(#000 calc(100% - 28px), transparent);
 				&.scrolled {
 					mask-image: linear-gradient(
@@ -350,9 +368,8 @@
 		gap: var(--ft-hg);
 		padding-left: var(--ft-hl);
 	}
-	/* a hidden tool is also scaled to nothing (no hits over the name), once its fade out ends: by `scale`, so the
-   press keeps the button's own transform (the kit's .icon-btn). These rules set the whole transition list, so
-   they carry the kit's recipe too: the plate there at once, gone over .15s, the press let go over .3s */
+	/* A hidden tool scales to nothing once it fades out, so it takes no hits
+	   over the file name. Its glyph keeps the kit's separate press motion. */
 	.ft-hb {
 		width: var(--ft-hb);
 		height: var(--ft-hb);
@@ -364,8 +381,7 @@
 			opacity 0.15s var(--ease),
 			scale 0s 0.15s,
 			background 0.15s var(--ease),
-			color 0.15s var(--ease),
-			transform 0.3s var(--out);
+			color 0.15s var(--ease);
 	}
 	/* a tool's open menu keeps the header as it was (its menu hangs from it, menus.rs show) */
 	.ft:hover .ft-rv,
@@ -379,8 +395,7 @@
 			opacity 0.15s var(--ease),
 			scale 0s,
 			background 0.15s var(--ease),
-			color 0.15s var(--ease),
-			transform 0.3s var(--out);
+			color 0.15s var(--ease);
 	}
 	.ft .ft-hb {
 		&:hover {
@@ -388,14 +403,12 @@
 				opacity 0.15s var(--ease),
 				scale 0s,
 				background 0s,
-				color 0s,
-				transform 0.3s var(--out);
+				color 0s;
 		}
 		&:active {
 			transition:
 				opacity 0.15s var(--ease),
-				scale 0s,
-				transform 0.1s var(--out);
+				scale 0s;
 		}
 		/* holds the pressed fill while its menu is open, as the kit's .sel-btn does */
 		&[aria-expanded='true'] {
@@ -590,6 +603,8 @@
 			opacity: 0;
 			pointer-events: none;
 		}
+		&.t-changes .ft-main > .kit-bar-host,
+		&.t-refs .ft-main > .kit-bar-host,
 		&.t-changes .ft-filter,
 		&.t-refs .ft-filter,
 		&.t-changes .ft-rv:not(.ft-plugin),
@@ -683,7 +698,11 @@
 		overflow-y: auto;
 		overflow-x: hidden;
 		outline: none;
-		padding-bottom: 6px;
+		padding-bottom: var(--ft-end, 6px);
+		/* Keep room for the name field as well as the fade over the widget bar. */
+		&.naming {
+			padding-bottom: calc(var(--ft-end, 6px) + 24px);
+		}
 	}
 	/* the selection's label color changes at once (macOS source lists), only the background fades: a color transition
    would restyle the label on every frame of it; the indent is the chevron's margin (rows.rs), not kit's `--d` padding.
@@ -818,14 +837,14 @@
 		display: none;
 	}
 	/* the git mark keeps one column, the row's last (a 6px dot and its margins): the open file's dot stands before
-   it, never between it and the edge */
+   it, never between it and the edge. Its right margin clears the scrollbar's capsule (.kit-bar) */
 	.ft-st {
 		display: block;
 		flex: none;
 		order: 2;
 		width: 6px;
 		height: 6px;
-		margin: 0 1px;
+		margin: 0 6px 0 1px;
 		border-radius: 50%;
 	}
 	.ft-dot {
@@ -1307,6 +1326,10 @@
 				transparent 4px
 			);
 		}
+		html.ft-right & {
+			right: auto;
+			left: -4px;
+		}
 		html.ft-over & {
 			display: none;
 		}
@@ -1342,6 +1365,13 @@
 			background-color: var(--bg-3);
 			background-image: none;
 		}
+	}
+	/* the rows give way to it: its fill is see-through in a glass window */
+	.ft-row.pushed {
+		translate: 0 var(--tree-row-h);
+	}
+	.ft-row.renamed > :not(.tw, .ft-ic) {
+		visibility: hidden;
 	}
 	.ft-rename-msg {
 		position: absolute;

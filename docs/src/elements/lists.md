@@ -1485,7 +1485,7 @@ builder.
 | `items` | `{ PickerItem }` | `{}` | The catalog, by `id`. Replacing it rebuilds the rows |
 | `itemsAdd` | `{ PickerItem }` | none | Items added to (or replacing in) the catalog by `id` |
 | `itemsDel` | `{ string }` | none | Item ids removed from the catalog |
-| `order` | `{ string \| {group, label, count?} }` | `items` order | What to show, in order: item ids (unknown ids are skipped) and group headers. A header is any table with a `group` field; it shows `label` and an optional `count` (thousands-separated) |
+| `order` | `{ string \| {group, label, count?} }` | `items` order | What to show, in order: item ids (unknown ids are skipped) and group headers. Outside a window, each id appears only at its first position in `order` (or `items` if omitted), even across groups, with its latest catalog value. A header is any table with a `group` field; it shows `label` and an optional `count` (thousands-separated) |
 | `window` | `{at, size}` | none | `order` is entries `at … at + #order - 1` (0-based) of a list `size` long (at most 1,048,576), item ids only (needs the `window` feature). Tern lays the whole list out; the entries `order` lacks are skeleton rows as tall as `order`'s first item (an item's without a detail line when `order` is empty) that take no clicks or selection, and it sends `range` as they come into sight. Moving the window over the same list (same `size`, every entry loaded before and after the same id) keeps the rows in place: no arrival, no scroll back to the selection. `tiles` and `flow = "up"` ignore it |
 | `selected` | `string` | none | Selected item id: the selection bar, `aria-activedescendant`. With a `window` it may lie outside it: no selection shows until a window holds it, so move the window to hold the selection whenever you move the selection |
 | `current` | `{ string }` | `{}` | Item ids marked current with a check (`.cur`); while any is current every row keeps the check slot (`.has-cur`) |
@@ -1512,7 +1512,7 @@ builder.
 | `disabled` | `true` \| `string` | Dims the row (`.off`); a string is its tooltip reason. A disabled row still selects but never activates |
 | `hits` | `{ {from, to} }` | Match ranges in the label: positional pairs (JSON `[[0, 2]]`), UTF-16 `[from, to)` offsets, marked with `mark.sf-mark` |
 | `node` | `string` | `timeline`: node style `n-<node>` (`user`, `tool` with its icon, default `assistant`); also `data-node` |
-| `depth` | `number` | `tree`: indent guides |
+| `depth` | `number` | `tree`: indent guides (up to 32 per row) |
 | `open` | `boolean` | `tree`: chevron, rotated when `true`; unset is a leaf |
 | `title` | `string` | Row tooltip (also on a `bar` fact) |
 

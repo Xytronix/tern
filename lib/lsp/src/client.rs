@@ -46,9 +46,9 @@ use crate::{
 
 /// Default timeout for interactive LSP requests.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// Timeout for the `initialize` handshake (servers like rust-analyzer may index
-/// briefly).
-const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for the `initialize` handshake. Most servers answer within seconds,
+/// but `elixir-ls` first downloads and compiles itself on a new machine.
+const INIT_TIMEOUT: Duration = Duration::from_mins(3);
 /// Timeout for graceful `shutdown` before terminating the child process.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -59,6 +59,18 @@ pub enum ServerEvent {
 	Diagnostics(PublishDiagnosticsParams),
 	/// The process's transport closed unexpectedly.
 	Exited(String),
+}
+
+/// Keep asynchronous stderr out of the startup warning identity.
+pub(crate) struct StartupError {
+	pub(crate) cause:  String,
+	pub(crate) stderr: String,
+}
+
+impl From<LspError> for StartupError {
+	fn from(err: LspError) -> Self {
+		Self { cause: err.to_string(), stderr: String::new() }
+	}
 }
 
 /// Outgoing framed bytes sent to the writer thread.
@@ -138,9 +150,9 @@ impl LspClient {
 		env: Option<&[(String, String)]>,
 		events: Sender<ServerEvent>,
 		stop: &Receiver<()>,
-	) -> Result<Arc<Self>, LspError> {
+	) -> Result<Arc<Self>, StartupError> {
 		if stop.is_disconnected() {
-			return Err(LspError::Canceled);
+			return Err(LspError::Canceled.into());
 		}
 		let mut cmd = Command::new(&spec.command);
 		if let Some(vars) = env {
@@ -226,12 +238,12 @@ impl LspClient {
 							Ok(_) => {
 								let msg = line.trim_end();
 								if !msg.is_empty() {
-									tracing::debug!(server = %srv_name, stderr = %msg, "LSP stderr");
 									if let Some(tail) = tail.upgrade() {
 										let mut tail = tail.lock();
 										tail.clear();
 										tail.extend(msg.chars().take(512));
 									}
+									tracing::debug!(server = %srv_name, stderr = %msg, "LSP stderr");
 								}
 							},
 						}
@@ -271,13 +283,11 @@ impl LspClient {
 				let _ = child.kill();
 				let _ = child.wait();
 			}
-			let tail = stderr_tail.lock();
-			let detail = if tail.is_empty() {
-				err.to_string()
-			} else {
-				format!("{err}: {tail}")
-			};
-			return Err(LspError::Initialize { server: spec.name.clone(), detail });
+			let cause = LspError::Initialize { server: spec.name.clone(), detail: err.to_string() };
+			return Err(StartupError {
+				cause:  cause.to_string(),
+				stderr: stderr_tail.lock().clone(),
+			});
 		}
 		Ok(client)
 	}

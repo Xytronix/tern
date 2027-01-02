@@ -1,7 +1,10 @@
 //! Hosts: whether this machine's sessions may be shared
-//! ([`crate::settings::Settings::share_sessions`]), which machine remote
+//! ([`crate::settings::Settings::share_sessions`]) and whether it may use
+//! Stencil's relay ([`crate::settings::Settings::relay`]), which machine remote
 //! panes' browser blocks reach at `localhost`
-//! ([`crate::settings::Settings::remote_localhost`]), this Mac and the remote
+//! ([`crate::settings::Settings::remote_localhost`]), the ports forwarded
+//! for the default browser ([`forwarding`]), the STUN servers asked for
+//! direct connections ([`direct`]), this Mac and the remote
 //! hosts whose sessions join the window (connection, who acts there, rename /
 //! trust / retry / disconnect, and Update for one running an older Tern:
 //! [`crate::view::hosts::update`]), saved hosts not connected now (rename /
@@ -18,19 +21,15 @@ use std::path::PathBuf;
 
 use stencil_kit::prefs::{self as kit, actions, section};
 #[cfg(cloud)]
-use stencil_kit::prefs::{Steps, row, stepper, text};
+use stencil_kit::prefs::{Steps, stepper};
 #[cfg(native)]
-use stencil_kit::prefs::{segmented, switch};
+use stencil_kit::prefs::{segmented, switch, text};
 use stencil_ui::{Document, NodeId, Tag, ui};
-#[cfg(cloud)]
-use stencil_ui::{Event, Key};
 use tern_icons::Icon;
 
 use super::{HostSnapshot, TernPrefsModel};
 #[cfg(desktop)]
 use crate::settings::cloud::{CloudSettings, SelfHosted};
-#[cfg(desktop)]
-use crate::view::Tern;
 #[cfg(native)]
 use crate::{session::hosts::HostId, settings::RemoteLocalhost};
 use crate::{
@@ -62,7 +61,8 @@ pub(super) fn discrete(cloud: &CloudSettings) -> CloudSettings {
 
 /// Builds the page.
 pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
-	// Only a desktop serves its sessions: a browser tab and iOS are clients.
+	// Only a desktop serves its sessions and keeps the relay choice: a browser
+	// tab and iOS are clients.
 	#[cfg(desktop)]
 	{
 		let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.hosts.sharing"));
@@ -72,19 +72,26 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 			model,
 			sec,
 			&stencil_i18n::tr!("prefs.hosts.share_sessions"),
-			&if cfg!(windows) {
-				stencil_i18n::tr!(
-					"prefs.hosts.share_sessions_web",
-					machine = &crate::session::hosts::this_machine()
-				)
-			} else {
-				stencil_i18n::tr!(
-					"prefs.hosts.share_sessions_remote",
-					machine = &crate::session::hosts::this_machine()
-				)
-			},
+			&stencil_i18n::tr!(
+				"prefs.hosts.share_sessions_remote",
+				machine = &crate::session::hosts::this_machine()
+			),
 			|s| s.share_sessions,
 			|s, v| s.share_sessions = v,
+		);
+		// Not tied to sharing: it also governs connecting to other hosts.
+		switch(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.hosts.relay"),
+			&stencil_i18n::tr!(
+				"prefs.hosts.relay_help",
+				machine = &crate::session::hosts::this_machine()
+			),
+			|s| s.relay,
+			|s, v| s.relay = v,
 		);
 	}
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.hosts.connected"));
@@ -123,6 +130,9 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 			|s| s.remote_localhost,
 			|s, v| s.remote_localhost = v,
 		);
+		#[cfg(desktop)]
+		forwarding(doc, prefs, model);
+		direct(doc, prefs, model);
 		let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.hosts.notices"));
 		switch(
 			doc,
@@ -154,6 +164,18 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 	cloud(doc, prefs, model);
 }
 
+/// Marks host row `ph` `below` while its buttons `acts` do not fit beside
+/// `who`, its name and status: the stylesheet shows the icon buttons there
+/// without a hover, which would leave their line blank. A `@container` query
+/// cannot tell: where a row wraps depends on its button's label and the font,
+/// not on the row's width alone.
+fn mark_below(doc: &mut Document, ph: NodeId, who: NodeId, acts: NodeId) {
+	doc.observe_size(ph, move |doc, ph, _| {
+		let below = doc.rect_now(acts).raw().y >= doc.rect_now(who).raw().bottom();
+		doc.toggle_class(ph, "below", below);
+	});
+}
+
 /// One connected (or connecting) host's row.
 fn host(
 	doc: &mut Document,
@@ -169,6 +191,7 @@ fn host(
 		address.clone()
 	};
 	let mut dot = NodeId::default();
+	let mut who = NodeId::default();
 	let mut sub = NodeId::default();
 	let mut acts = NodeId::default();
 	let ph = doc.create(Tag::Div);
@@ -176,13 +199,14 @@ fn host(
 	ui!(patch doc, ph =>
 		<div class="tn-ph">
 			<span ref={&mut dot}/>
-			<div class="tn-ph-who">
+			<div ref={&mut who} class="tn-ph-who">
 				<div class="t"><span class="nm">{name.clone()}</span><span class="dim">{where_}</span></div>
 				<div ref={&mut sub} class="s"/>
 			</div>
-			<div ref={&mut acts} class="tn-ph-acts"/>
+			<div ref={&mut acts} class="tn-ph-acts acts"/>
 		</div>
 	);
+	mark_below(doc, ph, who, acts);
 	set_dot(doc, dot, state);
 	let line = match (state, identity) {
 		(HostState::Connected, Some(chain)) => chain.clone(),
@@ -209,6 +233,13 @@ fn host(
 	};
 	doc.set_text(sub, &line);
 	doc.set_attr(sub, "title", line);
+	// A browser tab has no remote hosts: its one host is the page's.
+	#[cfg(native)]
+	if !local {
+		let icons = icon_group(doc, acts);
+		toggles(doc, prefs, model, icons, address, name);
+		remote_actions(doc, icons, row.id, name);
+	}
 	#[cfg(desktop)]
 	if let Some(upgrade) = upgrade {
 		let id = row.id;
@@ -223,6 +254,7 @@ fn host(
 				name = name.as_str(),
 			),
 		};
+		doc.add_class(ph, "labeled");
 		let btn = doc.create(Tag::Button);
 		doc.append(acts, btn);
 		ui!(patch doc, btn =>
@@ -230,11 +262,9 @@ fn host(
 				on:click={move |doc: &mut Document, _| crate::view::defer(doc, move |app| crate::view::hosts::update::start(app, id))}><i:download/>{stencil_i18n::tr!("prefs.hosts.update")}</button>
 		);
 	}
-	// A browser tab has no remote hosts: its one host is the page's.
 	#[cfg(native)]
 	if !local {
-		toggles(doc, prefs, model, acts, address, name);
-		remote_actions(doc, acts, row.id, name, state);
+		attention(doc, ph, acts, row.id, state);
 	}
 }
 
@@ -247,37 +277,31 @@ fn toggles(
 	doc: &mut Document,
 	prefs: kit::Prefs,
 	model: &TernPrefsModel,
-	acts: NodeId,
+	icons: NodeId,
 	address: &str,
 	name: &str,
 ) {
 	let quiet = model.host_quiet(address);
-	let (label, title) = if quiet {
-		(
-			stencil_i18n::tr!(
-				"prefs.hosts.show_notices_for_name",
-				name = stencil_i18n::Arg::display(&(name))
-			),
-			stencil_i18n::tr!(
-				"prefs.hosts.name_s_notices_are_quiet_its_status",
-				name = stencil_i18n::Arg::display(&(name))
-			),
+	// The names stay the same in both positions: `aria-pressed` tells them
+	// apart.
+	let label = stencil_i18n::tr!(
+		"prefs.hosts.quiet_notices_for_name",
+		name = stencil_i18n::Arg::display(&(name))
+	);
+	let title = if quiet {
+		stencil_i18n::tr!(
+			"prefs.hosts.name_s_notices_are_quiet_its_status",
+			name = stencil_i18n::Arg::display(&(name))
 		)
 	} else {
-		(
-			stencil_i18n::tr!(
-				"prefs.hosts.quiet_notices_for_name",
-				name = stencil_i18n::Arg::display(&(name))
-			),
-			stencil_i18n::tr!(
-				"prefs.hosts.quiet_name_s_notices_no_notice_when",
-				name = stencil_i18n::Arg::display(&(name))
-			),
+		stencil_i18n::tr!(
+			"prefs.hosts.quiet_name_s_notices_no_notice_when",
+			name = stencil_i18n::Arg::display(&(name))
 		)
 	};
 	let target = address.to_owned();
 	let r = doc.create(Tag::Button);
-	doc.append(acts, r);
+	doc.append(icons, r);
 	ui!(patch doc, r =>
 		<button class="icon-btn" aria-pressed={quiet.to_string()} aria-label={label} title={title}
 			on:click={move |doc, _| {
@@ -296,34 +320,26 @@ fn toggles(
 	#[cfg(hosts)]
 	{
 		let private = model.host_private(address);
-		let (label, title) = if private {
-			(
-				stencil_i18n::tr!(
-					"prefs.hosts.share_name_with_devices_that_connect_here",
-					name = stencil_i18n::Arg::display(&(name))
-				),
-				stencil_i18n::tr!(
-					"prefs.hosts.local_name_hint",
-					name = name,
-					machine = &crate::session::hosts::this_machine()
-				),
+		let label = stencil_i18n::tr!(
+			"prefs.hosts.keep_name_local",
+			name = name,
+			machine = &crate::session::hosts::this_machine()
+		);
+		let title = if private {
+			stencil_i18n::tr!(
+				"prefs.hosts.local_name_hint",
+				name = name,
+				machine = &crate::session::hosts::this_machine()
 			)
 		} else {
-			(
-				stencil_i18n::tr!(
-					"prefs.hosts.keep_name_local",
-					name = name,
-					machine = &crate::session::hosts::this_machine()
-				),
-				stencil_i18n::tr!(
-					"prefs.hosts.phones_and_computers_that_connect_here_are",
-					name = stencil_i18n::Arg::display(&name)
-				),
+			stencil_i18n::tr!(
+				"prefs.hosts.phones_and_computers_that_connect_here_are",
+				name = stencil_i18n::Arg::display(&name)
 			)
 		};
 		let target = address.to_owned();
 		let r = doc.create(Tag::Button);
-		doc.append(acts, r);
+		doc.append(icons, r);
 		ui!(patch doc, r =>
 			<button class="icon-btn" aria-pressed={private.to_string()} aria-label={label} title={title}
 				on:click={move |doc, _| {
@@ -363,13 +379,13 @@ fn shared(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel) {
 		let ph = doc.create(Tag::Div);
 		doc.append(list, ph);
 		ui!(patch doc, ph =>
-			<div class="tn-ph off">
+			<div class="tn-ph off labeled">
 				<span class="tn-hdot" aria-hidden="true"/>
 				<div class="tn-ph-who">
 					<div class="t"><span class="nm">{offer.name.clone()}</span><span class="dim">{offer.address.clone()}</span></div>
 					<div class="s">{stencil_i18n::tr!("prefs.hosts.saved_on_from", from = stencil_i18n::Arg::display(&(from)))}</div>
 				</div>
-				<div ref={&mut acts} class="tn-ph-acts"/>
+				<div ref={&mut acts} class="tn-ph-acts acts"/>
 			</div>
 		);
 		let offer = offer.clone();
@@ -390,18 +406,13 @@ fn shared(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel) {
 	}
 }
 
-/// A remote host's Trust key / Retry and Disconnect buttons.
+/// A remote host's Trust key or Retry button in `acts`, its row `ph` marked
+/// `labeled` for it.
 #[cfg(native)]
-fn remote_actions(doc: &mut Document, acts: NodeId, id: HostId, name: &str, state: &HostState) {
-	let (label, icon_title) = (
-		stencil_i18n::tr!("prefs.hosts.disconnect_name", name = stencil_i18n::Arg::display(&(name))),
-		stencil_i18n::tr!(
-			"prefs.hosts.disconnect_name_and_forget_it",
-			name = stencil_i18n::Arg::display(&(name))
-		),
-	);
+fn attention(doc: &mut Document, ph: NodeId, acts: NodeId, id: HostId, state: &HostState) {
 	match state {
 		HostState::Verify(_) => {
+			doc.add_class(ph, "labeled");
 			let btn = doc.create(Tag::Button);
 			doc.append(acts, btn);
 			ui!(patch doc, btn =>
@@ -409,6 +420,7 @@ fn remote_actions(doc: &mut Document, acts: NodeId, id: HostId, name: &str, stat
 			);
 		},
 		HostState::Failed(_) => {
+			doc.add_class(ph, "labeled");
 			let btn = doc.create(Tag::Button);
 			doc.append(acts, btn);
 			ui!(patch doc, btn =>
@@ -417,9 +429,27 @@ fn remote_actions(doc: &mut Document, acts: NodeId, id: HostId, name: &str, stat
 		},
 		_ => {},
 	}
+}
+
+/// The icon buttons' group in a host row's `acts`, before its labeled button,
+/// which ends the row: they share a line, beside it or above it, in the order
+/// Tab goes.
+#[cfg(native)]
+fn icon_group(doc: &mut Document, acts: NodeId) -> NodeId {
+	let icons = doc.create(Tag::Div);
+	doc.append(acts, icons);
+	ui!(patch doc, icons => <div class="tn-ph-icons"/>);
+	icons
+}
+
+/// A remote host's Rename and Disconnect buttons, in `icons`.
+#[cfg(native)]
+fn remote_actions(doc: &mut Document, icons: NodeId, id: HostId, name: &str) {
+	let label =
+		stencil_i18n::tr!("prefs.hosts.disconnect_name", name = stencil_i18n::Arg::display(&(name)));
 	let current = name.to_owned();
 	let rename_btn = doc.create(Tag::Button);
-	doc.append(acts, rename_btn);
+	doc.append(icons, rename_btn);
 	ui!(patch doc, rename_btn =>
 		<button class="icon-btn" aria-label={stencil_i18n::tr!("prefs.hosts.rename_name", name = stencil_i18n::Arg::display(&(name)))} title={RENAME_TITLE}
 			on:click={move |doc: &mut Document, ev| {
@@ -429,9 +459,9 @@ fn remote_actions(doc: &mut Document, acts: NodeId, id: HostId, name: &str, stat
 			}}><i:pen/></button>
 	);
 	let disc_btn = doc.create(Tag::Button);
-	doc.append(acts, disc_btn);
+	doc.append(icons, disc_btn);
 	ui!(patch doc, disc_btn =>
-		<button class="icon-btn" aria-label={label} title={icon_title}
+		<button class="icon-btn" aria-label={label.clone()} title={label}
 			on:click={move |doc: &mut Document, _| crate::view::defer(doc, move |app| crate::view::hosts::disconnect(app, id))}><i:x/></button>
 	);
 }
@@ -440,8 +470,8 @@ fn remote_actions(doc: &mut Document, acts: NodeId, id: HostId, name: &str, stat
 #[cfg(native)]
 const RENAME_TITLE: &str = "Rename: only what Tern shows; no reconnect, the key stays trusted";
 
-/// Hosts saved for relaunch but not in the window now (reconnecting at
-/// launch is off, or they were never reached), each with Rename, Connect and
+/// Hosts saved for relaunch but not in the window now (disconnected, never
+/// reached, or reconnecting at launch is off), each with Rename, Connect and
 /// Forget (which asks first: `crate::view::hosts::forget_saved`).
 #[cfg(native)]
 fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: NodeId) {
@@ -455,19 +485,21 @@ fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: No
 		if shown.contains(&address.as_str()) {
 			continue;
 		}
+		let mut who = NodeId::default();
 		let mut acts = NodeId::default();
 		let ph = doc.create(Tag::Div);
 		doc.append(list, ph);
 		ui!(patch doc, ph =>
-			<div class="tn-ph off">
+			<div class="tn-ph off labeled">
 				<span class="tn-hdot" aria-hidden="true"/>
-				<div class="tn-ph-who">
+				<div ref={&mut who} class="tn-ph-who">
 					<div class="t"><span class="nm">{name.clone()}</span><span class="dim">{address.clone()}</span></div>
 					<div class="s">{stencil_i18n::tr!("prefs.hosts.saved_not_connected")}</div>
 				</div>
-				<div ref={&mut acts} class="tn-ph-acts"/>
+				<div ref={&mut acts} class="tn-ph-acts acts"/>
 			</div>
 		);
+		mark_below(doc, ph, who, acts);
 		let current = name.clone();
 		let label =
 			stencil_i18n::tr!("prefs.hosts.rename_name", name = stencil_i18n::Arg::display(&(name)));
@@ -479,9 +511,10 @@ fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: No
 		);
 		let (gone, gone_name) = (spec.clone(), name.clone());
 		let target = spec;
-		toggles(doc, prefs, model, acts, &address, &name);
+		let icons = icon_group(doc, acts);
+		toggles(doc, prefs, model, icons, &address, &name);
 		let rename_btn = doc.create(Tag::Button);
-		doc.append(acts, rename_btn);
+		doc.append(icons, rename_btn);
 		ui!(patch doc, rename_btn =>
 			<button class="icon-btn" aria-label={label} title={RENAME_TITLE}
 				on:click={move |doc: &mut Document, ev| {
@@ -491,22 +524,23 @@ fn saved(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, list: No
 					crate::view::defer(doc, move |app| crate::view::menus::rename_saved_host(app, anchor, target, &current));
 				}}><i:pen/></button>
 		);
-		let conn_btn = doc.create(Tag::Button);
-		doc.append(acts, conn_btn);
-		ui!(patch doc, conn_btn =>
-			<button class="btn sm" on:click={move |doc: &mut Document, _| {
-				let address = address.clone();
-				crate::view::defer(doc, move |app| crate::view::hosts::connect_saved(app, &address));
-			}}><i:server/>{stencil_i18n::tr!("prefs.hosts.connect")}</button>
-		);
 		let forget_btn = doc.create(Tag::Button);
-		doc.append(acts, forget_btn);
+		doc.append(icons, forget_btn);
 		ui!(patch doc, forget_btn =>
 			<button class="icon-btn" aria-label={forget} title={forget_title}
 				on:click={move |doc: &mut Document, _| {
 					let (gone, gone_name) = (gone.clone(), gone_name.clone());
 					crate::view::defer(doc, move |app| crate::view::hosts::forget_saved(app, &gone, &gone_name));
 				}}><i:trash/></button>
+		);
+		let to = address.clone();
+		let conn_btn = doc.create(Tag::Button);
+		doc.append(acts, conn_btn);
+		ui!(patch doc, conn_btn =>
+			<button class="btn sm" on:click={move |doc: &mut Document, _| {
+				let address = to.clone();
+				crate::view::defer(doc, move |app| crate::view::hosts::connect_saved(app, &address));
+			}}><i:server/>{stencil_i18n::tr!("prefs.hosts.connect")}</button>
 		);
 	}
 }
@@ -520,6 +554,42 @@ fn known_path(model: &TernPrefsModel) -> Option<PathBuf> {
 			.then(crate::daemon::remote::known_hosts_path)
 			.flatten()
 	})
+}
+
+/// Direct connections: whether the built-in STUN servers tell this device's
+/// public address, else which do (nobody when the list is empty).
+#[cfg(native)]
+fn direct(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
+	use stencil_i18n::tr;
+
+	let sec = section(doc, prefs, &tr!("prefs.hosts.direct_connections"));
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&tr!("prefs.hosts.built_in_stun_servers"),
+		&tr!("prefs.hosts.built_in_stun_servers_hint"),
+		|s| s.stun_servers.is_none(),
+		|s, v| s.stun_servers = (!v).then(Vec::new),
+	);
+	if model.settings.stun_servers.is_some() {
+		text(
+			doc,
+			prefs,
+			model,
+			sec,
+			&tr!("prefs.hosts.your_stun_servers"),
+			&tr!("prefs.hosts.your_stun_servers_hint"),
+			"stun.example.com stun.example.net:3479",
+			|s| {
+				s.stun_servers
+					.as_ref()
+					.map_or_default(|servers| servers.join(" "))
+			},
+			|s, v| s.stun_servers = Some(v.split_whitespace().map(str::to_owned).collect()),
+		);
+	}
 }
 
 /// Send to cloud: who runs the machine (and, self-hosted, where and with
@@ -661,58 +731,7 @@ fn self_hosted(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 		|s| s.cloud.self_hosted.sandbox_url.clone(),
 		|s, v| v.trim().clone_into(&mut s.cloud.self_hosted.sandbox_url),
 	);
-	// The key never touches settings.json: the field only writes it to the
-	// secret store, and the row shows whether one is there (read once, off
-	// the UI thread: the keychain may block).
-	if model.api_key_saved.is_none() && !model.api_key_busy {
-		crate::view::defer(doc, |app| key_op(app, KeyOp::Read));
-	}
-	let (saved, busy) = (model.api_key_saved, model.api_key_busy);
-	let hint = match saved {
-		Some(true) => stencil_i18n::tr!("prefs.hosts.saved_in_your_keychain_type_a_new"),
-		Some(false) => stencil_i18n::tr!("prefs.hosts.saved_in_your_keychain_never_in_settings"),
-		None => stencil_i18n::tr!("prefs.hosts.reading_your_keychain"),
-	};
-	let ctl = row(doc, prefs, sec, &stencil_i18n::tr!("prefs.hosts.api_key"), &hint);
-	let placeholder = if saved == Some(true) {
-		stencil_i18n::tr!("prefs.hosts.saved_type_to_replace")
-	} else {
-		stencil_i18n::tr!(
-			"prefs.hosts.paste_key_then",
-			shortcut = crate::view::keymap::chord_label("enter")
-		)
-		.into()
-	};
-	let input = doc.create(Tag::Input);
-	doc.append(ctl, input);
-	ui!(patch doc, input =>
-		<input class="pf-in" type="password" placeholder={placeholder.clone()} autocomplete="off"
-			spellcheck="false" aria-label={stencil_i18n::tr!("prefs.hosts.api_key")} title={stencil_i18n::tr!(
-				"prefs.hosts.api_key_2",
-				shortcut = crate::view::keymap::chord_label("enter")
-			)}
-			on:keydown={move |doc: &mut Document, ev: &mut Event| {
-				if ev.key != Some(Key::Enter) {
-					return;
-				}
-				ev.prevent();
-				let key = doc.input_value(ev.current).trim().to_owned();
-				let busy = super::with_model(doc, prefs, |m| m.api_key_busy);
-				if key.is_empty() || busy {
-					return;
-				}
-				doc.set_input_value(ev.current, "");
-				crate::view::defer(doc, move |app| key_op(app, KeyOp::Store(key)));
-			}}/>
-	);
-	if saved == Some(true) && !busy {
-		let btn = doc.create(Tag::Button);
-		doc.append(ctl, btn);
-		ui!(patch doc, btn =>
-			<button class="btn sm" title={stencil_i18n::tr!("prefs.hosts.clear_the_saved_api_key")} aria-label={stencil_i18n::tr!("prefs.hosts.clear_api_key")}
-				on:click={|doc: &mut Document, _| crate::view::defer(doc, |app| key_op(app, KeyOp::Clear))}>{stencil_i18n::tr!("prefs.hosts.clear")}</button>
-		);
-	}
+	super::secret::row(doc, prefs, model, sec, super::secret::Secret::ApiKey);
 	text(
 		doc,
 		prefs,
@@ -733,94 +752,60 @@ fn self_hosted(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel
 	}
 }
 
-/// What the Cloud section knows of the self-hosted API key in the secret
-/// store ([`API_KEY_ACCOUNT`](crate::settings::cloud::API_KEY_ACCOUNT)):
-/// never the key itself, only whether one is saved.
+/// Port forwarding: whether a click on a remote pane's `localhost` link
+/// forwards its port and opens it in the default browser, and the ports
+/// forwarded now, each opened there again or stopped.
 #[cfg(desktop)]
-#[derive(Default)]
-pub struct ApiKey {
-	/// Whether a key is saved; `None` until the first read lands.
-	saved:   Option<bool>,
-	/// The running read, store or clear: whether a key is saved after it.
-	running: Option<flume::Receiver<Result<bool, String>>>,
-}
+fn forwarding(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
+	use stencil_i18n::{Arg, tr};
+	use stencil_kit::prefs::EditableList;
 
-#[cfg(cloud)]
-impl ApiKey {
-	/// Current `(saved, busy)` state for the model snapshot.
-	pub(super) fn status(&self) -> (Option<bool>, bool) {
-		(self.saved, self.running.is_some())
-	}
-}
-
-/// What to do with the API key in the secret store.
-#[cfg(cloud)]
-enum KeyOp {
-	/// See whether one is saved.
-	Read,
-	/// Save this one.
-	Store(String),
-	/// Delete it.
-	Clear,
-}
-
-/// Runs `op` against the secret store on a thread (calls may block on the
-/// keychain); [`poll`] applies the outcome. One at a time.
-#[cfg(cloud)]
-fn key_op(app: &mut Tern, op: KeyOp) {
-	use crate::settings::cloud::API_KEY_ACCOUNT;
-	if app.prefs.api_key.running.is_some() {
-		return;
-	}
-	let (tx, rx) = flume::bounded(1);
-	let wake = app.service_wake(crate::view::services::Capability::Prefs);
-	let secrets = stencil_secrets::secrets();
-	let spawned =
-		stencil_thread::Builder::new("tern-api-key", stencil_thread::Qos::User).spawn(move || {
-			let result = match op {
-				KeyOp::Read => secrets.get(API_KEY_ACCOUNT).map(|k| k.is_some()),
-				KeyOp::Store(key) => secrets.set(API_KEY_ACCOUNT, key.as_bytes()).map(|()| true),
-				KeyOp::Clear => secrets.delete(API_KEY_ACCOUNT).map(|_| false),
-			};
-			let _ = tx.send(result.map_err(|e| e.to_string()));
-			wake.wake();
-		});
-	if let Err(error) = spawned {
-		tracing::warn!(%error, "cannot start the API key worker");
-		return;
-	}
-	app.prefs.api_key.running = Some(rx);
-}
-
-/// Applies a finished API key read, store or clear: the row shows the new
-/// state; a failure says so in a toast.
-#[cfg(desktop)]
-pub fn poll(app: &mut Tern) {
-	let Some(rx) = &app.prefs.api_key.running else {
-		return;
-	};
-	let result = match rx.try_recv() {
-		Ok(result) => result,
-		Err(flume::TryRecvError::Empty) => return,
-		Err(_) => Err(stencil_i18n::tr!("prefs.hosts.the_keychain_call_stopped").into_owned()),
-	};
-	app.prefs.api_key.running = None;
-	match result {
-		Ok(saved) => app.prefs.api_key.saved = Some(saved),
-		Err(error) => {
-			tracing::warn!(%error, "E2B API key in the secret store");
-			// Unknown after a failed read; unchanged after a failed write.
-			app.prefs.api_key.saved.get_or_insert(false);
-			stencil_kit::toast_level(
-				&mut app.ui,
-				stencil_kit::ToastLevel::Error,
-				&stencil_i18n::tr!("prefs.hosts.cannot_reach_your_keychain"),
-				&error,
+	let sec = section(doc, prefs, &tr!("prefs.hosts.port_forwarding"));
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&tr!("prefs.hosts.forward_remote_localhost_links"),
+		&tr!(
+			"prefs.hosts.forward_remote_localhost_links_hint",
+			modifier = Arg::display(&super::pages::modifier(|m| &mut m.alt))
+		),
+		|s| s.forward_localhost_links,
+		|s, v| s.forward_localhost_links = v,
+	);
+	let count = model.hosts.iter().map(|host| host.forwards.len()).sum();
+	let list = EditableList::mount(doc, sec, count, &tr!("prefs.hosts.no_ports_forwarded"));
+	for host in model.hosts.iter() {
+		for port in &host.forwards {
+			let (id, address) = (host.id, port.address());
+			let row = list.row(doc, "tn-pk");
+			ui!(patch doc, row =>
+				<div class="pf-item tn-pk">
+					<i:forward/>
+					<span class="tn-pk-host" title={host.name.clone()}>{host.name.clone()}</span>
+					<span class="tn-pk-fp">{format!("{address} → localhost:{}", port.local)}</span>
+				</div>
 			);
-		},
+			let label = tr!("prefs.hosts.open_forwarded_port", address = Arg::display(&address));
+			let url = format!("http://{address}/");
+			EditableList::action(doc, row, Icon::Open, &label, &label, move |doc: &mut Document| {
+				let url = url.clone();
+				crate::view::defer(doc, move |app| {
+					crate::view::browser::open_forwarded(app, id, &url);
+				});
+			});
+			let label = tr!("prefs.hosts.stop_forwarded_port", address = Arg::display(&address));
+			let port = port.clone();
+			EditableList::action(doc, row, Icon::X, &label, &label, move |doc: &mut Document| {
+				let port = port.clone();
+				crate::view::defer(doc, move |app| {
+					app.session.stop_forward(id, &port);
+					app.render();
+				});
+			});
+		}
 	}
-	super::refresh(app);
-	app.render();
 }
 
 /// The pinned host keys, each with Forget.

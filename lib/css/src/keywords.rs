@@ -33,8 +33,8 @@ macro_rules! keywords {
 			/// Looks a keyword up by spelling (ASCII case-insensitive).
 			#[must_use]
 			pub fn from_name(name: &str) -> Option<Self> {
-				let lower = name.to_ascii_lowercase();
-				match lower.as_str() {
+				let mut buf = [0u8; 64];
+				match crate::ascii_lower(name, &mut buf)? {
 					$($name => Some(Self::$variant),)*
 					_ => None,
 				}
@@ -359,6 +359,9 @@ keywords! {
 	SubpixelAntialiased => "subpixel-antialiased",
 	// -stencil-text-snap
 	Pixel => "pixel",
+	// -stencil-hidden-text (with `normal`)
+	Mark => "mark",
+	MarkAll => "mark-all",
 	// -stencil-ellipsis-at (with `end`, `middle`)
 	Path => "path",
 	// font-variant-ligatures (with `normal`, `none`)

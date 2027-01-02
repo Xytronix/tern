@@ -57,7 +57,8 @@
 //! stays text. `[INFERENCE]` in prose is an [`Inline::Pill`],
 //! `[INFERENCE: note]` an [`Inline::Note`].
 //!
-//! Link fragments name headings by GitHub's anchors ([`anchor`]).
+//! Link fragments name headings by GitHub's anchors ([`anchor`]). [`targets()`]
+//! lists what a document's images and links point at.
 //!
 //! Editing (feature `editor`): `edit` is the rich Markdown editor — an
 //! immutable document tree of blocks and marked inline content over this
@@ -73,6 +74,7 @@ mod block;
 mod chunk;
 mod content;
 mod diffs;
+mod direction;
 mod directive;
 #[cfg(feature = "editor")]
 pub mod edit;
@@ -85,6 +87,7 @@ mod map;
 pub mod markup;
 mod math;
 mod tag;
+mod targets;
 pub mod tsv;
 
 use std::borrow::Cow;
@@ -93,6 +96,7 @@ use stencil_color::Rgba8;
 
 pub use self::{
 	backticks::{BacktickRun, backtick_runs, code_paragraphs, escaped},
+	block::{OrderedMarker, follows_list_item, in_code_block, ordered_marker},
 	chunk::{ChunkIter, Definitions, chunk_iter, chunks, definitions},
 	diffs::{DiffFile, DiffHunk, DiffLine, DiffLineKind, diff_files},
 	inline::{InlineMark, InlineMarks, Schemes, plain},
@@ -100,6 +104,7 @@ pub use self::{
 	map::{AtomKind, BlockKind, BlockSpan, Marks, Pair, Pos, Run, RunKind, SourceMap},
 	math::{Math, Span as MathSpan},
 	tag::{HtmlToken, TagKind, html_tag, html_tokens, is_void, needs_closing, open_elements},
+	targets::targets,
 };
 
 /// Open containers ([`Block::Quote`], lists, their items, directives)
@@ -305,6 +310,13 @@ pub enum Block<'a> {
 }
 
 impl<'a> Block<'a> {
+	/// Whether the block's prose reads right to left: the side a list hangs its
+	/// markers on. Its first strong letter tells, passing over what is not
+	/// prose, such as code, math and image names.
+	pub fn reads_rtl(&self) -> bool {
+		direction::block(self).unwrap_or(false)
+	}
+
 	/// Calls `f` with each run of blocks nested in this one, in document
 	/// order: list items', a quote's, callout's or fold's body, every pane's,
 	/// step's and tile's blocks, a tree's nodes' blocks (nested nodes after
@@ -439,6 +451,15 @@ pub struct TreeNode<'a> {
 /// localized.
 pub fn tab_label(n: usize) -> String {
 	stencil_i18n::tr!("block.tab", n = n)
+}
+
+/// Digits past the first in the last number of an ordered list of `items`
+/// counting from `start`; `None` when every number has one digit. The reader
+/// and the editor both widen a list by them: its numbers hang beside the
+/// items in a gutter that fits one digit.
+pub fn extra_digits(start: u64, items: usize) -> Option<u32> {
+	let last = start.saturating_add((items as u64).saturating_sub(1));
+	last.checked_ilog10().filter(|&extra| extra > 0)
 }
 
 /// The summary of a fold written without one: `Details`, localized.

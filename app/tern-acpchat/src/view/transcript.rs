@@ -28,35 +28,51 @@ use crate::{
 /// keyed by its first read; a subagent's call sits in its parent's
 /// agent node (`<parent>/agent`, or `<parent>/<thread>` for a Codex collab
 /// call with one receiver), a child of any other call (fast-agent's
-/// `parentToolCallId`) directly in its parent's card. `None` for an unknown
+/// `parentToolCallId`) directly in its parent's card. A call nested past
+/// `MAX_NESTING` sits in the innermost card that nests. `None` for an unknown
 /// call.
 pub fn tool_node(transcript: &Transcript, id: &str) -> Option<String> {
-	let tool = transcript.tool(id)?;
-	if let Some(parent) = &tool.parent {
-		let card = tool_node(transcript, parent)?;
-		let parent = transcript.tool(parent)?;
-		if parent.name != "task" {
-			// Other calls draw their children after their own body.
-			return Some(format!("{card}.{}", tools::key(id)));
+	let path = transcript.card_path(id);
+	let mut node = block_node(transcript, &path.first()?.id)?;
+	for [parent, call] in path.array_windows() {
+		if let Some(agent) = agent_key(parent) {
+			node.push('.');
+			node.push_str(&agent);
 		}
-		let input = |key: &str| parent.raw_input.as_ref().and_then(|i| i.get(key));
-		if input("receiverThreadIds").is_none() && input("agentThreadId").is_none() {
-			return Some(format!("{card}.{}/agent.{}", parent.id, tools::key(id)));
-		}
-		let legacy = input("agentThreadId")
-			.and_then(serde_json::Value::as_str)
-			.filter(|t| !t.is_empty());
-		let threads: Vec<&str> = match legacy {
-			Some(thread) => vec![thread],
-			None => input("receiverThreadIds")
-				.and_then(serde_json::Value::as_array)
-				.map_or_default(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect()),
-		};
-		return Some(match threads[..] {
-			[thread] => format!("{card}.{}/{thread}.{}", parent.id, tools::key(id)),
-			_ => format!("{card}.{}", tools::key(id)),
-		});
+		node.push('.');
+		node.push_str(&tools::key(&call.id));
 	}
+	Some(node)
+}
+
+/// The key of the agent node `parent`'s child calls draw in; `None` when they
+/// draw directly in its card.
+fn agent_key(parent: &Tool) -> Option<String> {
+	if parent.name != "task" {
+		// Other calls draw their children after their own body.
+		return None;
+	}
+	let input = |key: &str| parent.raw_input.as_ref().and_then(|i| i.get(key));
+	if input("receiverThreadIds").is_none() && input("agentThreadId").is_none() {
+		return Some(format!("{}/agent", parent.id));
+	}
+	let legacy = input("agentThreadId")
+		.and_then(serde_json::Value::as_str)
+		.filter(|t| !t.is_empty());
+	let threads: Vec<&str> = match legacy {
+		Some(thread) => vec![thread],
+		None => input("receiverThreadIds")
+			.and_then(serde_json::Value::as_array)
+			.map_or_default(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect()),
+	};
+	match threads[..] {
+		[thread] => Some(format!("{}/{thread}", parent.id)),
+		_ => None,
+	}
+}
+
+/// The node id of the block drawing top-level call `id`.
+fn block_node(transcript: &Transcript, id: &str) -> Option<String> {
 	transcript.items().iter().find_map(|item| {
 		let Entry::Turn(turn) = &item.entry else {
 			return None;
@@ -100,12 +116,14 @@ pub fn entry(
 	item: &Item,
 	key: &str,
 	cx: &Context<'_>,
+	assignments: impl Iterator<Item = (usize, Node<Msg>)>,
 ) -> Vec<Node<Msg>> {
 	let node = match &item.entry {
-		Entry::Turn(turn) => return self::turn(transcript, turn, item.id, key, cx),
+		Entry::Turn(turn) => return self::turn(transcript, turn, item.id, key, cx, assignments),
 		Entry::Welcome => super::welcome::node(key, cx),
-		Entry::News(None) => return Vec::new(),
+		Entry::News(None) => return assignments.map(|(_, node)| node).collect(),
 		Entry::News(Some(notes)) => super::news::node(transcript, notes, item.id, key),
+		Entry::Aside(aside) => super::btw::node(aside, item.id, key),
 		Entry::User(user) => user_node(user, index, key),
 		Entry::Notice { tone, text, href } => {
 			let mut span = Span::new(text.as_str());
@@ -119,7 +137,10 @@ pub fn entry(
 		},
 		Entry::Setup { name, step, output, state } => setup_card(key, name, step, output, *state),
 	};
-	vec![node]
+	assignments
+		.map(|(_, node)| node)
+		.chain(std::iter::once(node))
+		.collect()
 }
 
 /// A prompt's card offers Edit (rewinding to it) beside Copy.
@@ -222,9 +243,10 @@ fn turn(
 	entry: u64,
 	key: &str,
 	cx: &Context<'_>,
+	assignments: impl Iterator<Item = (usize, Node<Msg>)>,
 ) -> Vec<Node<Msg>> {
 	let live = turn.status == TurnStatus::Live;
-	let tcx = tools::Cx { view: cx, transcript, folds: &transcript.folds };
+	let tcx = tools::Cx::new(cx, transcript, &transcript.folds);
 	let mut out = Layout {
 		turn:   key,
 		blocks: Vec::with_capacity(turn.blocks.len() + 2),
@@ -243,11 +265,26 @@ fn turn(
 				.into(),
 		);
 	}
+	let mut assignments = assignments.peekable();
 	let mut i = 0;
 	while i < turn.blocks.len() {
 		let at = i;
+		if assignments.peek().is_some_and(|(block, _)| *block == at) {
+			// A tool-first answer needs an assistant row for cx.agents. Reuse
+			// the empty opening reply at zero, before any blocks were laid out.
+			if at != 0 {
+				out.close();
+			}
+			while let Some((_, node)) = assignments.next_if(|(block, _)| *block == at) {
+				out.blocks.push(node);
+			}
+			out.reply(at);
+		}
 		// A run of file reads draws as one group (omp's read group).
-		let run = read_run(&turn.blocks[i..]);
+		let end = assignments
+			.peek()
+			.map_or(turn.blocks.len(), |(block, _)| *block);
+		let run = read_run(&turn.blocks[i..end]);
 		if run.len() > 1 {
 			i += run.len();
 			out.block(tools::reads(&run, &tcx));
@@ -286,6 +323,9 @@ fn turn(
 			Block::Notice(n) => out.block(notice(n, &format!("{key}-n{at}"))),
 			Block::Compaction(c) => out.block(compaction(transcript, c, cx)),
 		}
+	}
+	for (_, node) in assignments {
+		out.block(node);
 	}
 	let end = turn.blocks.len();
 	match turn.status {

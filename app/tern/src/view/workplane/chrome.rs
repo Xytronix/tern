@@ -446,7 +446,9 @@ impl SheetFace {
 		}
 		let empty = Facts::default();
 		let facts = self.facts.as_ref().map_or(&empty, |(_, facts)| facts);
-		self.live = block.working() || facts.working.is_some() || facts.running > 0;
+		// A document outlives its program as that left it.
+		self.live =
+			block.alive() && (block.working() || facts.working.is_some() || facts.running > 0);
 		if let Some(since) = block.signals.since.filter(|_| self.live) {
 			self.time = duration(Duration::try_from(now.duration_since(since)).unwrap_or_default());
 		}
@@ -482,8 +484,12 @@ impl SheetFace {
 			.iter()
 			.filter(|t| session.pane(t.pane).is_some_and(|p| p.file().is_some()))
 			.count();
-		if let Some(prompt) = facts.prompt.as_ref().or(block.agent.prompt.as_ref()) {
-			self.title.clone_from(prompt);
+		if let Some(prompt) = facts
+			.prompt
+			.as_deref()
+			.or_else(|| block.agent.prompt.as_ref().map(|p| p.text()))
+		{
+			prompt.clone_into(&mut self.title);
 		} else {
 			self.title = block.label();
 		}

@@ -10,7 +10,8 @@
 //! - Past the slop the finger pans the nearest scroll container that can move
 //!   that way (else the nearest one that could on that axis, which
 //!   rubber-bands), after a `PointerCancel` of the press — unless the document
-//!   kept the press (a prevented `PointerDown` or `PointerMove`, or
+//!   kept the press (a prevented `PointerDown` without
+//!   [`crate::Document::let_press_pan`], a prevented `PointerMove`, or
 //!   [`crate::Document::set_pointer_capture`]) or nothing scrolls there; then
 //!   the moves go on as pointer moves and the lift clicks nothing (`:active`
 //!   lets go then, unless the document kept the press from its start). A
@@ -32,6 +33,7 @@
 //!   context menu; the finger's moves extend the selection by words, and its
 //!   lift offers Copy: the host's edit menu beside the selection where it has
 //!   one ([`crate::HostCaps::edit_menus`]), else the context menu at the lift.
+//!   A view receiving [`TouchText`] actions shows a menu of its own instead.
 //!   Where selections show handles ([`crate::HostCaps::selection_handles`]) and
 //!   the host has no text interaction of its own
 //!   ([`crate::HostCaps::text_interaction`]), a press held in a text field
@@ -43,7 +45,8 @@
 //! - Where the host's text interaction edits the focused field or host text
 //!   ([`crate::Document::host_interacts`]), a press there (on the field, or
 //!   inside the host text's frame) neither moves its caret nor long-presses:
-//!   the host handles those touches. It still pans and taps.
+//!   the host handles those touches. It still pans and taps. The press that
+//!   focuses a field places its caret: the host has not seen that touch.
 //! - Contacts on distinct controls arbitrate separately. A declared
 //!   `data-gesture-drag` wins after slop on its axis (`x`, `y`, `both`) or
 //!   direction (`left`, `right`, `up`, `down`), canceling its losing
@@ -76,14 +79,14 @@
 //! - Where pens touch the screen ([`crate::HostCaps::direct_pens`]), a pen
 //!   pressed while no finger is down is such a contact as well: it taps, pans
 //!   and long-presses as the first finger does and starts no selection drag,
-//!   though it still hovers and moves the cursor; it never pinches (a finger
-//!   landing during its press is raw), and while hovering it moves as a
-//!   pointer.
+//!   though it hovers and moves the cursor until it lifts, pans or is canceled;
+//!   it never pinches (a finger landing during its press is raw), and while
+//!   hovering it moves as a pointer.
 
 use smallvec::SmallVec;
 
 use super::{
-	Drag, EventKind, Modifiers, Pointer, PointerButton, PointerType, ScrollPhase, assist,
+	Drag, EventKind, Modifiers, Pointer, PointerButton, PointerType, ScrollPhase, TouchText, assist,
 	dispatch::dispatch,
 	edit, field, focus, gesture,
 	handles::{self, Owner},
@@ -259,8 +262,9 @@ struct Pan {
 	last:    Vec2,
 	/// Finger travel past the edges ([`momentum::drag`]).
 	stretch: Vec2,
-	/// Recent finger positions with their document times (moves within one
-	/// frame share a sample).
+	/// Recent finger positions with their event times (the document's where
+	/// the host gave none): a frame may move the document clock past a move
+	/// before the lift that follows it arrives.
 	samples: momentum::Tracker,
 }
 
@@ -404,8 +408,9 @@ fn pinch_step(
 /// the search stops at a scroll container whose `overscroll-behavior` on the
 /// axis is not `auto` ([`scroll::stops_chain`], whether or not it has
 /// anything to scroll), and at an element whose `touch-action` forbids
-/// panning that axis (only containers below it may pan).
-fn pan_target(doc: &Document, from: NodeId, delta: Vec2) -> Option<NodeId> {
+/// panning that axis (only containers below it may pan), and after `within`
+/// ([`Document::let_press_pan`]).
+fn pan_target(doc: &Document, from: NodeId, delta: Vec2, within: Option<NodeId>) -> Option<NodeId> {
 	let axis = usize::from(delta[1].abs() >= delta[0].abs());
 	let d = delta[axis];
 	let moving = [axis == 0, axis == 1];
@@ -424,7 +429,7 @@ fn pan_target(doc: &Document, from: NodeId, delta: Vec2) -> Option<NodeId> {
 			}
 			edge.get_or_insert(node);
 		}
-		if scroll::stops_chain(doc, node, moving) {
+		if within == Some(node) || scroll::stops_chain(doc, node, moving) {
 			break;
 		}
 	}
@@ -589,16 +594,22 @@ pub(super) fn moved(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) ->
 				.input
 				.press
 				.filter(|press| press.pointer.id == id && doc.contains(press.target));
-			let kept = press.is_none_or(|press| press.claimed || press.explicit);
+			let kept =
+				press.is_none_or(|press| (press.claimed && press.pans.is_none()) || press.explicit);
+			let within = press.and_then(|press| press.pans);
 			let drag = (!kept)
 				.then(|| drag_owner(doc, contact.target, moved))
-				.flatten();
+				.flatten()
+				.filter(|&owner| {
+					within.is_none_or(|within| doc.inclusive_ancestors(owner).any(|n| n == within))
+				});
 			if let Some(owner) = drag {
 				pointer::award(doc, contact.target, owner, p);
 				doc.input.touch.mode = Mode::Held { id };
 				return pointer::moved(doc, hit, p);
 			}
 			if !kept
+				&& within.is_none()
 				&& let Some(edge) = contact.edge
 				&& edge.takes(moved, slop)
 				&& doc.contains(edge.strip)
@@ -613,7 +624,7 @@ pub(super) fn moved(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) ->
 			}
 			let node = press
 				.filter(|_| !kept)
-				.and_then(|press| pan_target(doc, press.target, moved));
+				.and_then(|press| pan_target(doc, press.target, moved, within));
 			let Some(node) = node else {
 				// The document keeps the press: plain moves, no tap. Past the
 				// slop it activates nothing, so it lets go of `:active`, unless
@@ -631,7 +642,7 @@ pub(super) fn moved(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) ->
 			let stretch = momentum::grab(doc, node);
 			let mut pan =
 				Pan { id, node, last: start, stretch, samples: momentum::Tracker::default() };
-			pan.samples.sample(doc.now, start);
+			pan.samples.sample(doc.input.time.unwrap_or(doc.now), start);
 			pan_to(doc, &mut pan, p.pos, ScrollPhase::Began);
 			doc.input.touch.mode = Mode::Pan(pan);
 			true
@@ -728,7 +739,7 @@ fn go_raw(doc: &mut Document, id: u32) {
 fn pan_to(doc: &mut Document, pan: &mut Pan, pos: Vec2, phase: ScrollPhase) {
 	let delta = pan.last - pos;
 	pan.last = pos;
-	pan.samples.sample(doc.now, pos);
+	pan.samples.sample(doc.input.time.unwrap_or(doc.now), pos);
 	momentum::drag(doc, pan.node, delta, &mut pan.stretch, phase);
 }
 
@@ -758,13 +769,24 @@ fn touch_selects(doc: &Document) -> bool {
 	!doc.host.caps.text_interaction && doc.host.caps.selection_handles != SelectionHandles::None
 }
 
-/// The focused input whose host text's frame holds viewport point `pos`
-/// (its taps and long presses select there, not in what lies under it).
-pub(super) fn host_frame(doc: &Document, pos: Vec2) -> Option<NodeId> {
+/// The focused input whose host text a press on `target` at viewport point
+/// `pos` lands in: inside the text's frame, and on the element drawing it (or
+/// one holding that) rather than on what lies over it, as a menu does.
+pub(super) fn host_frame(doc: &Document, target: NodeId, pos: Vec2) -> Option<NodeId> {
 	let node = doc.input.focused?;
-	doc.host_text(node)
-		.is_some_and(|text| handles::inside(text.frame, pos))
-		.then_some(node)
+	let text = doc.host_text(node)?;
+	let within = |inner, outer| doc.inclusive_ancestors(inner).any(|n| n == outer);
+	(handles::inside(text.frame, pos)
+		&& (within(target, text.element) || within(text.element, target)))
+	.then_some(node)
+}
+
+/// Whether the host's text interaction takes a touch at viewport point `pos`
+/// ([`Document::host_takes_touch`]), judged by what a finger there presses.
+pub(super) fn host_takes(doc: &Document, pos: Vec2) -> bool {
+	let hit = doc.hit_test(pos.x, pos.y);
+	let hit = Edge::at(doc, hit, pos).map_or(hit, |edge| edge.below(doc, hit, pos));
+	host_owned(doc, hit.unwrap_or_else(|| doc.root()), pos)
 }
 
 /// Whether a finger pressing `target` at viewport point `pos` presses where
@@ -775,7 +797,8 @@ pub(super) fn host_owned(doc: &Document, target: NodeId, pos: Vec2) -> bool {
 		.focused
 		.filter(|&node| doc.host_interacts(node))
 		.is_some_and(|node| {
-			host_frame(doc, pos) == Some(node) || doc.inclusive_ancestors(target).any(|n| n == node)
+			host_frame(doc, target, pos) == Some(node)
+				|| doc.inclusive_ancestors(target).any(|n| n == node)
 		})
 }
 
@@ -785,15 +808,15 @@ pub(super) fn host_owned(doc: &Document, target: NodeId, pos: Vec2) -> bool {
 /// (a word in a field or selectable text, [`pointer`]'s default action).
 /// Returns whether text was selected.
 fn double_tap(doc: &mut Document, p: PointerInput) -> bool {
-	if doc
+	let Some(press) = doc
 		.input
 		.press
-		.is_none_or(|press| press.pointer.id != p.pointer.id || press.claimed)
-	{
+		.filter(|press| press.pointer.id == p.pointer.id && !press.claimed)
+	else {
 		return false;
-	}
+	};
 	if touch_selects(doc)
-		&& let Some(node) = host_frame(doc, p.pos)
+		&& let Some(node) = host_frame(doc, press.target, p.pos)
 		&& host_text::select_word(doc, node, p.pos).is_some()
 	{
 		doc.input.touch.select = Some(Owner::Host(node));
@@ -822,6 +845,14 @@ pub(super) fn up(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) -> bo
 	}
 	let hit = contact.edge.map_or(hit, |e| e.below(doc, hit, p.pos));
 	let mode = doc.input.touch.mode.clone();
+	// A host may report the finger's travel only with its lift: past the slop
+	// that is no tap either.
+	if let Mode::Press { id: pressing, start } = mode
+		&& pressing == id
+		&& (start - p.pos).length() > doc.host.tuning.touch_slop
+	{
+		doc.deny_click();
+	}
 	match mode {
 		Mode::Press { id: pressing, .. } | Mode::Held { id: pressing } if pressing == id => {
 			let selected = doc.input.touch.select;
@@ -899,6 +930,18 @@ pub(super) fn cancel(doc: &mut Document, id: u32) -> bool {
 	}
 }
 
+/// Whether a long press on `target` at viewport point `pos` selects the
+/// document text there rather than opening the context menu.
+pub(super) fn selects_word(doc: &Document, target: NodeId, pos: Vec2) -> bool {
+	select::over_text(doc, target, pos)
+		&& !doc
+			.inclusive_ancestors(target)
+			.any(|n| edit::is_edit(doc, n))
+		&& doc
+			.closest(target, "[role=textbox],[role=searchbox]")
+			.is_none()
+}
+
 /// The held press's long-press time came: selects the word under it when it
 /// is over selectable text (or, where touch selects there, in a field or
 /// the focused input's host text), else opens the context menu with a
@@ -928,7 +971,7 @@ pub(super) fn long_press(doc: &mut Document) -> bool {
 	if touch_selects(doc) {
 		// Host text and fields select the word under the finger, which
 		// goes on extending it by words; the lift offers their edit menu.
-		if let Some(node) = host_frame(doc, press.pos)
+		if let Some(node) = host_frame(doc, press.target, press.pos)
 			&& let Some(origin) = host_text::select_word(doc, node, press.pos)
 		{
 			doc.input.drag = Some(Drag::Host { node, origin });
@@ -944,6 +987,7 @@ pub(super) fn long_press(doc: &mut Document) -> bool {
 				focus::set_focus(doc, Some(node), focus::FocusType::Mouse);
 			}
 			if let Some(drag) = field::select_word(doc, node, press.pos) {
+				handles::arm_field(doc, node);
 				doc.input.drag = Some(drag);
 				doc.input.touch.select = Some(Owner::Field(node));
 				return true;
@@ -954,17 +998,12 @@ pub(super) fn long_press(doc: &mut Document) -> bool {
 	// click does, and goes on extending it by words; editors (edit
 	// contexts, and text boxes a view edits itself, `role=textbox`) keep
 	// the context menu's press, which offers Paste.
-	if select::over_text(doc, press.target, press.pos)
-		&& !doc
-			.inclusive_ancestors(press.target)
-			.any(|n| edit::is_edit(doc, n))
-		&& doc
-			.closest(press.target, "[role=textbox],[role=searchbox]")
-			.is_none()
+	if selects_word(doc, press.target, press.pos)
 		&& let Some(drag) = select::pointer_down(doc, press.target, press.pos, 2, false)
 	{
 		doc.input.drag = Some(drag);
 		doc.input.touch.select = Some(Owner::Text);
+		doc.emit(press.target, TouchText::Selected);
 		return true;
 	}
 	let menu = assist::context_menu(doc, press.target, press.pos, press.pointer);
@@ -981,6 +1020,9 @@ pub(super) fn long_press(doc: &mut Document) -> bool {
 fn offer_menu(doc: &mut Document, owner: Owner, target: NodeId, p: PointerInput) -> bool {
 	if !handles::live(doc, owner) {
 		return false;
+	}
+	if handles::offered(doc, owner) {
+		return true;
 	}
 	if doc.host.caps.edit_menus {
 		return handles::show_menu(doc, owner);

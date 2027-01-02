@@ -29,8 +29,8 @@
 //! (`pageBg`, `cardBg`) but no terminal palette, so [`derive`] grows a
 //! [`Variant`] from them: the export page is the terminal background, the
 //! semantic tokens become the chrome (accent, `--ok`/`--bad`/`--warn`,
-//! `--t3`/`--t4` from `muted`/`dim`, `--live` from its orange) and the ANSI
-//! colors (red, green and
+//! `--t3`/`--t4` from `muted`/`dim`, `--live` from its orange, or its blue or
+//! cyan where that is taken) and the ANSI colors (red, green and
 //! yellow from `error`, `success` and `warning`; blue, magenta and cyan the
 //! theme's colors nearest those hues), every text color relit until it
 //! reads on the background.
@@ -1458,12 +1458,16 @@ const ORANGE_REACH: f64 = 15.0;
 
 /// Readable activity ink: the theme's orange when unoccupied, else a cool
 /// information hue distinct from focus, failure, warning and success.
+///
+/// It keeps further from the warning than from focus and failure: work that
+/// runs must not read as work that waits on you, and an orange beside an
+/// amber does.
 fn live(orange: Rgb8, blue: Rgb8, cyan: Rgb8, taken: [Rgb8; 4], bg: Rgb8) -> Rgb8 {
 	let taken = taken.map(|c| c.to_oklch());
 	let clearance = |h| {
 		taken
 			.iter()
-			.zip([15.0, 15.0, 15.0, 40.0])
+			.zip([15.0, 15.0, 40.0, 40.0])
 			.fold(180.0_f64, |gap, (t, min)| {
 				if t.0[1] < 0.05 {
 					gap
@@ -1501,6 +1505,27 @@ fn live(orange: Rgb8, blue: Rgb8, cyan: Rgb8, taken: [Rgb8; 4], bg: Rgb8) -> Rgb
 	lch(l, 0.13, h).with_contrast(bg, 4.5)
 }
 
+/// The stops of an agent's glow (`themes.css`) between `accent` and `live`,
+/// 40%, 50% and 75% of the way round the hue circle on the arc that stays
+/// clear of green, which would read as done. A gray end has no hue, so it
+/// takes the other's; CSS counts a near-gray's faint hue and would mix
+/// toward it across green, so no stop is left for it to mix.
+fn glow(accent: Rgb8, live: Rgb8) -> [Rgb8; 3] {
+	/// Between [`HUES`]' yellow and green; exactly one arc crosses it.
+	const LIME: f64 = 118.0;
+	let (Oklch([l1, c1, h1]), Oklch([l2, c2, h2])) = (accent.to_oklch(), live.to_oklch());
+	let (h1, h2) = (if c1 < 0.01 { h2 } else { h1 }, if c2 < 0.01 { h1 } else { h2 });
+	let up = (h2 - h1).rem_euclid(360.0);
+	let arc = if (LIME - h1).rem_euclid(360.0) < up {
+		up - 360.0
+	} else {
+		up
+	};
+	[0.4, 0.5, 0.75].map(|t: f64| {
+		lch((l2 - l1).mul_add(t, l1), (c2 - c1).mul_add(t, c1), arc.mul_add(t, h1).rem_euclid(360.0))
+	})
+}
+
 /// The theme's orange, the hue ANSI lacks: the palette color nearest it
 /// (catppuccin's peach, nord's aurora orange), else the theme's own `red`
 /// and `yellow` blended.
@@ -1531,6 +1556,23 @@ pub fn mix(a: Rgb8, b: Rgb8, t: f64) -> Rgb8 {
 fn hue_gap(a: f64, b: f64) -> f64 {
 	((a - b + 540.0).rem_euclid(360.0) - 180.0).abs()
 }
+
+/// The least contrast of chrome text on what it sits on: primary, secondary
+/// and meta (WCAG AA).
+const TEXT_CONTRAST: f64 = 4.5;
+
+/// The least contrast of the faint tier: disabled text and placeholders.
+const FAINT_CONTRAST: f64 = 2.3;
+
+/// The brightest a desktop gets behind a dark see-through page: a white
+/// window through macOS's dark material. Pure white would leave no room to
+/// rank the text over it.
+const BRIGHT_DESKTOP: Rgb8 = Rgb8::new(167, 167, 167);
+
+/// The least contrast each text tier ([`Variant::glass_inks`]) keeps on a
+/// see-through page over the desktop that hides it best: falling, so the
+/// tiers stay apart where the text has little room left.
+const GLASS_CONTRAST: [f64; 4] = [TEXT_CONTRAST, 3.7, 3.1, 2.5];
 
 /// The most chroma a chrome text tier keeps (Oklch): gruvbox's warm grays
 /// pass, a saturated purple turns into a tinted gray.
@@ -1569,6 +1611,15 @@ fn graphic_ink(color: Rgb8, on: Rgb8, dark: bool) -> Rgb8 {
 fn tame(c: Rgb8) -> Rgb8 {
 	let Oklch([l, ch, h]) = c.to_oklch();
 	lch(l, ch.min(TIER_CHROMA), h)
+}
+
+/// `top` at alpha `a` over `bottom`, blended in sRGB as the window server
+/// and the renderer do.
+fn over(top: Rgb8, bottom: Rgb8, a: f32) -> Rgb8 {
+	Rgb8(std::array::from_fn(|i| {
+		let (t, b) = (f32::from(top.0[i]), f32::from(bottom.0[i]));
+		(t - b).mul_add(a, b).round() as u8
+	}))
 }
 
 /// Strengthens a chrome tier without weakening the tier below it. A theme
@@ -1727,14 +1778,14 @@ fn derive(json: &Json) -> (bool, Variant) {
 	let legible = |c: Rgb8| {
 		surfaces
 			.into_iter()
-			.fold(c, |c, on| c.with_contrast(on, 4.5))
+			.fold(c, |c, on| c.with_contrast(on, TEXT_CONTRAST))
 	};
 	let muted = token("muted").map_or_else(|| mix(ink, background, 0.5), tame);
 	let dim = token("dim").map_or_else(|| mix(ink, background, 0.7), tame);
 	let meta = legible(muted);
 	let secondary =
 		above(legible(mix(ink, background, if dark { 0.25 } else { 0.32 })), meta, &surfaces);
-	let tones = [secondary, meta, readable(dim, 2.3)];
+	let tones = [secondary, meta, readable(dim, FAINT_CONTRAST)];
 	// Only chrome changes: terminal text and ANSI keep their original
 	// palette. Readable metadata never gets dimmed to rank it.
 	let chrome_ink = above(ink, secondary, &surfaces);
@@ -1890,6 +1941,84 @@ const ANSI_TOKENS: [&str; 16] = [
 ];
 
 impl Variant {
+	/// Whether the look is dark: light text on a dark background.
+	fn is_dark(&self) -> bool {
+		self.background.to_oklch().0[0] < 0.6
+	}
+
+	/// What text sits on in a see-through window whose page has `alpha`: the
+	/// page and the open tab's card (`--sel-bg`), over the desktop that hides
+	/// the text best, a bright one behind a dark look and black behind a
+	/// light one.
+	fn glass_grounds(&self, alpha: f32) -> [Rgb8; 2] {
+		let dark = self.is_dark();
+		let desktop = if dark { BRIGHT_DESKTOP } else { Rgb8::BLACK };
+		// The window clears to the page's color and the document paints its
+		// canvas over that: the desktop shows through both.
+		let page = over(desktop, self.chrome.bg[1], (1.0 - alpha) * (1.0 - alpha));
+		let card = over(Rgb8::WHITE, page, if dark { 0.1 } else { 1.0 });
+		[page, card]
+	}
+
+	/// The color text moves toward to stand out more on this look.
+	fn extreme(&self) -> Rgb8 {
+		if self.is_dark() {
+			Rgb8::WHITE
+		} else {
+			Rgb8::BLACK
+		}
+	}
+
+	/// The clearest page alpha of a see-through window at which text still
+	/// reads: below it not even white (black) would.
+	pub fn glass_floor(&self) -> f32 {
+		(0..100u8)
+			.map(|percent| f32::from(percent) / 100.0)
+			.find(|&alpha| {
+				self
+					.glass_grounds(alpha)
+					.into_iter()
+					.all(|on| self.extreme().contrast(on) >= TEXT_CONTRAST)
+			})
+			.unwrap_or(1.0)
+	}
+
+	/// The text tiers (`--tn-page-t1` … `--tn-page-t4`) of what sits on a
+	/// see-through window's page of `alpha` (the tab bar, the tab column, the
+	/// widget bar). `home` is the page's alpha in the default look.
+	///
+	/// A page as opaque as `home` or more has the theme's own inks. On a
+	/// clearer one each tier moves toward white (black) only as far as it must
+	/// to keep its [`GLASS_CONTRAST`], or what it had at `home` where that was
+	/// less.
+	pub fn glass_inks(&self, alpha: f32, home: f32) -> [Rgb8; 4] {
+		let [t2, t3, t4] = self.chrome.tones;
+		let own = [self.chrome.ink, t2, t3, t4];
+		if alpha >= home {
+			return own;
+		}
+		let (on, at_home) = (self.glass_grounds(alpha), self.glass_grounds(home));
+		std::array::from_fn(|tier| {
+			let ink = own[tier];
+			// Only the open tab's title, the first tier, sits on its card.
+			let grounds = if tier == 0 { 2 } else { 1 };
+			let least = |ink: Rgb8, on: &[Rgb8; 2]| {
+				on[..grounds]
+					.iter()
+					.map(|&on| ink.contrast(on))
+					.fold(f64::MAX, f64::min)
+			};
+			let min = least(ink, &at_home).min(GLASS_CONTRAST[tier]);
+			if least(ink, &on) >= min {
+				return ink;
+			}
+			(1..24u8)
+				.map(|step| mix(ink, self.extreme(), f64::from(step) / 24.0))
+				.find(|&ink| least(ink, &on) >= min)
+				.unwrap_or_else(|| self.extreme())
+		})
+	}
+
 	/// The custom properties that apply this variant on the root element:
 	/// kit tokens it sets outright, the grid's `--tv-*`/`--ansi*`, and the
 	/// `--tn-*` colors `themes.css` turns into glass-aware surfaces (the
@@ -1900,7 +2029,7 @@ impl Variant {
 		let [bg1, bg2, _, bg4, bg5, bg6] = c.bg;
 		let [t2, t3, t4] = c.tones;
 		let [ok, bad, warn] = c.status;
-		let dark = self.background.to_oklch().0[0] < 0.6;
+		let dark = self.is_dark();
 		// The closest surface to the mark in luminance is its contrast limit.
 		let (ground, _) = c
 			.bg
@@ -1909,9 +2038,13 @@ impl Variant {
 			.reduce(|a, b| if (a.1 < b.1) == dark { b } else { a })
 			.expect("six surfaces");
 		let (grad_ink, grad_face) = gradient_label(c.grad);
+		let [glow_near, glow_mid, glow_far] = glow(c.accent, c.live);
 		[
 			("--live", c.live),
 			("--live-fill", c.live.with_contrast(Rgb8::WHITE, 4.5)),
+			("--tn-glow-near", glow_near),
+			("--tn-glow-mid", glow_mid),
+			("--tn-glow-far", glow_far),
 			("--bg-1", bg1),
 			("--tn-bg-2", bg2),
 			("--bg-4", bg4),
@@ -2394,6 +2527,46 @@ mod tests {
 		assert_eq!(chosen(&themes, false), "mine");
 	}
 
+	/// The default look and anything more opaque wear the theme's own inks;
+	/// a clearer page relights only the tiers that would wash out, and never
+	/// so far that two tiers the theme ranks turn alike.
+	#[test]
+	fn a_clear_page_relights_its_text_and_keeps_the_tiers_apart() {
+		for t in &Themes::builtin() {
+			let (label, v) = (&t.name, &t.variant);
+			let home = if v.is_dark() { 0.38 } else { 0.62 };
+			let Chrome { ink, tones: [t2, t3, t4], .. } = v.chrome;
+			let own = [ink, t2, t3, t4];
+			for alpha in [home, 0.8, 1.0] {
+				assert_eq!(v.glass_inks(alpha, home), own, "{label} at {alpha}");
+			}
+
+			let floor = v.glass_floor();
+			assert!((0.2..home).contains(&floor), "{label}: {floor}");
+			let solid = v.chrome.bg[1];
+			let [page_home, _] = v.glass_grounds(home);
+			for step in 0..8u8 {
+				let alpha = (home - floor).mul_add(f32::from(step) / 8.0, floor);
+				let inks = v.glass_inks(alpha, home);
+				let [page, _] = v.glass_grounds(alpha);
+				for (tier, (own, relit)) in own.into_iter().zip(inks).enumerate() {
+					let min = own.contrast(page_home).min(GLASS_CONTRAST[tier]);
+					let got = relit.contrast(page);
+					assert!(got >= min, "{label} tier {tier} at {alpha}: {got:.2} of {min:.2}");
+				}
+				for tier in 1..4 {
+					if own[tier - 1].contrast(solid) > own[tier].contrast(solid) * 1.15 {
+						let (above, below) = (inks[tier - 1], inks[tier]);
+						assert!(
+							above.contrast(page) > below.contrast(page) * 1.05,
+							"{label} at {alpha}: tier {tier} {below:?} is as strong as {above:?}"
+						);
+					}
+				}
+			}
+		}
+	}
+
 	#[test]
 	fn text_reads_on_every_background() {
 		for t in &Themes::builtin() {
@@ -2547,34 +2720,72 @@ mod tests {
 	}
 
 	#[test]
-	fn running_work_takes_the_themes_orange_apart_from_the_accent() {
-		let live = |colors: &str| {
+	fn running_work_takes_the_themes_orange_apart_from_the_accent_and_the_warning() {
+		let derived = |warning: &str, colors: &str| {
 			let theme = json(&format!(
-				r##"{{"colors":{{"error":"#ff5f5f","success":"#5fd75f","warning":"#d7af5f",
+				r##"{{"colors":{{"error":"#ff5f5f","success":"#5fd75f","warning":"{warning}",
 				"thinkingHigh":"#d75fd7","text":"",{colors}}},
 				"export":{{"pageBg":"#101014"}}}}"##
 			));
-			derive(&theme).1.chrome.live
+			derive(&theme).1.chrome
 		};
+		let hue = |c: Rgb8| c.to_oklch().0[2];
+		// A warning well clear of orange, which leaves it to running work.
+		let lemon = "#d7d75f";
 		// The palette's own orange, not the red or yellow beside it.
-		assert_eq!(live(r##""accent":"#00d7ff","mdHeading":"#fe8019""##), Rgb8::from_u32(0xfe_80_19));
+		let own = derived(lemon, r##""accent":"#00d7ff","mdHeading":"#fe8019""##);
+		assert_eq!(own.live, Rgb8::from_u32(0xfe_80_19));
 		// None: the theme's red and yellow blended.
-		let blend = live(r##""accent":"#00d7ff""##);
-		assert!((40.0..70.0).contains(&blend.to_oklch().0[2]), "{blend}");
+		let blend = derived(lemon, r##""accent":"#00d7ff""##).live;
+		assert!((40.0..70.0).contains(&hue(blend)), "{blend}");
 		// When the accent occupies orange, the running dot reads cool even in
 		// a scheme whose other accent is magenta or green.
 		for second in ["#d75fd7", "#8ec07c"] {
-			let run = live(&format!(r##""accent":"#fe8019","borderAccent":"{second}""##));
-			assert!((185.0..=280.0).contains(&run.to_oklch().0[2]));
+			let run =
+				derived(lemon, &format!(r##""accent":"#fe8019","borderAccent":"{second}""##)).live;
+			assert!((185.0..=280.0).contains(&hue(run)), "{run}");
 		}
-		// An orange warning keeps it too: running work never looks warned.
-		let warned = json(
-			r##"{"colors":{"error":"#ff5f5f","success":"#5fd75f","warning":"#fe8019",
-			"accent":"#00d7ff","borderAccent":"#5f87ff","text":""},
-			"export":{"pageBg":"#101014"}}"##,
-		);
-		let (_, v) = derive(&warned);
-		assert!(hue_gap(v.chrome.live.to_oklch().0[2], v.chrome.status[2].to_oklch().0[2]) >= 15.0);
+		// An orange or amber warning turns it cool too, though the palette has
+		// an orange: running work never looks like work that waits on you.
+		for warning in ["#fe8019", "#d7af5f"] {
+			let warned = derived(
+				warning,
+				r##""accent":"#00d7ff","borderAccent":"#5f87ff","mdHeading":"#fe8019""##,
+			);
+			let run = warned.live;
+			assert!((185.0..=280.0).contains(&hue(run)), "{warning}: {run}");
+			assert!(hue_gap(hue(run), hue(warned.status[2])) >= 40.0, "{warning}: {run}");
+		}
+	}
+
+	#[test]
+	fn an_agents_glow_goes_round_green() {
+		let stops = |accent: u32, live: u32| {
+			glow(Rgb8::from_u32(accent), Rgb8::from_u32(live)).map(|c| c.to_oklch().0[2])
+		};
+		let mid = |accent: u32, live: u32| stops(accent, live)[1];
+		// Teal to orange through violet, pink to cyan through violet, purple
+		// to blue the short way.
+		assert!((290.0..340.0).contains(&mid(0x00_b4_c8, 0xfb_91_57)));
+		assert!((270.0..330.0).contains(&mid(0xe9_53_78, 0x26_bb_d9)));
+		assert!((260.0..310.0).contains(&mid(0xcb_a6_f7, 0x89_b4_fa)));
+		// A gray accent keeps to the running color's hue, and the other way
+		// round.
+		for (accent, live) in [(0xc8_c8_c8, 0xfb_91_57), (0xfb_91_57, 0xc8_c8_c8)] {
+			assert!((35.0..65.0).contains(&mid(accent, live)));
+		}
+		// No stop is green, beside a warm near-gray either.
+		for (accent, live) in [
+			(0x00_b4_c8, 0xfb_91_57),
+			(0xe9_53_78, 0x26_bb_d9),
+			(0xc8_c8_c8, 0xfb_91_57),
+			(0x5a_b8_e6, 0xb2_b0_ad),
+			(0xb2_b0_ad, 0x5a_b8_e6),
+		] {
+			for hue in stops(accent, live) {
+				assert!(hue_gap(hue, 145.0) >= 40.0, "{accent:06x} to {live:06x}: {hue}");
+			}
+		}
 	}
 
 	#[test]

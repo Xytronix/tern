@@ -13,18 +13,20 @@
 //! The daemon does, never a window or a person: it runs its own executable
 //! as `tern tray`, or in a macOS bundle the helper app Tern Tray's,
 //! `tern-tray` (`app/tern-tray`, this module alone), with
-//! [`daemon::SOCKET_ENV`] naming its own socket, while
+//! [`daemon::SOCKET_ENV`] unset, as the daemon's own is, while
 //! [`settings::Settings::tray_icon`] is on and it has a desktop to show an
-//! icon on, and again when the helper dies. The helper connects to that
-//! socket as the daemon's tray ([`Client::connect_tray`]) and follows its
-//! summaries ([`Client::attend`]). It never starts a daemon: with none
-//! answering there it logs that and exits ([`main`]).
+//! icon on, and again when the helper dies. The helper connects to its
+//! user's own daemon ([`daemon::socket_path`]) as the daemon's tray
+//! ([`Client::connect_tray`]) and follows its summaries
+//! ([`Client::attend`]). It never starts a daemon: with none answering
+//! there it logs that and exits ([`main`]).
 //!
 //! # What it shows
 //!
 //! Tern's mark as a template image, with a dot while a pane waits on its
-//! user (`icon`); beside it on macOS how many wait; as its tooltip what
-//! the panes do (`Tern: 2 working, 1 needs you`); and a menu (`menu`):
+//! user (`icon`); beside it on macOS how many wait; as its tooltip (on
+//! macOS only its `VoiceOver` name) what the panes do (`Tern: 2 working, 1
+//! needs you`); and a menu (`menu`):
 //! that line again, the panes that wait (the latest first; choosing one
 //! brings Tern to the front on it), Open Tern, New Window, beside an open
 //! window the ones whose sessions the daemon keeps (with none open, Open

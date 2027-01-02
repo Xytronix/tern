@@ -136,16 +136,7 @@ fn transcript(pane: &Pane, last: usize) -> Vec<Json> {
 }
 
 fn last_reply(pane: &Pane) -> Option<&Node> {
-	let doc = chat(pane)?.doc();
-	fn last<'a>(doc: &'a Document, node: &'a Node) -> Option<&'a Node> {
-		for child in node.children().iter().rev().filter_map(|id| doc.get(id)) {
-			if let Some(reply) = last(doc, child) {
-				return Some(reply);
-			}
-		}
-		(part::chat(node) == Some(Chat::Reply)).then_some(node)
-	}
-	last(doc, doc.get("main")?)
+	chat(pane)?.doc().chat_last_reply()
 }
 
 fn last_message(pane: &Pane) -> Option<String> {
@@ -268,6 +259,7 @@ fn row_with_message(app: &Tern, pane: &Pane, message: Option<String>) -> Json {
 	value["delivery_error"] = json!(pane.agent.error);
 	value["last_message"] = message.into();
 	value["omp_session_file"] = json!(pane.omp_session());
+	value["acp_session"] = json!(pane.acp_session());
 	value
 }
 
@@ -519,18 +511,73 @@ fn wait_idle(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use std::path::PathBuf;
 
-	use tern_plugins::clock::Clock;
+	use tern_plugins::{
+		clock::Clock,
+		vm::{Awaitable, Context, Owner, Profile, Setup, Vm},
+	};
 
 	use super::*;
 	use crate::{
-		plugins::ops::agents::{inspect, poll, submit},
+		plugins::ops::agents::{QueuedPrompt, inspect, poll, submit},
 		session::{Session, hosts},
 		settings::Settings,
 		view::read::Caps,
 	};
+
+	#[test]
+	fn late_chat_identifies_a_shell_but_not_a_command_terminal() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let lua = mlua::Lua::new();
+		let plugin = Caller::Plugin("test".into());
+		agent_lua(
+			&lua,
+			&mut app,
+			&plugin,
+			"
+			shell = assert(cx.layout:new_tab())
+			tui = assert(cx.layout:new_tab({command='omp', agent=false}))
+			assert(#cx.agents:list() == 0)
+		",
+		);
+		for name in ["shell", "tui"] {
+			let id = lua.globals().get::<u64>(name).unwrap();
+			fixture(&mut app.session, id);
+		}
+		agent_lua(
+			&lua,
+			&mut app,
+			&plugin,
+			"
+			local agents = cx.agents:list()
+			assert(#agents == 1 and agents[1].pane == shell)
+			assert(cx.session:pane(shell).kind == 'agent')
+			assert(cx.session:pane(tui).kind == 'terminal')
+			assert(not pcall(function() cx.agents:ask(tui, 'hello') end))
+		",
+		);
+	}
+
+	#[test]
+	fn command_terminals_are_neither_listed_nor_prompted() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		agent_lua(
+			&mlua::Lua::new(),
+			&mut app,
+			&Caller::Plugin("test".into()),
+			"
+			local agent = assert(cx.layout:new_tab({command='custom-agent'}))
+			local tui = assert(cx.layout:split(agent, 'right', {command='htop', agent=false}))
+			local agents = cx.agents:list()
+			assert(#agents == 1 and agents[1].pane == agent)
+			assert(cx.session:pane(agent).kind == 'agent')
+			assert(cx.session:pane(tui).kind == 'terminal')
+			assert(not pcall(function() cx.agents:ask(tui, 'hello') end))
+			",
+		);
+	}
 
 	#[test]
 	fn agents_scope_never_includes_shells() {
@@ -578,7 +625,10 @@ mod tests {
 		fn clear(&mut self) {}
 	}
 
-	fn fixture(session: &mut Session, id: u64) -> std::sync::Arc<parking_lot::Mutex<Vec<u8>>> {
+	pub(crate) fn fixture(
+		session: &mut Session,
+		id: u64,
+	) -> std::sync::Arc<parking_lot::Mutex<Vec<u8>>> {
 		fixture_features(session, id, &["edit", "undo", "send"], true)
 	}
 
@@ -617,7 +667,7 @@ mod tests {
 
 	/// Gives agent `id` a terminal showing `screen`; what Tern sends it lands
 	/// in the returned buffer.
-	fn attach(
+	pub(crate) fn attach(
 		session: &mut Session,
 		id: u64,
 		screen: stencil_term::Screen,
@@ -658,6 +708,57 @@ mod tests {
 		assert_eq!(transcript(pane, 1).len(), 1);
 		assert!(transcript(pane, 0).is_empty());
 		assert!(!messages[0]["text"].as_str().expect("user").contains("Copy"));
+	}
+
+	#[test]
+	fn agent_list_reads_the_latest_reply_after_rewind_and_reorder() {
+		use stencil_term::{Config, Screen};
+
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let id = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), "omp".into(), None);
+		let mut screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+		let open = json!({"id": "s:1", "mode": "screen", "chat": true});
+		screen.feed(format!("\x1b_tsp;o;{open}\x1b\\").as_bytes());
+		attach(&mut app.session, id, screen);
+
+		let frame = |app: &mut Tern, seq, ops| {
+			let frame = json!({"sf": "s:1", "s": seq, "ops": ops});
+			feed(&mut app.session, id, format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		};
+		let work: Vec<_> = (0..4096)
+			.map(|i| json!({"id": format!("work-{i}"), "k": "text", "p": {"text": "old work"}}))
+			.collect();
+		frame(
+			&mut app,
+			1,
+			json!([
+				["add", "main", "s:1", null, {"id": "main", "k": "col", "c": [
+					{"id": "first", "k": "text", "p": {"role": "omp.assistant", "text": "First"}},
+					{"id": "group", "k": "col", "c": [
+						{"id": "second", "k": "text", "p": {"chatPart": "reply", "text": "Second"}}
+					]},
+					{"id": "rewound", "k": "col", "p": {"role": "omp.assistant.rewound"}, "c": work}
+				]}],
+				["add", "outside", "s:1", null,
+					{"id": "outside", "k": "text", "p": {"chatPart": "reply", "text": "Not a turn"}}]
+			]),
+		);
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+
+		frame(&mut app, 2, json!([["move", "first", "main", null]]));
+		assert_eq!(rows(&app)[0]["last_message"], "First");
+		frame(&mut app, 3, json!([["set", "first", {"role": "omp.assistant.rewound"}]]));
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+		frame(&mut app, 4, json!([["move", "group", "outside", null]]));
+		assert!(rows(&app)[0]["last_message"].is_null());
+		frame(&mut app, 5, json!([["move", "group", "main", null]]));
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+		frame(&mut app, 6, json!([["del", "group"]]));
+		assert!(rows(&app)[0]["last_message"].is_null());
+		frame(&mut app, 7, json!([["set", "first", {"role": "omp.assistant"}]]));
+		assert_eq!(rows(&app)[0]["last_message"], "First");
 	}
 
 	/// `props` with omp's roles said by the public props, every role gone.
@@ -853,7 +954,7 @@ mod tests {
 		submit(&mut app, asking, "hello").expect("queued");
 		assert!(input.lock().is_empty(), "an asking composer takes no prompt");
 		let pane = app.session.pane(asking).expect("agent");
-		assert_eq!(pane.agent.prompt.as_deref(), Some("hello"));
+		assert_eq!(pane.agent.prompt.as_ref().map(QueuedPrompt::text), Some("hello"));
 	}
 
 	#[test]
@@ -892,7 +993,7 @@ mod tests {
 		.into_bytes()
 	}
 
-	fn feed(session: &mut Session, id: u64, bytes: &[u8]) {
+	pub(crate) fn feed(session: &mut Session, id: u64, bytes: &[u8]) {
 		session
 			.pane_mut(id)
 			.expect("agent")
@@ -951,7 +1052,13 @@ mod tests {
 		drop(lua);
 		let id = app.session.focus_id().expect("agent");
 		assert_eq!(
-			app.session.pane(id).expect("agent").agent.prompt.as_deref(),
+			app.session
+				.pane(id)
+				.expect("agent")
+				.agent
+				.prompt
+				.as_ref()
+				.map(QueuedPrompt::text),
 			Some("first\nsecond")
 		);
 		assert!(!poll(&mut app.session));
@@ -966,7 +1073,7 @@ mod tests {
 		assert_ne!(editor.props().get("readonly").and_then(Json::as_bool), Some(true));
 		assert_ne!(editor.props().get("disabled").and_then(Json::as_bool), Some(true));
 		assert_eq!(editor.props().get("sendable").and_then(Json::as_bool), Some(false));
-		assert_eq!(pane.agent.prompt.as_deref(), Some("first\nsecond"));
+		assert_eq!(pane.agent.prompt.as_ref().map(QueuedPrompt::text), Some("first\nsecond"));
 		assert!(pane.agent.pending && pane.agent.error.is_none());
 		sendability(&mut app.session, id, 100, true);
 		assert!(poll(&mut app.session));
@@ -1014,7 +1121,13 @@ mod tests {
 		assert!(!poll(&mut app.session));
 		assert!(input.lock().is_empty());
 		assert_eq!(
-			app.session.pane(id).expect("agent").agent.prompt.as_deref(),
+			app.session
+				.pane(id)
+				.expect("agent")
+				.agent
+				.prompt
+				.as_ref()
+				.map(QueuedPrompt::text),
 			Some("ask first\nask second")
 		);
 		feed(&mut app.session, id, b"\x1b]9;4;3\x07\x1b]9;4;0\x07");
@@ -1054,7 +1167,10 @@ mod tests {
 		assert!(!poll(&mut app.session));
 		assert!(input.lock().is_empty());
 		let pane = app.session.pane(id).expect("agent");
-		assert_eq!(pane.agent.prompt.as_deref(), Some("  ask first\nask second  "));
+		assert_eq!(
+			pane.agent.prompt.as_ref().map(QueuedPrompt::text),
+			Some("  ask first\nask second  ")
+		);
 		assert!(pane.agent.pending && pane.agent.error.is_none());
 		sendability(&mut app.session, id, 100, true);
 		assert!(poll(&mut app.session));
@@ -1079,7 +1195,7 @@ mod tests {
 				.contains("update omp")
 		);
 		let pane = app.session.pane_mut(id).expect("agent");
-		pane.agent.prompt = Some(String::from("start\nprompt"));
+		pane.agent.prompt = Some(QueuedPrompt::new(String::from("start\nprompt")));
 		pane.agent.pending = true;
 		assert!(poll(&mut app.session));
 		let pane = app.session.pane(id).expect("agent");
@@ -1091,7 +1207,7 @@ mod tests {
 				.expect("delivery error")
 				.contains("update omp")
 		);
-		assert_eq!(pane.agent.prompt.as_deref(), Some("start\nprompt"));
+		assert_eq!(pane.agent.prompt.as_ref().map(QueuedPrompt::text), Some("start\nprompt"));
 		assert_eq!(state(pane), "waiting_input");
 		assert!(!poll(&mut app.session));
 		assert!(input.lock().is_empty());
@@ -1124,6 +1240,131 @@ mod tests {
 			lua.load(code).exec()
 		})
 		.expect("agent API");
+	}
+
+	fn report_omp_session(session: &mut Session, pane: u64, name: &str) {
+		use stencil_encoding::base64::{Engine as _, STANDARD};
+
+		let dir = if cfg!(windows) {
+			r"C:\sessions"
+		} else {
+			"/tmp"
+		};
+		let path = PathBuf::from(dir).join(name);
+		let value = STANDARD.encode(path.to_str().expect("session path"));
+		feed(session, pane, format!("\x1b]1337;SetUserVar=omp_session_file={value}\x07").as_bytes());
+	}
+
+	#[test]
+	fn agents_queued_chat_prompts_end_with_their_recipient() {
+		let (_dir, vm) = agent_vm();
+		let lua = vm.lua();
+		let plugin = Caller::Plugin("test".into());
+		for asleep in [false, true] {
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			app.session.new_block(crate::settings::BlockKind::Shell);
+			let id = app.session.focus_id().expect("shell pane");
+			let input = fixture(&mut app.session, id);
+			report_omp_session(&mut app.session, id, "original.jsonl");
+			feed(
+				&mut app.session,
+				id,
+				b"\x1b_tsp;f;{\"sf\":\"s:1\",\"s\":100,\"ops\":[[\"focus\",null]]}\x1b\\",
+			);
+			app.session.pane_mut(id).expect("chat pane").hibernated = asleep;
+			lua.globals().set("pane", lua_id(id)).expect("pane");
+			agent_lua(
+				lua,
+				&mut app,
+				&plugin,
+				"assert(cx.agents:try_ask(pane, 'review the notes').status == 'queued')
+				waiting = cx.agents:wait(pane)",
+			);
+			let waiting: mlua::AnyUserData = lua.globals().get("waiting").expect("wait");
+			let waiter = waiting.borrow::<Awaitable>().expect("awaitable").id;
+			assert!(vm.outcome(waiter).is_none());
+			assert!(!poll(&mut app.session));
+
+			app.session.pane_mut(id).expect("chat pane").hibernated = false;
+			feed(
+				&mut app.session,
+				id,
+				b"\x1b_tsp;x;{\"id\":\"s:1\"}\x1b\\\x1b]133;A\x07> \x1b]133;B\x07",
+			);
+			assert!(poll(&mut app.session));
+			crate::plugins::pending::poll(&mut app);
+			let Some(Err(error)) = vm.outcome(waiter) else {
+				panic!("a wait must reject when its queued prompt loses its recipient");
+			};
+			assert_eq!(row(&app, app.session.pane(id).expect("shell pane"))["delivery_error"], error);
+			assert!(input.lock().is_empty(), "the shell must receive no prompt or Return");
+			assert!(!poll(&mut app.session));
+		}
+	}
+
+	#[test]
+	fn agents_prompts_queued_before_the_chat_opens_never_reach_the_shell() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		app.session.new_block(crate::settings::BlockKind::Shell);
+		let id = app.session.focus_id().expect("shell pane");
+		let input = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+		let output = stencil_term::Inbox::new();
+		app.session.pane_mut(id).expect("shell pane").term = Some(stencil_term::Terminal::remote(
+			stencil_term::Screen::new(80, 24),
+			Input(std::sync::Arc::clone(&input)),
+			&output,
+		));
+		output.push(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C;cmdline=omp\x07");
+		app.session.poll();
+		assert!(app.session.pane(id).expect("shell pane").is_agent());
+
+		submit(&mut app, id, "rm -rf notes").expect("queued ask");
+		assert!(!poll(&mut app.session), "omp has not opened its chat yet");
+		assert_eq!(String::from_utf8_lossy(&input.lock()), "");
+
+		output.push(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+		app.session.poll();
+		poll(&mut app.session);
+		assert!(row(&app, app.session.pane(id).expect("shell pane"))["delivery_error"].is_string());
+		assert!(input.lock().is_empty(), "the shell must receive no prompt or Return");
+	}
+
+	#[test]
+	fn agents_queued_chat_prompts_follow_only_the_original_session() {
+		for (asleep, same_session) in [(true, true), (true, false), (false, false)] {
+			let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+			let id = app
+				.session
+				.new_agent(PathBuf::from("/tmp"), "omp".into(), None);
+			let mut input = fixture_features(&mut app.session, id, &["send"], false);
+			report_omp_session(&mut app.session, id, "original.jsonl");
+			app.session.pane_mut(id).expect("chat").hibernated = asleep;
+			submit(&mut app, id, "review the notes").expect("queued");
+			assert!(!poll(&mut app.session));
+			assert!(input.lock().is_empty());
+
+			if asleep {
+				input = fixture_features(&mut app.session, id, &["send"], false);
+				app.session.pane_mut(id).expect("chat").hibernated = false;
+			}
+			let name = if same_session {
+				"original.jsonl"
+			} else {
+				"next.jsonl"
+			};
+			report_omp_session(&mut app.session, id, name);
+			sendability(&mut app.session, id, 100, true);
+			assert!(poll(&mut app.session));
+			if same_session {
+				assert_eq!(*input.lock(), event("review the notes"));
+			} else {
+				let pane = app.session.pane(id).expect("chat");
+				assert!(row(&app, pane)["delivery_error"].is_string());
+				assert!(input.lock().is_empty(), "the replacement chat must receive no prompt");
+				submit(&mut app, id, "new prompt").expect("new ask to the replacement chat");
+				assert_eq!(*input.lock(), event("new prompt"));
+			}
+		}
 	}
 
 	#[test]
@@ -1264,7 +1505,7 @@ mod tests {
 		assert!(poll(&mut app.session));
 		agent_lua(&lua, &mut app, &plugin, errors);
 		let pane = app.session.pane_mut(id).expect("agent");
-		assert_eq!(pane.agent.prompt.as_deref(), Some("original"));
+		assert_eq!(pane.agent.prompt.as_ref().map(QueuedPrompt::text), Some("original"));
 		pane.agent.prompt = None;
 		pane.agent.error = None;
 		agent_lua(&lua, &mut app, &plugin, errors);
@@ -1338,37 +1579,28 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn agents_wait_observes_status_input_timeout_and_exit() {
-		use tern_plugins::vm::{Awaitable, Context, Owner, Profile, Setup, Vm};
-
-		struct Dir(PathBuf);
-		impl Drop for Dir {
-			fn drop(&mut self) {
-				let _ = std::fs::remove_dir_all(&self.0);
-			}
-		}
-		let unique = std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.expect("clock")
-			.as_nanos();
-		let dir =
-			Dir(std::env::temp_dir().join(format!("tern-agents-{}-{unique}", std::process::id())));
-		std::fs::create_dir_all(&dir.0).expect("VM dir");
+	fn agent_vm() -> (tempfile::TempDir, Vm) {
+		let dir = tempfile::tempdir().expect("VM dir");
 		let vm = Vm::new(Setup {
 			context: Context::Window,
 			owner:   Owner {
 				id: "test".into(),
 				name: "Test".into(),
-				dir: dir.0.clone(),
+				dir: dir.path().to_path_buf(),
 				..Owner::default()
 			},
-			data:    dir.0.join("data"),
+			data:    dir.path().join("data"),
 			wake:    stencil_thread::Wake::Noop,
 			clock:   Clock::default(),
 			profile: Profile::Plugin,
 		})
 		.expect("VM");
+		(dir, vm)
+	}
+
+	#[test]
+	fn agents_wait_observes_status_input_timeout_and_exit() {
+		let (_dir, vm) = agent_vm();
 		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
 		let pane = app
 			.session
@@ -1510,6 +1742,45 @@ mod tests {
 			format!("\x1b]1337;SetUserVar=omp_session_file={reported}\x07").as_bytes(),
 		);
 		assert_eq!(files(&mut app), (Some(path.to_owned()), None));
+	}
+
+	#[test]
+	fn agents_list_names_the_session_an_acp_chat_reported() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let chat = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), String::from("neutral-agent"), None);
+		neutral_fixture(&mut app.session, chat);
+		let session = |app: &mut Tern| {
+			let lua = mlua::Lua::new();
+			super::super::scoped(&lua, app, &Caller::Plugin("test".into()), |cx| {
+				lua.globals().set("cx", cx)?;
+				lua.globals().set("chat", lua_id(chat))?;
+				lua.load(
+					"for _, agent in ipairs(cx.agents:list()) do
+						if agent.pane == chat then
+							assert(agent.omp_session_file == nil)
+							return agent.acp_session
+						end
+					end
+					error('the chat is not listed')",
+				)
+				.eval::<Option<String>>()
+			})
+			.expect("list")
+		};
+		assert_eq!(session(&mut app), None);
+		// What the daemon listed stands in until the chat reports.
+		let pane = app.session.pane_mut(chat).expect("chat");
+		pane.agent.listed_acp_session = Some(String::from("agy:listed"));
+		assert_eq!(session(&mut app).as_deref(), Some("agy:listed"));
+		feed(&mut app.session, chat, b"\x1b]1337;SetUserVar=tern_acp_session=YWd5OmFiYw==\x07");
+		app.session.poll();
+		assert_eq!(session(&mut app).as_deref(), Some("agy:abc"));
+		// A chat that ends takes both back.
+		feed(&mut app.session, chat, b"\x1b]1337;SetUserVar=tern_acp_session\x07");
+		app.session.poll();
+		assert_eq!(session(&mut app), None);
 	}
 
 	#[test]

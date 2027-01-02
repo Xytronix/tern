@@ -63,6 +63,8 @@ impl CodeView {
 					match change {
 						Change::Edit(cs, splices) => {
 							self.sels.map(cs);
+							self.search.find.map_scope(cs);
+							self.vim.state.on_changes(cs);
 							self.diags.map(cs);
 							self.inlays.map(cs);
 							self.semantic.map(cs);
@@ -81,6 +83,7 @@ impl CodeView {
 							self.splice(std::slice::from_ref(splice));
 						},
 						Change::Reset => {
+							self.search.find.drop_scope();
 							self.diags.list.clear();
 							self.inlays.clear();
 							self.semantic.clear();
@@ -93,6 +96,7 @@ impl CodeView {
 				self.sels.clamp(&doc.text);
 			},
 			Since::Lost => {
+				self.search.find.drop_scope();
 				self.diags.list.clear();
 				self.inlays.clear();
 				self.semantic.clear();

@@ -121,15 +121,63 @@
 		background: var(--fill-2);
 	}
 }
-/* stretched across a row (a stacked settings row, a dialog's tabs): the spare width shared out, labels never crowded */
-.pf-row.stack .pf-seg,
+/* a settings row's group (.pf-seg) takes more lines where its segments do not fit on one, each line sharing out the
+   whole width. `--seg-h`: a line's height. Lines overlap by the hairline between them, so a plate meets it as it meets
+   the outline */
+.pf-seg.mode-seg {
+	--seg-h: var(--ctl-h);
+	display: flex;
+	flex-wrap: wrap;
+	height: auto;
+	max-width: 100%;
+	padding-top: 1px;
+	/* the hairlines between lines; the image ends short of the outline's bottom edge, which closes the last line */
+	/* controls-lint: allow the gradient is those hairlines */
+	background: repeating-linear-gradient(
+			transparent 0 calc(var(--seg-h) - 2px),
+			var(--l2) 0 calc(var(--seg-h) - 1px)
+		)
+		0 1px / 100% calc(100% - 4px) no-repeat;
+	> button {
+		flex: 1 0 0;
+		max-width: 100%;
+		height: var(--seg-h);
+		min-height: 0;
+		margin-top: -1px;
+	}
+	/* a label wider than the whole row ends in an ellipsis (`clip` keeps its width as the segment's minimum) */
+	> button:not(:has(> .ico)) {
+		display: block;
+		overflow: clip;
+		text-overflow: ellipsis;
+	}
+	/* no selector knows a line's first segment, so each draws the hairline after it, which the track clips at a line's
+	   end. The first one's shows its focus ring instead, the next segment's hairline over it */
+	> button:not(:first-of-type:focus-visible) {
+		/* controls-lint: allow the hairline after the segment */
+		box-shadow: 1px 0 0 var(--l2);
+	}
+	> button:first-of-type:focus-visible + button {
+		/* controls-lint: allow the hairlines before and after the segment */
+		box-shadow:
+			inset 1px 0 0 var(--l2),
+			1px 0 0 var(--l2);
+	}
+}
+/* stretched across a row (a dialog's tabs): the spare width shared out, labels never crowded */
 .mdl .seg.mode-seg {
 	grid-auto-columns: minmax(max-content, 1fr);
 }
 /* a small segmented control (Segmented::small): the dense tier */
+.seg.mode-seg.sm {
+	height: var(--ctl-h-sm);
+}
+.pf-seg.mode-seg.sm {
+	--seg-h: var(--ctl-h-sm);
+	height: auto;
+}
 .seg.mode-seg.sm,
 .pf-seg.sm {
-	height: var(--ctl-h-sm);
 	border-radius: var(--ctl-r-sm);
 	button {
 		padding: 0 9px;
@@ -196,27 +244,31 @@
 	font: 500 var(--fs-cap)/1 var(--sans);
 	color: var(--t4);
 }
-/* buttons (Button: .sm, .quiet, .on, .accent; IconButton). One feel for both: the hover lands with the pointer and eases
-   out behind it, a press dips on the pointerdown frame and lets go slowly; a button its row reveals fades with the row */
+/* Hover tint lands with the pointer and eases out. A pressed glyph dips without
+   moving the button's hit area under the pointer. */
 .btn,
 .icon-btn {
 	transition:
 		background 0.15s var(--ease),
 		color 0.15s var(--ease),
 		box-shadow 0.15s var(--ease),
-		opacity 0.15s var(--ease),
-		transform 0.3s var(--out);
+		opacity 0.15s var(--ease);
+	> :where(.ico) {
+		transition: scale 0.3s var(--out);
+	}
 	&:hover {
 		transition:
 			background 0s,
 			color 0s,
 			box-shadow 0s,
-			opacity 0.15s var(--ease),
-			transform 0.3s var(--out);
+			opacity 0.15s var(--ease);
 	}
 	&:active {
-		transform: scale(0.97);
 		transition: none;
+		> :where(.ico) {
+			scale: 0.97;
+			transition: none;
+		}
 	}
 }
 /* a text button is a small flat chip: an ink-alpha fill (--fill-2), never a rim, a shadow or a capsule, tinted by its
@@ -288,7 +340,7 @@
 			background: var(--accent-tint-strong);
 		}
 		&:active {
-			background: var(--accent-tint-strong);
+			background: var(--fill-4);
 		}
 	}
 	&.bad {
@@ -298,7 +350,7 @@
 			background: var(--bad-tint-strong);
 		}
 		&:active {
-			background: var(--bad-tint-strong);
+			background: var(--fill-4);
 		}
 	}
 	/* the one primary action: solid, white ink; it darkens (light) or lightens (dark) a step under the pointer */
@@ -432,20 +484,6 @@ body > .pop.closing {
 		&:hover {
 			background: var(--fill-2);
 		}
-		/* one leading slot: a check, an icon or an avatar all center in 20px, so labels share one column */
-		> .mi-ck,
-		> .mi-lead {
-			width: 20px;
-			height: 20px;
-			flex: none;
-			display: grid;
-			place-items: center;
-			margin-left: -4px;
-		}
-		> .mi-lead > :is(.ico, svg) {
-			width: 16px;
-			height: 16px;
-		}
 		> .ico,
 		> svg {
 			width: 16px;
@@ -493,6 +531,23 @@ body > .pop.closing {
 			> .sub .kbd {
 				color: var(--t2);
 			}
+		}
+	}
+	/* one leading slot: a check, an icon or an avatar all center in 20px, so the labels of items and control rows
+	   share one column */
+	:is(.mi, .mi-row) {
+		> .mi-ck,
+		> .mi-lead {
+			width: 20px;
+			height: 20px;
+			flex: none;
+			display: grid;
+			place-items: center;
+			margin-left: -4px;
+		}
+		> .mi-lead > :is(.ico, svg) {
+			width: 16px;
+			height: 16px;
 		}
 	}
 	.mi.rich {
@@ -575,6 +630,11 @@ body > .pop.closing {
 			transform 0.3s var(--out),
 			opacity 0.15s var(--ease);
 		opacity: 0.6;
+	}
+	> .ico {
+		width: 13px;
+		height: 13px;
+		flex: none;
 	}
 	/* a long name ends in an ellipsis so the count and action keep their place */
 	.lbl {

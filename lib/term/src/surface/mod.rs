@@ -34,7 +34,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use stencil_encoding::hex;
 use stencil_filetype::FileType;
 
@@ -408,7 +408,7 @@ impl Surface {
 			.prop("attachments")
 			.and_then(Value::as_array)
 			.is_some_and(|a| !a.is_empty());
-		let decorated = decor_blobs(field.prop("decor")).next().is_some();
+		let decorated = drawn_blobs(field.kind(), field.props()).next().is_some();
 		Some(ComposerDraft {
 			node_id:         field.id().to_owned(),
 			text:            field.text().to_owned(),
@@ -497,10 +497,18 @@ impl Surface {
 		&self.doc
 	}
 
-	/// The last applied frame's sequence number.
+	/// The last applied frame's sequence number: 0 before the first one
+	/// since the program opened or adopted the surface.
 	#[must_use]
 	pub const fn seq(&self) -> u64 {
 		self.seq
+	}
+
+	/// Whether its program waits for the `ack` of the last applied frame: the
+	/// host owes it once it drew that ([`crate::Screen::surface_rendered`]).
+	#[must_use]
+	pub const fn unacked(&self) -> bool {
+		self.listens() && self.seq > self.acked
 	}
 
 	/// The latest `reveal` request (compare its `serial`).
@@ -634,13 +642,22 @@ pub struct NamedMedia {
 	pub rev:     Option<String>,
 }
 
-/// The image blobs an editor's or input's `decor` prop's ranges stand for.
-pub(crate) fn decor_blobs(decor: Option<&serde_json::Value>) -> impl Iterator<Item = &str> {
-	decor
-		.and_then(serde_json::Value::as_array)
+/// The ids of the blobs a node of `kind` with `props` draws: the picture of
+/// an `image`, `avatar` or `attachment`, those of an `avatars` stack's faces,
+/// and those an `editor`'s or `input`'s `decor` ranges stand for.
+pub(crate) fn drawn_blobs(kind: Kind, props: &Map<String, Value>) -> impl Iterator<Item = &str> {
+	let (own, listed) = match kind {
+		Kind::Image | Kind::Avatar | Kind::Attachment => (props.get("blob"), None),
+		Kind::Avatars => (None, props.get("items")),
+		Kind::Editor | Kind::Input => (None, props.get("decor")),
+		_ => (None, None),
+	};
+	let listed = listed
+		.and_then(Value::as_array)
 		.into_iter()
 		.flatten()
-		.filter_map(|d| d.get("blob")?.as_str())
+		.filter_map(|entry| entry.get("blob"));
+	own.into_iter().chain(listed).filter_map(Value::as_str)
 }
 
 /// The lowercase hex sha256 of `bytes`: a blob's id.
@@ -919,7 +936,7 @@ pub struct Surfaces {
 	pub(crate) blob_use:    u64,
 	/// Blobs newly stored ([`Surfaces::blob_version`]).
 	pub(crate) blobs_in:    u64,
-	/// Blob ids `image` nodes named that neither the store nor the blob
+	/// Blob ids nodes named that neither the store nor the blob
 	/// cache held when looked for, each reported once
 	/// ([`crate::Screen::take_missing_blobs`]); storing one forgets it.
 	pub(crate) sought:      HashSet<String>,
@@ -931,6 +948,8 @@ pub struct Surfaces {
 	pub(crate) clock:       u64,
 	/// Whether the host set the clock yet.
 	pub(crate) clock_set:   bool,
+	/// The program can't be reached any more ([`Surfaces::lost`]).
+	pub(crate) lost:        bool,
 	/// The host's hello inputs.
 	pub(crate) env:         SurfaceEnv,
 	/// Retention budget in bytes.
@@ -1180,6 +1199,14 @@ impl Surfaces {
 		self.clock
 	}
 
+	/// Whether the program that drew them was lost for good
+	/// ([`crate::Screen::program_lost`]): nothing it said runs is known to,
+	/// so views hold their clocks and animations.
+	#[must_use]
+	pub const fn lost(&self) -> bool {
+		self.lost
+	}
+
 	/// The host's hello inputs.
 	#[must_use]
 	pub const fn env(&self) -> SurfaceEnv {
@@ -1234,6 +1261,20 @@ impl Surfaces {
 		Some(self.list.remove(at))
 	}
 
+	/// Empties every surface's document and drops its stylesheets and the
+	/// blobs, keeping what its open said ([`crate::Screen::outline`]).
+	pub(crate) fn empty_documents(&mut self) {
+		for surface in &mut self.list {
+			surface.doc = Document::new(&surface.id);
+			surface.sheets = Vec::new();
+			surface.paged = None;
+			surface.wire = WireCache::default();
+		}
+		self.blobs = HashMap::default();
+		self.blob_len = 0;
+		self.sought = HashSet::default();
+	}
+
 	/// Total retention weight of every document.
 	pub(crate) fn weight(&self) -> usize {
 		self.list.iter().map(|s| s.doc.weight()).sum()
@@ -1275,17 +1316,14 @@ impl Surfaces {
 		true
 	}
 
-	/// The blob ids every surface's nodes name (`image` nodes' `blob`,
-	/// `decor` ranges), repeats included.
+	/// The ids of the blobs every surface's nodes draw ([`drawn_blobs`]),
+	/// repeats included.
 	pub(crate) fn referenced_blobs(&self) -> impl Iterator<Item = &str> {
 		self.list.iter().flat_map(|surface| {
-			surface.doc.nodes().flat_map(|node| {
-				node
-					.prop("blob")
-					.and_then(serde_json::Value::as_str)
-					.into_iter()
-					.chain(decor_blobs(node.prop("decor")))
-			})
+			surface
+				.doc
+				.nodes()
+				.flat_map(|node| drawn_blobs(node.kind(), node.props()))
 		})
 	}
 

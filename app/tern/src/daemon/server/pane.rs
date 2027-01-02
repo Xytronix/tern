@@ -53,6 +53,10 @@ pub(super) struct Pane {
 	/// When the pane last accepted user, script, or plugin input (separate from
 	/// [`Self::wrote_at`] so script idle waits are unaffected).
 	pub(super) last_input_at: Instant,
+	/// Connection that last typed, for shell completion and live audio.
+	pub(super) typist:        Option<u64>,
+	/// The widget waiting for a viewer to finish a Tab completion.
+	pub(super) completion:    Option<completion::Pending>,
 	/// The window key whose windows show it.
 	pub(super) window:        String,
 	/// Chat session handle tracked from OSC 1337 user variables across OSC 133
@@ -93,6 +97,13 @@ pub(super) struct Pane {
 	/// Whether its windows were last told its program waits for a password
 	/// ([`Reply::PasswordInput`]); `None` until they were told at all.
 	pub(super) password:      Option<bool>,
+	/// The program in front of its terminal, as its windows were last told
+	/// ([`Reply::Foreground`]).
+	pub(super) front:         Option<String>,
+	/// It wrote since [`Self::front`] was read: another program may have
+	/// come in front ([`Daemon::check_fronts`]).
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only unix looks between sweeps"))]
+	pub(super) front_due:     bool,
 	/// The tmux pane it mirrors ([`watch`]): no user's pane, so no
 	/// structure, state file, plugin or event names it, and only windows
 	/// at [`wire::TMUX_LEVEL`] get it.
@@ -115,7 +126,8 @@ pub(super) struct Pane {
 	/// Whether any field serialized into [`PaneState`] changed since this pane
 	/// was last snapshotted for incremental autosave.
 	pub(super) state_dirty:   bool,
-	/// Whether this pane has been sent to [`Store`] at least once.
+	/// Whether this pane has been sent to [`Store`] at least once since its
+	/// writer last started ([`Daemon::unpack`]).
 	pub(super) persisted:     bool,
 	/// Whether it sleeps ([`hibernate`](super::hibernate)): asleep, its
 	/// terminal is a one-cell stand-in and its output reaches nobody.
@@ -129,6 +141,11 @@ pub(super) struct Pane {
 	/// Per-process `(pid, started, cpu_ns)` samples at the last idle scan and
 	/// when they were read, to tell a quiet program from a busy one.
 	pub(super) last_cpu:      Option<(Vec<(u32, u64, u64)>, Instant)>,
+	/// Authoritative allowlisted graphical-session snapshot this local pane
+	/// was started with ([`Request::SessionEnv`]), preserved on native wake,
+	/// restart, and fork; `None` when started without a report, for remote
+	/// panes, and for daemon-restored panes.
+	pub(super) session_env:   Option<Vec<(String, String)>>,
 }
 
 /// What the daemon knows of a tmux client in front of a pane's shell,
@@ -207,6 +224,15 @@ impl Pane {
 		self.open && self.exited.is_none() && self.term.password_input()
 	}
 
+	/// Whether the processes in front of its terminal are looked at: a user's
+	/// pane running a program on this machine.
+	pub(super) const fn reads_front(&self) -> bool {
+		(process::FOLLOWS || cfg!(windows))
+			&& self.plugin.is_none()
+			&& self.shadow.is_none()
+			&& self.exited.is_none()
+	}
+
 	/// Whether it follows where its program works ([`Pane::moved_to`]): it
 	/// runs a command (`-c`: an agent), which still runs, and no shell
 	/// reported a directory (OSC 7), which would say better.
@@ -256,6 +282,7 @@ impl Pane {
 				title: h.meta.title.clone(),
 				followed: false,
 				omp_session_file: h.meta.omp_session_file.clone(),
+				acp_session: h.meta.acp_session.clone(),
 				quiet_ms: u64::try_from(self.wrote_at.elapsed().as_millis()).unwrap_or(u64::MAX),
 				working: false,
 				hibernated,
@@ -283,11 +310,15 @@ impl Pane {
 				Some(Handle::Omp(file)) => Some(file.clone()),
 				_ => None,
 			},
+			acp_session: match &self.handles.handle {
+				Some(Handle::Acp(session)) => Some(session.clone()),
+				_ => None,
+			},
 			quiet_ms: u64::try_from(self.wrote_at.elapsed().as_millis()).unwrap_or(u64::MAX),
 			working: screen
 				.status()
-				.current()
-				.is_some_and(|record| record.state.under_way()),
+				.iter()
+				.any(|record| record.state.under_way()),
 			hibernated,
 			can_sleep,
 			keep_awake: self.keep_awake,
@@ -347,6 +378,10 @@ impl Daemon {
 		// Its calls' media stops.
 		self.live_dropped(pane);
 		let mut dropped = self.panes.remove(&pane);
+		// No program ever starts under a tmux mirror's id.
+		if let Some(p) = dropped.as_ref().filter(|p| p.shadow.is_none()) {
+			self.retired.insert(pane, (p.instance, p.seq));
+		}
 		self.sleep_states.remove(&pane);
 		// A start in its place (a restart, a pane waiting for its folder
 		// starting its program) or a close ends its wait.
@@ -369,7 +404,21 @@ impl Daemon {
 			client.view.forget(pane);
 		}
 		self.windows.checkouts.remove(&pane);
+		self.windows.terminals.remove(&pane);
 		self.prompts.close(pane);
 		dropped
+	}
+
+	/// The [`Pane::instance`], [`Pane::seq`] and [`Pane::sent`] a program
+	/// starting as pane `pane` begins with. After another of that id in this
+	/// run ([`Self::drop_pane`]) they go on from it, so windows tell the two
+	/// apart and a mirror of the old one takes a fresh screen.
+	pub(super) fn numbered(&mut self, pane: u64) -> (u64, u64, Replay) {
+		let mut sent = Replay::default();
+		let Some((instance, seq)) = self.retired.remove(&pane) else {
+			return (1, 0, sent);
+		};
+		sent.invalidate(seq + 1);
+		(instance + 1, seq + 1, sent)
 	}
 }

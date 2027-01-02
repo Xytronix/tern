@@ -456,6 +456,7 @@ fn run(script: &mut Script, method: &str, raw: Value, writer: &Arc<Writer>) -> R
 			let p: NewSessionParams = params(raw)?;
 			let launch = Launch {
 				command:        p.command,
+				no_agent:       false,
 				cwd:            p.cwd,
 				keep_open:      p.keep_open,
 				end_on_success: p.end_on_success,
@@ -470,6 +471,7 @@ fn run(script: &mut Script, method: &str, raw: Value, writer: &Arc<Writer>) -> R
 			};
 			let launch = Launch {
 				command:        p.command,
+				no_agent:       false,
 				cwd:            p.cwd,
 				keep_open:      p.keep_open,
 				end_on_success: p.end_on_success,
@@ -486,6 +488,7 @@ fn run(script: &mut Script, method: &str, raw: Value, writer: &Arc<Writer>) -> R
 			let block = script.resolve(&p.block.spec())?;
 			let launch = Launch {
 				command:        p.command,
+				no_agent:       false,
 				cwd:            p.cwd,
 				keep_open:      p.keep_open,
 				end_on_success: p.end_on_success,
@@ -774,6 +777,7 @@ async fn wait_daemon(
 		window:   String::new(),
 		fresh:    false,
 		every:    false,
+		native:   false,
 	};
 	let handshake = async {
 		wire::write_frame_async(&mut stream, &hello.frame()?).await?;

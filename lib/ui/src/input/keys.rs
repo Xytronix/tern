@@ -4,9 +4,11 @@
 //! composition and editing commands to the focused edit context (as
 //! [`super::EventKind::BeforeInput`]) or text field.
 
+use stencil_textbuf::segment;
+
 use super::{
 	BeforeInput, EditCommand, Event, EventKind, FieldBehavior, Key, KeyPress, Modifiers, Physical,
-	Preedit, assist, dispatch::dispatch, edit, field, focus, select,
+	Preedit, assist, dispatch::dispatch, edit, field, focus, handles, select,
 };
 use crate::{Document, NodeId, Tag};
 
@@ -52,29 +54,31 @@ fn composing(doc: &Document) -> bool {
 /// composition is open, keys without ⌘ or ⌃ belong to the IME and are not
 /// dispatched; chords go to handlers first and, when they leave them, on
 /// to the IME. Either way the IME may pass the key back ([`command`]).
-pub(super) fn down(doc: &mut Document, key: Key, mods: Modifiers, physical: Physical) -> bool {
+/// `repeat` for the host's auto-repeat.
+pub(super) fn down(doc: &mut Document, press: KeyPress, repeat: bool) -> bool {
+	let mods = press.mods;
 	focus::key_pressed(doc, mods.secondary, mods.alt, mods.primary);
-	let press = KeyPress { key, mods, physical };
 	if !composing(doc) {
-		return pressed(doc, &press);
+		return pressed(doc, &press, repeat);
 	}
 	if !mods.primary && !mods.secondary {
-		doc.input.ime_key = Some(press);
+		doc.input.ime_key = Some((press, repeat));
 		return false;
 	}
-	let handled = pressed(doc, &press);
+	let handled = pressed(doc, &press, repeat);
 	if !handled {
-		doc.input.ime_key = Some(press);
+		doc.input.ime_key = Some((press, repeat));
 	}
 	handled
 }
 
 /// Dispatches key press `press` and runs its default action ([`down`]).
-fn pressed(doc: &mut Document, press: &KeyPress) -> bool {
+fn pressed(doc: &mut Document, press: &KeyPress, repeat: bool) -> bool {
 	let mods = press.mods;
 	let editing = focus::edit_context(doc);
 	let mut event = key_event(doc, EventKind::KeyDown, press.key, mods);
 	event.physical = press.physical;
+	event.repeat = repeat;
 	let ran = dispatch(doc, &mut event);
 	if event.is_prevented() {
 		return true;
@@ -163,6 +167,52 @@ pub(super) fn text(doc: &mut Document, text: String, paste: bool) -> bool {
 	true
 }
 
+/// The last commit can start inside a grapheme in the field. Match its
+/// suffix at the actual caret, independent of grapheme boundaries.
+pub(super) fn replace_text(doc: &mut Document, suffix: &str, replacement: String) -> bool {
+	if focus::edit_context(doc).is_some() {
+		let (mut at, mut graphemes) = (suffix.len(), 0);
+		while at > 0 {
+			at = segment::prev_grapheme(suffix, at);
+			graphemes += 1;
+		}
+		// One scalar each: the host's Backspace keys do the same.
+		if graphemes == suffix.chars().count() {
+			return false;
+		}
+		// An editor's Backspace takes a grapheme. The key goes first, as the
+		// host sends it (Vim's repeat records it).
+		doc.input.ime_key = None;
+		let erase = KeyPress::new(Key::Backspace, Modifiers::default());
+		for _ in 0..graphemes {
+			if !pressed(doc, &erase, false) {
+				command(doc, EditCommand::DeleteBackward);
+			}
+			doc.flush_layout();
+		}
+		if !replacement.is_empty() {
+			text(doc, replacement, false);
+		}
+		return true;
+	}
+	let Some(node) = focus::focused_field(doc) else {
+		return false;
+	};
+	let input = doc.node(node).input.field();
+	// A terminal forwards each commit to the PTY and clears its field.
+	// Only the program on the other end can erase that text.
+	if input.value.is_empty() {
+		return false;
+	}
+	let end = input.caret;
+	if input.anchor == end && input.value[..end].ends_with(suffix) {
+		field::replace(doc, node, end - suffix.len(), end, &replacement);
+	} else if !replacement.is_empty() {
+		return text(doc, replacement, false);
+	}
+	true
+}
+
 /// IME marked text for the focused edit context or field.
 pub(super) fn preedit(doc: &mut Document, preedit: Preedit) -> bool {
 	if let Some(node) = focus::edit_context(doc) {
@@ -190,9 +240,9 @@ pub(super) fn preedit(doc: &mut Document, preedit: Preedit) -> bool {
 /// or ^A and a form submits. The command applies only when they leave the
 /// key.
 pub(super) fn command(doc: &mut Document, command: EditCommand) -> bool {
-	if let Some(press) = doc.input.ime_key.take()
+	if let Some((press, repeat)) = doc.input.ime_key.take()
 		&& !composing(doc)
-		&& pressed(doc, &press)
+		&& pressed(doc, &press, repeat)
 	{
 		return true;
 	}
@@ -209,6 +259,7 @@ pub(super) fn command(doc: &mut Document, command: EditCommand) -> bool {
 		// selected value, offering Copy and Cut.
 		Some(node) if command == EditCommand::SelectAll && menu_field == Some(node) => {
 			let ran = field::command(doc, node, command);
+			handles::arm_field(doc, node);
 			let r = doc.rect_now(node).raw();
 			assist::field_menu(doc, node, r);
 			ran
@@ -217,7 +268,11 @@ pub(super) fn command(doc: &mut Document, command: EditCommand) -> bool {
 		// terminal's hidden input under its selected transcript) copies
 		// that text when nothing in it is selected.
 		Some(node) => {
-			field::command(doc, node, command) || (command == EditCommand::Copy && select::copy(doc))
+			let ran = field::command(doc, node, command);
+			if command == EditCommand::SelectAll {
+				handles::arm_field(doc, node);
+			}
+			ran || (command == EditCommand::Copy && select::copy(doc))
 		},
 		None => command == EditCommand::Copy && select::copy(doc),
 	}

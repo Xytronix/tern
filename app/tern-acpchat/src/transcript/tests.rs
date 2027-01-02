@@ -7,13 +7,15 @@ use stencil_acp::{
 };
 use tern_sdk::ui::Node;
 
-use super::{Effect, End, ForkPoint, Limits, Rewind, Transcript};
+use super::{Carry, Cut, Effect, End, Fork, ForkPoint, Limits, Rewind, Transcript};
 use crate::{
 	model::{Block, CompactionStatus, Entry, Tone, ToolStatus, TurnStatus, User},
 	msg::Msg,
 	view::{Context, Main, transcript::tool_node},
 };
 
+mod past;
+mod rewind;
 mod subagents;
 
 impl Transcript {
@@ -294,19 +296,106 @@ fn a_rewind_without_a_native_cut_carries_only_prior_dialogue_once() {
 	t.end_turn(done(), 3_100);
 	t.start_session(2);
 	assert_eq!(t.items().len(), 2);
-	let context = t.rewind_context().unwrap();
-	assert!(crate::model::assistant_only(&context));
-	let acp::ContentBlock::Text(history) = context else {
-		panic!("text context")
+	let context = brought(&t, usize::MAX);
+	assert!(crate::model::assistant_only(&context[0]));
+	let [acp::ContentBlock::Text(history)] = &context[..] else {
+		panic!("one text: {context:?}")
 	};
 	assert!(history.text.contains("first") && history.text.contains("reply"));
-	for excluded in ["private", "replace", "later"] {
+	for excluded in ["private", "replace", "later", "left out"] {
 		assert!(!history.text.contains(excluded));
 	}
 	t.submit("edited", 0, 4_000);
 	t.end_turn(done(), 4_100);
-	assert!(t.rewind_context().is_none());
+	assert!(brought(&t, usize::MAX).is_empty());
 	assert_eq!(t.user_text(2), Some("edited"));
+}
+
+/// Antigravity drops what is past 190 KB of a prompt: the newest messages, and
+/// the prompt itself.
+#[test]
+fn a_rewind_of_a_long_chat_carries_its_newest_messages() {
+	let mut t = Transcript::new();
+	let filler = "\"quoted\"\n".repeat(60);
+	for n in 0..400 {
+		t.submit(format!("question {n}. {filler}"), 0, 1_000);
+		let text = format!("reply {n}. {filler}");
+		apply(
+			&mut t,
+			json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}),
+			1_100,
+		);
+		t.end_turn(End::Response(json!({"stopReason":"end_turn"})), 1_200);
+	}
+	let text = carried(&mut t, 128 << 10);
+	assert!(text.len() < 132_000, "{} bytes", text.len());
+	let at = |what: &str| text.find(what);
+	assert!(at("question 398.") < at("reply 398.") && at("reply 398.") < at("question 399."));
+	assert!(at("question 399.") < at("reply 399.") && at("question 398.").is_some());
+	assert!(at("question 0.").is_none());
+	let kept = text.matches("User: ").count() + text.matches("Assistant: ").count();
+	assert!(text.contains(&format!("({} older messages are left out.)", 800 - kept)));
+	let all = carried(&mut t, usize::MAX);
+	assert!(all.contains("question 0.") && !all.contains("left out") && !all.contains("truncated"));
+}
+
+/// What the next prompt brings of the kept conversation in `room` bytes of
+/// text, to an agent that takes every kind of content.
+fn brought(t: &Transcript, room: usize) -> Vec<acp::ContentBlock> {
+	let caps = acp::PromptCapabilities::new()
+		.image(true)
+		.audio(true)
+		.embedded_context(true);
+	t.rewind_context(&Carry {
+		room,
+		caps: &caps,
+		images: ext::ImageLimits::default(),
+		terminal: &|_: &str| None,
+	})
+}
+
+/// The conversation so far as a new session gets it in `room` bytes.
+fn carried(t: &mut Transcript, room: usize) -> String {
+	let entries = t.items().len();
+	t.start_session(entries);
+	match brought(t, room).into_iter().next() {
+		Some(acp::ContentBlock::Text(history)) => history.text,
+		other => panic!("no text context: {other:?}"),
+	}
+}
+
+#[test]
+fn a_rewind_keeps_both_ends_of_a_message_that_fits_only_in_part() {
+	// What JSON quotes in two or six bytes, and characters of several.
+	let log = "\"\\\n\r\t\u{8}\u{c}\u{1b} é 漢 🦉".repeat(5_000);
+	let paste = format!("Why does this fail? {log} The last line is new.");
+	for reply in ["", "a short reply"] {
+		let mut t = Transcript::new();
+		for (text, reply) in [("old", "an old reply"), (paste.as_str(), reply)] {
+			t.submit(text, 0, 1_000);
+			if !reply.is_empty() {
+				let chunk = json!({"type":"text","text":reply});
+				apply(&mut t, json!({"sessionUpdate":"agent_message_chunk","content":chunk}), 1_100);
+			}
+			t.end_turn(End::Response(json!({"stopReason":"end_turn"})), 1_200);
+		}
+		for room in (3_000..3_040).chain([60_000]) {
+			let text = carried(&mut t, room);
+			assert!((room - 100..room + 110).contains(&text.len()), "{} of {room}", text.len());
+			assert!(text.contains("(2 older messages are left out.)"));
+			assert_eq!(text.contains("Assistant: \"a short reply\""), !reply.is_empty());
+			let user = text.lines().find_map(|line| line.strip_prefix("User: "));
+			let user: String = serde_json::from_str(user.expect("the paste")).expect("JSON");
+			let (start, rest) = user.split_once("<truncated ").expect("a note of the cut");
+			let (gone, end) = rest.split_once(" bytes>").expect("how much is gone");
+			assert!(start.starts_with("Why does this fail?") && paste.starts_with(start));
+			assert!(end.ends_with("The last line is new.") && paste.ends_with(end));
+			assert_eq!(start.len() + gone.parse::<usize>().unwrap() + end.len(), paste.len());
+		}
+		// No room for anything but the note.
+		let text = carried(&mut t, 0);
+		assert!(!text.contains("User: ") && !text.contains("Assistant: "));
+	}
 }
 
 #[test]
@@ -1198,8 +1287,8 @@ fn rewinding_an_early_steer_keeps_the_prompt_before_it() {
 	apply(&mut t, said("Two."), 2_100);
 	t.end_turn(done(), 2_200);
 	assert_eq!((t.user_text(2), t.user_text(3)), (Some("second"), Some("third")));
-	assert!(matches!(t.rewind_point(2, true), Some(Rewind::At(_))));
-	assert_eq!(t.rewind_point(3, true), Some(Rewind::WithContext(3)));
+	assert!(matches!(t.rewind_point(2, true, Some(Cut::Turn)), Some(Rewind::At(_))));
+	assert_eq!(t.rewind_point(3, true, Some(Cut::Turn)), Some(Rewind::WithContext(3)));
 }
 #[test]
 fn a_steer_keeps_its_images() {
@@ -1381,6 +1470,44 @@ fn a_finished_turns_footer_copies_and_tells_rate_cache_and_first_output() {
 	let copy = with_role(footer[0], "omp.turn.copy");
 	assert_eq!(copy[0].props()["actions"]["click"], "copy-answer");
 	assert_eq!(t.reply_text(t.items()[1].id).as_deref(), Some("Done."));
+}
+
+#[test]
+fn the_context_window_ends_where_claude_auto_compacts() {
+	let mut t = Transcript::new();
+	let mut window = |meta: Value| {
+		let mut u = json!({"sessionUpdate": "usage_update", "used": 120_000, "size": 1_000_000});
+		if !meta.is_null() {
+			u["_meta"] = meta;
+		}
+		let u = serde_json::from_value(u).expect("valid update");
+		t.apply(u, 1_000, &mut |_, _| None);
+		t.session.usage.as_ref().expect("the usage").size
+	};
+	let auto = |auto: Value| json!({"claudeCode": {"autoCompact": auto}});
+	assert_eq!(window(auto(json!({"enabled": true, "threshold": 400_000}))), 400_000);
+	assert_eq!(
+		window(auto(json!({"enabled": true, "threshold": 2_000_000}))),
+		1_000_000,
+		"never raised"
+	);
+	for full in [
+		Value::Null,
+		json!({"_claude/model": "claude-opus-5-6"}),
+		json!({"claudeCode": null}),
+		auto(json!({"enabled": false, "threshold": 400_000})),
+		auto(json!({"threshold": 400_000})),
+		auto(json!({"enabled": "true", "threshold": 400_000})),
+		auto(json!({"enabled": true})),
+		auto(json!({"enabled": true, "threshold": 0})),
+		auto(json!({"enabled": true, "threshold": -1})),
+		auto(json!({"enabled": true, "threshold": "400000"})),
+		auto(json!(400_000)),
+	] {
+		// A window an earlier update lowered doesn't stick either.
+		window(auto(json!({"enabled": true, "threshold": 400_000})));
+		assert_eq!(window(full.clone()), 1_000_000, "{full}");
+	}
 }
 
 #[test]

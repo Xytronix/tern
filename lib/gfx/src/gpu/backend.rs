@@ -273,6 +273,24 @@ pub trait Device<B: Backend>: Threaded + Debug + 'static {
 		self.wait();
 	}
 
+	/// Releases resources held by completed submissions without waiting for
+	/// the GPU. Only needed where completion is polled rather than automatic.
+	#[cfg(native)]
+	fn retire_completed(&self) {}
+
+	/// The serial of the last submission, counting from 1 in the order they
+	/// were made (0: none yet, or the backend counts none because no write
+	/// waits for the GPU).
+	fn committed(&self) -> u64 {
+		0
+	}
+
+	/// The highest serial ([`Self::committed`]) up to which the GPU ran every
+	/// submission. Never blocks.
+	fn completed(&self) -> u64 {
+		0
+	}
+
 	/// Blocks until the GPU ran everything submitted; every stopwatch lap
 	/// that work stamped answers [`Lap::Done`] or [`Lap::Lost`] from then
 	/// on.
@@ -285,8 +303,9 @@ pub trait Device<B: Backend>: Threaded + Debug + 'static {
 	#[cfg(native)]
 	fn keep_pipelines(&self) {}
 
-	/// Whether the device is gone: its driver removed or reset it. Every
-	/// call still returns, doing nothing.
+	/// Whether the device is known to be gone: its driver removed or reset
+	/// it. Every call still returns, doing nothing. The UI thread asks every
+	/// frame: never waits for the driver.
 	fn lost(&self) -> bool;
 
 	/// Why the system removed the device, where the API says.
@@ -410,7 +429,10 @@ pub trait Surface<B: Backend>: Debug + 'static {
 
 	/// Sets it up, replacing an earlier setup once no drawable of it is
 	/// out. Asking for a drawable never waits longer than a second
-	/// afterwards.
+	/// afterwards. A backend whose device another thread keeps busy, or whose
+	/// earlier present stalls, may answer before the setup is done: until then
+	/// [`Self::buffer_free`] is false and [`Self::acquire`] times out, and if
+	/// the setup fails the surface is outdated.
 	///
 	/// # Errors
 	/// [`Error::OutOfMemory`] or [`Error::Gpu`]: it stays unconfigured.

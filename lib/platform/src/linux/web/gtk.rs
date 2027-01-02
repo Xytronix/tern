@@ -15,6 +15,11 @@
 //! Accelerated compositing is off: an offscreen window has no GL context,
 //! and WebKit's DMA-BUF renderer aborts the process when it cannot make one
 //! (NVIDIA on Wayland), so pages paint with cairo and WebGL is unavailable.
+//! Where WebKitGTK exposes the switches (2.52.6, but not 2.54.6), we
+//! also disable view transitions (`ViewTransitions`,
+//! `CrossDocumentViewTransitions`): starting one forces WebKit into
+//! accelerated compositing despite `ACCELERATION_NEVER`, which asks GDK for a
+//! GL context on the offscreen window and aborts the process.
 //! For the same reason WebKit is kept off GBM ([`NO_GBM`]): it never hands
 //! this host GPU buffers, yet it opens an EGL display on GBM for them and
 //! aborts when that fails to initialize.
@@ -61,12 +66,13 @@ use super::{
 		store_dir, store_dirs,
 	},
 	glib::{self, AsyncReady, GError, Glib},
-	webkit::{self, Report, View},
+	webkit::{self, LINE_STEP, Report, View, line_step},
 };
 use crate::{
 	PointerButton, WebProxy, WebStore, WebViewSnapshot,
 	dl::{Library, api},
 	linux::now,
+	webengine::Routes,
 	webview::SCRIPT_WORLD,
 };
 
@@ -170,6 +176,15 @@ api! {
 	}
 }
 
+/// WebKitGTK's library, as the loader knows it.
+const LIBRARY: &CStr = c"libwebkit2gtk-4.1.so.0";
+
+/// Loads WebKitGTK's library and reads it from the disk, on any thread and
+/// ahead of [`Engine::load`]; returns whether there is one.
+pub fn preload() -> bool {
+	Library::preload(LIBRARY)
+}
+
 /// `g_object_new`.
 type ObjectNew = unsafe extern "C" fn(usize, *const c_char, ...) -> *mut c_void;
 /// `g_object_get`.
@@ -248,9 +263,6 @@ mod mask {
 const SCROLL_SMOOTH: c_int = 4;
 /// `GDK_SOURCE_MOUSE`.
 const SOURCE_MOUSE: c_int = 0;
-/// WebKit's line step (`Scrollbar::pixelsPerLineStep`): view px of one
-/// wheel tick.
-const LINE_STEP: f64 = 40.0;
 /// `GDK_NOTIFY_NONLINEAR`.
 const NOTIFY_NONLINEAR: c_int = 3;
 /// `CAIRO_SURFACE_TYPE_IMAGE`.
@@ -417,30 +429,35 @@ struct FocusEvent {
 /// WebKitGTK, loaded.
 pub struct Engine {
 	/// GLib.
-	glib:     Glib,
+	glib:             Glib,
 	/// The shared WebKit API.
-	webkit:   webkit::Api,
+	webkit:           webkit::Api,
 	/// GTK, GDK, cairo and the GTK-only WebKit functions.
-	gtk:      Gtk,
+	gtk:              Gtk,
 	/// `g_object_new`.
-	new:      ObjectNew,
+	new:              ObjectNew,
 	/// `g_object_get`.
-	get:      ObjectGet,
+	get:              ObjectGet,
 	/// `g_object_set`.
-	set:      ObjectSet,
+	set:              ObjectSet,
 	/// Web contexts of the persistent stores, by directory ([`store_dir`];
 	/// kept for the process's life).
-	contexts: RefCell<HashMap<String, usize>>,
+	contexts:         RefCell<HashMap<String, usize>>,
 	/// Web processes run in WebKit's bubblewrap sandbox ([`sandboxed`]),
 	/// which WebKitGTK 4.1 leaves to each context to turn on.
-	sandbox:  bool,
+	sandbox:          bool,
 	/// GTK's dark preference before pages were given an appearance.
-	dark:     Cell<Option<c_int>>,
+	dark:             Cell<Option<c_int>>,
 	/// WebKitGTK steps a mouse's wheel tick by the view's size, not
 	/// [`LINE_STEP`] (2.42 and later): see [`wheel_ticks`].
-	steps:    bool,
+	steps:            bool,
+	/// The proxies those contexts load through.
+	routes:           Routes,
 	/// Its network proxy settings, when it has them.
-	proxy:    Option<(webkit::ProxyApi, GtkProxy)>,
+	proxy:            Option<(webkit::ProxyApi, GtkProxy)>,
+	/// View-transition features to keep off on every view (`ViewTransitions`,
+	/// `CrossDocumentViewTransitions`).
+	view_transitions: Option<webkit::FeatureSet>,
 }
 
 impl Engine {
@@ -448,8 +465,8 @@ impl Engine {
 	/// `display`'s server; fails when the library is missing or the display
 	/// does not open.
 	pub fn load(display: Display) -> Result<Self, String> {
-		let lib =
-			Library::open(&[c"libwebkit2gtk-4.1.so.0"]).ok_or("libwebkit2gtk-4.1.so.0 not found")?;
+		let lib = Library::open(&[LIBRARY])
+			.ok_or_else(|| format!("{} not found", LIBRARY.to_string_lossy()))?;
 		let gtk = Gtk::load(lib)?;
 		let webkit = webkit::Api::load(lib)?;
 		let new = lib.symbol(c"g_object_new").ok_or("missing g_object_new")?;
@@ -503,6 +520,7 @@ impl Engine {
 			get,
 			set,
 			contexts: RefCell::default(),
+			routes: Routes::default(),
 			sandbox: sandboxed(),
 			dark: Cell::new(None),
 			steps: version >= (2, 42),
@@ -510,6 +528,10 @@ impl Engine {
 				.and_then(|settings| Ok((settings, GtkProxy::load(lib)?)))
 				.inspect_err(|why| tracing::debug!(error = %why, "WebKitGTK proxies no page"))
 				.ok(),
+			view_transitions: webkit::FeatureSet::load(lib, &[
+				c"ViewTransitions",
+				c"CrossDocumentViewTransitions",
+			]),
 		})
 	}
 
@@ -700,22 +722,20 @@ impl Engine {
 		webkit::save_downloads(&self.glib, context);
 	}
 
-	/// Sends the connections of web `context`'s store through `proxy`.
-	fn route(&self, context: *mut c_void, proxy: WebProxy<'_>) {
+	/// Sends the connections of web `context`'s store through `proxy`, or
+	/// the system's way without one.
+	fn route(&self, context: *mut c_void, proxy: Option<WebProxy<'_>>) {
 		let Some((settings, set)) = &self.proxy else {
 			tracing::warn!("this WebKitGTK cannot proxy a page; it loads directly");
 			return;
 		};
 		// SAFETY: a live context, which owns its manager.
 		let manager = unsafe { (self.gtk.webkit_web_context_get_website_data_manager)(context) };
-		webkit::with_proxy(settings, proxy, |raw| {
-			// SAFETY: a live manager and settings, which it copies.
+		webkit::with_proxy(settings, proxy, |mode, raw| {
+			// SAFETY: a live manager and settings (null for the system's way),
+			// which it copies.
 			unsafe {
-				(set.webkit_website_data_manager_set_network_proxy_settings)(
-					manager,
-					webkit::PROXY_CUSTOM,
-					raw,
-				);
+				(set.webkit_website_data_manager_set_network_proxy_settings)(manager, mode, raw);
 			}
 		});
 	}
@@ -785,7 +805,11 @@ impl Engine {
 				context
 			},
 		};
-		if let Some(proxy) = proxy {
+		let rerouted = match &dir {
+			Some(dir) => self.routes.change(dir, proxy),
+			None => proxy.is_some(),
+		};
+		if rerouted {
 			self.route(context, proxy);
 		}
 		let gtk = &self.gtk;
@@ -804,6 +828,9 @@ impl Engine {
 			let raw = (self.glib.api.g_object_ref_sink)(raw);
 			let settings = (self.webkit.webkit_web_view_get_settings)(raw);
 			(gtk.webkit_settings_set_hardware_acceleration_policy)(settings, ACCELERATION_NEVER);
+			if let Some(features) = &self.view_transitions {
+				features.set_enabled(settings, false);
+			}
 			let extras = i32::from(crate::webview_policy().inspectable);
 			(self.webkit.webkit_settings_set_enable_developer_extras)(settings, extras);
 			raw
@@ -1619,14 +1646,13 @@ fn view_layout(width: u32, height: u32, scale: f64, factor: f64) -> (f64, f64, f
 /// The smooth-scroll delta (wheel ticks) that WebKitGTK turns into `px`
 /// view px of travel along an axis `view` px long: it scales each tick by
 /// a line step, [`LINE_STEP`] before 2.42 and for precise devices, since
-/// then a mouse's `view^(2/3)` in whole px (`view_steps`).
+/// then a mouse's [`line_step`] (`view_steps`).
 fn wheel_ticks(px: f64, view: f64, view_steps: bool) -> f64 {
-	let step = if view_steps && view >= 1.0 {
-		view.trunc().powf(2.0 / 3.0).trunc()
+	px / if view_steps {
+		line_step(view)
 	} else {
 		LINE_STEP
-	};
-	px / step
+	}
 }
 
 /// The window's `damage-event`: the page drew into the offscreen surface.

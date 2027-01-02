@@ -202,11 +202,11 @@
 	ul,
 	ol {
 		margin: 0 0 16px;
-		padding-left: 22px;
+		padding-inline-start: 22px;
 	}
 	li {
 		margin: 0 0 5px;
-		padding-left: 3px;
+		padding-inline-start: 3px;
 	}
 	ol li::marker {
 		font: 12px var(--sans);
@@ -215,12 +215,12 @@
 	}
 	ul.tasks {
 		list-style: none;
-		padding-left: 0;
+		padding-inline-start: 0;
 		li {
 			display: flex;
 			gap: 10px;
 			align-items: flex-start;
-			padding-left: 0;
+			padding-inline-start: 0;
 		}
 	}
 	.cb {
@@ -457,23 +457,33 @@
 		font-variant-numeric: tabular-nums;
 	}
 }
-/* the one bullet (shared by every prose list, `.prose` included): a 4px --t3 dot centred on the
-   first line's x-height, 16px of hang so a leading code chip never touches it. `--li-dot-y` is
+/* bulleted and numbered items share one text column (`.prose` included): 16px of hang, so a leading
+   code chip never touches a bullet and `1. ` fits. Views widen a list with longer numbers
+   (`stencil_markdown::extra_digits`). Doc surfaces only: a surface's chat Markdown (`.sf-md`) sets
+   its own hang and bullets */
+:is(.md, .prose):not(.sf-md, .sf-md *) :is(ul:not(.tasks), ol:not(.md-stepper)) {
+	padding-inline-start: 0;
+	> li {
+		padding-inline-start: 16px;
+	}
+}
+/* the editor sets `--ol-digits` to the room its longer numbers need */
+:is(.md, .prose):not(.sf-md, .sf-md *) ol:not(.md-stepper) {
+	padding-inline-start: var(--ol-digits, 0px);
+}
+/* the one bullet: a 4px --t3 dot centred on the first line's x-height. `--li-dot-y` is
    half the list's line-height minus the dot's radius (1.5 here). The item keeps its disc marker,
-   unpainted, so a copy still heads each item's line with `• `. Doc surfaces only: a surface's chat
-   Markdown (`.sf-md`) draws its own bullets */
+   unpainted, so a copy still heads each item's line with `• ` */
 :is(.md, .prose):not(.sf-md, .sf-md *) ul:not(.tasks) {
-	padding-left: 0;
 	> li {
 		position: relative;
-		padding-left: 16px;
 		&::marker {
 			color: transparent;
 		}
 		&::before {
 			content: '';
 			position: absolute;
-			left: 4px;
+			inset-inline-start: 4px;
 			top: var(--li-dot-y, calc(0.75em - 2px));
 			width: 4px;
 			height: 4px;

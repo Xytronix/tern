@@ -40,7 +40,10 @@
 use serde_json::Value;
 use stencil_i18n::tr;
 use stencil_kit::{Kbd, keycap};
-use stencil_term::{Kind, Node, surface::Derived};
+use stencil_term::{
+	Kind, Node,
+	surface::{Derived, part},
+};
 use stencil_ui::{Document, EventKind, Key, NodeId, Tag, css::Length};
 use tern_icons::Icon;
 
@@ -560,19 +563,7 @@ fn props(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 		p.text("title")
 	};
 	let target = p.text("target");
-	let href = match p.get("target") {
-		Some(Value::String(raw)) if tk == "path" => {
-			// omp's read takes a question about the file after its path
-			// (`shot.png?q=…`), and sends the file's own `href` only once read.
-			let file = if name == "read" {
-				raw.split_once("?q=").map_or(raw.as_str(), |(file, _)| file)
-			} else {
-				raw
-			};
-			Some(path_href(file, p.str("href"), p.arr("meta")))
-		},
-		_ => None,
-	};
+	let href = target_href(node);
 	// Each run is keyed by its part and its content (a meta or badge by
 	// place and value, the target by its kind, link and text, the title,
 	// note, exit and approval by their own text): a run kept keeps its
@@ -697,9 +688,11 @@ fn props(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 					(Some(Value::String(raw)), "command") => command(ui, r, raw),
 					(Some(Value::String(raw)), "path") => {
 						path(ui, r, raw);
-						ui.set_attr(r, "role", "button");
-						ui.set_attr(r, "tabindex", "0");
-						path_link = href.clone().map(|href| (r, href));
+						if let Some(href) = href.clone() {
+							ui.set_attr(r, "role", "button");
+							ui.set_attr(r, "tabindex", "0");
+							path_link = Some((r, href));
+						}
 					},
 					(Some(Value::String(raw)), "pattern" | "query") => {
 						let q = el(ui, r, Tag::Span, "q");
@@ -811,7 +804,7 @@ fn props(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, first: bool) {
 	} else {
 		text::plain(&title)
 	};
-	let label = [verb, text::plain(&target), status_word(status).to_owned()]
+	let label = [verb, text::plain(&target), status_word(status).into_owned()]
 		.into_iter()
 		.filter(|t| !t.is_empty())
 		.collect::<Vec<_>>()
@@ -1100,14 +1093,14 @@ fn ask_panel(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, on: bool, confirm: &
 }
 
 /// The status as read aloud.
-const fn status_word(status: &str) -> &'static str {
+fn status_word(status: &str) -> std::borrow::Cow<'static, str> {
 	match status.as_bytes() {
-		b"running" => "running",
-		b"error" => "failed",
-		b"cancelled" => "canceled",
-		b"pending" => "pending",
-		b"ask" => "waiting for approval",
-		_ => "done",
+		b"running" => tr!("tool.status_running"),
+		b"error" => tr!("tool.status_failed"),
+		b"cancelled" => tr!("tool.status_canceled"),
+		b"pending" => tr!("tool.status_pending"),
+		b"ask" => tr!("tool.status_waiting_approval"),
+		_ => tr!("tool.status_done"),
 	}
 }
 
@@ -1205,6 +1198,25 @@ fn path(ui: &mut Document, parent: NodeId, raw: &str) {
 	}
 }
 
+/// The file `node`'s target opens when clicked: `None` unless the target is a
+/// path with text to click. The tool's card and its folded line
+/// ([`crate::fold`]) both open this.
+pub fn target_href(node: &Node) -> Option<String> {
+	let p = Props(node.props());
+	let raw = p
+		.str("target")
+		.filter(|raw| p.str("targetKind") == Some("path") && !raw.trim().is_empty())?;
+	let name = p.str("name").or_else(|| part::omp_tool(node));
+	// omp's read takes a question about the file after its path
+	// (`shot.png?q=…`), and sends the file's own `href` only once read.
+	let file = if name == Some("read") {
+		raw.split_once("?q=").map_or(raw, |(file, _)| file)
+	} else {
+		raw
+	};
+	Some(path_href(file, p.str("href"), p.arr("meta")))
+}
+
 /// Converts a displayed path and position to the host's file-link format.
 fn path_href(raw: &str, explicit: Option<&str>, meta: &[Value]) -> String {
 	let (file, target_suffix) = text::split_line_suffix(raw);
@@ -1228,8 +1240,10 @@ fn path_href(raw: &str, explicit: Option<&str>, meta: &[Value]) -> String {
 	if let Some(position) = suffix.strip_prefix(':') {
 		href.push_str("#L");
 		let mut parts = position.splitn(2, ':');
+		// Of several places read (`:5-16,90`, `:19,59`), the first.
 		let line = parts.next().unwrap_or_default();
-		if let Some((start, end)) = line.split_once('-').or_else(|| line.split_once(',')) {
+		let line = line.split_once(',').map_or(line, |(first, _)| first);
+		if let Some((start, end)) = line.split_once('-') {
 			href.push_str(start);
 			href.push_str("-L");
 			href.push_str(end);

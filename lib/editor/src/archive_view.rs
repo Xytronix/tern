@@ -16,19 +16,24 @@ use stencil_hash::HashSet;
 use stencil_i18n::tr;
 use stencil_icons::{Entry as IconEntry, Icon};
 use stencil_thread::Wake;
-use stencil_ui::{Document, EventKind, Key, NodeId, ui};
+use stencil_ui::{Document, Event, EventKind, Key, Modifiers, NodeId, ScrollBlock, ui};
 
 use crate::{EditorAction, host::with_state, human_size};
 
 /// Indentation per nesting level in the archive tree (CSS px).
 const INDENT_PX: usize = 16;
+/// Keep indents from pushing entry names out of a narrow block.
+const MAX_INDENT: usize = 12;
 /// Base left padding for depth-0 rows in the archive tree (CSS px).
 const BASE_PAD_PX: usize = 14;
+/// Bound both recursive tree walks and retained path prefixes. Any deeper
+/// path is displayed as a single suffix at the last level.
+const MAX_TREE_DEPTH: usize = 128;
 
 /// One node (directory, file, or symlink) in an [`ArchiveTree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveNode {
-	/// Single path segment name (e.g. `"main.rs"` or `"src"`).
+	/// Displayed path segment (the remaining suffix at the depth limit).
 	pub name:        String,
 	/// Full normalized archive-internal path (e.g. `"src/main.rs"` or `"src"`).
 	pub path:        String,
@@ -89,7 +94,8 @@ impl ArchiveTree {
 	///
 	/// When a single-stream archive (such as gzip without an embedded `FNAME`)
 	/// has an empty normalized entry path, `fallback_name` supplies the entry's
-	/// displayed file name.
+	/// displayed file name. Paths beyond the maximum display depth keep
+	/// their complete remaining suffix in the last row.
 	pub fn build(
 		format_label: impl Into<String>,
 		entries: &[Entry],
@@ -110,13 +116,9 @@ impl ArchiveTree {
 					continue;
 				}
 			}
-			let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-			if segments.is_empty() {
-				continue;
-			}
-			insert_entry(&mut roots, &segments, 0, &norm, entry);
+			insert_entry(&mut roots, &norm, entry);
 		}
-		sort_and_rollup(&mut roots);
+		sort_and_rollup(&mut roots, 0);
 		let mut file_count = 0usize;
 		let mut dir_count = 0usize;
 		let mut total_size = 0u64;
@@ -192,23 +194,18 @@ impl ArchiveTree {
 	}
 }
 
-/// Inserts `entry` (whose normalized path is `full_path`) into `siblings` at
-/// `segments[depth]`, synthesizing intermediate directory nodes as needed.
-fn insert_entry(
-	siblings: &mut Vec<ArchiveNode>,
-	segments: &[&str],
-	depth: usize,
-	full_path: &str,
-	entry: &Entry,
-) {
-	let seg = segments[depth];
-	let is_last = depth + 1 == segments.len();
-	let prefix = if is_last {
-		full_path.to_owned()
-	} else {
-		segments[..=depth].join("/")
-	};
-	if !is_last {
+/// Inserts `entry` at its normalized path, synthesizing intermediate
+/// directories as needed. A bounded split leaves an intact suffix for the
+/// final row, and byte offsets identify prefixes without joining segments.
+fn insert_entry(mut siblings: &mut Vec<ArchiveNode>, full_path: &str, entry: &Entry) {
+	let mut suffix = full_path;
+	let mut prefix_end = 0;
+	for _ in 1..MAX_TREE_DEPTH {
+		let Some((seg, rest)) = suffix.split_once('/') else {
+			break;
+		};
+		suffix = rest;
+		prefix_end += seg.len();
 		let idx = if let Some(idx) = siblings
 			.iter()
 			.position(|n| n.kind == EntryKind::Directory && n.name == seg)
@@ -217,7 +214,7 @@ fn insert_entry(
 		} else {
 			siblings.push(ArchiveNode {
 				name:        seg.to_owned(),
-				path:        prefix,
+				path:        full_path[..prefix_end].to_owned(),
 				kind:        EntryKind::Directory,
 				size:        0,
 				compressed:  None,
@@ -229,9 +226,10 @@ fn insert_entry(
 			});
 			siblings.len() - 1
 		};
-		insert_entry(&mut siblings[idx].children, segments, depth + 1, full_path, entry);
-		return;
+		siblings = &mut siblings[idx].children;
+		prefix_end += 1;
 	}
+	let seg = suffix;
 	if entry.kind == EntryKind::Directory {
 		if let Some(existing) = siblings
 			.iter_mut()
@@ -241,7 +239,7 @@ fn insert_entry(
 		} else {
 			siblings.push(ArchiveNode {
 				name:        seg.to_owned(),
-				path:        prefix,
+				path:        full_path.to_owned(),
 				kind:        EntryKind::Directory,
 				size:        0,
 				compressed:  None,
@@ -256,7 +254,7 @@ fn insert_entry(
 	}
 	let node = ArchiveNode {
 		name:        seg.to_owned(),
-		path:        prefix,
+		path:        full_path.to_owned(),
 		kind:        entry.kind,
 		size:        entry.size,
 		compressed:  entry.compressed,
@@ -276,12 +274,40 @@ fn insert_entry(
 	}
 }
 
+/// At the display boundary, a directory's children are separate path rows.
+/// Omit explicit directory entries that those rows already represent, while
+/// preserving genuinely empty directories. A sorted index locates descendants
+/// by prefix without scanning the other rows for each directory.
+fn prune_flattened_dirs(nodes: &mut Vec<ArchiveNode>) {
+	if !nodes.iter().any(|node| node.kind == EntryKind::Directory) {
+		return;
+	}
+	let mut names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
+	names.sort_unstable();
+	let keep: Vec<bool> = nodes
+		.iter()
+		.map(|node| {
+			if node.kind != EntryKind::Directory {
+				return true;
+			}
+			let prefix = format!("{}/", node.name);
+			let at = names.partition_point(|name| *name < prefix.as_str());
+			!names.get(at).is_some_and(|name| name.starts_with(&prefix))
+		})
+		.collect();
+	let mut keep = keep.into_iter();
+	nodes.retain(|_| keep.next().expect("one decision per row"));
+}
+
 /// Recursively sorts children (directories before files, ASCII
 /// case-insensitive) and aggregates directory sizes, counts, and encryption.
-fn sort_and_rollup(nodes: &mut [ArchiveNode]) {
+fn sort_and_rollup(nodes: &mut Vec<ArchiveNode>, depth: usize) {
+	if depth + 1 == MAX_TREE_DEPTH {
+		prune_flattened_dirs(nodes);
+	}
 	for node in nodes.iter_mut() {
 		if node.kind == EntryKind::Directory {
-			sort_and_rollup(&mut node.children);
+			sort_and_rollup(&mut node.children, depth + 1);
 			let mut size = 0u64;
 			let mut compressed = 0u64;
 			let mut any_compressed = false;
@@ -555,6 +581,9 @@ pub struct ArchiveView {
 	expanded:     HashSet<String>,
 	/// Active filter substring.
 	filter:       String,
+	/// Last focused or opened row; keyed reconciliation keeps it across
+	/// repaints.
+	cursor:       Option<NodeId>,
 	/// Open/list worker in flight.
 	reading:      Option<work::Handle<Result<ArchiveTree, ArchiveFailure>>>,
 	/// Entry extraction worker in flight (`(entry_path, handle)`).
@@ -586,7 +615,7 @@ impl ArchiveView {
 			NodeId::default(),
 		);
 		let root = ui!(retain ui, parent =>
-			<div class="ed-arch" tabindex="0" role="region" aria-label={tr!("data_archive.region")}>
+			<div class="ed-arch" tabindex="-1" role="region" aria-label={tr!("data_archive.region")}>
 				<div ref={&mut head} class="ed-arch-head ed-off">
 					<span ref={&mut fmt_el} class="ed-arch-fmt"/>
 					<div ref={&mut stats_el} class="ed-arch-stats"/>
@@ -610,6 +639,16 @@ impl ArchiveView {
 			let query = ui.input_value(filter_in).to_owned();
 			with_state::<ArchiveView, _>(ui, root, |ui, archive| archive.set_filter(ui, query));
 		});
+		ui.on(root, EventKind::KeyDown, move |ui, ev| {
+			with_state::<ArchiveView, _>(ui, root, |ui, archive| archive.navigate(ui, ev));
+		});
+		ui.on(tree_el, EventKind::FocusIn, move |ui, ev| {
+			with_state::<ArchiveView, _>(ui, root, |ui, archive| {
+				if archive.is_row(ui, ev.target) {
+					archive.remember_row(ui, ev.target);
+				}
+			});
+		});
 		let view = Self {
 			root,
 			head,
@@ -629,6 +668,7 @@ impl ArchiveView {
 			tree: None,
 			expanded: HashSet::default(),
 			filter: String::new(),
+			cursor: None,
 			reading: None,
 			extracting: None,
 			banner_error: None,
@@ -641,6 +681,71 @@ impl ArchiveView {
 	#[must_use]
 	pub const fn root(&self) -> NodeId {
 		self.root
+	}
+
+	/// Returns keyboard focus to the last row, or to the archive itself.
+	pub fn focus(&self, ui: &mut Document) {
+		let row = self.cursor.filter(|&row| self.is_row(ui, row));
+		ui.focus(row.unwrap_or(self.root));
+		if let Some(row) = row {
+			ui.scroll_into_view_within(row, self.tree_el, ScrollBlock::Nearest);
+		}
+	}
+
+	fn is_row(&self, ui: &Document, row: NodeId) -> bool {
+		ui.contains(row) && ui.parent(row) == Some(self.tree_el) && ui.has_class(row, "ed-arch-row")
+	}
+
+	fn tab_stop(&self, ui: &Document) -> Option<NodeId> {
+		self.cursor.filter(|&row| self.is_row(ui, row)).or_else(|| {
+			ui.children(self.tree_el)
+				.first()
+				.copied()
+				.filter(|&row| self.is_row(ui, row))
+		})
+	}
+
+	fn remember_row(&mut self, ui: &mut Document, row: NodeId) {
+		if self.cursor == Some(row) {
+			return;
+		}
+		if let Some(old) = self.tab_stop(ui) {
+			ui.set_attr(old, "tabindex", "-1");
+		}
+		self.cursor = Some(row);
+		ui.set_attr(row, "tabindex", "0");
+	}
+
+	fn navigate(&mut self, ui: &mut Document, ev: &mut Event) {
+		if ev.mods != Modifiers::default() {
+			return;
+		}
+		let on_root = ev.target == self.root;
+		if !on_root && !self.is_row(ui, ev.target) {
+			return;
+		}
+		let rows = ui.children(self.tree_el);
+		let at = || rows.iter().position(|&row| row == ev.target);
+		let next = match ev.key {
+			Some(Key::Home) => rows.first(),
+			Some(Key::End) => rows.last(),
+			Some(Key::Down) if on_root => rows.first(),
+			Some(Key::Up) if on_root => rows.last(),
+			Some(Key::Down) => at().and_then(|i| rows.get(i + 1)),
+			Some(Key::Up) => at()
+				.and_then(|i| i.checked_sub(1))
+				.and_then(|i| rows.get(i)),
+			_ => return,
+		};
+		ev.prevent();
+		ev.stop();
+		if let Some(&next) = next
+			&& self.is_row(ui, next)
+		{
+			self.remember_row(ui, next);
+			ui.focus(next);
+			ui.scroll_into_view_within(next, self.tree_el, ScrollBlock::Nearest);
+		}
 	}
 
 	/// Whether no listing or extraction worker is currently running.
@@ -876,6 +981,7 @@ impl ArchiveView {
 		self.banner_error = None;
 		self.expanded.clear();
 		self.filter.clear();
+		self.cursor = None;
 		ui.set_input_value(self.filter_in, "");
 		self.render_all(ui);
 		ui.remove_class(self.root, "loading");
@@ -1007,13 +1113,14 @@ impl ArchiveView {
 			} else {
 				IconEntry::File { exec: false }
 			};
+			let basename = node.name.rsplit('/').next().unwrap_or(&node.name);
 			(
 				row,
 				node,
 				is_dir,
-				Icon::for_entry(&node.name, kind),
+				Icon::for_entry(basename, kind),
 				node.path.clone(),
-				node.name.clone(),
+				basename.to_owned(),
 			)
 		});
 		ui!(patch ui, self.tree_el =>
@@ -1036,11 +1143,12 @@ impl ArchiveView {
 				for (row, node, is_dir, icon, path, display_name) in entries, key = (node.path.clone(), is_dir) {
 					<button class="ed-arch-row" class:dir={is_dir} class:file={!is_dir}
 						class:encrypted={node.encrypted} class:busy={busy_path == Some(node.path.as_str())}
-						type="button" role="treeitem"
+						type="button" role="treeitem" tabindex="-1"
 						aria-expanded={is_dir.then_some(if row.expanded { "true" } else { "false" })}
-						style:padding-left={BASE_PAD_PX + row.depth * INDENT_PX}
-						on:click={move |ui, _| {
+						style:padding-left={BASE_PAD_PX + row.depth.min(MAX_INDENT) * INDENT_PX}
+						on:click={move |ui, ev| {
 							with_state::<ArchiveView, _>(ui, root, |ui, archive| {
+								archive.remember_row(ui, ev.current);
 								if is_dir {
 									archive.toggle_dir(ui, &path);
 								} else {
@@ -1055,7 +1163,12 @@ impl ArchiveView {
 								}
 							</span>
 							<span class="ed-arch-ic" aria-hidden="true"><i:{icon}/></span>
-							<span class="ed-arch-name">{&node.name}</span>
+							if let Some((parent, basename)) = node.name.rsplit_once('/') {
+								<span class="ed-arch-name">{basename}</span>
+								<span class="ed-arch-parent" title={&node.path}>{parent}</span>
+							} else {
+								<span class="ed-arch-name">{&node.name}</span>
+							}
 							if let Some(target) = &node.link_target {
 								<span class="ed-arch-link">{format!("→ {target}")}</span>
 							}
@@ -1078,6 +1191,9 @@ impl ArchiveView {
 				}
 			</div>
 		);
+		if let Some(row) = self.tab_stop(ui) {
+			ui.set_attr(row, "tabindex", "0");
+		}
 	}
 
 	/// Shows why the archive could not be opened.
@@ -1250,7 +1366,10 @@ mod tests {
 
 	use stencil_archive::{Method, zip::Builder};
 	use stencil_code::{Kind, Mode};
-	use stencil_ui::css::{Keyword as K, Property as P};
+	use stencil_ui::{
+		InputEvent,
+		css::{Keyword as K, Property as P},
+	};
 
 	use super::*;
 	use crate::{EditorAction, FileHandle, FileView, Status};
@@ -1274,6 +1393,7 @@ mod tests {
 
 	fn mount_archive(name: &str, bytes: Vec<u8>) -> TestApp {
 		let mut doc = Document::new();
+		stencil_kit::add_sheets(&mut doc, crate::SHEETS);
 		doc.set_viewport(800.0, 600.0, 1.0);
 		let body = doc.body();
 		doc.style(body)
@@ -1391,6 +1511,70 @@ mod tests {
 	}
 
 	#[test]
+	fn explicit_directories_at_the_cap_are_only_shown_when_empty() {
+		let prefix = "folder/".repeat(MAX_TREE_DEPTH - 1);
+		let path = format!("{prefix}pkg/main.rs");
+		let empty = format!("{prefix}pkg-other/");
+		let bytes = Builder::new()
+			.stored(&format!("{prefix}pkg/"), b"")
+			.stored(&empty, b"")
+			.stored(&path, b"fn main() {}")
+			.finish(b"");
+		let archive = Archive::open_zip(&bytes, Limits::DEFAULT).unwrap();
+		let tree = ArchiveTree::build("ZIP", archive.entries(), bytes.len() as u64, None);
+		assert_eq!(tree.file_count, 1);
+		assert_eq!(tree.dir_count, MAX_TREE_DEPTH);
+		assert_eq!(tree.total_size, 12);
+		let rows = tree.visible_rows(&HashSet::default(), "pkg");
+		let leaves: Vec<_> = rows
+			.iter()
+			.filter(|row| row.depth == MAX_TREE_DEPTH - 1)
+			.map(|row| (row.node.name.as_str(), row.node.kind))
+			.collect();
+		assert_eq!(leaves, [("pkg-other", EntryKind::Directory), ("pkg/main.rs", EntryKind::File)]);
+	}
+
+	#[test]
+	fn deep_archive_paths_stay_filterable_and_open_under_their_basename() {
+		let prefix = "é/".repeat(MAX_TREE_DEPTH + 4);
+		let path = format!("{prefix}retained.txt");
+		let sibling = format!("{prefix}sibling.txt");
+		let bytes = Builder::new()
+			.stored(&path, b"keep this")
+			.stored(&sibling, b"and this")
+			.finish(b"");
+		let archive = Archive::open_zip(&bytes, Limits::DEFAULT).unwrap();
+		let tree = ArchiveTree::build("ZIP", archive.entries(), bytes.len() as u64, None);
+		assert_eq!(tree.file_count, 2);
+		assert_eq!(tree.dir_count, MAX_TREE_DEPTH - 1);
+		assert_eq!(tree.total_size, 17);
+		let rows = tree.visible_rows(&HashSet::default(), "RETAINED.TXT");
+		assert_eq!(rows.len(), MAX_TREE_DEPTH);
+		assert_eq!(rows[1].node.path, "é/é");
+		let leaf = rows.last().unwrap();
+		assert_eq!(leaf.depth, MAX_TREE_DEPTH - 1);
+		assert_eq!(leaf.node.path, path);
+		assert_eq!(leaf.node.name, path["é/".len() * (MAX_TREE_DEPTH - 1)..]);
+		let mut app = mount_archive("deep.zip", bytes);
+		let handle = app.file.view(&app.doc).unwrap().archive().unwrap();
+		handle.with(&mut app.doc, |ui, view| view.set_filter(ui, "retained.txt".into()));
+		let tree_el = handle.get(&app.doc).unwrap().tree_el;
+		let row = *app
+			.doc
+			.children(tree_el)
+			.last()
+			.expect("matching archive entry");
+		app.doc.click(row);
+		settle(&mut app);
+		let attachments = app.attachments.borrow();
+		let [(name, contents)] = attachments.as_slice() else {
+			panic!("expected one opened archive entry");
+		};
+		assert_eq!(name, "retained.txt");
+		assert_eq!(contents.as_ref(), b"keep this");
+	}
+
+	#[test]
 	fn savings_and_entry_method_formatting() {
 		assert_eq!(savings_percent(0, 0), None);
 		assert_eq!(savings_percent(100, 100), Some(0));
@@ -1401,8 +1585,17 @@ mod tests {
 		assert_eq!(format_entry_method(0, Some(0), Some("Stored")), "Stored");
 	}
 
+	fn press(doc: &mut Document, key: Key) {
+		doc.handle_input(InputEvent::KeyDown {
+			key,
+			mods: Modifiers::default(),
+			repeat: false,
+			physical: Default::default(),
+		});
+	}
+
 	#[test]
-	fn opening_entry_extracts_bytes_and_calls_open_attachment() {
+	fn keyboard_opens_the_focused_entry_and_remembers_it() {
 		let mut app = mount_archive("bundle.zip", sample_zip());
 		let archive_handle = {
 			let file = app.file.view(&app.doc).expect("file");
@@ -1412,16 +1605,63 @@ mod tests {
 			assert!(summary.contains("5 files"));
 			file.archive().expect("archive handle")
 		};
-		archive_handle.with(&mut app.doc, |ui, archive| {
-			archive.open_entry(ui, "src/nested/util.rs", "util.rs");
-		});
+		archive_handle.with(&mut app.doc, |ui, archive| archive.focus(ui));
+		for key in [Key::Home, Key::Down, Key::Enter, Key::Down, Key::Enter, Key::Down] {
+			press(&mut app.doc, key);
+		}
+		let selected = app.doc.focused().unwrap();
+		press(&mut app.doc, Key::Enter);
 		settle(&mut app);
 
+		app.doc.blur();
+		archive_handle.with(&mut app.doc, |ui, archive| archive.focus(ui));
+		assert_eq!(app.doc.focused(), Some(selected));
 		let attachments = app.attachments.borrow();
 		assert_eq!(attachments.len(), 1);
 		let (name, payload) = &attachments[0];
 		assert_eq!(name, "util.rs");
 		assert_eq!(payload.as_ref(), b"pub fn answer() -> u32 { 42 }\n");
+	}
+
+	#[test]
+	fn archive_navigation_reveals_rows_and_leaves_the_filter_in_control() {
+		let mut zip = Builder::new();
+		for i in 0..48 {
+			zip = zip.stored(&format!("file-{i:02}.txt"), b"content");
+		}
+		let mut app = mount_archive("many.zip", zip.finish(b""));
+		let ui = &mut app.doc;
+		let root = ui.query_all_in(ui.body(), ".ed-arch").unwrap()[0];
+		let tree = ui.query_all_in(root, ".ed-arch-tree").unwrap()[0];
+		let filter = ui.query_all_in(root, ".ed-arch-filter").unwrap()[0];
+		let first = ui.children(tree)[0];
+		let last = *ui.children(tree).last().unwrap();
+		ui.focus(root);
+		press(ui, Key::Down);
+		press(ui, Key::Up);
+		assert_eq!(ui.focused(), Some(first), "Up does not wrap at the start");
+		assert!(ui.rect(last).raw().bottom() > ui.rect(tree).raw().bottom());
+		press(ui, Key::End);
+		press(ui, Key::Down);
+		assert_eq!(ui.focused(), Some(last), "Down does not wrap at the end");
+		assert!(ui.rect(last).raw().bottom() <= ui.rect(tree).raw().bottom());
+
+		ui.focus(filter);
+		ui.handle_input(InputEvent::Text("file-21".into()));
+		press(ui, Key::Down);
+		assert_eq!(ui.focused(), Some(filter));
+		press(ui, Key::Tab);
+		let row = ui.focused().unwrap();
+		assert_eq!(ui.children(tree), &[row]);
+		assert!(ui.text_content(row).contains("file-21.txt"));
+
+		ui.focus(filter);
+		ui.select_input(filter);
+		ui.handle_input(InputEvent::Text("no match".into()));
+		ui.focus(root);
+		press(ui, Key::Down);
+		assert_eq!(ui.focused(), Some(root));
+		assert!(app.attachments.borrow().is_empty());
 	}
 
 	#[test]

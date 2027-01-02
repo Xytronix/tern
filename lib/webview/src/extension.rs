@@ -130,8 +130,8 @@ impl<D: Doc> Extension<D> for WebViews {
 
 	fn present(&mut self, host: &mut Host, now: f64) {
 		self.views.push(host);
-		if let Some(due) = self.views.due(now) {
-			host.request_frame_after(((due - now) / 1000.0).max(0.0));
+		if self.views.overdue(now) {
+			host.request_frame();
 		}
 	}
 
@@ -235,6 +235,7 @@ impl WebViews {
 	/// Tells the app which elements' web views just opened, then hands its
 	/// queued web calls to their pages, answering at once the ones the host
 	/// answers without the page (an element showing no page among them).
+	/// Calls to a page still to be made ([`Views::waiting`]) stay queued.
 	/// Calls queued in answer go out in the same round; ones left after a
 	/// few rounds wait for the next frame.
 	fn push_calls(&mut self, host: &mut Host, doc: &mut Lent<'_>) {
@@ -251,7 +252,7 @@ impl WebViews {
 			let Some(calls) = app(doc).and_then(HasWebViews::web_calls) else {
 				return;
 			};
-			let queued = calls.take();
+			let queued = calls.take(self.views.waiting());
 			if queued.is_empty() {
 				return;
 			}
@@ -470,7 +471,7 @@ fn answer_headless(doc: &mut Lent<'_>) -> bool {
 	let Some(calls) = app.web_calls() else {
 		return false;
 	};
-	let calls = calls.take();
+	let calls = calls.take(&[]);
 	for &(node, call, _) in &calls {
 		let result = Err(stencil_i18n::tr!("error.headless").into_owned());
 		app.web_report(node, WebReport::Answer { call, result });

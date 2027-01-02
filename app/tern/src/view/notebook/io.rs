@@ -20,6 +20,7 @@ use stencil_kit::ToastLevel;
 #[cfg(desktop)]
 use stencil_notebook::store;
 use stencil_notebook::{Notebook, store::Export};
+use stencil_textbuf::Rope;
 use stencil_window::system::{DialogResult, FileFilter, MessageBox, MessageKind};
 
 use super::{Phase, kernel, model::Model};
@@ -59,8 +60,8 @@ pub struct File {
 	replaced:   Option<String>,
 	/// The document's `disk_seq` as last seen.
 	disk_seq:   u64,
-	/// An explicit reload reverted the document: it loads once `disk_seq`
-	/// moves past this.
+	/// An explicit reload reverted the document: it holds the disk's text
+	/// once `disk_seq` moves past this.
 	reverting:  Option<u64>,
 	/// The save in flight.
 	saving:     Option<Saving>,
@@ -72,6 +73,9 @@ pub struct File {
 	/// The checkpoint's document while an explicit save writes it
 	/// ([`poll_checkpoint`]).
 	writing:    Option<DocHandle>,
+	/// Its file is being read to reload a notebook never saved to it
+	/// ([`poll_reload_unsaved`]).
+	reading:    bool,
 }
 
 impl File {
@@ -88,12 +92,27 @@ impl File {
 			checkpoint: None,
 			revert: None,
 			writing: None,
+			reading: false,
 		}
 	}
 
-	/// Nothing waits on the hub: no save, checkpoint or revert in flight.
+	/// Whether the document's `text` was loaded or written here: any other is
+	/// another window's, or was kept over a restart.
+	fn ours(&self, text: &Rope) -> bool {
+		[&self.text, &self.replaced]
+			.into_iter()
+			.flatten()
+			.any(|ours| *text == ours.as_str())
+	}
+
+	/// Nothing waits on the hub: no save, checkpoint, revert or read in
+	/// flight.
 	pub const fn idle(&self) -> bool {
-		self.saving.is_none() && self.revert.is_none() && self.writing.is_none()
+		self.saving.is_none()
+			&& self.reverting.is_none()
+			&& self.revert.is_none()
+			&& self.writing.is_none()
+			&& !self.reading
 	}
 }
 
@@ -142,8 +161,8 @@ pub enum Ask {
 	Reload(u64),
 	/// Save / Don't Save / Cancel before closing.
 	Close {
-		/// The dirty blocks.
-		blocks: Vec<u64>,
+		/// The dirty blocks, each with its [`Model::stamp`] as it asked.
+		blocks: Vec<(u64, u64)>,
 		/// What goes on.
 		then:   Then,
 	},
@@ -188,7 +207,7 @@ pub fn has_checkpoint(app: &Tern, id: u64) -> bool {
 }
 
 /// Whether a save of block `id` is in flight.
-fn saving(app: &Tern, id: u64) -> bool {
+pub fn saving(app: &Tern, id: u64) -> bool {
 	app.stage
 		.registered::<crate::view::notebook::NotebookView>(id)
 		.and_then(|v| v.file.as_ref())
@@ -221,8 +240,8 @@ pub fn load(app: &mut Tern, id: u64) -> bool {
 	let Some((file, untitled)) = file_of(app, id) else {
 		return false;
 	};
-	let waker = crate::view::file::editor_host::waker(app);
 	if untitled {
+		let waker = crate::view::file::editor_host::waker(app);
 		let Some(view) = app
 			.stage
 			.registered_mut::<crate::view::notebook::NotebookView>(id)
@@ -273,33 +292,43 @@ pub fn load(app: &mut Tern, id: u64) -> bool {
 				.map_err(|e| e.to_string())
 		},
 	};
+	match result {
+		Ok((nb, text)) => show(app, id, &file, nb, text, state.disk_seq),
+		Err(message) => {
+			tracing::warn!(id, path = %file.path.display(), error = %message, "notebook didn't open");
+			if let Some(view) = app
+				.stage
+				.registered_mut::<crate::view::notebook::NotebookView>(id)
+			{
+				view.phase = Phase::Failed(message);
+			}
+		},
+	}
+	true
+}
+
+/// Shows `nb`, read from `file` as `text`, in block `id`; its document was
+/// at `disk_seq`.
+fn show(app: &mut Tern, id: u64, file: &FileRef, nb: Notebook, text: String, disk_seq: u64) {
+	let waker = crate::view::file::editor_host::waker(app);
 	let Some(view) = app
 		.stage
 		.registered_mut::<crate::view::notebook::NotebookView>(id)
 	else {
-		return false;
+		return;
 	};
-	match result {
-		Ok((nb, text)) => {
-			tracing::info!(id, path = %file.path.display(), cells = nb.cells.len(), "notebook opened");
-			view.model = Some(Model::new(nb, &waker));
-			// A file opens in command mode.
-			view.refocus = Some(super::Focus::List);
-			view.phase = Phase::Ready;
-			if let Some(f) = &mut view.file {
-				f.text = Some(text);
-				f.replaced = None;
-				f.disk_seq = state.disk_seq;
-			}
-			stat_checkpoint(app, id, &file);
-			started(app, id);
-		},
-		Err(message) => {
-			tracing::warn!(id, path = %file.path.display(), error = %message, "notebook didn't open");
-			view.phase = Phase::Failed(message);
-		},
+	tracing::info!(id, path = %file.path.display(), cells = nb.cells.len(), "notebook opened");
+	view.model = Some(Model::new(nb, &waker));
+	// A file opens in command mode.
+	view.refocus = Some(super::Focus::List);
+	view.phase = Phase::Ready;
+	if let Some(f) = &mut view.file {
+		f.text = Some(text);
+		f.replaced = None;
+		f.disk_seq = disk_seq;
 	}
-	true
+	stat_checkpoint(app, id, file);
+	started(app, id);
 }
 
 /// Block `id` loaded: its kernel starts when the setting says so.
@@ -384,15 +413,8 @@ pub fn save(app: &mut Tern, id: u64, checkpoint_too: bool) {
 	let again = Again { checkpoint: checkpoint_too, to: None, rename: None };
 	// Another window typing into the file (a text block on it): its
 	// unsaved text is never merged with this JSON unasked.
-	let theirs = file::document(app, f.handle).is_some_and(|state| {
-		!state.clean
-			&& state.text.as_ref().is_some_and(|text| {
-				[&f.text, &f.replaced]
-					.into_iter()
-					.flatten()
-					.all(|ours| *text != ours.as_str())
-			})
-	});
+	let theirs = file::document(app, f.handle)
+		.is_some_and(|state| !state.clean && state.text.as_ref().is_some_and(|text| !f.ours(text)));
 	if theirs {
 		ask_overwrite(
 			app,
@@ -437,6 +459,8 @@ fn write(app: &mut Tern, id: u64, again: Again, over: Option<u64>) -> bool {
 		view.autosave_at = None;
 		if let Some(f) = &mut view.file {
 			f.saving = Some(Saving { json, again });
+			f.reading = false;
+			f.reverting = None;
 		}
 	}
 	app.render();
@@ -465,10 +489,7 @@ fn saved(app: &mut Tern, id: u64, state: SaveState) {
 			}
 			let target = f.at.clone();
 			f.replaced = None;
-			if view.closing.is_some() {
-				view.settled = true;
-				view.closing = None;
-			}
+			view.closing = None;
 			if let Some(seq) = file::document(app, h).map(|s| s.disk_seq)
 				&& let Some(f) = file_mut(app, id)
 			{
@@ -520,6 +541,7 @@ fn unsaved(app: &mut Tern, id: u64, json: String) {
 		if let Some(model) = &mut view.model {
 			model.changed = true;
 		}
+		view.let_go = None;
 		if let Some(f) = &mut view.file {
 			f.replaced = Some(json);
 		}
@@ -831,9 +853,8 @@ fn save_as(app: &mut Tern, id: u64, path: &Path, rename: bool) {
 		path.to_path_buf()
 	};
 	if untitled {
-		// Nothing was open: the document is the new file's.
-		let file = FileRef { host: old.host, path: path.clone() };
-		let handle = file::open_document(app, id, &file, true);
+		// Nothing was open, unless a save failed or was cancelled: that one's
+		// document closes first, as opening the same path again would return it.
 		if let Some(f) = app
 			.stage
 			.registered_mut::<crate::view::notebook::NotebookView>(id)
@@ -841,6 +862,8 @@ fn save_as(app: &mut Tern, id: u64, path: &Path, rename: bool) {
 		{
 			file::close_document(app, f.handle);
 		}
+		let file = FileRef { host: old.host, path: path.clone() };
+		let handle = file::open_document(app, id, &file, true);
 		if let Some(view) = app
 			.stage
 			.registered_mut::<crate::view::notebook::NotebookView>(id)
@@ -999,22 +1022,102 @@ fn reload(app: &mut Tern, id: u64) {
 		.registered::<crate::view::notebook::NotebookView>(id)
 		.and_then(|v| v.file.as_ref())
 		.map(|f| f.handle);
-	if let Some(h) = open
-		&& let Some(state) = file::document(app, h)
-		&& !state.clean
-	{
+	let reverting = open.and_then(|h| {
+		let state = file::document(app, h).filter(|state| !state.clean)?;
 		file::revert_document(app, h);
-		if let Some(f) = file_mut(app, id) {
-			f.reverting = Some(state.disk_seq);
-		}
-	}
+		Some(state.disk_seq)
+	});
 	if let Some(view) = app
 		.stage
 		.registered_mut::<crate::view::notebook::NotebookView>(id)
 	{
 		view.phase = Phase::Loading;
+		if let Some(f) = &mut view.file {
+			f.reverting = reverting;
+		}
 	}
 	app.render();
+}
+
+/// What [`reload_unsaved`]'s reads come back under, before the path.
+const RELOAD: &str = "reload:";
+
+/// Reloads block `id` from the file its first save asked about; whether it
+/// is such a notebook.
+///
+/// It isn't that file's yet, and its cells are nowhere else: they stay until
+/// the file was read as a notebook ([`poll_reload_unsaved`]).
+fn reload_unsaved(app: &mut Tern, id: u64) -> bool {
+	if !file_of(app, id).is_some_and(|(_, untitled)| untitled) {
+		return false;
+	}
+	let Some(f) = file_mut(app, id) else {
+		return false;
+	};
+	// The save the user chose is under way: it decides what the file holds.
+	if f.saving.is_some() {
+		return true;
+	}
+	f.reading = true;
+	let file = f.at.clone();
+	let key = format!("{RELOAD}{}", file.path.display());
+	file::fetch_bytes(app, id, &file, key);
+	true
+}
+
+/// Takes the file [`reload_unsaved`] read for block `id`: the block shows
+/// that notebook and goes on there, or keeps its cells when it is none.
+/// Whether it did anything.
+///
+/// The cells shown are the ones read here. The document gets their text at
+/// once, so a save right after changes that and not what it held before, and
+/// then reads the file in the encoding found here: it may have opened it in
+/// another.
+fn poll_reload_unsaved(app: &mut Tern, id: u64) -> bool {
+	let mut landed = false;
+	for (key, bytes) in file::fetched_bytes_under(app, id, RELOAD) {
+		let Some(f) = file_mut(app, id)
+			.filter(|f| f.reading && key[RELOAD.len()..] == *f.at.path.to_string_lossy())
+		else {
+			continue;
+		};
+		f.reading = false;
+		let (h, file) = (f.handle, f.at.clone());
+		landed = true;
+		let read = bytes.and_then(|bytes| {
+			let decoded = stencil_textbuf::encoding::decode(&bytes);
+			let text = decoded.rope.to_string();
+			Notebook::parse(&text)
+				.map(|nb| (nb, text, decoded.meta.encoding))
+				.map_err(|e| e.to_string())
+		});
+		match read {
+			Ok((nb, text, encoding)) => {
+				let seq = file::document(app, h).map_or_default(|state| state.disk_seq);
+				file::replace_document(app, h, &text);
+				file::reopen_document(app, h, encoding.name());
+				if let Some(f) = file_mut(app, id) {
+					f.reverting = Some(seq);
+				}
+				app.session.set_notebook_path(id, file.path.clone());
+				show(app, id, &file, nb, text, seq);
+			},
+			Err(e) => {
+				tracing::warn!(id, path = %file.path.display(), error = %e, "notebook didn't reload");
+				let name = file
+					.path
+					.file_name()
+					.map_or_default(|n| n.to_string_lossy().into_owned());
+				stencil_kit::toast_level(
+					&mut app.ui,
+					ToastLevel::Error,
+					&tr!("blocks.notebook.couldn_t_open_name", name = stencil_i18n::Arg::display(&name)),
+					&e,
+				);
+			},
+		}
+	}
+	landed
 }
 
 /// Export as…: asks where, on the block's host.
@@ -1256,6 +1359,7 @@ pub fn poll_file(app: &mut Tern, id: u64) -> bool {
 	}
 	landed |= poll_checkpoint(app, id);
 	landed |= poll_revert(app, id);
+	landed |= poll_reload_unsaved(app, id);
 	landed | poll_disk(app, id, h)
 }
 
@@ -1288,6 +1392,9 @@ fn poll_disk(app: &mut Tern, id: u64, h: DocHandle) -> bool {
 	let Some(f) = &mut view.file else {
 		return false;
 	};
+	if f.reverting.is_some_and(|seq| seq != state.disk_seq) {
+		f.reverting = None;
+	}
 	if state.disk_seq == f.disk_seq || f.saving.is_some() || state.load != Load::Ready {
 		return false;
 	}
@@ -1332,21 +1439,8 @@ fn poll_disk(app: &mut Tern, id: u64, h: DocHandle) -> bool {
 
 /// The notebook blocks closing `target` closes.
 pub fn blocks_of(app: &Tern, target: guard::Target) -> Vec<u64> {
-	let s = &app.session;
-	let in_tabs = |pred: &dyn Fn(&crate::session::Tab) -> bool| -> Vec<u64> {
-		s.tabs
-			.iter()
-			.filter(|t| pred(t))
-			.flat_map(crate::session::Tab::blocks)
-			.collect()
-	};
-	let ids = match target {
-		guard::Target::Pane(id) => vec![id],
-		guard::Target::Tab(id) => in_tabs(&|t| t.id == id),
-		guard::Target::Space(id) => in_tabs(&|t| t.space == id),
-		guard::Target::Window => in_tabs(&|_| true),
-	};
-	ids.into_iter()
+	guard::blocks(app, target)
+		.into_iter()
 		.filter(|id| {
 			app.stage
 				.registered::<crate::view::notebook::NotebookView>(*id)
@@ -1355,22 +1449,28 @@ pub fn blocks_of(app: &Tern, target: guard::Target) -> Vec<u64> {
 		.collect()
 }
 
+/// Forgets what earlier closes of `blocks` settled.
+pub fn start_over(app: &mut Tern, blocks: &[u64]) {
+	for &id in blocks {
+		if let Some(view) = app
+			.stage
+			.registered_mut::<crate::view::notebook::NotebookView>(id)
+		{
+			view.let_go = None;
+			view.closing = None;
+		}
+	}
+}
+
 /// Asks Save / Don't Save / Cancel about `blocks` with unsaved changes
 /// before `then`; whether it asked (or waits). A fresh close starts over;
-/// one going on after an answer keeps what was settled. Saves in flight
+/// one going on after an answer keeps what was settled until it is edited,
+/// as does a quit (`super::start_quit` starts those over). Saves in flight
 /// end first: the close goes on once they have ([`poll_close`]).
 pub fn ask_close(app: &mut Tern, blocks: &[u64], then: Then) -> bool {
-	let continuing = std::mem::take(&mut app.notebooks.continuing);
+	let continuing = std::mem::take(&mut app.notebooks.continuing) || then == Then::Quit;
 	if !continuing {
-		for &id in blocks {
-			if let Some(view) = app
-				.stage
-				.registered_mut::<crate::view::notebook::NotebookView>(id)
-			{
-				view.settled = false;
-				view.closing = None;
-			}
-		}
+		start_over(app, blocks);
 	}
 	let in_flight: Vec<u64> = blocks
 		.iter()
@@ -1381,14 +1481,15 @@ pub fn ask_close(app: &mut Tern, blocks: &[u64], then: Then) -> bool {
 		app.notebooks.after_saves = Some((in_flight, then));
 		return true;
 	}
-	let dirty: Vec<(u64, String)> = blocks
+	let dirty: Vec<((u64, u64), String)> = blocks
 		.iter()
-		.filter(|&&id| {
-			app.stage
+		.filter_map(|&id| {
+			let view = app
+				.stage
 				.registered::<crate::view::notebook::NotebookView>(id)
-				.is_some_and(|v| !v.settled && v.dirty())
+				.filter(|v| v.loses())?;
+			Some(((id, view.model.as_ref()?.stamp()), name_of(app, id)))
 		})
-		.map(|&id| (id, name_of(app, id)))
 		.collect();
 	if dirty.is_empty() {
 		return false;
@@ -1423,7 +1524,8 @@ pub fn ask_close(app: &mut Tern, blocks: &[u64], then: Then) -> bool {
 		cancel: Some(2),
 		checkbox: None,
 	};
-	let ids: Vec<u64> = dirty.iter().map(|(id, _)| *id).collect();
+	let blocks: Vec<(u64, u64)> = dirty.iter().map(|(block, _)| *block).collect();
+	let ids: Vec<u64> = blocks.iter().map(|(id, _)| *id).collect();
 	for &id in &ids {
 		if let Some(view) = app
 			.stage
@@ -1432,25 +1534,21 @@ pub fn ask_close(app: &mut Tern, blocks: &[u64], then: Then) -> bool {
 			view.closing = Some(then);
 		}
 	}
-	ask_message(app, message, Ask::Close { blocks: ids, then });
+	let question = crate::view::ask::Question::safe(message);
+	crate::view::ask::message_box_once(app, &ids, question, move |app: &mut Tern, result| {
+		answer(app, Ask::Close { blocks, then }, &result);
+	});
 	true
 }
 
-/// The close question answered with `button`.
-fn answer_close(app: &mut Tern, blocks: &[u64], then: Then, button: usize) {
+/// The close question answered with `button`. `blocks`: those it was about,
+/// each with its [`Model::stamp`] as it asked.
+fn answer_close(app: &mut Tern, blocks: &[(u64, u64)], then: Then, button: usize) {
 	if button > 1 {
-		for &id in blocks {
-			if let Some(view) = app
-				.stage
-				.registered_mut::<crate::view::notebook::NotebookView>(id)
-			{
-				view.closing = None;
-			}
-		}
-		return;
+		return stay(app, blocks);
 	}
 	let mut saves = Vec::new();
-	for &id in blocks {
+	for &(id, asked) in blocks {
 		if button == 0 {
 			let Some(untitled) = app
 				.session
@@ -1458,31 +1556,34 @@ fn answer_close(app: &mut Tern, blocks: &[u64], then: Then, button: usize) {
 				.and_then(Pane::notebook)
 				.map(|b| b.untitled)
 			else {
-				return;
+				return stay(app, blocks);
 			};
 			if untitled {
 				// Where to save is a dialog of its own: the block stays open
 				// until it is answered and closing is asked for again.
 				ask_save_as(app, id, false);
-				if let Some(view) = app
-					.stage
-					.registered_mut::<crate::view::notebook::NotebookView>(id)
-				{
-					view.closing = None;
-				}
-				return;
+				return stay(app, blocks);
 			}
 			let again = Again { checkpoint: true, to: None, rename: None };
 			if !write(app, id, again, None) {
-				return;
+				return stay(app, blocks);
+			}
+			// The save has the notebook as it is now; an edit while it runs
+			// asks again, what a run puts out meanwhile does not.
+			if let Some(view) = app
+				.stage
+				.registered_mut::<crate::view::notebook::NotebookView>(id)
+			{
+				view.let_go = view.model.as_ref().map(Model::stamp);
 			}
 			saves.push(id);
 		} else if let Some(view) = app
 			.stage
 			.registered_mut::<crate::view::notebook::NotebookView>(id)
 		{
-			view.settled = true;
+			view.let_go = Some(asked);
 			view.closing = None;
+			discard(app, id);
 		}
 	}
 	if saves.is_empty() {
@@ -1491,6 +1592,36 @@ fn answer_close(app: &mut Tern, blocks: &[u64], then: Then, button: usize) {
 		// The saves settle the blocks; the close goes on once they have
 		// ([`poll_close`]); a failed one keeps the blocks open.
 		app.notebooks.after_saves = Some((saves, then));
+	}
+}
+
+/// The user lets go of block `id`'s notebook: the unsaved changes its file had
+/// when it loaded go too. Others stay (kept over a restart while the block
+/// went on with its own cells): its user was not asked about those.
+fn discard(app: &mut Tern, id: u64) {
+	let Some(f) = app
+		.stage
+		.registered::<crate::view::notebook::NotebookView>(id)
+		.and_then(|v| v.file.as_ref())
+	else {
+		return;
+	};
+	let h = f.handle;
+	if file::unsaved_text(app, h).is_some_and(|text| f.ours(&text)) {
+		file::discard_document(app, h);
+	}
+}
+
+/// The close that asked about `blocks` stops: none of them waits on it any
+/// more.
+fn stay(app: &mut Tern, blocks: &[(u64, u64)]) {
+	for &(id, _) in blocks {
+		if let Some(view) = app
+			.stage
+			.registered_mut::<crate::view::notebook::NotebookView>(id)
+		{
+			view.closing = None;
+		}
 	}
 }
 
@@ -1538,15 +1669,10 @@ pub fn poll_close(app: &mut Tern) -> bool {
 fn go_on(app: &mut Tern, then: Then) {
 	app.notebooks.continuing = true;
 	match then {
-		Then::Close(guard::Target::Window) => {
-			if !guard::window_requested(app) {
-				app.close_window = true;
-			}
-		},
 		Then::Close(target) => {
 			guard::close(app, target);
 		},
-		Then::Quit => crate::view::commands::Command::Quit.run(app),
+		Then::Quit => crate::view::windows::quit::go_on(app),
 	}
 	app.notebooks.continuing = false;
 	app.render();
@@ -1573,7 +1699,11 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 			0 => {
 				write(app, block, again, over);
 			},
-			1 => reload(app, block),
+			1 => {
+				if !reload_unsaved(app, block) {
+					reload(app, block);
+				}
+			},
 			_ => {},
 		},
 		(Ask::Changed(block), DialogResult::Message { button, .. }) => {
@@ -1582,11 +1712,15 @@ fn answer(app: &mut Tern, ask: Ask, result: &DialogResult) {
 				.registered_mut::<crate::view::notebook::NotebookView>(block)
 			{
 				view.asking_disk = false;
-				if *button == 0 {
-					view.phase = Phase::Loading;
-				} else {
-					// Kept: the next save asks before overwriting.
-				}
+			}
+			// Kept: the next save asks before overwriting.
+			if *button == 0
+				&& !reload_unsaved(app, block)
+				&& let Some(view) = app
+					.stage
+					.registered_mut::<crate::view::notebook::NotebookView>(block)
+			{
+				view.phase = Phase::Loading;
 			}
 		},
 		(Ask::Changed(block), _) => {

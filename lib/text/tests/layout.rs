@@ -8,9 +8,9 @@ use stencil_math::{Affine2, Rect, Vec2};
 use stencil_path::{PathBuilder, Seg};
 use stencil_text::{
 	Align, BoxAlign, Direction, EllipsisAt, Family, Fit, FitLines, FitMode, FontSmoothing,
-	FontSystem, GlyphMask, InlineItem, Kerning, LineHeight, OverEdge, OverflowWrap, Paragraph,
-	ParagraphStyle, PlacedGlyph, TextBoxTrim, TextSnap, TextStyle, TextTransform, UnderEdge,
-	WhiteSpace, Wrap, layout, layout_shaped, relayout_shaped, shape,
+	FontSystem, GlyphMask, HiddenText, InlineItem, Kerning, LineHeight, OverEdge, OverflowWrap,
+	Paragraph, ParagraphStyle, PlacedGlyph, TextBoxTrim, TextSnap, TextStyle, TextTransform,
+	UnderEdge, WhiteSpace, Wrap, layout, layout_shaped, relayout_shaped, shape,
 };
 
 const FONTS: &str = "tests/fixtures";
@@ -913,7 +913,7 @@ fn run(text: &str, span: u32) -> InlineItem {
 }
 
 const fn edge(width: f32, start: bool, span: u32) -> InlineItem {
-	InlineItem::Edge { width, start, span }
+	InlineItem::Edge { width, start, span, bidi: None }
 }
 
 /// Lines holding any fragment of `span`.
@@ -1381,6 +1381,63 @@ fn glyphs(paragraph: &Paragraph) -> Vec<(u16, f32)> {
 }
 
 #[test]
+fn hidden_text_draws_markers_that_leave_their_neighbours_in_order() {
+	let mut fonts = fonts();
+	let para = ParagraphStyle::default();
+	let source = "# \u{202e}gnp.exe\u{202c}";
+	let style = TextStyle { hidden: HiddenText::Mark, ..mono(13.0) };
+	let marked = layout(&mut fonts, &text(source, &style), None, &para);
+	let reference = layout(&mut fonts, &text("# <U+202E>gnp.exe<U+202C>", &mono(13.0)), None, &para);
+	assert_eq!(glyphs(&marked), glyphs(&reference));
+	assert_eq!(marked.lines[0].runs[0].text_range, 0..source.len(), "offsets keep the source");
+}
+
+#[test]
+fn hidden_text_modes_share_no_cached_shapes_and_leave_plain_text_alone() {
+	let mut fonts = fonts();
+	let para = ParagraphStyle::default();
+	let modes = [HiddenText::Normal, HiddenText::Mark, HiddenText::MarkAll];
+	let mut lay = |source: &str, hidden| {
+		layout(&mut fonts, &text(source, &TextStyle { hidden, ..sans(13.0) }), None, &para)
+	};
+	// A joiner or a variation selector in an emoji: unseen, unseen, marked; a
+	// zero-width space: unseen, marked, marked. Each mode again after the
+	// others.
+	for (source, marks) in [
+		("👩\u{200d}💻", [false, false, true]),
+		("❤\u{fe0f}", [false, false, true]),
+		("a\u{200b}b", [false, true, true]),
+	] {
+		let first = modes.map(|mode| lay(source, mode));
+		for (i, marked) in marks.into_iter().enumerate() {
+			assert_eq!(first[i].width > first[0].width + 20.0, marked, "{source:?} {:?}", modes[i]);
+			assert_eq!(glyphs(&lay(source, modes[i])), glyphs(&first[i]), "{source:?} again");
+		}
+	}
+	for source in ["cargo test  --all\t| tee", "שלום abc עולם", "مرحبا", "👍🏽 ❤", ""]
+	{
+		let [normal, mark, all] = modes.map(|mode| lay(source, mode));
+		assert!(normal == mark && normal == all, "{source:?} has nothing to mark");
+	}
+}
+
+#[test]
+fn every_hidden_character_draws_its_marker_where_white_space_collapses() {
+	let mut fonts = fonts();
+	let para = ParagraphStyle::default();
+	let mut lay = |source: &str, hidden| {
+		glyphs(&layout(&mut fonts, &text(source, &TextStyle { hidden, ..mono(13.0) }), None, &para))
+	};
+	for ch in ('\0'..='\u{ffff}').filter(|&ch| stencil_text::is_hidden(ch)) {
+		let marker = format!("a <U+{:04X}> b.sh", u32::from(ch));
+		let marked = lay(&format!("a {ch} b.sh"), HiddenText::MarkAll);
+		assert_eq!(marked, lay(&marker, HiddenText::Normal), "{marker}");
+	}
+	// Unmarked, a form feed is white space like the others.
+	assert_eq!(lay("a\u{c}b", HiddenText::Normal), lay("a b", HiddenText::Normal));
+}
+
+#[test]
 fn text_transform_shapes_mapped_text_but_keeps_source_offsets() {
 	let mut fonts = fonts();
 	let para = ParagraphStyle::default();
@@ -1567,6 +1624,38 @@ fn ink_box(pixels: &[[u8; 4]], width: usize, pen: [i32; 2]) -> (i32, i32, u32, u
 	(x0 - pen[0], pen[1] - y0, (x1 - x0) as u32, (y1 - y0) as u32)
 }
 
+#[cfg(not(coretext))]
+fn gid(fonts: &mut FontSystem, family: &str, ch: &str, italic: bool) -> (u32, u16) {
+	let style = TextStyle { families: vec![Family::Named(family.into())], italic, ..sans(50.0) };
+	let paragraph = layout(fonts, &text(ch, &style), None, &ParagraphStyle::default());
+	let run = &paragraph.lines[0].runs[0];
+	(run.font, run.glyphs[0].glyph)
+}
+
+#[cfg(not(coretext))]
+#[test]
+fn oversized_svg_glyph_uses_outline_ink() {
+	let mut fonts = fonts();
+	let plain = std::fs::read(Path::new(FONTS).join("Excalifont-Regular.ttf")).unwrap();
+	let (_, a) = gid(&mut fonts, "Excalifont", "A", false);
+	// At 64 px per em the rectangle fills 2048 rows before atlas padding.
+	let em = u32::from(units_per_em(&plain));
+	let svg = format!(
+		r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="{em}" height="{}"/></svg>"#,
+		em * 32,
+	);
+	let font = with_svg_table(&plain, &[(&[(a, a)], svg)]);
+	fonts
+		.add_face_data("SVG Test", font, (400.0, 400.0), false)
+		.unwrap();
+	let (font, glyph) = gid(&mut fonts, "SVG Test", "A", false);
+	let (_, extent) = fonts.vector_color_svg(font, glyph, 64.0).unwrap();
+	assert!(extent.h > 2048.0, "{extent:?}");
+	let ink = fonts.ink(font, glyph).unwrap();
+	assert!(ink.y < 0.0, "the A outline reaches above the baseline: {ink:?}");
+	assert_eq!(fonts.ink_across(font, glyph, 16.0, 17.0), None);
+}
+
 /// OpenType SVG glyphs draw in color on the GPU on the portable backend:
 /// one document shared by two glyphs renders only each glyph's `glyph{id}`
 /// element, its `viewBox` mapped onto the em square; a single-glyph document
@@ -1588,12 +1677,6 @@ fn opentype_svg_glyphs_draw_in_color_on_the_gpu() {
 	let mut renderer = gfx::Renderer::new(&gpu);
 	let mut fonts = fonts();
 	let plain = std::fs::read(Path::new(FONTS).join("Excalifont-Regular.ttf")).unwrap();
-	let gid = |fonts: &mut FontSystem, family: &str, ch: &str, italic: bool| {
-		let style = TextStyle { families: vec![Family::Named(family.into())], italic, ..sans(50.0) };
-		let paragraph = layout(fonts, &text(ch, &style), None, &ParagraphStyle::default());
-		let run = &paragraph.lines[0].runs[0];
-		(run.font, run.glyphs[0].glyph)
-	};
 	let [a, b, c] = ["A", "B", "C"].map(|ch| gid(&mut fonts, "Excalifont", ch, false).1);
 	let upem = units_per_em(&plain);
 	let shared = format!(
@@ -1967,6 +2050,23 @@ fn mixed_text_reorders_only_the_right_to_left_run() {
 	assert_eq!(hebrew.len(), 1, "{hebrew:?}");
 	assert!((hebrew[0].x + hebrew[0].w - x(4)).abs() < 1e-3);
 	assert!((hebrew[0].x - x(3)).abs() > 1.0, "starts after the space");
+}
+
+#[test]
+fn a_bidi_selection_ending_at_a_marker_leaves_it_out() {
+	let mut fonts = fonts();
+	let para = pre(Direction::Ltr);
+	let style = TextStyle { hidden: HiddenText::Mark, ..mono(14.0) };
+	let mut lay = |source: &str| layout(&mut fonts, &text(source, &style), None, &para);
+	// Hebrew 0..6, the override 6..9, "abc" 9..12.
+	let paragraph = lay("אבג\u{202e}abc");
+	assert!(paragraph.is_bidi());
+	for (from, to, drawn) in [(0, 6, "אבג"), (6, 9, "<U+202E>"), (9, 12, "abc")] {
+		let rects = paragraph.selection_rects((7, from), (7, to));
+		let width: f32 = rects.iter().map(|rect| rect.w).sum();
+		let want = lay(drawn).width;
+		assert!((width - want).abs() < 0.5, "{drawn}: {width} for {want}, {rects:?}");
+	}
 }
 
 #[test]
@@ -2404,4 +2504,41 @@ fn font_metrics_round_to_device_px() {
 	assert_eq!(fonts.metrics(&style).ascent, 15.0);
 	fonts.set_device_scale(2.0);
 	assert_eq!(fonts.metrics(&style).ascent, 14.5);
+}
+
+#[test]
+fn an_isolate_orders_its_text_alone_and_adds_no_caret_stop() {
+	let mut fonts = fonts();
+	let isolate =
+		|start, control| InlineItem::Edge { width: 0.0, start, span: 2, bidi: Some(control) };
+	// Right-to-left prose around the command `--x`.
+	let items = [
+		run("אב ", 1),
+		isolate(true, '\u{2066}'),
+		run("--x", 3),
+		isolate(false, '\u{2069}'),
+		run(" גד", 4),
+	];
+	let paragraph = layout(&mut fonts, &items, None, &pre(Direction::Rtl));
+	let x = |span, offset| paragraph.caret(span, offset).0;
+	assert!(x(3, 0) < x(3, 1) && x(3, 1) < x(3, 2), "the dashes stay before the letter");
+	assert!(x(1, 0) > x(3, 2) && x(3, 0) > x(4, 4), "between its neighbors");
+
+	// It decides no direction, and its end is still the end of its text.
+	let items =
+		[run("ab ", 1), isolate(true, '\u{2067}'), run("--x", 3), isolate(false, '\u{2069}')];
+	let paragraph = layout(&mut fonts, &items, None, &pre(Direction::Auto));
+	assert!(!paragraph.is_rtl());
+	assert!(paragraph.caret(3, 0).0 > paragraph.caret(3, 2).0, "a right-to-left isolate");
+}
+
+#[test]
+fn padding_stays_on_both_sides_of_code_ending_a_right_to_left_line() {
+	let mut fonts = fonts();
+	let items = [run("אב ", 1), edge(5.0, true, 2), run("cd", 3), edge(7.0, false, 4)];
+	let paragraph = layout(&mut fonts, &items, None, &pre(Direction::Rtl));
+	let (start, end) = (paragraph.span_rects(2)[0], paragraph.span_rects(4)[0]);
+	let code = paragraph.span_rects(3)[0];
+	assert!((start.x + start.w - code.x).abs() < 1e-3, "{start:?} before {code:?}");
+	assert!((code.x + code.w - end.x).abs() < 1e-3, "{end:?} after {code:?}");
 }

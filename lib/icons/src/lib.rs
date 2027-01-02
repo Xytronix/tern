@@ -41,7 +41,7 @@ use std::{
 	ptr,
 };
 
-pub use files::Entry;
+pub use files::{Entry, language_color};
 pub use paint::IconHandle;
 /// Re-exported for generated sets: the `viewBox` size type
 /// ([`stencil_math::Size`]).
@@ -120,7 +120,7 @@ pub trait IconSet: Copy + 'static {
 pub struct AnyIcon(pub(crate) &'static IconData);
 
 impl AnyIcon {
-	/// Returns the shared parsed SVG for drawing or inspecting this icon.
+	/// Returns the shared SVG in light appearance for drawing or inspection.
 	/// Its strokes use the kit's icon width unless the drawing overrides it.
 	#[must_use]
 	pub fn svg(self) -> Option<Svg> {

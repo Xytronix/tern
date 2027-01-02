@@ -23,6 +23,8 @@
 				display: block;
 				position: absolute;
 				inset: 0;
+				/* the pill's room: the view ends its scroll above it */
+				padding-bottom: var(--ed-pill-clear, 96px);
 				overflow: hidden;
 			}
 		}
@@ -58,9 +60,6 @@
 			&.half {
 				margin-left: 1ch;
 			}
-			&.z {
-				color: var(--t4);
-			}
 			&.sel {
 				background-color: var(--accent-tint);
 				color: var(--accent-ink);
@@ -73,7 +72,6 @@
 		.ed-hx-asc {
 			display: flex;
 			margin-left: 10px;
-			color: var(--t3);
 		}
 		.ed-hx-a {
 			display: flex;
@@ -81,9 +79,6 @@
 			justify-content: center;
 			width: 1.2ch;
 			border-radius: 3px;
-			&.dot {
-				color: var(--t4);
-			}
 			&.sel {
 				background-color: var(--accent-tint);
 				color: var(--accent-ink);

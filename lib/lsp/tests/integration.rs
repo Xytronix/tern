@@ -8,7 +8,8 @@
 
 use std::{
 	borrow::Cow,
-	io::BufWriter,
+	ffi::OsString,
+	io::{BufWriter, Write},
 	path::Path,
 	sync::Arc,
 	time::{Duration, Instant},
@@ -38,12 +39,13 @@ static SEARCH_GATE: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>> = Mu
 /// Level and error of each failed start logged since the last
 /// [`failed_starts`].
 static FAILED_STARTS: Mutex<Vec<(Level, String)>> = Mutex::new(Vec::new());
+static STDERR_DRAINED: Mutex<Option<flume::Sender<()>>> = Mutex::new(None);
 
 struct StartLog;
 
 impl Subscriber for StartLog {
 	fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-		metadata.target() == "stencil_lsp::manager"
+		metadata.target() == "stencil_lsp::manager" || metadata.fields().field("stderr").is_some()
 	}
 
 	fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
@@ -55,6 +57,13 @@ impl Subscriber for StartLog {
 	fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
 
 	fn event(&self, event: &Event<'_>) {
+		if event.metadata().fields().field("stderr").is_some() {
+			let drained = STDERR_DRAINED.lock().take();
+			if let Some(drained) = drained {
+				drained.send(()).unwrap();
+			}
+			return;
+		}
 		struct ErrorField(Option<String>);
 		impl Visit for ErrorField {
 			fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -87,17 +96,16 @@ fn test_env(_program: &str) -> HostEnvironment {
 		entered.send(()).unwrap();
 		release.recv_timeout(Duration::from_secs(5)).unwrap();
 	}
-	// Explicit environment without PATH or ambient Zed discovery dirs
-	// (HOME/XDG_DATA_HOME/LOCALAPPDATA) so missing-server tests do not depend
-	// on binaries installed on the host.
-	#[cfg(windows)]
-	let vars: Vec<(String, String)> = std::env::var("SYSTEMROOT")
-		.ok()
-		.map(|v| (String::from("SYSTEMROOT"), v))
-		.into_iter()
-		.collect();
-	#[cfg(not(windows))]
-	let vars: Vec<(String, String)> = Vec::new();
+	// Only the test host's home contains the server. Don't inherit PATH
+	// or the developer's Zed discovery directories.
+	let exe = std::env::current_exe().unwrap();
+	let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+	let mut vars = vec![(home.to_owned(), exe.parent().unwrap().to_str().unwrap().to_owned())];
+	if cfg!(windows)
+		&& let Ok(root) = std::env::var("SYSTEMROOT")
+	{
+		vars.push(("SYSTEMROOT".to_owned(), root));
+	}
 	HostEnvironment::Login(Cow::Owned(vars))
 }
 
@@ -127,6 +135,8 @@ fn run_mock_server() {
 	let mut canceled_hover = false;
 	let mut held_hover = None;
 	let mut initialization_options = Value::Null;
+	let mut root_uri = Value::Null;
+	let mut opened = Value::Null;
 
 	while let Ok(Some(msg)) = read_frame(&mut reader) {
 		match msg {
@@ -145,6 +155,17 @@ fn run_mock_server() {
 					continue;
 				}
 				if method == "initialize" && Path::new("fail-initialize").is_file() {
+					// A nonempty marker gates the reply until the parent observes
+					// the stderr tail.
+					let tail = std::fs::read_to_string("fail-initialize").unwrap();
+					if !tail.is_empty() {
+						writeln!(std::io::stderr().lock(), "{tail}").unwrap();
+						let deadline = Instant::now() + Duration::from_secs(5);
+						while Path::new("fail-initialize").exists() {
+							assert!(Instant::now() < deadline, "initialize not released");
+							std::thread::sleep(Duration::from_millis(5));
+						}
+					}
 					write_frame(&mut writer, &OutgoingResponse {
 						jsonrpc: "2.0",
 						id,
@@ -160,9 +181,11 @@ fn run_mock_server() {
 				}
 				if method == "initialize" {
 					initialization_options = params["initializationOptions"].clone();
+					root_uri = params["rootUri"].clone();
 				}
 				let result: Value = match method.as_str() {
 					"fixture/initializationOptions" => initialization_options.clone(),
+					"fixture/workspaceDocument" => json!({ "rootUri": root_uri, "document": opened }),
 					"initialize" => json!({
 						"capabilities": {
 							"textDocumentSync": 2,
@@ -415,6 +438,7 @@ fn run_mock_server() {
 						.unwrap_or_default()
 						.clone_into(&mut doc_text);
 					publish_diag(&mut writer, &doc_uri, &doc_text);
+					opened = params["textDocument"].clone();
 				},
 				"textDocument/didChange" => {
 					if let Some(changes) = params["contentChanges"].as_array() {
@@ -480,8 +504,6 @@ fn run_tests() {
 	// 1. Default config MUST be disabled and spawn zero servers.
 	let default_cfg = LspConfig::default();
 	assert!(!default_cfg.enabled, "LSP must be default OFF");
-	// An empty host search path makes installed-server discovery independent
-	// of the developer's machine. The explicit test command is absolute.
 	let mgr = LspManager::with_host_env(default_cfg, test_env);
 	mgr.did_open(file.clone(), 1, Rope::from(initial));
 	assert!(mgr.client_for(&file).is_none(), "no server may spawn when LSP is disabled");
@@ -498,7 +520,7 @@ fn run_tests() {
 	enabled_cfg.servers.insert(
 		"rust".to_owned(),
 		serde_json::from_value(json!({
-			"command": exe,
+			"command": format!("~/{}", exe.file_name().unwrap().to_str().unwrap()),
 			"args": ["--mock-server"],
 			"initialization_options": options,
 		}))
@@ -844,54 +866,233 @@ fn run_tests() {
 	warm_servers(enabled_cfg.clone(), &file, &ts, initial);
 	transient_queries(LspConfig { idle_timeout_secs: 0, ..enabled_cfg }, &file, initial);
 	repeated_start_failures(&dir, &exe);
+	configured_language(&dir, &exe);
 	let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn configured_language(dir: &Path, exe: &Path) {
+	use stencil_lsp::uri::path_to_uri;
+
+	let repo = dir.join("mono");
+	let package = repo.join("package");
+	let sources = package.join("src");
+	std::fs::create_dir_all(&sources).unwrap();
+	std::fs::create_dir(repo.join(".git")).unwrap();
+	std::fs::write(repo.join("package.blood"), "").unwrap();
+	std::fs::write(package.join("package.blood"), "").unwrap();
+	let path = sources.join("Main.BLOOD");
+	let source = Rope::from("ERR");
+	let mgr = LspManager::with_host_env(
+		LspConfig { enabled: true, idle_timeout_secs: 0, ..Default::default() },
+		test_env,
+	);
+	mgr.did_open(path.clone(), 1, source.snapshot());
+	assert!(mgr.status_for(&path).is_none());
+	let cfg: LspConfig = serde_json::from_value(json!({
+		"enabled": true,
+		"idle_timeout_secs": 0,
+		"servers": { "blood": {
+			"command": exe, "args": ["--mock-server"], "extensions": ["blood"],
+			"root_markers": ["package.blood"]
+		} }
+	}))
+	.unwrap();
+	mgr.set_config(cfg.clone());
+	let ready = await_status(&mgr, &path, |s| matches!(s, ServerStatus::Ready));
+	assert_eq!(ready.workspace, package);
+	let client = mgr.client_for(&path).unwrap();
+	let wire_document = |client: &stencil_lsp::LspClient| {
+		let (_, answer) = client
+			.send_request("fixture/workspaceDocument", None)
+			.unwrap();
+		answer
+			.recv_timeout(Duration::from_secs(5))
+			.unwrap()
+			.unwrap()
+	};
+	let opened = wire_document(&client);
+	assert_eq!(opened["rootUri"], path_to_uri(&package));
+	assert_eq!(opened["document"]["languageId"], "blood");
+	assert_eq!(opened["document"]["uri"], path_to_uri(&path));
+
+	let mut without_marker = cfg.clone();
+	without_marker
+		.servers
+		.get_mut("blood")
+		.unwrap()
+		.root_markers
+		.clear();
+	mgr.set_config(without_marker);
+	let ready = await_status(&mgr, &path, |s| matches!(s, ServerStatus::Ready));
+	assert_eq!(ready.workspace, repo);
+
+	let mut remapped = cfg;
+	let spec = remapped.servers.remove("blood").unwrap();
+	remapped.servers.insert("otherBloodId".into(), spec);
+	mgr.set_config(remapped);
+	let ready = await_status(&mgr, &path, |s| matches!(s, ServerStatus::Ready));
+	assert_eq!(ready.language, "otherBloodId");
+	let same_package = sources.join("query.blood");
+	let _lease = mgr.transient_open(same_package.clone(), source).unwrap();
+	let queried = wire_document(&mgr.client_for(&same_package).unwrap());
+	assert_eq!(queried["document"]["languageId"], "otherBloodId");
+	assert_eq!(queried["document"]["uri"], path_to_uri(&same_package));
+	mgr.set_config(LspConfig { enabled: true, ..Default::default() });
+	assert!(mgr.status_for(&path).is_none());
+	assert!(mgr.status_for(&same_package).is_none());
 }
 
 /// Closing a server's last document forgets its failure, so every open looks
 /// for the program again. Only news about it is worth a warning.
 fn repeated_start_failures(dir: &Path, exe: &Path) {
 	let workspace = dir.join("late");
-	std::fs::create_dir_all(&workspace).unwrap();
-	std::fs::write(workspace.join("package.json"), "{}").unwrap();
+	let other_workspace = dir.join("late-other");
+	for workspace in [&workspace, &other_workspace] {
+		std::fs::create_dir_all(workspace).unwrap();
+		std::fs::write(workspace.join("package.json"), "{}").unwrap();
+	}
 	let refuse = workspace.join("fail-initialize");
 	let file = workspace.join("main.ts");
-	let program = dir.join(format!("late-server{}", std::env::consts::EXE_SUFFIX));
+	let other_refuse = other_workspace.join("fail-initialize");
+	let other_file = other_workspace.join("main.ts");
+	// Change discovery without unlinking a running executable on Windows.
+	static SEARCH_PATH: Mutex<OsString> = Mutex::new(OsString::new());
+	let installed = || exe.parent().unwrap().as_os_str().to_owned();
 	let mut cfg = LspConfig { enabled: true, idle_timeout_secs: 0, ..LspConfig::default() };
 	cfg.servers.insert(
 		"vtsls".to_owned(),
-		serde_json::from_value(json!({ "command": program, "args": ["--mock-server"] })).unwrap(),
+		serde_json::from_value(
+			json!({ "command": exe.file_name().unwrap().to_str().unwrap(), "args": ["--mock-server"] }),
+		)
+		.unwrap(),
 	);
-	let mgr = LspManager::with_host_env(cfg, test_env);
-	// Opens and closes the file; its server must fail with `error` each time.
-	let fail = |error: &str| {
-		mgr.did_open(file.clone(), 1, Rope::from("const x = 1"));
-		let failed = await_status(&mgr, &file, |s| !matches!(s, ServerStatus::Starting));
+	// The preferred vtsls is absent. The next candidate's explicit
+	// command cannot be repaired by a later login PATH.
+	let mut explicit = cfg.clone();
+	let mut server = explicit.servers.remove("vtsls").unwrap();
+	let missing = dir.join("missing-lsp");
+	server.command = Some(missing.to_string_lossy().into_owned());
+	explicit
+		.servers
+		.insert("typescript-language-server".into(), server);
+	let invalid = LspManager::with_host_env(explicit, |_| {
+		HostEnvironment::LoginPath(Cow::Borrowed(&[]), |_, _| panic!("waited for an absolute path"))
+	});
+	invalid.did_open(file.clone(), 1, Rope::from(""));
+	let failed = await_status(&invalid, &file, |s| !matches!(s, ServerStatus::Starting));
+	assert!(matches!(failed.status, ServerStatus::Error(msg) if msg.contains("missing-lsp")));
+	invalid.shutdown_all();
+
+	// A second document joins while the host is still capturing PATH.
+	// Both should reach the same server without a manual restart.
+	let (entered, waiting) = flume::bounded(1);
+	let (release, latch) = flume::bounded(1);
+	*SEARCH_GATE.lock() = Some((entered, latch));
+	let late = LspManager::with_host_env(cfg.clone(), |_| {
+		let path = SEARCH_PATH.lock().clone();
+		if path.is_empty() {
+			HostEnvironment::LoginPath(Cow::Borrowed(&[]), |_, _| {
+				let (entered, release) = SEARCH_GATE.lock().take().unwrap();
+				entered.send(()).unwrap();
+				release.recv_timeout(Duration::from_secs(5)).is_ok()
+			})
+		} else {
+			HostEnvironment::Inherit(path)
+		}
+	});
+	let second = workspace.join("second.ts");
+	late.did_open(file.clone(), 1, Rope::from("// ERR"));
+	waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+	late.did_open(second.clone(), 1, Rope::from("// LIVE"));
+	*SEARCH_PATH.lock() = installed();
+	release.send(()).unwrap();
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let mut pending = vec![(&file, "found ERR marker"), (&second, "edited during startup")];
+	while !pending.is_empty() {
+		if let ManagerEvent::Diagnostics { path, diagnostics } = late
+			.events()
+			.recv_deadline(deadline)
+			.expect("diagnostics for both opens")
+		{
+			pending.retain(|&(file, message)| {
+				file != &path || !diagnostics.iter().any(|d| d.message == message)
+			});
+		}
+	}
+	assert!(Arc::ptr_eq(&late.client_for(&file).unwrap(), &late.client_for(&second).unwrap()));
+	late.shutdown_all();
+	SEARCH_PATH.lock().clear();
+
+	let mgr =
+		LspManager::with_host_env(cfg, |_| HostEnvironment::Inherit(SEARCH_PATH.lock().clone()));
+	let open = |file: &Path| mgr.did_open(file.to_owned(), 1, Rope::from("const x = 1"));
+	let finish = |file: &Path, error: &str| {
+		let failed = await_status(&mgr, file, |s| !matches!(s, ServerStatus::Starting));
 		assert!(
 			matches!(&failed.status, ServerStatus::Error(msg) if msg.contains(error)),
 			"{:?}",
 			failed.status
 		);
-		mgr.did_close(&file);
+		mgr.did_close(file);
 		let logged = failed_starts();
 		assert_eq!(logged.len(), 1, "{logged:?}");
 		assert!(logged[0].1.contains(error), "{logged:?}");
 		logged[0].0
 	};
+	let fail = |file: &Path, error: &str| {
+		open(file);
+		finish(file, error)
+	};
 	failed_starts();
-	assert_eq!([(); 3].map(|()| fail("not found")), [Level::WARN, Level::DEBUG, Level::DEBUG]);
+	assert_eq!([(); 3].map(|()| fail(&file, "not found")), [
+		Level::WARN,
+		Level::DEBUG,
+		Level::DEBUG
+	]);
+	// Executable discovery is group-wide: another workspace looking for the
+	// same missing program repeats the same news.
+	assert_eq!([(); 2].map(|()| fail(&other_file, "not found")), [Level::DEBUG, Level::DEBUG]);
 
-	// The installed program is found on the next open; its own error is new.
-	std::fs::write(&refuse, "").unwrap();
-	std::fs::copy(exe, &program).unwrap();
-	assert_eq!([(); 2].map(|()| fail("workspace unavailable")), [Level::WARN, Level::DEBUG]);
-
-	// A successful run makes the same error news again.
+	let start_gated = |tail: &str| {
+		*SEARCH_PATH.lock() = installed();
+		std::fs::write(&refuse, tail).unwrap();
+		let (tx, rx) = flume::bounded(1);
+		*STDERR_DRAINED.lock() = Some(tx);
+		open(&file);
+		rx.recv_timeout(Duration::from_secs(5)).unwrap();
+	};
+	// A's lookup recovers before B misses. Finishing A must not erase B's newer
+	// failure.
+	start_gated("pid 1");
+	SEARCH_PATH.lock().clear();
+	assert_eq!(fail(&other_file, "not found"), Level::WARN);
 	std::fs::remove_file(&refuse).unwrap();
-	mgr.did_open(file.clone(), 1, Rope::from("const x = 1"));
+	assert_eq!(finish(&file, "workspace unavailable: pid 1"), Level::WARN);
+	assert_eq!(fail(&other_file, "not found"), Level::DEBUG);
+
+	start_gated("pid 2");
+	std::fs::remove_file(&refuse).unwrap();
+	assert_eq!(finish(&file, "workspace unavailable: pid 2"), Level::DEBUG);
+	std::fs::write(&other_refuse, "").unwrap();
+	assert_eq!([(); 2].map(|()| fail(&other_file, "workspace unavailable")), [
+		Level::WARN,
+		Level::DEBUG
+	]);
+
+	// Discovery recovered even though neither workspace initialized.
+	SEARCH_PATH.lock().clear();
+	assert_eq!(fail(&file, "not found"), Level::WARN);
+	assert_eq!(fail(&other_file, "not found"), Level::DEBUG);
+	*SEARCH_PATH.lock() = installed();
+
+	// A successful run makes the same error news again in its own workspace;
+	// another workspace still remembers the failure.
+	open(&file);
 	await_status(&mgr, &file, |s| matches!(s, ServerStatus::Ready));
 	mgr.did_close(&file);
+	assert_eq!(fail(&other_file, "workspace unavailable"), Level::DEBUG);
 	std::fs::write(&refuse, "").unwrap();
-	assert_eq!([(); 2].map(|()| fail("workspace unavailable")), [Level::WARN, Level::DEBUG]);
+	assert_eq!([(); 2].map(|()| fail(&file, "workspace unavailable")), [Level::WARN, Level::DEBUG]);
 	mgr.shutdown_all();
 }
 

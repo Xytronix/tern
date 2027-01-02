@@ -169,6 +169,7 @@ fn mount_overlay(ui: &mut Document, body: NodeId, host: u64, id: u64) -> Overlay
 	let slot = super::stage::TermSlot::default();
 	let grid = GridHandle::mount(ui, root, Rc::clone(&slot) as TermSource);
 	grid.with_grid(ui, |g, _| g.set_keyless(true));
+	super::chat_select::listen(ui, grid.root(), id);
 	// After the grid's own handlers (bubbling): its press already went to
 	// the surfaces or the mirror's cells.
 	ui.on_event(root, EventKind::PointerDown, move |doc, ev| {
@@ -286,6 +287,7 @@ pub(super) fn sync(
 				grid.set_options(ui, options);
 				grid.set_font(ui, font);
 			});
+			overlay.surfaces.enter(cx);
 			continue;
 		};
 		let me = PaneCx {
@@ -306,6 +308,7 @@ pub(super) fn sync(
 			grid.set_font(ui, font);
 			surface::sync(ui, grid, &mut overlay.surfaces, term, &me, cx);
 		});
+		overlay.surfaces.enter(cx);
 	}
 	let view = &tmux.view;
 	if !status_on || view.status_rows == 0 {
@@ -400,7 +403,7 @@ pub(super) fn fit(
 					.find(|m| m.id == overlay.id)
 					.and_then(|m| m.term.as_mut());
 				if let Some(term) = hidden {
-					surface::hide(&mut overlay.surfaces, term);
+					surface::hide(&mut overlay.surfaces, term, ui.now);
 				}
 			}
 			continue;
@@ -487,15 +490,28 @@ pub(super) fn tick(
 	frames
 }
 
+impl Layer {
+	/// Whether an overlay's views hold input their program does not have
+	/// ([`surface::Views::holds_input`]).
+	pub(super) fn holds_input(&self) -> bool {
+		self.overlays.iter().any(|o| o.surfaces.holds_input())
+	}
+}
+
 /// Host pane `pane` went out of sight: the programs of its shown overlays
-/// hear it once ([`surface::hide`]).
-pub(super) fn hide(layer: &mut Layer, pane: &mut Pane) {
+/// hear it once ([`surface::hide`]). Without its tmux client (its host is
+/// lost) the overlays go, as in [`sync`].
+pub(super) fn hide(ui: &mut Document, layer: &mut Layer, pane: &mut Pane) {
 	let Some(tmux) = pane.tmux.as_mut() else {
+		layer.clear(ui);
 		return;
 	};
-	for overlay in layer.overlays.iter_mut().filter(|o| o.shown) {
-		if let Some(term) = tmux.mirror_mut(overlay.id).and_then(|m| m.term.as_mut()) {
-			surface::hide(&mut overlay.surfaces, term);
+	for overlay in &mut layer.overlays {
+		overlay.surfaces.leave();
+		if overlay.shown
+			&& let Some(term) = tmux.mirror_mut(overlay.id).and_then(|m| m.term.as_mut())
+		{
+			surface::hide(&mut overlay.surfaces, term, ui.now);
 		}
 	}
 }

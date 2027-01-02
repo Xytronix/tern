@@ -14,11 +14,10 @@ use stencil_settings::settings;
 
 /// The built-in agent ids a custom agent can't take: `stencil_acp`'s built-in
 /// table, which the wasm and iOS builds lack.
-const BUILT_IN: &[&str] = &["claude", "codex", "copilot", "agy", "vibe"];
+const BUILT_IN: &[&str] = &["claude", "codex", "copilot", "agy", "vibe", "opencode", "pi"];
 
-/// The agents section of `settings.json`: the agents run on the host whose
-/// shell they are typed in, which reads these from its own file, all but the
-/// notifications the window posts.
+/// Agent settings for the host that runs the agents and the viewer that
+/// presents their prompts and notifications.
 #[settings]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,6 +44,13 @@ pub struct AgentSettings {
 	/// "Bearer ${LINEAR_TOKEN}"}}`.
 	#[side(host)]
 	pub mcp:                    Vec<McpServer>,
+	/// Tern's chat also hands agents' sessions Tern's own MCP server
+	/// (`tern mcp`), with which an agent asked to can draft a bug report or
+	/// feature request to the Tern team; the user edits the draft and sends
+	/// it. `None`, off, until the user says: the alert that asks about
+	/// [`Self::auto_acp`] offers it.
+	#[side(host)]
+	pub feedback_mcp:           Option<bool>,
 	/// Claude's chat shows its (summarized) thinking.
 	#[side(host)]
 	pub show_claude_thinking:   bool = true,
@@ -57,6 +63,8 @@ pub struct AgentSettings {
 	/// Tern's.
 	#[side(host)]
 	pub own_tools:              Vec<String>,
+	/// Show omp's yes/no asks as swipe cards in this viewer.
+	pub ask_swipe_cards:        bool = true,
 	/// While Tern is not the active app, a program in a pane starting to
 	/// wait on you (an agent blocked or asking, OSC 7501 `blocked`, or a
 	/// program that doesn't report its status sending a notification)
@@ -79,6 +87,11 @@ pub struct AgentSettings {
 	/// and [`Self::notify_turn_finished`] would post plays a sound instead,
 	/// unless its pane has the focus.
 	pub sound_in_front:         bool,
+	/// A command that stops out of sight to ask for a password waits on you
+	/// as a blocked agent does (`session::password`): with a needs-you card,
+	/// its tab's mark and what [`Self::notify_needs_attention`] posts. Not in
+	/// a browser.
+	pub notify_password:        bool = true,
 	/// A phone: while agents on a connected computer are under way and
 	/// Tern is not in front, the Lock Screen shows what they do (an iOS
 	/// Live Activity, an Android ongoing notification), one per computer,
@@ -441,6 +454,11 @@ impl AgentSettings {
 		self.auto_acp.unwrap_or(false)
 	}
 
+	/// Whether agents get Tern's feedback tool ([`Self::feedback_mcp`]).
+	pub fn drafts_feedback(&self) -> bool {
+		self.feedback_mcp.unwrap_or(false)
+	}
+
 	/// Drops custom agents with an invalid or built-in id, a blank command,
 	/// or an id an earlier one already took, and MCP servers with a
 	/// [`McpServer::problem`] or a name an earlier one already took.
@@ -586,6 +604,7 @@ mod tests {
 		assert!(empty.notify_needs_attention);
 		assert!(!empty.notify_turn_finished);
 		assert!(!empty.sound_in_front);
+		assert!(empty.notify_password);
 		assert!(empty.live_activity);
 		assert_eq!(empty, AgentSettings::default());
 

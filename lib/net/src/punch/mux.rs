@@ -8,8 +8,8 @@
 //! (GRO-coalesced datagrams one by one). Datagrams for a relayed peer's
 //! synthetic address ([`is_relayed`]) go to the relay link, one per GSO
 //! segment; those for a peer with a sidecar ([`UdpHandle::attach_sidecar`])
-//! go out that socket; everything else goes out the UDP socket as noq's own
-//! Tokio socket sends it (GSO and GRO kept). Relayed datagrams come up with
+//! go out that socket; everything else goes out the UDP socket, one send
+//! per segment on Windows, GSO elsewhere. Relayed datagrams come up with
 //! their peer's synthetic address, a sidecar's with its peer's. Errors other
 //! than a full socket buffer are logged and the datagram dropped, as noq's
 //! own socket does: an error returned to noq would end the connection.
@@ -25,6 +25,7 @@ use std::{
 	fmt,
 	future::Future,
 	io::{self, IoSliceMut},
+	mem,
 	net::{IpAddr, SocketAddr},
 	num::NonZeroUsize,
 	pin::Pin,
@@ -43,7 +44,10 @@ use noq::{
 	udp::{RecvMeta, Transmit, UdpSocketState},
 };
 use parking_lot::{RwLock, RwLockReadGuard};
-use tokio::io::Interest;
+use tokio::{
+	io::Interest,
+	sync::{Notify, oneshot},
+};
 
 use super::stun;
 use crate::{
@@ -132,6 +136,48 @@ impl Bound {
 		let io = tokio::net::UdpSocket::from_std(socket)?;
 		Ok(Self { io, state, addr })
 	}
+
+	/// Sends `transmit`, of which `sent` bytes went already: on Windows as
+	/// single datagrams ([`send_apart`]).
+	fn try_send(&self, transmit: &Transmit<'_>, sent: &mut usize) -> io::Result<()> {
+		let send = |transmit: &Transmit<'_>| self.state.try_send((&self.io).into(), transmit);
+		// Filter drivers that take over QUIC flows (AdGuard's SockFilter)
+		// resend a batch as one datagram, without its segment size: the peer
+		// can't decrypt it, and it never arrives above the path's MTU.
+		if cfg!(windows) {
+			send_apart(transmit, sent, send)
+		} else {
+			send(transmit)
+		}
+	}
+}
+
+/// Hands `send` the segments of `transmit` from byte `sent` on, each a
+/// datagram of its own, and advances `sent` past each one taken: after a
+/// full buffer the same `transmit` goes on where it stopped.
+///
+/// # Errors
+/// What `send` returned for the segment at `sent`.
+fn send_apart(
+	transmit: &Transmit<'_>,
+	sent: &mut usize,
+	mut send: impl FnMut(&Transmit<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+	let size = transmit
+		.segment_size
+		.unwrap_or(transmit.contents.len())
+		.max(1);
+	for segment in transmit.contents[*sent..].chunks(size) {
+		send(&Transmit {
+			destination:  transmit.destination,
+			ecn:          transmit.ecn,
+			contents:     segment,
+			segment_size: None,
+			src_ip:       transmit.src_ip,
+		})?;
+		*sent += segment.len();
+	}
+	Ok(())
 }
 
 impl Udp {
@@ -188,6 +234,78 @@ struct Sidecar {
 	/// When it last carried a datagram either way (milliseconds since
 	/// [`Sidecars::epoch`]).
 	last_active: AtomicU64,
+	/// Wakes the reader task to exit when replaced or detached.
+	stop:        Notify,
+}
+
+/// Keeps a guarded sidecar attached until dropped or bound to a live
+/// connection ([`SidecarGuard::tie_to`]).
+#[must_use]
+pub(crate) struct SidecarGuard {
+	sidecars: Arc<Sidecars>,
+	key:      SocketAddr,
+	sidecar:  Arc<Sidecar>,
+	bind:     Option<oneshot::Sender<noq::OnClosed>>,
+}
+
+impl SidecarGuard {
+	/// Binds this sidecar's lifetime to `conn`: it stops as soon as `conn`
+	/// closes (or after its idle window, or if replaced).
+	pub(crate) fn tie_to(mut self, conn: &noq::Connection) {
+		if let Some(tx) = self.bind.take() {
+			let _ = tx.send(conn.on_closed());
+		}
+	}
+}
+
+impl Drop for SidecarGuard {
+	fn drop(&mut self) {
+		if self.bind.take().is_some() {
+			let mut peers = self.sidecars.peers.write();
+			if peers
+				.get(&self.key)
+				.is_some_and(|held| Arc::ptr_eq(held, &self.sidecar))
+			{
+				peers.remove(&self.key);
+			}
+			self.sidecar.stop.notify_one();
+		}
+	}
+}
+
+impl fmt::Debug for SidecarGuard {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SidecarGuard")
+			.field("peer", &self.key)
+			.finish_non_exhaustive()
+	}
+}
+
+/// How a sidecar reader task knows its connection has ended.
+enum SidecarLife {
+	/// Ends only on idle timeout or replacement.
+	Idle,
+	/// Waiting for [`SidecarGuard::tie_to`] (or drop to stop at once).
+	Guarded(oneshot::Receiver<noq::OnClosed>),
+	/// Stops as soon as the bound connection closes.
+	Bound(Pin<Box<noq::OnClosed>>),
+}
+
+/// Resolves once `life` ends; cancel-safe across `select!` iterations.
+async fn sidecar_life_ended(life: &mut SidecarLife) {
+	loop {
+		match life {
+			SidecarLife::Idle => std::future::pending().await,
+			SidecarLife::Guarded(rx) => match (&mut *rx).await {
+				Ok(on_closed) => *life = SidecarLife::Bound(Box::pin(on_closed)),
+				Err(_) => return,
+			},
+			SidecarLife::Bound(on_closed) => {
+				let _ = on_closed.as_mut().await;
+				return;
+			},
+		}
+	}
 }
 
 impl Sidecars {
@@ -314,6 +432,37 @@ impl UdpHandle {
 	/// neither way carries a datagram for `idle`, and replaces any sidecar
 	/// `peer` had.
 	pub fn attach_sidecar(&self, socket: tokio::net::UdpSocket, peer: SocketAddr, idle: Duration) {
+		let _ = self.attach_sidecar_inner(socket, peer, idle, SidecarLife::Idle);
+	}
+
+	/// Like [`UdpHandle::attach_sidecar`], returning a [`SidecarGuard`]
+	/// that detaches the sidecar on drop unless tied to a connection.
+	pub(crate) fn attach_sidecar_guarded(
+		&self,
+		socket: tokio::net::UdpSocket,
+		peer: SocketAddr,
+		idle: Duration,
+	) -> SidecarGuard {
+		let (tx, rx) = oneshot::channel();
+		let (key, sidecar) = self.attach_sidecar_inner(socket, peer, idle, SidecarLife::Guarded(rx));
+		SidecarGuard { sidecars: Arc::clone(&self.sidecars), key, sidecar, bind: Some(tx) }
+	}
+
+	/// How many port-guess sidecars are currently attached.
+	#[cfg(any(test, feature = "testing"))]
+	pub(crate) fn sidecar_count(&self) -> usize {
+		self.sidecars.peers.read().len()
+	}
+
+	/// Registers `socket` for `peer` and spawns its reader task until
+	/// `idle`, replacement, or `life` ending.
+	fn attach_sidecar_inner(
+		&self,
+		socket: tokio::net::UdpSocket,
+		peer: SocketAddr,
+		idle: Duration,
+		mut life: SidecarLife,
+	) -> (SocketAddr, Arc<Sidecar>) {
 		let key = canonical(peer);
 		// The address noq knows the peer by: its UDP socket's family.
 		let from = in_family(self.local_addr(), key);
@@ -325,21 +474,31 @@ impl UdpHandle {
 			socket,
 			to,
 			last_active: AtomicU64::new(sidecars.millis(Instant::now())),
+			stop: Notify::new(),
 		});
-		sidecars.peers.write().insert(key, Arc::clone(&sidecar));
+		let previous = sidecars.peers.write().insert(key, Arc::clone(&sidecar));
+		if let Some(previous) = previous {
+			previous.stop.notify_one();
+		}
+		let task_sidecar = Arc::clone(&sidecar);
 		let tx = self.sidecar_tx.clone();
 		tokio::spawn(async move {
 			let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
 			let mut buf = vec![0_u8; SIDECAR_BUF];
 			let mut wait = idle;
 			loop {
-				match tokio::time::timeout(wait, sidecar.socket.recv_from(&mut buf)).await {
+				let recv = tokio::select! {
+					() = task_sidecar.stop.notified() => break,
+					() = sidecar_life_ended(&mut life) => break,
+					recv = tokio::time::timeout(wait, task_sidecar.socket.recv_from(&mut buf)) => recv,
+				};
+				match recv {
 					Ok(Ok((len, sender))) => {
 						if canonical(sender) != key {
 							continue;
 						}
 						let now = sidecars.millis(Instant::now());
-						sidecar.last_active.store(now, Ordering::Relaxed);
+						task_sidecar.last_active.store(now, Ordering::Relaxed);
 						wait = idle;
 						let datagram = &buf[..len];
 						// Stray STUN and probes are no QUIC: noq never sees them.
@@ -359,12 +518,12 @@ impl UdpHandle {
 						break;
 					},
 					Err(_) => {
-						if tx.is_disconnected() || !sidecars.holds(key, &sidecar) {
+						if tx.is_disconnected() || !sidecars.holds(key, &task_sidecar) {
 							break;
 						}
 						let quiet = sidecars
 							.millis(Instant::now())
-							.saturating_sub(sidecar.last_active.load(Ordering::Relaxed));
+							.saturating_sub(task_sidecar.last_active.load(Ordering::Relaxed));
 						if quiet >= idle_ms {
 							break;
 						}
@@ -375,11 +534,12 @@ impl UdpHandle {
 			let mut peers = sidecars.peers.write();
 			if peers
 				.get(&key)
-				.is_some_and(|held| Arc::ptr_eq(held, &sidecar))
+				.is_some_and(|held| Arc::ptr_eq(held, &task_sidecar))
 			{
 				peers.remove(&key);
 			}
 		});
+		(key, sidecar)
 	}
 }
 
@@ -639,6 +799,7 @@ impl AsyncUdpSocket for Mux {
 			sidecars:   Arc::clone(&self.sidecars),
 			permits:    self.permits.clone(),
 			writable:   None,
+			sent:       0,
 			last_error: None,
 		})
 	}
@@ -690,6 +851,9 @@ struct MuxSender {
 	/// Waits for the UDP socket or a sidecar to take more, after a full
 	/// buffer.
 	writable:   Option<Writable>,
+	/// How many bytes of the batch being sent went before the UDP socket's
+	/// buffer filled up: noq polls with the same batch again.
+	sent:       usize,
 	/// When a failed send was last logged.
 	last_error: Option<Instant>,
 }
@@ -707,13 +871,18 @@ impl UdpSender for MuxSender {
 		cx: &mut Context<'_>,
 	) -> Poll<io::Result<()>> {
 		let this = self.get_mut();
+		let mut sent = mem::take(&mut this.sent);
 		if let Some(relay) = &this.relay
 			&& is_relayed(transmit.destination)
 		{
 			relay.send(transmit.destination, transmit.contents, transmit.segment_size);
 			return Poll::Ready(Ok(()));
 		}
-		if let Some(sidecar) = this.sidecars.find(transmit.destination) {
+		// Finish a partial UDP batch on its original route. A sidecar
+		// attached while it waited would restart it from the first byte.
+		if sent == 0
+			&& let Some(sidecar) = this.sidecars.find(transmit.destination)
+		{
 			let now = this.sidecars.millis(Instant::now());
 			sidecar.last_active.store(now, Ordering::Relaxed);
 			loop {
@@ -739,11 +908,15 @@ impl UdpSender for MuxSender {
 			return Poll::Ready(Ok(()));
 		}
 		loop {
-			ready!(poll_writable(&mut this.writable, cx))?;
+			let Poll::Ready(room) = poll_writable(&mut this.writable, cx) else {
+				this.sent = sent;
+				return Poll::Pending;
+			};
+			room?;
 			let udp = this.udp.current();
 			match udp
 				.io
-				.try_io(Interest::WRITABLE, || udp.state.try_send((&udp.io).into(), transmit))
+				.try_io(Interest::WRITABLE, || udp.try_send(transmit, &mut sent))
 			{
 				Ok(()) => return Poll::Ready(Ok(())),
 				Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -780,6 +953,7 @@ fn poll_writable(writable: &mut Option<Writable>, cx: &mut Context<'_>) -> Poll<
 mod tests {
 	use std::{future::poll_fn, net::Ipv6Addr};
 
+	use noq::udp::EcnCodepoint;
 	use tokio::{net::UdpSocket, time::timeout};
 
 	use super::*;
@@ -875,6 +1049,39 @@ mod tests {
 		assert_eq!(from, SocketAddr::from(([127, 0, 0, 1], handle.local_addr().port())));
 	}
 
+	/// A batch sent apart goes on, after a full buffer, with the segment the
+	/// socket did not take: each goes once, in order, marked as the batch is.
+	#[test]
+	fn a_batch_sent_apart_resumes_where_the_buffer_filled() {
+		let contents: Vec<u8> = (0..95).collect();
+		let batch = Transmit {
+			destination:  SocketAddr::from(([127, 0, 0, 1], 9)),
+			ecn:          Some(EcnCodepoint::Ect0),
+			contents:     &contents,
+			segment_size: Some(10),
+			src_ip:       Some(IpAddr::from([127, 0, 0, 2])),
+		};
+		let mut took: Vec<Vec<u8>> = Vec::new();
+		let mut full = false;
+		let mut send = |segment: &Transmit<'_>| {
+			if took.len() == 3 && !mem::replace(&mut full, true) {
+				return Err(io::ErrorKind::WouldBlock.into());
+			}
+			assert_eq!(segment.destination, batch.destination);
+			assert_eq!(segment.ecn, batch.ecn);
+			assert_eq!(segment.src_ip, batch.src_ip);
+			assert_eq!(segment.segment_size, None);
+			took.push(segment.contents.to_vec());
+			Ok(())
+		};
+		let mut sent = 0;
+		let blocked = send_apart(&batch, &mut sent, &mut send).expect_err("the buffer is full");
+		assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+		send_apart(&batch, &mut sent, &mut send).expect("the rest goes");
+		let segments: Vec<Vec<u8>> = contents.chunks(10).map(<[u8]>::to_vec).collect();
+		assert_eq!(took, segments);
+	}
+
 	/// A sidecar carries its peer's datagrams both ways, then, quiet for
 	/// its idle time, goes and leaves the peer to the UDP socket.
 	#[tokio::test]
@@ -902,5 +1109,24 @@ mod tests {
 		.expect("the idle sidecar goes");
 		noq_sends(&mux, peer_addr, &[0xc3; 24]).await;
 		assert_eq!(next_datagram(&peer).await, (vec![0xc3; 24], handle.local_addr()));
+	}
+
+	/// Dropping an untied [`SidecarGuard`] detaches its sidecar at once,
+	/// without waiting for the idle window.
+	#[tokio::test]
+	async fn guarded_sidecar_stops_on_drop() {
+		let (_mux, handle) = loopback_mux();
+		let peer = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+			.await
+			.expect("a peer");
+		let peer_addr = peer.local_addr().expect("its address");
+		let sidecar = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+			.await
+			.expect("a sidecar");
+
+		let guard = handle.attach_sidecar_guarded(sidecar, peer_addr, Duration::from_secs(90));
+		assert_eq!(handle.sidecar_count(), 1);
+		drop(guard);
+		assert_eq!(handle.sidecar_count(), 0);
 	}
 }

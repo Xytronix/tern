@@ -34,11 +34,18 @@ use parking_lot::Mutex;
 #[cfg(native)]
 use tern_plugins::manifest::{Paths, Switches};
 
-use crate::session::{Pane, Session, Tab, file::Where};
 #[cfg(native)]
 use crate::settings::Settings;
 #[cfg(wasm)]
 use crate::view::Tern;
+use crate::{
+	attention::AttentionState,
+	session::{
+		Pane, Session, Space, Tab,
+		file::Where,
+		hosts::{HostId, LOCAL},
+	},
+};
 
 /// The directories [`use_dir`] or [`use_paths`] put in place of the user's,
 /// for goldens and tests (world commands `plugins fixtures` and `plugins
@@ -75,9 +82,8 @@ pub fn use_paths(paths: Paths) {
 
 #[cfg(test)]
 thread_local! {
-	/// [`use_dir_here`]'s directory: this test's thread only, so tests that
-	/// load packages never see each other's or leave one behind.
-	static OVERRIDE_HERE: std::cell::RefCell<Option<PathBuf>> =
+	/// Test paths, isolated to the test's own thread.
+	static OVERRIDE_HERE: std::cell::RefCell<Option<Override>> =
 		const { std::cell::RefCell::new(None) };
 }
 
@@ -85,12 +91,20 @@ thread_local! {
 /// each in a shared process.
 #[cfg(test)]
 pub(crate) fn use_dir_here(dir: PathBuf) {
-	OVERRIDE_HERE.with_borrow_mut(|here| *here = Some(dir));
+	OVERRIDE_HERE.with_borrow_mut(|here| *here = Some(Override { plugins: dir, data: None }));
 }
 
-/// The directory [`use_dir_here`] put in place on this thread.
+/// [`use_paths`] for the calling test thread only.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn use_paths_here(paths: Paths) {
+	OVERRIDE_HERE.with_borrow_mut(|here| {
+		*here = Some(Override { plugins: paths.plugins, data: Some(paths.data) });
+	});
+}
+
+/// The plugin paths overridden on this thread.
 #[cfg(test)]
-fn dir_here() -> Option<PathBuf> {
+fn paths_here() -> Option<Override> {
 	OVERRIDE_HERE.with_borrow(Clone::clone)
 }
 
@@ -122,7 +136,7 @@ pub(crate) fn test_vm(id: &str) -> tern_plugins::vm::Vm {
 #[cfg(native)]
 pub(crate) fn overridden() -> bool {
 	#[cfg(test)]
-	if dir_here().is_some() {
+	if paths_here().is_some() {
 		return true;
 	}
 	OVERRIDE.lock().is_some()
@@ -136,8 +150,8 @@ pub(crate) fn overridden() -> bool {
 #[cfg(native)]
 pub fn dir() -> Option<PathBuf> {
 	#[cfg(test)]
-	if let Some(here) = dir_here() {
-		return Some(here);
+	if let Some(here) = paths_here() {
+		return Some(here.plugins);
 	}
 	let overridden = OVERRIDE.lock().clone();
 	if let Some(Override { plugins, .. }) = overridden {
@@ -154,6 +168,10 @@ pub fn dir() -> Option<PathBuf> {
 /// the ones [`use_paths`] put in their place.
 #[cfg(native)]
 pub fn paths() -> Option<Paths> {
+	#[cfg(test)]
+	if let Some(Override { plugins, data: Some(data) }) = paths_here() {
+		return Some(Paths { plugins, data });
+	}
 	let data = OVERRIDE.lock().as_ref().and_then(|over| over.data.clone());
 	let data = match data {
 		Some(data) => data,
@@ -215,11 +233,13 @@ pub fn lens_seed(surface: &stencil_term::surface::Surface) -> Option<tern_plugin
 
 #[cfg(native)]
 pub(crate) use window::carly::install_tasks as install_carly_tasks;
+#[cfg(desktop)]
+pub use window::run_builtin;
 #[cfg(native)]
 pub use window::{
-	Window, editor_hover, files_button, focused_block, git_entry, load, locale_changed,
+	MenuEntry, Window, editor_hover, files_button, focused_block, git_entry, load, locale_changed,
 	notification_action, override_command, palette_commands, poll, reload, reload_one,
-	reviews_rendered, route_link, route_open, run_action, set_wake, window_start,
+	reviews_rendered, route_link, route_open, run_action, set_wake, settings_rendered, window_start,
 };
 #[cfg(all(test, native))]
 pub(crate) use window::{load_entry, plugin_strings, watches_reviews};
@@ -458,6 +478,20 @@ pub enum Event {
 		/// The pane.
 		pane: u64,
 	},
+	/// A pane's program exited (`pane_exited`), whether or not the pane closes.
+	PaneExited {
+		/// The pane.
+		pane:   u64,
+		/// The program's exit status.
+		status: i32,
+	},
+	/// A pane gained or lost its unread mark (`pane_alert_changed`).
+	PaneAlertChanged {
+		/// The pane.
+		pane:  u64,
+		/// Whether it has an unread alert.
+		alert: bool,
+	},
 	/// A tab was opened (`tab_created`).
 	TabCreated {
 		/// The tab.
@@ -474,6 +508,8 @@ pub enum Event {
 		pane: u64,
 		/// The command line.
 		line: String,
+		/// Directory at the start marker, for the standalone host hook.
+		cwd:  Option<String>,
 	},
 	/// The command line ended (`command_finished`).
 	CommandFinished {
@@ -517,6 +553,14 @@ pub enum Event {
 		/// The state now.
 		new:  &'static str,
 	},
+	/// The state of a pane's most urgent program status record (OSC 7501, or
+	/// the progress standing in for it) changed (`status_changed`).
+	StatusChanged {
+		/// The pane.
+		pane:  u64,
+		/// The state now.
+		state: AttentionState,
+	},
 	/// What a git review shows changed (`review_changed`).
 	ReviewChanged {
 		/// The review's pane.
@@ -528,6 +572,8 @@ pub enum Event {
 		/// Its worktree root.
 		repo: String,
 	},
+	/// What `cx.settings` reads changed in this window (`settings_changed`).
+	SettingsChanged,
 	/// A drag (or throw) let a floating block go (`float_moved`).
 	FloatMoved {
 		/// The block.
@@ -605,6 +651,8 @@ impl Event {
 			Self::Focus { .. } => "focus",
 			Self::PaneCreated { .. } => "pane_created",
 			Self::PaneClosed { .. } => "pane_closed",
+			Self::PaneExited { .. } => "pane_exited",
+			Self::PaneAlertChanged { .. } => "pane_alert_changed",
 			Self::TabCreated { .. } => "tab_created",
 			Self::TabClosed { .. } => "tab_closed",
 			Self::CommandStarted { .. } => "command_started",
@@ -613,8 +661,10 @@ impl Event {
 			Self::Title { .. } => "title",
 			Self::AgentFinished { .. } => "agent_finished",
 			Self::AgentState { .. } => "agent_state",
+			Self::StatusChanged { .. } => "status_changed",
 			Self::ReviewChanged { .. } => "review_changed",
 			Self::GitChanged { .. } => "git_changed",
+			Self::SettingsChanged => "settings_changed",
 			Self::FloatMoved { .. } => "float_moved",
 			Self::SplitResized { .. } => "split_resized",
 			Self::ZoomChanged { .. } => "zoom_changed",
@@ -845,7 +895,15 @@ pub fn widgets(app: &crate::view::Tern) -> Vec<WidgetDecl> {
 	decls
 }
 
-/// Plugin `plugin`'s widget `widget` as it shows with `pane` focused.
+/// A widget's view and the scoped stylesheet of the renderer that supplied it.
+pub struct WidgetRender {
+	/// The latest result of the widget's render hook.
+	pub view:         tern_plugins::widget::WidgetView,
+	/// Host slot and sheet revision, absent without widget styles.
+	pub style_source: Option<(HostId, u64)>,
+}
+
+/// Plugin `plugin`'s widget `widget` with `pane` focused.
 ///
 /// The window half's render for it when the window half offers the widget,
 /// else the host half's last render on the focused pane's host, else on the
@@ -855,17 +913,24 @@ pub fn widget(
 	plugin: &str,
 	widget: &str,
 	pane: Option<&PaneInput>,
-) -> Option<tern_plugins::widget::WidgetView> {
+) -> Option<WidgetRender> {
 	if app.plugins.offers(plugin, widget) {
-		return app.plugins.widget(plugin, widget, pane);
+		let view = app.plugins.widget(plugin, widget, pane)?;
+		let style_source = app
+			.plugins
+			.widget_style_revision(plugin)
+			.map(|revision| (LOCAL, revision));
+		return Some(WidgetRender { view, style_source });
 	}
-	widget_host(app, plugin, widget, pane)?
+	let host = widget_host(app, plugin, widget, pane)?;
+	let widget = host
 		.plugins
 		.widgets
 		.iter()
-		.find(|w| w.plugin == plugin && w.id == widget)?
-		.view
-		.clone()
+		.find(|w| w.plugin == plugin && w.id == widget)?;
+	let view = widget.view.clone()?;
+	let style_source = widget.style_revision.map(|revision| (host.id, revision));
+	Some(WidgetRender { view, style_source })
 }
 
 /// The host whose host half shows plugin `plugin`'s widget `widget` with
@@ -1059,8 +1124,8 @@ pub struct EditorHover {
 	pub path:     String,
 	/// Its `file://` URI.
 	pub uri:      String,
-	/// Its language server language id, when Tern knows one.
-	pub language: Option<&'static str>,
+	/// Its language server language ID, including configured IDs.
+	pub language: Option<String>,
 	/// The text version the position belongs to.
 	pub revision: u64,
 	/// The byte offset under the pointer.
@@ -1201,6 +1266,41 @@ impl TabInput {
 	}
 }
 
+/// A session as `cx.session:sessions()` and `tern.chrome.session_item` see it.
+pub struct SessionInput {
+	/// The session.
+	pub id:      u64,
+	/// What the user calls it.
+	pub name:    String,
+	/// Its color label.
+	pub color:   Option<&'static str>,
+	/// Whether the window shows it.
+	pub current: bool,
+	/// Whether it is locked against closing.
+	pub locked:  bool,
+	/// Its tabs, in order.
+	pub tabs:    Vec<u64>,
+}
+
+impl SessionInput {
+	/// What `s` says about session `space`.
+	pub fn of(s: &Session, space: &Space) -> Self {
+		Self {
+			id:      space.id,
+			name:    space.name.clone(),
+			color:   space.color.map(|c| c.key()),
+			current: space.id == s.space,
+			locked:  space.locked,
+			tabs:    s
+				.tabs
+				.iter()
+				.filter(|t| t.space == space.id)
+				.map(|t| t.id)
+				.collect(),
+		}
+	}
+}
+
 /// The window as `tern.chrome.window_title` sees it (the formatter's cache
 /// key).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1245,6 +1345,9 @@ pub struct PaneInput {
 	pub cwd:       String,
 	/// Its program.
 	pub program:   String,
+	/// The program in front of its terminal
+	/// ([`Session::foreground_program`]).
+	pub front:     Option<String>,
 	/// Its title.
 	pub title:     String,
 	/// Whether the block reports work in progress.
@@ -1271,6 +1374,9 @@ pub struct PaneInput {
 	pub error:     Option<String>,
 	/// Whether it has an unseen alert.
 	pub alert:     bool,
+	/// What its program reports it is doing, as `status_changed` last told
+	/// it; `None` for a native block, which runs none.
+	pub status:    Option<AttentionState>,
 	/// The browser address.
 	pub url:       Option<String>,
 	/// The native block's path.
@@ -1330,6 +1436,7 @@ impl PaneInput {
 			pane: pane.id,
 			cwd: pane.dir.path.to_string_lossy().into_owned(),
 			program: pane.program_name(),
+			front: session.foreground_program(pane),
 			title: pane.label(),
 			busy: pane.busy(),
 			kind: crate::view::read::kind(pane),
@@ -1351,6 +1458,7 @@ impl PaneInput {
 			exited: pane.exited,
 			error: pane.error.clone(),
 			alert: pane.signals.alert.is_some(),
+			status: pane.body.is_program().then_some(pane.signals.status),
 			url: pane.page().map(|page| page.url.clone()),
 			path: path.map(|path| path.to_string_lossy().into_owned()),
 			block: pane.plugin.as_ref().map(|plugin| plugin.kind.clone()),
@@ -1360,7 +1468,8 @@ impl PaneInput {
 	/// The existing status formatter payload with native ids.
 	pub fn value(&self) -> serde_json::Value {
 		serde_json::json!({
-			"pane": self.pane, "cwd": self.cwd, "program": self.program, "title": self.title,
+			"pane": self.pane, "cwd": self.cwd, "program": self.program,
+			"foreground_program": self.front, "title": self.title,
 			"kind": self.kind, "tab": self.tab, "focused": self.focused, "floating": self.floating,
 			"parked": self.parked, "busy": self.busy, "at_prompt": self.at_prompt,
 			"running": self.running.as_ref().map(|(line, started)| serde_json::json!({
@@ -1368,6 +1477,8 @@ impl PaneInput {
 			"last": self.last.as_ref().map(|(line, status, ms)| serde_json::json!({
 				"line": line, "status": status, "took_ms": ms })),
 			"exited": self.exited, "error": self.error, "alert": self.alert,
+			"status": self.status.map(|status| serde_json::json!({
+				"state": status.agent_state(), "outcome": status.outcome() })),
 			"url": self.url, "path": self.path, "block": self.block,
 		})
 	}
@@ -1378,7 +1489,9 @@ impl PaneInput {
 		if !matches!(self.kind, "terminal" | "agent")
 			&& let Some(fields) = value.as_object_mut()
 		{
-			for key in ["program", "at_prompt", "running", "last", "busy", "exited"] {
+			for key in
+				["program", "foreground_program", "at_prompt", "running", "last", "busy", "exited"]
+			{
 				fields.remove(key);
 			}
 		}
@@ -1491,6 +1604,11 @@ impl Window {
 		_: &str,
 		_: Option<&PaneInput>,
 	) -> Option<tern_plugins::widget::WidgetView> {
+		None
+	}
+
+	/// No window renderer loads widget styles here.
+	const fn widget_style_revision(&self, _: &str) -> Option<u64> {
 		None
 	}
 

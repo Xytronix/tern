@@ -1,4 +1,5 @@
-/* The phone's edit menu over a terminal's touch selection (view/term_select.rs):
+/* The phone's edit menu over a terminal's touch selection (view/term_select.rs) and a chat
+   message's selected text (view/chat_select.rs):
    a glass pill in iOS's edit-menu shape hung from the selected rows' band
    (termview's .tv-tsel-anchor: above it, .below under it, .inside at its
    top), paged with ▸ / ◂. Pops in over .2s (.96→1 + fade); pages slide in
@@ -69,6 +70,57 @@
 		}
 		& .ts-arrow.prev svg {
 			transform: rotate(180deg);
+		}
+	}
+	/* over a chat's prose the labels need the composer's denser face, frosted */
+	:scope .tv-tsel.chat {
+		--pop-fill: var(--composer-face);
+		--pop-filter: var(--pop-filter-dense);
+	}
+	/* a lost host's text has no program to paste into, nor has a menu that
+	   was open when the host was lost */
+	:scope .tn-pane.kept .ts-paste {
+		display: none;
+	}
+	/* a page whose labels don't fit the terminal in one line at full size
+	   steps down until they do (view/term_select.rs measures it), so its
+	   arrow and ⋯ stay on screen: first two lines, then a smaller size */
+	:scope .ts-menu[data-step] {
+		left: 0;
+		right: 4px;
+		& .ts-page {
+			min-width: 0;
+			& > .ts-item {
+				height: auto;
+				min-height: var(--tp-row, 44px);
+			}
+			& > .ts-item:not(.ts-icon) {
+				--ts-in: 8px;
+				flex: 0 1 auto;
+				flex-direction: column;
+				min-width: auto;
+				padding: 0 var(--ts-in);
+				line-height: 1.15;
+				text-align: center;
+				white-space: normal;
+				/* a label shorter than a finger's target keeps its width */
+				&::before {
+					content: '';
+					width: calc(44px - 2 * var(--ts-in));
+				}
+			}
+		}
+		&[data-step='2'] .ts-page > .ts-item:not(.ts-icon) {
+			--ts-in: 5px;
+			font-size: 13px;
+		}
+		&[data-step='3'] .ts-page > .ts-item:not(.ts-icon) {
+			--ts-in: 3px;
+			font-size: 12px;
+		}
+		/* Find's quoted word breaks where it must */
+		&[data-step='3'] .ts-page > .ts-find {
+			word-break: break-all;
 		}
 	}
 	:scope .tv-tsel-anchor.below > .ts-menu {

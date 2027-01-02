@@ -109,6 +109,8 @@ pub enum Event {
 		/// is unquoted (percent decoded) here. Empty when the shell sent
 		/// none.
 		cmdline: String,
+		/// The shell's last reported working directory at the start marker.
+		cwd:     Option<PathBuf>,
 	},
 	/// OSC 133 A or D: the previous command finished (its output started at
 	/// the last OSC 133;C).
@@ -132,8 +134,8 @@ pub enum Event {
 	/// then [`crate::completion::pick`] or [`crate::completion::dismiss`].
 	Completion(crate::completion::Request),
 	/// APC `cmp;end;<id>`: the shell's widget for request `id` stopped
-	/// waiting on its own (input reached it) and reads no answer: a popover
-	/// still showing the request closes unanswered.
+	/// waiting (answered, timed out or input reached it) and reads no more:
+	/// a popover still showing the request closes unanswered.
 	CompletionEnded(u64),
 	/// APC `cmp;found`: the candidates the shell's widget found for the
 	/// filter of its request's popover ([`crate::completion::find`]); they

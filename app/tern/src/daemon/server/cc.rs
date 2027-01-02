@@ -454,6 +454,8 @@ impl Daemon {
 			prompt: None,
 			wrote_at: Instant::now(),
 			last_input_at: Instant::now(),
+			typist: None,
+			completion: None,
 			window,
 			handles: HandleTracker::new(),
 			resume: Vec::new(),
@@ -466,6 +468,8 @@ impl Daemon {
 			moved_to: None,
 			tmux: FollowedTmux::default(),
 			password: None,
+			front: None,
+			front_due: false,
 			shadow: None,
 			cc: Some(CcPane { gateway, tmux, gone, bracketed }),
 			limits: None,
@@ -478,6 +482,7 @@ impl Daemon {
 			keep_awake: false,
 			instance: 1,
 			last_cpu: None,
+			session_env: None,
 		});
 		self.announce(pane, None, |_| true);
 		self.sync_panes();

@@ -223,14 +223,18 @@ impl Document {
 		if prefix.is_empty() {
 			return;
 		}
+		let mut placed = SmallVec::new();
 		for &el in prefix {
 			assert_ne!(el, block, "projection cannot contain its owner");
 			self.insert_child(container, el, Some(block));
-			self.item_prefix_owner.insert(el, block);
+			if self.parent(el) == Some(container) {
+				self.item_prefix_owner.insert(el, block);
+				placed.push(el);
+			}
 		}
-		self
-			.item_prefixes
-			.insert(block, SmallVec::from_slice(prefix));
+		if !placed.is_empty() {
+			self.item_prefixes.insert(block, placed);
+		}
 		self.visibility.touch(container);
 	}
 
@@ -251,7 +255,9 @@ impl Document {
 			.map_or(&[][..], |prefix| prefix.as_slice())
 	}
 
-	pub(crate) fn release_item_prefix(&mut self, block: NodeId, parent: NodeId) {
+	/// Forgets `block` in the projection tables and hands its decorations
+	/// back to the tree edit that detaches them.
+	pub(crate) fn take_item_prefix(&mut self, block: NodeId) -> SmallVec<[NodeId; 4]> {
 		if !self.item_prefix_owner.is_empty()
 			&& let Some(prev) = self.item_prefix_owner.remove(&block)
 			&& let Some(list) = self.item_prefixes.get_mut(&prev)
@@ -261,16 +267,11 @@ impl Document {
 				self.item_prefixes.remove(&prev);
 			}
 		}
-		if !self.item_prefixes.is_empty()
-			&& let Some(prefix) = self.item_prefixes.remove(&block)
-		{
-			for node in prefix {
-				self.item_prefix_owner.remove(&node);
-				if self.contains(node) && self.parent(node) == Some(parent) {
-					self.detach(node);
-				}
-			}
+		let prefix = self.item_prefixes.remove(&block).unwrap_or_default();
+		for node in &prefix {
+			self.item_prefix_owner.remove(node);
 		}
+		prefix
 	}
 }
 

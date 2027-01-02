@@ -10,7 +10,7 @@ use stencil_acp::{
 };
 
 use super::{
-	App, LastRun, Turn, Ui, params,
+	App, ClaudeCycle, LastRun, Turn, Ui, params,
 	requests::{Cancel, Pending, Scope, Sheet, Waiting, withdrawn_error},
 };
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
 	osc,
 	overlay::Feed,
 	overlays::{auth, roster::Roster},
-	transcript::{self, End, now_ms},
+	transcript::{self, Cost, End, now_ms},
 };
 
 /// The stderr lines an exit card shows.
@@ -66,6 +66,7 @@ impl App {
 	/// Takes the agent's events.
 	pub(super) fn poll(&mut self, ui: &mut Ui) {
 		let Some(client) = &mut self.agent.client else {
+			self.date_replay();
 			return;
 		};
 		let events = client.poll();
@@ -85,6 +86,7 @@ impl App {
 				changed = true;
 			}
 		}
+		self.date_replay();
 		if changed && self.overlays.contains(Roster::KEY) {
 			self
 				.overlays
@@ -95,11 +97,33 @@ impl App {
 		self.sync_status(ui);
 	}
 
+	/// Gives the chat a load replayed its times and tokens once agy's store
+	/// told them, unless another session took its place.
+	fn date_replay(&mut self) {
+		let Some((session, records)) = &self.session.past else {
+			return;
+		};
+		let records = match records.try_recv() {
+			Ok(records) => records,
+			Err(flume::TryRecvError::Empty) => return,
+			Err(flume::TryRecvError::Disconnected) => Vec::new(),
+		};
+		if self.session.id.as_ref() == Some(session) {
+			// Another load may have set the chat aside meanwhile.
+			let transcript = self.session.kept.as_mut().unwrap_or(&mut self.transcript);
+			transcript.date_replay(&records);
+			self.screen.dirty = true;
+		}
+		self.session.past = None;
+	}
+
 	/// One event from the agent.
 	pub(super) fn event(&mut self, ui: &mut Ui, event: Event) {
 		match event {
+			Event::Update(note) if self.is_aside(&note.session_id) => self.aside_update(note),
 			Event::Update(note) => {
 				self.call_settled(&note);
+				self.claude_output(ui, &note);
 				let now = now_ms();
 				let mut blob = |bytes: Vec<u8>, mime: &str| ui.blob(bytes, mime);
 				match self.route(&note.session_id) {
@@ -136,10 +160,16 @@ impl App {
 				if effect == transcript::Effect::Commands {
 					self.draft.completion.commands_changed();
 				}
+				if effect == transcript::Effect::Config {
+					self.refresh_config_overlay();
+				}
 				if let Some(id) = agy_call
 					&& let Some(call) = self.transcript.agy_launch(&id.0)
 				{
 					self.observe_launch(&note.session_id, call, now);
+				}
+				if effect == transcript::Effect::Config {
+					self.save_told_selection(&note.session_id);
 				}
 				if effect == transcript::Effect::Title
 					&& let Some(title) = self.transcript.session.title.clone()
@@ -157,20 +187,14 @@ impl App {
 				}
 			},
 			Event::Permission { id, request } => {
-				self
-					.requests
-					.wait(Waiting::Permission(id, Box::new(request)));
+				self.agent_asks(Waiting::Permission(id, Box::new(request)));
 			},
 			Event::Elicitation { id, request } => match request.mode {
 				acp::ElicitationMode::Form(form) => {
-					self
-						.requests
-						.wait(Waiting::Ask(id, request.message, Box::new(form)));
+					self.agent_asks(Waiting::Ask(id, request.message, Box::new(form)));
 				},
 				acp::ElicitationMode::Url(url) => {
-					self
-						.requests
-						.wait(Waiting::Link(id, request.message, Box::new(url)));
+					self.agent_asks(Waiting::Link(id, request.message, Box::new(url)));
 				},
 				_ => {
 					if let Some(client) = &self.agent.client {
@@ -210,9 +234,18 @@ impl App {
 					self.read_quota(&status);
 				}
 			},
+			// A side question's subagents belong to no card here.
+			Event::Subagent { session_id, .. } if self.is_aside(&session_id) => {},
 			Event::Subagent { session_id, update } => {
 				let owner = owner(&session_id, self.session.id.as_ref(), self.session.opening.as_ref());
 				self.transcript.subagent(owner, update, now_ms());
+			},
+			Event::Cursor { session_id, cursor } => {
+				// The one on screen: a session being opened replays there.
+				let shown = self.session.opening.as_ref().or(self.session.id.as_ref());
+				if shown == Some(&session_id) {
+					self.transcript.cursor(cursor);
+				}
 			},
 			Event::Terminal { id } => self.transcript.terminal_changed(&id),
 			Event::Closed { status, stderr } => self.closed(ui, status, &stderr),
@@ -381,7 +414,8 @@ impl App {
 
 	/// An agent notification other than `session/update`: Cursor's todos,
 	/// tasks and images land in the transcript; Qwen's
-	/// `_qwencode/start_turn`/`end_turn` bracket a turn the agent started.
+	/// `_qwencode/start_turn`/`end_turn` and Claude's messages bracket a turn
+	/// the agent started.
 	fn agent_notification(&mut self, ui: &mut Ui, method: &str, params: &Value) {
 		let now = now_ms();
 		match method {
@@ -415,6 +449,10 @@ impl App {
 					} else {
 						tracing::debug!(method, "a turn event of another session; ignored");
 					}
+				} else if let Some(message) = ext::ClaudeMessage::parse(method, params) {
+					if turn_is_ours(params, self.session.id.as_ref()) {
+						self.claude_message(ui, &message);
+					}
 				} else {
 					tracing::debug!(method, "an agent notification Tern doesn't handle");
 				}
@@ -430,21 +468,97 @@ impl App {
 				tracing::debug!(source = %turn.source, "the agent started a turn while one runs");
 				return;
 			}
-			self.transcript.agent_turn(&turn.source, now_ms());
-			self.prompts.turn = Some(Turn {
-				started:   Instant::now(),
-				age:       None,
-				stopping:  false,
-				preempted: false,
-				agent:     true,
-			});
-			ui.raw(osc::BUSY);
+			self.start_agent_turn(ui, &turn.source);
 		} else if self.prompts.turn.as_ref().is_some_and(|t| t.agent) {
 			let settled = match turn.reason.as_deref() {
 				Some("cancelled") => (osc::State::Idle, None),
 				_ => (osc::State::Done, None),
 			};
 			self.end_agent_turn(ui, settled);
+		}
+	}
+
+	/// The agent works without a prompt, for `source`.
+	fn start_agent_turn(&mut self, ui: &mut Ui, source: &str) {
+		self.transcript.agent_turn(source, now_ms());
+		self.prompts.turn = Some(Turn {
+			started:   Instant::now(),
+			age:       None,
+			stopping:  false,
+			preempted: false,
+			agent:     true,
+		});
+		ui.raw(osc::BUSY);
+	}
+
+	/// Follows Claude Code's cycles. One that no prompt started is a turn from
+	/// its first output ([`App::claude_output`]) to its result, or to an idle
+	/// that no result explains when the result never comes. Prompts' turns end
+	/// with their answers instead.
+	fn claude_message(&mut self, ui: &mut Ui, message: &ext::ClaudeMessage) {
+		let own = self.prompts.turn.as_ref().is_some_and(|t| t.agent);
+		let cycle = &mut self.prompts.claude;
+		match *message {
+			ext::ClaudeMessage::Init => {
+				cycle.begun = self.prompts.turn.is_none();
+				cycle.background = own;
+			},
+			ext::ClaudeMessage::Running => cycle.owed_idles = 0,
+			ext::ClaudeMessage::Idle => {
+				if cycle.owed_idles > 0 {
+					cycle.owed_idles -= 1;
+				} else {
+					cycle.begun = false;
+					cycle.background = false;
+					if own {
+						self.end_agent_turn(ui, (osc::State::Done, None));
+					}
+				}
+			},
+			ext::ClaudeMessage::Placeholder => {
+				cycle.begun = false;
+				cycle.owed_idles += 1;
+			},
+			ext::ClaudeMessage::Result { reason, cost } => {
+				cycle.begun = false;
+				cycle.owed_idles += 1;
+				if std::mem::take(&mut cycle.background)
+					&& let Some(amount) = cost
+				{
+					self
+						.transcript
+						.agent_turn_cost(Cost { amount, currency: "USD".to_owned() });
+				}
+				if !own {
+					return;
+				}
+				let state = match reason {
+					"cancelled" => osc::State::Idle,
+					"error" => osc::State::Error,
+					_ => osc::State::Done,
+				};
+				self.end_agent_turn(ui, (state, None));
+			},
+		}
+	}
+
+	/// Opens a turn at the first output of a cycle Claude Code started itself,
+	/// before `note` lands in it.
+	fn claude_output(&mut self, ui: &mut Ui, note: &acp::SessionNotification) {
+		if self.prompts.claude.begun
+			&& self.prompts.turn.is_none()
+			&& !self.opening_session()
+			&& self.session.id.as_ref() == Some(&note.session_id)
+			&& matches!(
+				note.update,
+				acp::SessionUpdate::AgentMessageChunk(_)
+					| acp::SessionUpdate::AgentThoughtChunk(_)
+					| acp::SessionUpdate::ToolCall(_)
+					| acp::SessionUpdate::UsageUpdate(_)
+			) {
+			self.prompts.claude.begun = false;
+			self.prompts.claude.background = true;
+			self.start_agent_turn(ui, "background_notification");
 		}
 	}
 
@@ -496,6 +610,7 @@ impl App {
 		self.agent.log_view = None;
 		self.agent.quota = super::Quota::default();
 		self.requests.clear(&mut self.overlays);
+		self.stop_asides();
 		self.overlays.close(auth::KEY);
 		// A restarted agent is asked again; nothing waits on this one.
 		self.sign_in.owed = false;
@@ -512,6 +627,7 @@ impl App {
 		if let Some(steer) = self.prompts.steering.take() {
 			steer.requeue(&mut self.prompts.queue);
 		}
+		self.prompts.claude = ClaudeCycle::default();
 		if self.prompts.turn.take().is_some() {
 			self.transcript.end_turn(End::Interrupted, now_ms());
 			ui.raw(osc::IDLE);

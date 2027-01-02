@@ -212,6 +212,45 @@ _changed mode base:
     cargo nextest run "${flags[@]}" --tests --locked --no-tests=pass
     exec "{{ just_executable() }}" doctest "${packages[@]}"
 
+# Check plugin event types with the new solver (requires luau-lsp, tested with 1.71.0).
+[group('test')]
+test-plugin-types:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    analyze() {
+        luau-lsp analyze --platform=standard --flag:LuauSolverV2=true \
+            --definitions=@tern=app/tern-plugins/types/tern.d.luau "$1"
+    }
+    cat > "$dir/valid.luau" <<'LUA'
+    --!strict
+    local function start(_cx: WindowCx) end
+    tern.on("window_start", start)
+    tern.on("canvas_action", function(_ev: CanvasAction, _cx: WindowCx) end)
+    tern.on("canvas_action", function(_ev: CanvasAction, _cx: WindowCx) return true end)
+    tern.on("spawn", function(spec: SpawnSpec) return spec end)
+    tern.on("spawn", function(_spec: SpawnSpec): SpawnResult? return { program = "fish" } end)
+    LUA
+    analyze "$dir/valid.luau"
+    reject() {
+        cat > "$dir/$1.luau"
+        if analyze "$dir/$1.luau" > "$dir/errors" 2>&1 || ! grep -Eq "$1\.luau\(.*\): TypeError:" "$dir/errors"; then
+            cat "$dir/errors" >&2
+            echo "Expected a type error in $1.luau" >&2
+            exit 1
+        fi
+    }
+    reject wrong_window_start <<'LUA'
+    --!strict
+    local function start(_cx: string) end
+    tern.on("window_start", start)
+    LUA
+    reject unguarded_cwd <<'LUA'
+    --!strict
+    tern.on("spawn", function(spec: SpawnSpec) local _cwd: string = spec.cwd end)
+    LUA
+
 # Fuzz Rust patch decoding or generation with ASan (apply, roundtrip).
 [group('test')]
 fuzz-hpatch-rust target="apply" seconds="60":
@@ -540,7 +579,7 @@ ui-bench-build:
     cd bench/perf/electron && bun install --frozen-lockfile
 
 # Benchmark StencilKit against Electron, GPUI and Rune on this Mac (bench/perf/SPEC.md): each app opens
-# 1280x800 at scale 1 on the main display and paces to its refresh; the harness samples each app's
+# 1280x800 on the main display, at its scale, and paces to its refresh; the harness samples each app's
 # process tree through libSystem. Windows appear on screen: leave the machine alone while it runs.
 # Writes bench/perf/results/<date>-<host>-macos.{json,md}; methodology in bench/perf/README.md.
 [group('bench')]

@@ -166,6 +166,12 @@ Each layer is usable without the ones above it.
   root itself (Tern ignores a region root's own kind and props, so make it a
   container such as `<col>`); a list given for a region is wrapped in a `col`.
 
+Keep a node from TSX, `ui`, `html` or `node()` and pass it again to skip its
+unchanged subtree; for a change, build a new node. A node keeps only its last
+placement, so moving it or using it at two ids rebuilds it with the right
+ids. A node made with `new Node`, and any node that contains one, is read
+again on every render.
+
 A child's id is `<parent id>.<key>`, its `key` prop or else its index; two
 siblings with one id reject the whole view with a `ViewError` before
 anything is sent.
@@ -254,11 +260,17 @@ types:
 | Letters | lowercase: `'a'` (Shift+A is `'a'` with `shift: true`) | `'a'`, `'A'` |
 | Digits, punctuation, other characters | the character: `'1'`, `'+'`, `'é'` | the same |
 | Space | `'space'` | `' '` |
-| Named keys | `'enter'`, `'escape'`, `'tab'`, `'backspace'`, `'up'`, `'down'`, `'left'`, `'right'`, `'home'`, `'end'`, `'page_up'`, `'page_down'`, `'insert'`, `'delete'`, `'f1'`… | none |
+| Named keys | `'enter'`, `'escape'`, `'tab'`, `'backspace'`, `'up'`, `'down'`, `'left'`, `'right'`, `'home'`, `'end'`, `'page_up'`, `'page_down'`, `'insert'`, `'delete'`, `'f1'`… | none, unless kitty associated text is reported |
 | Bracketed paste | `'paste'` | the pasted text |
 
-With Ctrl, Alt or Meta held a key has no `text` (`Ctrl+C` is
-`{ name: 'c', ctrl: true }`).
+With Ctrl, Alt or Meta held a key normally has no `text` (`Ctrl+C` is
+`{ name: 'c', ctrl: true }`). Kitty associated text, when reported and
+printable (C0 and C1 control codes in it are skipped), still supplies
+`text` on named keys and with Ctrl, Alt, Meta (including Super) held. A
+single-character associated text also names the key after that character
+(`CSI 97;3;229u` gives `name: 'å', text: 'å', alt: true`), while
+multi-character associated text keeps the key's base name and carries
+`text` (`CSI 97;1;104:105u` gives `name: 'a', text: 'hi'`).
 
 ## Helpers
 

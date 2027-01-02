@@ -1,9 +1,12 @@
 //! Windows' presentation ([`Surface`]): a flip-model swapchain made for
 //! composition, on a `DirectComposition` visual over the window's client
 //! area, below its child windows (web views), with premultiplied alpha
-//! unless the configuration is opaque. Frames are paced by the swapchain's
-//! frame latency waitable object; presenting is part of
-//! [`Device::submit`](crate::gpu::backend::Device::submit).
+//! unless the configuration is opaque and presents without vsync
+//! ([`Pacing::Immediate`]). Frames are paced by the swapchain's frame
+//! latency waitable object; presenting is part of
+//! [`Device::submit`](crate::gpu::backend::Device::submit). An opaque window
+//! with a premultiplied chain has each frame's alpha set to 1 as it is
+//! submitted (`seal`).
 //!
 //! Where composition fails (no `DirectComposition` device, target or
 //! composition swapchain: old drivers, some virtual machines), the surface
@@ -21,9 +24,12 @@
 //! flip-model swapchain rather than a redirection surface, opaque over the
 //! material (unverified on Windows).
 
-use std::sync::{
-	Arc,
-	atomic::{AtomicBool, AtomicU32, Ordering},
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicBool, AtomicU32, Ordering},
+	},
+	time::Duration,
 };
 
 use windows::{
@@ -59,11 +65,17 @@ use super::{
 	context::Immediate,
 	device::Shared,
 	resources::{Texture, dxgi_format},
+	seal::Seal,
 };
 use crate::gpu::{
 	backend,
 	types::{Acquired, Error, Format, Pacing, SurfaceCaps, SurfaceConfig},
 };
+
+/// How long a configuration waits for the immediate context before it is left
+/// to a later frame ([`Surface::settle`]): about a refresh, so a resize still
+/// draws its matching frame at once behind an ordinary submission.
+const CONTEXT_GRACE: Duration = Duration::from_millis(16);
 
 /// A swapchain and how its frames are presented, shared with its drawables.
 #[derive(Debug)]
@@ -274,8 +286,13 @@ pub struct Surface {
 	/// window presents opaque with a swapchain of its own.
 	composition: Option<Composition>,
 	swap:        Option<Swap>,
+	/// The configuration asked for while another thread held the immediate
+	/// context, which `swap` does not have yet.
+	owed:        Option<SurfaceConfig>,
 	/// Swapchains may tear (`Pacing::Immediate`).
 	tearing:     bool,
+	/// Built with the first opaque premultiplied chain.
+	seal:        Option<Arc<Seal>>,
 	/// The last wait for a frame timed out: the next ones only poll, so a
 	/// window whose frames never come back (hidden, the compositor stalled)
 	/// costs its thread one second, not one per frame.
@@ -302,7 +319,9 @@ impl Surface {
 			hwnd,
 			composition,
 			swap: None,
+			owed: None,
 			tearing: shared.tearing,
+			seal: None,
 			starved: false,
 		}
 	}
@@ -454,6 +473,50 @@ impl Surface {
 		self.starved = false;
 		Ok(Swap { chain, waitable, alpha, config, texture })
 	}
+
+	/// Applies the configuration owed, giving whoever holds the immediate
+	/// context up to `patience`; whether none is owed any more.
+	///
+	/// # Errors
+	/// The system's: the surface has no swapchain.
+	fn settle(&mut self, patience: Duration) -> Result<bool, Error> {
+		let Some(config) = self.owed else {
+			return Ok(true);
+		};
+		// An opaque window's frames are opaque in either mode, but DWM flips
+		// an alpha-ignoring chain straight to the display. While such a window
+		// has the focus, a variable refresh rate display follows its uneven
+		// presents, whatever their sync interval or tearing flags: it flickers
+		// and the mouse pointer stutters, starting anew after each move of the
+		// window. DWM composes a premultiplied chain at the display's own rate.
+		let direct = config.opaque && config.pacing == Pacing::Immediate;
+		let alpha = if direct || self.composition.is_none() {
+			DXGI_ALPHA_MODE_IGNORE
+		} else {
+			DXGI_ALPHA_MODE_PREMULTIPLIED
+		};
+		let shared = Arc::clone(&self.shared);
+		// Compiled before taking the context.
+		let sealed = if config.opaque && alpha == DXGI_ALPHA_MODE_PREMULTIPLIED && self.seal.is_none()
+		{
+			Seal::new(&shared).map(|seal| self.seal = Some(Arc::new(seal)))
+		} else {
+			Ok(())
+		};
+		// Swapchain calls are serialized with the immediate context's calls.
+		let Some(mut immediate) = shared.immediate.try_lock_for(patience) else {
+			return Ok(false);
+		};
+		self.owed = None;
+		let swap = sealed.and_then(|()| self.swap(config, alpha, &mut immediate));
+		// As on a failed swap, leave no previous drawable to acquire.
+		if swap.is_err() && self.swap.take().is_some() {
+			flush_back_buffer(&mut immediate);
+		}
+		drop(immediate);
+		self.swap = Some(swap.map_err(|error| shared.error("surface configuration", &error))?);
+		Ok(true)
+	}
 }
 
 impl backend::Surface<Direct3D11> for Surface {
@@ -473,23 +536,33 @@ impl backend::Surface<Direct3D11> for Surface {
 		self.shared.live()?;
 		let config = SurfaceConfig { latency: config.latency.clamp(1, 3), ..*config };
 		if self.swap.as_ref().is_some_and(|swap| swap.config == config) {
+			self.owed = None;
 			return Ok(());
 		}
-		let alpha = if config.opaque || self.composition.is_none() {
-			DXGI_ALPHA_MODE_IGNORE
+		// The context's holder can sit in the driver for seconds, and this is
+		// the UI thread. One hold-up is waited for once, however many
+		// configurations come meanwhile.
+		let patience = if self.owed.replace(config).is_some() {
+			Duration::ZERO
 		} else {
-			DXGI_ALPHA_MODE_PREMULTIPLIED
+			CONTEXT_GRACE
 		};
-		let shared = Arc::clone(&self.shared);
-		// Swapchain calls are serialized with the immediate context's calls.
-		let mut immediate = shared.immediate.lock();
-		let swap = self.swap(config, alpha, &mut immediate);
-		drop(immediate);
-		self.swap = Some(swap.map_err(|error| shared.error("surface configuration", &error))?);
+		if !self.settle(patience)? {
+			tracing::debug!(?config, "configuring the surface once the context is free");
+		}
 		Ok(())
 	}
 
 	fn buffer_free(&self) -> bool {
+		// The next frame needs the context to configure the surface. How full
+		// the queue it replaces is says nothing.
+		if self.owed.is_some() {
+			return self
+				.shared
+				.immediate
+				.try_lock()
+				.is_some_and(|mut immediate| immediate.ready_for_frame());
+		}
 		let Some(swap) = &self.swap else {
 			return true;
 		};
@@ -510,6 +583,16 @@ impl backend::Surface<Direct3D11> for Surface {
 	fn acquire(&mut self) -> Acquired<Drawable> {
 		if self.shared.gone() {
 			return Acquired::Lost;
+		}
+		match self.settle(CONTEXT_GRACE) {
+			Ok(true) => {},
+			Ok(false) => return Acquired::Timeout,
+			Err(error) => {
+				// The caller configures an outdated surface again at once and
+				// raises what fails then.
+				tracing::debug!(%error, "configuring the surface again");
+				return Acquired::Outdated;
+			},
 		}
 		let Some(swap) = &self.swap else {
 			return Acquired::Outdated;
@@ -534,7 +617,11 @@ impl backend::Surface<Direct3D11> for Surface {
 			},
 			_ => return Acquired::Lost,
 		}
-		Acquired::Ready(Drawable { chain: Arc::clone(chain), texture: swap.texture.clone() })
+		// A composition that failed left the chain ignoring alpha itself.
+		let seal = (swap.config.opaque && swap.alpha == DXGI_ALPHA_MODE_PREMULTIPLIED)
+			.then(|| self.seal.clone())
+			.flatten();
+		Acquired::Ready(Drawable { chain: Arc::clone(chain), texture: swap.texture.clone(), seal })
 	}
 }
 
@@ -554,6 +641,17 @@ impl Drop for Surface {
 pub struct Drawable {
 	chain:   Arc<Chain>,
 	texture: Texture,
+	/// For an opaque frame in a chain that composites with alpha.
+	seal:    Option<Arc<Seal>>,
+}
+
+impl Drawable {
+	/// Ends the frame's commands, under the context's lock.
+	pub(super) fn seal(&self, immediate: &mut Immediate) {
+		if let Some(seal) = &self.seal {
+			seal.draw(immediate, &self.texture);
+		}
+	}
 }
 
 impl backend::Drawable<Direct3D11> for Drawable {
@@ -582,9 +680,244 @@ pub(super) fn present(shared: &Shared, drawable: &Drawable) -> Result<(), Error>
 
 #[cfg(test)]
 mod tests {
-	use windows::{Win32::System::Threading::CreateEventW, core::PCWSTR};
+	use std::{
+		num::NonZeroIsize,
+		sync::Arc,
+		time::{Duration, Instant},
+	};
 
-	use super::{AtomicBool, Ordering, WAIT_OBJECT_0, WAIT_TIMEOUT, Waitable};
+	use stencil_color::PremulRgba;
+	use stencil_thread::{Builder, Qos};
+	use windows::{
+		Win32::{
+			Foundation::HWND,
+			Graphics::Direct3D11::{
+				D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+				ID3D11Texture2D,
+			},
+			System::{RemoteDesktop::ProcessIdToSessionId, Threading::CreateEventW},
+			UI::WindowsAndMessaging::{
+				CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+			},
+		},
+		core::{PCWSTR, w},
+	};
+
+	use super::{
+		AtomicBool, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, Ordering, WAIT_OBJECT_0,
+		WAIT_TIMEOUT, Waitable,
+	};
+	use crate::gpu::{
+		Adapter, Device, InstanceDesc, Load, PassDesc, Surface, SurfaceTarget,
+		d3d11::Direct3D11,
+		types::{Acquired, Format, Pacing, SurfaceConfig},
+	};
+
+	/// The first texel of the frame last presented: a sequential flip chain
+	/// keeps it readable as its last buffer.
+	fn shown(device: &Device<Direct3D11>, chain: &super::Chain) -> [u8; 4] {
+		let shared = &device.0.raw.0;
+		let immediate = shared.immediate.lock();
+		// SAFETY: the chain's buffers and a staging copy of one, under the
+		// context's lock; the mapping is read before it ends.
+		unsafe {
+			let count = chain.raw.GetDesc1().unwrap().BufferCount;
+			let buffer = chain.raw.GetBuffer::<ID3D11Texture2D>(count - 1).unwrap();
+			let mut desc = D3D11_TEXTURE2D_DESC::default();
+			buffer.GetDesc(&mut desc);
+			desc.Usage = D3D11_USAGE_STAGING;
+			desc.BindFlags = 0;
+			desc.MiscFlags = 0;
+			desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+			let mut staging = None;
+			shared
+				.device
+				.CreateTexture2D(&desc, None, Some(&mut staging))
+				.unwrap();
+			let staging = staging.unwrap();
+			immediate.context.CopyResource(&staging, &buffer);
+			let mut mapped = Default::default();
+			immediate
+				.context
+				.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+				.unwrap();
+			let texel = mapped.pData.cast::<[u8; 4]>().read();
+			immediate.context.Unmap(&staging, 0);
+			texel
+		}
+	}
+
+	/// A device and its unconfigured surface on a hidden window, which the
+	/// caller destroys after the surface. `None` in the services' session,
+	/// where CI runs: Windows makes no swapchains there
+	/// (`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`).
+	fn window() -> Option<(Device<Direct3D11>, Surface<Direct3D11>, HWND)> {
+		let mut session = 0;
+		// SAFETY: `session` outlives the call that fills it in.
+		unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session) }.unwrap();
+		if session == 0 {
+			return None;
+		}
+		let device = pollster::block_on(async {
+			for adapter in Adapter::<Direct3D11>::list(InstanceDesc::default()).await {
+				if let Ok(device) = adapter.open().await {
+					return device;
+				}
+			}
+			panic!("no Direct3D 11 device");
+		});
+		// SAFETY: a hidden window of a system class.
+		let hwnd = unsafe {
+			CreateWindowExW(
+				WS_EX_NOREDIRECTIONBITMAP,
+				w!("STATIC"),
+				PCWSTR::null(),
+				WS_POPUP,
+				0,
+				0,
+				64,
+				64,
+				None,
+				None,
+				None,
+				None,
+			)
+		}
+		.unwrap();
+		let target = SurfaceTarget::Hwnd(NonZeroIsize::new(hwnd.0 as isize).unwrap());
+		// SAFETY: the window outlives the surface (the caller's part).
+		let surface = unsafe { device.surface(target) }.unwrap();
+		Some((device, surface, hwnd))
+	}
+
+	/// Another thread can hold the immediate context for as long as the
+	/// driver makes a replay, a fence signal or a flush wait. The window's
+	/// thread configures meanwhile without waiting for it, and the next frame
+	/// has the last size asked for.
+	#[test]
+	fn a_resize_does_not_wait_for_another_thread_holding_the_context() {
+		/// How long the context is held at most, so that waiting for it fails
+		/// the test, not hangs it.
+		const HOLD: Duration = Duration::from_secs(5);
+
+		let Some((device, mut surface, hwnd)) = window() else {
+			return;
+		};
+		let config = |size| SurfaceConfig {
+			format: Format::Bgra8,
+			size,
+			pacing: Pacing::Mailbox,
+			opaque: true,
+			latency: 2,
+		};
+		let mark = device.faults().mark();
+		// Runs `during` while a thread holds the context.
+		let hold = |during: &mut dyn FnMut()| {
+			let (held, holding) = flume::bounded(1);
+			let (release, released) = flume::bounded::<()>(0);
+			std::thread::scope(|scope| {
+				let shared = &device.0.raw.0;
+				Builder::new("d3d11-holder", Qos::User)
+					.spawn_scoped(scope, move || {
+						let _immediate = shared.immediate.lock();
+						held.send(()).unwrap();
+						let _ = released.recv_timeout(HOLD);
+					})
+					.unwrap();
+				holding.recv().unwrap();
+				let start = Instant::now();
+				during();
+				let waited = start.elapsed();
+				drop(release);
+				assert!(waited < HOLD, "the window waited for the context: {waited:?}");
+			});
+		};
+		surface.configure(&config([64, 64])).unwrap();
+
+		hold(&mut || {
+			surface.configure(&config([128, 96])).unwrap();
+			assert!(!surface.buffer_free(), "a frame could not configure the surface yet");
+			surface.configure(&config([96, 80])).unwrap();
+			assert!(matches!(surface.acquire(), Acquired::Timeout));
+		});
+		assert!(surface.buffer_free());
+		let Acquired::Ready(drawable) = surface.acquire() else {
+			panic!("no frame once the context was free");
+		};
+		let chain = Arc::clone(&surface.raw.swap.as_ref().unwrap().chain);
+		// SAFETY: a plain description query.
+		let desc = unsafe { chain.raw.GetDesc1() }.unwrap();
+		assert_eq!([desc.Width, desc.Height], [96, 80], "the last size asked for");
+		assert_eq!(drawable.texture().size(), [96, 80]);
+		drop(drawable);
+
+		// Back to the size it has: nothing is owed.
+		hold(&mut || {
+			surface.configure(&config([128, 96])).unwrap();
+			surface.configure(&config([96, 80])).unwrap();
+			assert!(matches!(surface.acquire(), Acquired::Ready(_)));
+		});
+		assert!(device.faults().take_since(mark).is_none());
+		drop(surface);
+		// SAFETY: the window made above.
+		unsafe { DestroyWindow(hwnd) }.unwrap();
+	}
+
+	#[test]
+	fn switching_vsync_replaces_an_opaque_chain_and_keeps_its_frames_opaque() {
+		let Some((device, mut surface, hwnd)) = window() else {
+			return;
+		};
+		let tears = device.0.raw.0.tearing;
+		let mark = device.faults().mark();
+		for pacing in [Pacing::Immediate, Pacing::Mailbox, Pacing::Immediate] {
+			if pacing == Pacing::Immediate && !tears {
+				continue;
+			}
+			let config = SurfaceConfig {
+				format: Format::Bgra8,
+				size: [64, 64],
+				pacing,
+				opaque: true,
+				latency: 2,
+			};
+			surface.configure(&config).unwrap();
+			let chain = Arc::clone(&surface.raw.swap.as_ref().unwrap().chain);
+			// SAFETY: a plain description query.
+			let alpha = unsafe { chain.raw.GetDesc1() }.unwrap().AlphaMode;
+			// Configuration itself can fall back to a window swapchain,
+			// which ignores alpha at every pacing.
+			let ignores_alpha = pacing == Pacing::Immediate || !surface.caps().translucent;
+			assert_eq!(
+				alpha,
+				if ignores_alpha {
+					DXGI_ALPHA_MODE_IGNORE
+				} else {
+					DXGI_ALPHA_MODE_PREMULTIPLIED
+				},
+				"{pacing:?}"
+			);
+			let Acquired::Ready(drawable) = surface.acquire() else {
+				panic!("no frame after switching to {pacing:?}");
+			};
+			let mut commands = device.commands();
+			drop(commands.pass(&PassDesc::new(
+				"see-through",
+				drawable.texture(),
+				Load::Clear(PremulRgba([0.0, 0.0, 0.25, 0.25])),
+			)));
+			device.submit([commands], Some(drawable));
+			// Blue and red keep the clear; alpha shows only where the chain
+			// ignores it.
+			let [blue, _, red, alpha] = shown(&device, &chain);
+			assert_eq!((blue, red), (64, 0), "{pacing:?}");
+			assert_eq!(alpha, if ignores_alpha { 64 } else { 255 }, "{pacing:?}");
+		}
+		assert!(device.faults().take_since(mark).is_none());
+		drop(surface);
+		// SAFETY: the window made above.
+		unsafe { DestroyWindow(hwnd) }.unwrap();
+	}
 
 	#[test]
 	fn polling_an_auto_reset_signal_keeps_the_slot_until_present() {

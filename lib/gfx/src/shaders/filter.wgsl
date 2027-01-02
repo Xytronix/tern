@@ -7,10 +7,13 @@ fn copy_pixel(q: vec2i) -> vec4f {
 	return textureLoad(src, q - origin, 0);
 }
 
-// Presentation only copies pixels. Keep the large filter shader's register
-// requirements out of the full-screen present pass.
+// Present a retained canvas or restore a blank background in a partial
+// pass. Keep the large filter shader's register requirements out of it.
 @fragment
 fn fs_copy(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+	if fp.mode == 8u { // FILL
+		return fp.v[0];
+	}
 	return copy_pixel(vec2i(pos.xy));
 }
 
@@ -36,6 +39,29 @@ fn extract_1x_pixel(q: vec2i) -> vec4f {
 @fragment
 fn fs_extract_1x(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 	return extract_1x_pixel(vec2i(pos.xy));
+}
+
+// 2:1 box-filtered mirrored backdrop extraction (one bilinear tap per output
+// texel) without the full filter uber-shader's register footprint.
+@fragment
+fn fs_extract_2x(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+	let q = vec2i(pos.xy);
+	let origin = vec2i(fp.v[0].xy);
+	let size = vec2i(fp.v[0].zw);
+	let extent = vec2i(fp.v[2].xy) - vec2i(1);
+	let margin = vec2i(i32(fp.v[1].x));
+	let p0 = q * 2 - vec2i(fp.v[1].yz);
+	let hi = min(extent, margin + size - vec2i(1));
+	let inside_x = p0.x >= margin.x && p0.x + 1 <= hi.x;
+	let inside_y = p0.y >= margin.y && p0.y + 1 <= hi.y;
+	let dims = vec2f(textureDimensions(src));
+	let sx = merged_offset(p0.x, margin.x, extent.x, size.x, inside_x);
+	let sy = merged_offset(p0.y, margin.y, extent.y, size.y, inside_y);
+	let uv = vec2f(
+		extract_coord(f32(origin.x), sx, dims.x),
+		extract_coord(f32(origin.y), sy, dims.y),
+	);
+	return textureSampleLevel(src, lin, uv, 0.0);
 }
 
 // Paired Gaussian taps, symmetric about the center. The planner packs

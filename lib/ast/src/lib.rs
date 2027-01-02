@@ -24,6 +24,8 @@ pub mod runnables;
 pub mod scopes;
 pub mod text;
 pub mod tracker;
+#[cfg(native)]
+mod walk;
 pub mod wasm_grammars;
 
 #[cfg(native)]
@@ -131,6 +133,28 @@ mod tests {
 		let outline2 = tracker.outline(2, &rope).expect("outline v2");
 		let names2: Vec<&str> = outline2.iter().map(|s| s.name.as_str()).collect();
 		assert_eq!(names2, ["gamma", "beta"]);
+	}
+
+	#[test]
+	fn shared_parse_workers() {
+		// In the app, highlighting warms this pool before a window opens.
+		stencil_thread::pool(stencil_thread::Qos::User);
+		let first_text = Rope::from("fn first() {}");
+		let mut first =
+			TreeTracker::start(Some(Lang::Rust), None, 0, first_text.snapshot(), Wake::Noop);
+		let timeout = Duration::from_secs(2);
+		assert!(first.wait_for(0, timeout), "first document did not parse");
+
+		let mut second_text = Rope::from("fn second() {}");
+		let before = second_text.snapshot();
+		let mut second = TreeTracker::start(Some(Lang::Rust), None, 0, before.snapshot(), Wake::Noop);
+		let changes = ChangeSet::replace(before.len(), 3..9, "updated");
+		changes.apply(&mut second_text);
+		second.edit(1, &before, &second_text, &changes);
+		assert!(second.wait_for(1, timeout), "editing a second document did not parse");
+
+		assert_eq!(first.outline(0, &first_text).unwrap()[0].name, "first");
+		assert_eq!(second.outline(1, &second_text).unwrap()[0].name, "updated");
 	}
 
 	#[test]
@@ -316,6 +340,67 @@ mod engine {
 	}
 
 	#[test]
+	fn outline_keeps_wrapped_declarations_and_member_order() {
+		let exported = "export class Box {\n  constructor() {}\n  value() {}\n}";
+		let src = format!("{exported}\nexport {{ Object as Renamed }};\nfunction after() {{}}\n");
+		let tree = parse_str(Lang::JavaScript, &src).unwrap().unwrap();
+		assert!(!tree.root_node().has_error());
+		let symbols = outline(&tree, &src, Lang::JavaScript);
+		let flat: Vec<_> = flatten(&symbols)
+			.into_iter()
+			.map(|(depth, symbol)| (depth, symbol.kind, symbol.name.as_str(), symbol.start_line))
+			.collect();
+		assert_eq!(flat, [
+			(0, SymbolKind::Class, "Box", 0),
+			(1, SymbolKind::Constructor, "constructor", 1),
+			(1, SymbolKind::Method, "value", 2),
+			(0, SymbolKind::Function, "after", 5),
+		]);
+		assert_eq!(&src[symbols[0].full_range.clone()], exported);
+		assert_eq!(&src[symbols[0].selection_range.clone()], "Box");
+	}
+
+	#[test]
+	fn deeply_nested_rust_outline_keeps_inner_and_top_level_symbols() {
+		stencil_thread::Builder::new("deep-outline", stencil_thread::Qos::Utility)
+			.stack_size(256 * 1024)
+			.spawn(|| {
+				const DEPTH: usize = 20_000;
+				let src = format!(
+					"{}fn inner() {{}}\n{}fn after() {{}}\n",
+					"mod m {\n".repeat(DEPTH),
+					"}\n".repeat(DEPTH)
+				);
+				let tree = parse_str(Lang::Rust, &src).unwrap().unwrap();
+				assert!(!tree.root_node().has_error());
+				let symbols = outline(&tree, &src, Lang::Rust);
+				let copy = symbols.clone();
+				for roots in [symbols, copy] {
+					assert_eq!(roots.len(), 2);
+					assert_eq!(roots[1].name, "after");
+					let flat = flatten(&roots);
+					assert_eq!(flat.len(), DEPTH + 2);
+					for (expected, &(depth, symbol)) in flat[..DEPTH].iter().enumerate() {
+						assert_eq!(depth, expected);
+						assert_eq!(symbol.kind, SymbolKind::Module);
+						assert_eq!(symbol.name, "m");
+					}
+					let (depth, inner) = flat[DEPTH];
+					assert_eq!((depth, inner.name.as_str(), inner.start_line), (DEPTH, "inner", DEPTH));
+					let (depth, after) = flat[DEPTH + 1];
+					assert_eq!(
+						(depth, after.name.as_str(), after.start_line),
+						(0, "after", DEPTH * 2 + 1)
+					);
+					drop(roots);
+				}
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+	}
+
+	#[test]
 	fn runnable_detection_across_rust_ts_python_and_go() {
 		let rust_src = "\
 fn main() {}
@@ -389,6 +474,131 @@ func main() {}
 		assert_eq!(go[0].command, "go test -v -run '^TestAdd$' .");
 		assert_eq!(go[1].command, "go test -v -run '^$' -bench '^BenchmarkAdd$' .");
 		assert_eq!(go[2].command, "go run .");
+	}
+
+	#[test]
+	fn nested_js_tests_are_found_in_order() {
+		let src = "\
+import { describe, it } from 'bun:test';
+class Suite { run() { it('in a method', () => {}); } }
+describe('outer', () => {
+	const cases = [1, 2].map(n => n + 1);
+	it.only(\"it's quoted\", () => {
+		expect(1).toBe(1);
+	});
+	describe.only('inner', () => {
+		test.concurrent(`template`, async () => {});
+		if (cases) { test('in a branch', () => {}); }
+		it('first on its line', () => {}); it('second', () => {});
+	});
+	it(name, () => {});
+	it('', () => {});
+	suite.it('not ours', () => {});
+	it('last', () => {}).timeout(5);
+});
+test('after', () => {});
+";
+		for lang in [Lang::JavaScript, Lang::TypeScript, Lang::Tsx] {
+			let tree = parse_str(lang, src).unwrap().unwrap();
+			let found = runnables(&tree, &src, lang, Some(Path::new("a/b.test.js")));
+			// Which of two calls on a line has its button is not said.
+			let shared: Vec<_> = found.iter().filter(|r| r.line == 10).collect();
+			assert_eq!(shared.len(), 1, "{lang:?}: one button for the shared line");
+			let targets: Vec<_> = found
+				.iter()
+				.filter(|r| r.line != 10)
+				.map(|r| (r.kind, r.line, r.symbol.as_str()))
+				.collect();
+			let (test, suite) = (RunnableKind::Test, RunnableKind::Suite);
+			assert_eq!(
+				targets,
+				[
+					(test, 1, "in a method"),
+					(suite, 2, "outer"),
+					(test, 4, "it's quoted"),
+					(suite, 7, "inner"),
+					(test, 8, "template"),
+					(test, 9, "in a branch"),
+					(test, 15, "last"),
+					(test, 17, "after"),
+				],
+				"{lang:?}"
+			);
+			assert_eq!(found[2].label, "Run test it's quoted");
+			assert_eq!(found[2].command, r"bun test b.test.js -t 'it'\''s quoted'");
+			assert_eq!(found[3].label, "Run suite inner");
+			assert_eq!(found[3].command, "bun test b.test.js -t inner");
+		}
+	}
+
+	#[test]
+	fn deeply_nested_code_keeps_its_runnables_folds_and_scopes() {
+		// Each call or `+` nests the ones before it, so what the first holds
+		// sits deepest.
+		const N: usize = 50_000;
+		let deepest = "class Deepest {\n\trun() {\n\t\tit('deepest', () => {});\n\t}\n}";
+		let calls = format!("start({deepest}){};\nit('after', () => {{}});\n", "\n.a()".repeat(N));
+		let sum = format!("x = {deepest}{};\nit('after', () => {{}});\n", " +\n'line'".repeat(N));
+		for src in [&calls, &sum] {
+			let tree = parse_str(Lang::JavaScript, src).unwrap().unwrap();
+			assert!(!tree.root_node().has_error());
+			let found = runnables(&tree, src, Lang::JavaScript, None);
+			let found: Vec<_> = found.iter().map(|r| (r.line, r.symbol.as_str())).collect();
+			assert_eq!(found, [(2, "deepest"), (5 + N, "after")]);
+			let folds = folds(&tree, src);
+			assert!(folds.iter().any(|f| (f.start_line, f.end_line) == (0, 4)), "{folds:?}");
+			let scopes = enclosing_scopes(&tree, src, 2);
+			let scopes: Vec<_> = scopes.iter().map(|s| s.display.as_str()).collect();
+			assert_eq!(scopes, ["class Deepest", "fn run"]);
+		}
+
+		let mods = format!(
+			"{}#[test]\nfn deepest() {{}}\n{}#[test]\nfn after() {{}}\n",
+			"mod m {\n".repeat(N),
+			"}\n".repeat(N)
+		);
+		let tree = parse_str(Lang::Rust, &mods).unwrap().unwrap();
+		let found = runnables(&tree, &mods, Lang::Rust, None);
+		assert_eq!(found.len(), 2);
+		assert_eq!(found[0].line, N + 1);
+		assert_eq!(found[0].symbol, format!("{}deepest", "m::".repeat(N)));
+		assert_eq!(found[1].command, "cargo test after -- --exact --nocapture");
+	}
+
+	#[test]
+	fn rust_attributes_reach_only_the_item_under_them() {
+		let src = "\
+#[test]
+// a comment between
+/* and another */
+#[ignore]
+fn tested() {}
+fn plain() {}
+#[test]
+struct Between;
+fn after_a_struct() {}
+#[cfg(test)]
+mod checks {
+	#[bench]
+	fn timed() {}
+	#[test]
+}
+fn after_a_module() {}
+#[cfg(test)]
+mod elsewhere;
+mod tests {}
+fn main() {}
+";
+		let tree = parse_str(Lang::Rust, src).unwrap().unwrap();
+		let found = runnables(&tree, &src, Lang::Rust, None);
+		let commands: Vec<_> = found.iter().map(|r| (r.line, r.command.as_str())).collect();
+		assert_eq!(commands, [
+			(4, "cargo test tested -- --exact --nocapture"),
+			(10, "cargo test checks"),
+			(12, "cargo bench checks::timed"),
+			(18, "cargo test tests"),
+			(19, "cargo run"),
+		]);
 	}
 
 	#[test]

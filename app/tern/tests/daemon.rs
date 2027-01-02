@@ -248,6 +248,7 @@ fn pane(pane: u64, program: &str, args: &[&str]) -> Spawn {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	}
 }
 
@@ -308,6 +309,67 @@ fn eventually<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 	}
 }
 
+/// Run the login child as this user, with the test process outside its home.
+fn remote_login(home: &Path, runtime: &Path, socket: PathBuf, config: Option<&Path>) -> Daemon {
+	let mut login = Command::new(checkout::tern());
+	login
+		.args(["daemon", "--remote-login", "--socket"])
+		.arg(&socket)
+		.current_dir(runtime)
+		.env("HOME", home)
+		.env("XDG_RUNTIME_DIR", runtime)
+		.env_remove("XDG_STATE_HOME")
+		.env_remove("TERN_CONFIG_DIR");
+	if let Some(config) = config {
+		login.env("TERN_CONFIG_DIR", config);
+	}
+	Daemon { child: login.spawn().expect("login"), socket }
+}
+
+fn refused(mut daemon: Daemon, marker: &Path) {
+	let status = eventually("refusal", || daemon.child.try_wait().expect("status"));
+	assert_eq!(status.code(), Some(3));
+	assert!(marker.exists());
+	assert!(!daemon.socket.exists());
+}
+
+#[test]
+fn a_relative_config_holds_the_absolute_runtime_socket() {
+	let home = tempfile::tempdir().expect("home");
+	let runtime = tempfile::tempdir().expect("runtime");
+	let socket = runtime.path().join("tern/daemon.sock");
+	let config = Path::new("relative-config");
+	let marker = home.path().join(config).join("held");
+	std::fs::create_dir(home.path().join(config)).expect("config");
+	std::fs::write(&marker, "1").expect("hold");
+	refused(remote_login(home.path(), runtime.path(), socket, Some(config)), &marker);
+}
+
+#[test]
+fn a_remote_login_honors_only_its_own_sockets_hold() {
+	let home = tempfile::tempdir().expect("home");
+	let runtime = tempfile::tempdir().expect("runtime");
+	let socket = runtime.path().join("tern/daemon.sock");
+	let login = |path| remote_login(home.path(), runtime.path(), path, None);
+	let lookup = |key: &str| (key == "HOME").then(|| home.path().as_os_str().to_owned());
+	let state = stencil_os::user::Env::new(&lookup)
+		.state_dir("Tern")
+		.expect("state");
+	std::fs::create_dir_all(&state).expect("state");
+	let marker = state.join("held");
+	std::fs::write(&marker, "1").expect("hold");
+	refused(login(socket), &marker);
+
+	let side = runtime.path().join("side.sock");
+	let daemon = login(side.clone());
+	connect_cli(&side).0.detach();
+	assert!(marker.exists());
+	drop(daemon);
+	let own = side.with_added_extension("held");
+	std::fs::write(&own, "1").expect("hold side");
+	refused(login(side), &own);
+}
+
 #[test]
 fn a_read_only_client_gets_bounded_thumbnail_pngs_not_source_media() {
 	use stencil_av::thumbnail::MAX_SIDE;
@@ -339,7 +401,9 @@ fn a_read_only_client_gets_bounded_thumbnail_pngs_not_source_media() {
 							return Some(Ok(std::mem::take(&mut png)));
 						}
 					},
-					FileEvent::Failed { ticket: id, error } if id == ticket => return Some(Err(error)),
+					FileEvent::Failed { ticket: id, error, .. } if id == ticket => {
+						return Some(Err(error));
+					},
 					_ => {},
 				}
 			}
@@ -677,6 +741,7 @@ fn a_daemon_killed_hard_comes_back_with_the_structure_screen_and_scrollback() {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	};
 	let mut term = client.spawn(spawn, Config::default());
 	wait_for(&mut term, "the output", |t| t.contains("before-crash"));
@@ -1131,6 +1196,117 @@ exec sleep 30
 	let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A daemon that ended while a chat ran and started again. The chat's agent
+/// creates `started`; its OSC 7577 record names `recorded`, a path under
+/// `dir` with no program. `shown`: whether the open tab holds the chat.
+struct MovedChat {
+	d:       Daemon,
+	dir:     PathBuf,
+	chat:    u64,
+	started: PathBuf,
+}
+
+impl MovedChat {
+	fn new(name: &str, recorded: &str, shown: bool) -> Self {
+		let dir = std::env::temp_dir().join(format!("tern-{name}-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).expect("dir");
+		let (gone, started) = (dir.join(recorded), dir.join("started"));
+		let settings = json!({ "agents": { "custom": [{
+			"id": "marker",
+			"name": "Marker",
+			"command": "/bin/sh",
+			"args": ["-c", "echo up > \"$0\"; exec sleep 30", started],
+			"env": {},
+		}] } });
+		std::fs::write(dir.join("settings.json"), settings.to_string()).expect("settings");
+		let reporter = dir.join("reporter");
+		let script = r#"#!/bin/sh
+b64() { printf %s "$1" | base64 | tr -d '\n'; }
+argv="$(b64 "$1"),$(b64 acp),$(b64 --resume),$(b64 marker:abc)"
+body="pid=$$:time=$(date +%s):argv=$argv"
+mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
+printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac"
+echo reported
+exec sleep 30
+"#;
+		std::fs::write(&reporter, script).expect("reporter");
+		std::fs::set_permissions(&reporter, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+		let config = dir.to_str().expect("UTF-8");
+		let env = [("SHELL", "/bin/sh"), ("TERN_CONFIG_DIR", config)];
+		let mut d = daemon_with(name, &env);
+		let (client, welcome) = connect(&d.socket);
+		let [chat, shell, session, tab, other] = [1, 2, 3, 4, 5].map(|n| welcome.ids + n);
+		let _chat = client.spawn(
+			pane(chat, reporter.to_str().expect("UTF-8"), &[gone.to_str().expect("UTF-8")]),
+			Config::default(),
+		);
+		let _shell = client.spawn(pane(shell, "/bin/sh", &[]), Config::default());
+		capture_until(&client, chat, "the chat's report", |t| t.contains("reported"));
+		let tab_of = |id: u64, pane: u64| {
+			json!({ "id": id, "space": session, "name": null, "root": { "Leaf": pane },
+				"focus": pane, "zoomed": false })
+		};
+		let saved = |pane: u64| json!({ "id": pane, "cwd": dir, "command": null });
+		client.publish(
+			json!({
+				"spaces": [{ "id": session, "name": "work" }],
+				"space": session,
+				"tabs": [tab_of(tab, chat), tab_of(other, shell)],
+				"active": if shown { tab } else { other },
+				"panes": [saved(chat), saved(shell)],
+				"recent": [],
+			})
+			.to_string(),
+		);
+		let state = d.state();
+		eventually("the state file", || state.exists().then_some(()));
+		let _ = d.child.kill();
+		let _ = d.child.wait();
+		d.child = start(&d.socket, &env);
+		Self { d, dir, chat, started }
+	}
+
+	fn agent_started(&self) {
+		eventually("the resumed chat's agent", || self.started.exists().then_some(()));
+	}
+}
+
+impl Drop for MovedChat {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_dir_all(&self.dir);
+	}
+}
+
+/// An update that installs to a new path leaves a chat's reported program
+/// behind: the previous version, or nothing once that is removed.
+#[test]
+fn a_chat_resumes_in_the_running_tern_when_the_one_it_reported_is_gone() {
+	let moved = MovedChat::new("moved", "old/tern", true);
+	let _ = connect(&moved.d.socket);
+	moved.agent_started();
+}
+
+/// A chat of a hidden tab restores asleep. Waking it looks for the program
+/// started, not for the one recorded, whose name may differ.
+#[test]
+fn a_sleeping_chat_wakes_in_the_running_tern_when_the_one_it_reported_is_gone() {
+	let moved = MovedChat::new("moved-asleep", "old/Tern", false);
+	let _ = connect_cli(&moved.d.socket);
+	let mut script = Script::connect_in(&moved.d.socket, "").expect("a script");
+	let asleep = |script: &mut Script| {
+		script.reload().expect("the daemon answers");
+		let panes = script.inspect().panes;
+		let chat = panes.iter().find(|p| p.pane == moved.chat);
+		chat.expect("the chat's pane").hibernated
+	};
+	assert!(asleep(&mut script), "nobody looked at it yet");
+	script.wake(moved.chat).expect("the daemon wakes it");
+	moved.agent_started();
+	eventually("the chat to be awake", || (!asleep(&mut script)).then_some(()));
+}
+
 #[test]
 fn an_omp_that_understands_restore_is_relaunched_with_it_after_a_crash() {
 	let mut d = daemon_with("restore", &[("SHELL", "/bin/sh")]);
@@ -1141,11 +1317,15 @@ fn an_omp_that_understands_restore_is_relaunched_with_it_after_a_crash() {
 	let (client, welcome) = connect(&d.socket);
 	let (a, b) = (welcome.ids + 1, welcome.ids + 2);
 	let restoring = restoring.to_str().expect("UTF-8");
-	let older = older.to_str().expect("UTF-8");
+	// Started on a prompt, which its session holds once it is relaunched.
+	let prompted = format!("{} 'Reply with: HELLO.'", older.display());
 	let _a = client.spawn(pane(a, "/bin/sh", &["-l", "-c", restoring]), Config::default());
-	let _b = client.spawn(pane(b, "/bin/sh", &["-l", "-c", older]), Config::default());
+	let _b = client.spawn(pane(b, "/bin/sh", &["-l", "-c", &prompted]), Config::default());
 	capture_until(&client, a, "the omp that restores", |t| t.contains("omp-up"));
 	capture_until(&client, b, "the older omp", |t| t.contains("omp-up"));
+	let started = dir.join("older/argv");
+	assert_eq!(std::fs::read_to_string(&started).expect("its prompt"), "Reply with: HELLO.\n");
+	std::fs::remove_file(&started).expect("forgets it");
 	// The structure is saved at once, with the sessions the omps reported.
 	client.publish(format!(r#"{{"panes":[{{"id":{a}}},{{"id":{b}}}]}}"#));
 	let state = d.state();
@@ -1272,6 +1452,7 @@ fn the_daemon_answers_the_surface_hello_without_further_input_and_names_tern() {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	};
 	// The window's own screen drops its replies (the daemon's is
 	// authoritative), and nothing is ever typed into the pane.
@@ -1299,6 +1480,7 @@ fn a_second_window_sees_the_same_pane_live_and_its_input_reaches_the_program() {
 		plugin: None,
 		limits: None,
 		reopens: None,
+		folder_of: None,
 	};
 	let mut mine = first.spawn(spawn, Config::default());
 	// The other window gets the new pane's screen, then its output.
@@ -1573,7 +1755,13 @@ fn mirrors_closing_together_end_their_window() {
 
 #[test]
 fn process_names_the_job_in_front_of_the_shell() {
-	let d = daemon("process");
+	// Keep the user's shell startup files (e.g. coreutils gnubin shims whose
+	// proc_name is `gsleep`) out of PATH.
+	let home = tempfile::tempdir().expect("home");
+	let d = daemon_with("process", &[
+		("SHELL", "/bin/sh"),
+		("HOME", home.path().to_str().expect("a UTF-8 path")),
+	]);
 	let (script, welcome) = connect_cli(&d.socket);
 	let id = welcome.ids + 1;
 	// An interactive shell gives each job the terminal.
@@ -2102,4 +2290,258 @@ fn a_daemon_hanging_up_on_the_hello_is_told_apart_from_none() {
 	let _ = std::fs::remove_file(&socket);
 	let error = Client::connect_as(&socket, ClientKind::Window, "2").expect_err("nobody there");
 	assert!(matches!(ConnectError::from(error), ConnectError::Failed(_)));
+}
+
+/// Env var naming the daemon socket for [`local_gui_client_child`].
+#[cfg(target_os = "linux")]
+const GUI_ENV_SOCKET: &str = "TERN_TEST_GUI_ENV_SOCKET";
+/// Env var naming the output file for [`local_gui_client_child`].
+#[cfg(target_os = "linux")]
+const GUI_ENV_OUT: &str = "TERN_TEST_GUI_ENV_OUT";
+
+/// Connects to [`GUI_ENV_SOCKET`] as a direct native window client
+/// (`Client::connect_window`, which marks `Hello.native` and forwards Linux
+/// graphical-session env) and spawns a pane that writes its inherited
+/// variables to [`GUI_ENV_OUT`].
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "child of local_pane_gets_graphical_session_env_when_daemon_predates_compositor"]
+fn local_gui_client_child() {
+	let Some(socket) = std::env::var_os(GUI_ENV_SOCKET).map(PathBuf::from) else {
+		return;
+	};
+	let Some(out) = std::env::var_os(GUI_ENV_OUT).map(PathBuf::from) else {
+		return;
+	};
+	let (client, welcome) =
+		Client::connect_window(&socket, "", tern::daemon::client::Attach::Restore)
+			.expect("connect native window");
+	let id = welcome.ids + 1;
+	let script = format!(
+		concat!(
+			"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nXAUTHORITY=%s\\n",
+			"XDG_SESSION_TYPE=%s\\nDBUS=%s\\nHYPR=%s\\nI3=%s\\nBAD=%s\\nDONE\\n' ",
+			"\"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"${{XAUTHORITY:-}}\" ",
+			"\"${{XDG_SESSION_TYPE:-}}\" \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ",
+			"\"${{HYPRLAND_INSTANCE_SIGNATURE:-}}\" \"${{I3SOCK:-}}\" ",
+			"\"${{TERN_DISALLOWED_GUI_ENV:-}}\" > '{}'; sleep 5"
+		),
+		out.display()
+	);
+	let _term = client.spawn(pane(id, "/bin/sh", &["-c", &script]), Config::default());
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while !std::fs::read_to_string(&out).is_ok_and(|t| t.contains("DONE\n")) {
+		assert!(Instant::now() < deadline, "child pane never wrote env output");
+		thread::sleep(Duration::from_millis(20));
+	}
+	client.detach();
+}
+
+/// A real `tern daemon` started without any graphical-session variables still
+/// supplies a local GUI window's allowlisted Wayland/X11/D-Bus/compositor
+/// environment to panes it launches, while keeping those variables out of
+/// remote panes on the same daemon.
+#[cfg(target_os = "linux")]
+#[test]
+fn local_pane_gets_graphical_session_env_when_daemon_predates_compositor() {
+	use std::collections::BTreeMap;
+
+	use tern::daemon::identity::{Hop, Identity, Method};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = dir.path().join("gui-env.sock");
+	let mut cmd = Command::new(checkout::tern());
+	cmd.args(["daemon", "--socket"])
+		.arg(&socket)
+		.env("SHELL", "/bin/sh");
+	for var in [
+		"DISPLAY",
+		"XAUTHORITY",
+		"WAYLAND_DISPLAY",
+		"XDG_RUNTIME_DIR",
+		"XDG_CURRENT_DESKTOP",
+		"XDG_CONFIG_DIRS",
+		"XDG_SESSION_TYPE",
+		"XDG_SESSION_DESKTOP",
+		"DBUS_SESSION_BUS_ADDRESS",
+		"HYPRLAND_INSTANCE_SIGNATURE",
+		"SWAYSOCK",
+		"I3SOCK",
+		"NIRI_SOCKET",
+	] {
+		cmd.env_remove(var);
+	}
+	let _daemon = Daemon { child: cmd.spawn().expect("daemon starts"), socket: socket.clone() };
+
+	// Wait until the headless daemon accepts connections.
+	let (probe, _) = connect_cli(&socket);
+	probe.detach();
+
+	// 1. A local GUI window client connects with Linux graphical-session vars
+	//    via the real `Client::connect_window` path and spawns a local pane.
+	let local_out = dir.path().join("local-pane.env");
+	let status = Command::new(std::env::current_exe().expect("test binary"))
+		.args(["daemon::local_gui_client_child", "--exact", "--ignored", "--nocapture"])
+		.env(GUI_ENV_SOCKET, &socket)
+		.env(GUI_ENV_OUT, &local_out)
+		.env("DISPLAY", ":42")
+		.env("WAYLAND_DISPLAY", "wayland-42")
+		.env("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.test")
+		.env("XDG_SESSION_TYPE", "wayland")
+		.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus-test")
+		.env("HYPRLAND_INSTANCE_SIGNATURE", "hypr-test-sig")
+		.env("TERN_DISALLOWED_GUI_ENV", "must-not-forward")
+		.env_remove("TERN_IDENTITY")
+		.status()
+		.expect("local child runs");
+	assert!(status.success(), "local child failed: {status}");
+
+	let local_env = std::fs::read_to_string(&local_out).expect("local pane env");
+	assert!(local_env.contains("DISPLAY=:42\n"), "{local_env}");
+	assert!(local_env.contains("WAYLAND_DISPLAY=wayland-42\n"), "{local_env}");
+	assert!(
+		local_env.contains("XAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.test\n"),
+		"{local_env}"
+	);
+	assert!(local_env.contains("XDG_SESSION_TYPE=wayland\n"), "{local_env}");
+	assert!(local_env.contains("DBUS=unix:path=/run/user/1000/bus-test\n"), "{local_env}");
+	assert!(local_env.contains("HYPR=hypr-test-sig\n"), "{local_env}");
+	assert!(local_env.contains("BAD=\n"), "disallowed env leaked into local pane: {local_env}");
+
+	// 2. While another native local window with graphical env is attached, a
+	//    remote client on the same daemon must never receive any local GUI env
+	//    (even if it attempts to send `Request::SessionEnv`).
+	let mut native_stream =
+		std::os::unix::net::UnixStream::connect(&socket).expect("native connects");
+	let native_hello = wire::Request::Hello {
+		version:  wire::VERSION,
+		identity: None,
+		kind:     ClientKind::Window,
+		window:   String::from("local-2"),
+		fresh:    false,
+		every:    false,
+		native:   true,
+	};
+	wire::write_frame(&mut native_stream, &native_hello.frame().expect("hello frame"))
+		.expect("send native hello");
+	let _ = wire::read_frame(&mut native_stream).expect("native welcome");
+	let native_env = wire::Request::SessionEnv(BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":43")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-43")),
+	]));
+	wire::write_frame(&mut native_stream, &native_env.frame().expect("session_env frame"))
+		.expect("send native session_env");
+
+	let mut stream = std::os::unix::net::UnixStream::connect(&socket).expect("remote connects");
+	let remote_id = Identity::chain(
+		vec![],
+		Hop::new("alice@github", Method::Tailscale, "100.64.0.9", "host", "alice"),
+	);
+	let hello = wire::Request::Hello {
+		version:  wire::VERSION,
+		identity: Some(remote_id),
+		kind:     ClientKind::Window,
+		window:   String::from("remote"),
+		fresh:    false,
+		every:    false,
+		native:   false,
+	};
+	wire::write_frame(&mut stream, &hello.frame().expect("hello frame")).expect("send hello");
+	let welcome_frame = wire::read_frame(&mut stream).expect("welcome frame");
+	let wire::Reply::Welcome { ids, .. } =
+		wire::Reply::decode(Bytes::from(welcome_frame)).expect("welcome")
+	else {
+		panic!("expected Welcome");
+	};
+	let forged = wire::Request::SessionEnv(BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":99")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-99")),
+	]));
+	wire::write_frame(&mut stream, &forged.frame().expect("session_env frame"))
+		.expect("send forged");
+
+	let remote_out = dir.path().join("remote-pane.env");
+	let remote_script = format!(
+		concat!(
+			"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nXAUTHORITY=%s\\n",
+			"XDG_SESSION_TYPE=%s\\nDBUS=%s\\nHYPR=%s\\nDONE\\n' ",
+			"\"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"${{XAUTHORITY:-}}\" ",
+			"\"${{XDG_SESSION_TYPE:-}}\" \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ",
+			"\"${{HYPRLAND_INSTANCE_SIGNATURE:-}}\" > '{}'"
+		),
+		remote_out.display()
+	);
+	let spawn = wire::Request::Spawn(pane(ids + 1, "/bin/sh", &["-c", &remote_script]));
+	wire::write_frame(&mut stream, &spawn.frame().expect("spawn frame")).expect("send spawn");
+
+	let deadline = Instant::now() + Duration::from_secs(10);
+	let remote_env = loop {
+		if let Ok(text) = std::fs::read_to_string(&remote_out)
+			&& text.contains("DONE\n")
+		{
+			break text;
+		}
+		assert!(Instant::now() < deadline, "remote pane never wrote env output");
+		thread::sleep(Duration::from_millis(20));
+	};
+	assert!(remote_env.contains("DISPLAY=\n"), "DISPLAY leaked to remote pane: {remote_env}");
+	assert!(
+		remote_env.contains("WAYLAND_DISPLAY=\n"),
+		"WAYLAND_DISPLAY leaked to remote pane: {remote_env}"
+	);
+	assert!(remote_env.contains("XAUTHORITY=\n"), "XAUTHORITY leaked to remote pane: {remote_env}");
+	assert!(
+		remote_env.contains("XDG_SESSION_TYPE=\n"),
+		"XDG_SESSION_TYPE leaked to remote pane: {remote_env}"
+	);
+	assert!(remote_env.contains("DBUS=\n"), "DBUS leaked to remote pane: {remote_env}");
+	assert!(remote_env.contains("HYPR=\n"), "HYPR leaked to remote pane: {remote_env}");
+
+	drop(native_stream);
+}
+
+/// When a daemon inherited stale X11 session variables from an earlier session,
+/// a Wayland-only native window replaces all desktop-session keys instead of
+/// mixing stale `DISPLAY`/`XAUTHORITY`/`I3SOCK` into its panes.
+#[cfg(target_os = "linux")]
+#[test]
+fn wayland_only_native_window_replaces_stale_x11_daemon_session_env() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = dir.path().join("gui-env-replace.sock");
+	let mut cmd = Command::new(checkout::tern());
+	cmd.args(["daemon", "--socket"])
+		.arg(&socket)
+		.env("SHELL", "/bin/sh")
+		.env("DISPLAY", ":0")
+		.env("XAUTHORITY", "/tmp/stale-xauth")
+		.env("I3SOCK", "/tmp/stale-i3.sock")
+		.env("XDG_SESSION_TYPE", "x11")
+		.env_remove("WAYLAND_DISPLAY");
+	let _daemon = Daemon { child: cmd.spawn().expect("daemon starts"), socket: socket.clone() };
+
+	let (probe, _) = connect_cli(&socket);
+	probe.detach();
+
+	let out = dir.path().join("wayland-only.env");
+	let status = Command::new(std::env::current_exe().expect("test binary"))
+		.args(["daemon::local_gui_client_child", "--exact", "--ignored", "--nocapture"])
+		.env(GUI_ENV_SOCKET, &socket)
+		.env(GUI_ENV_OUT, &out)
+		.env("WAYLAND_DISPLAY", "wayland-only-1")
+		.env("XDG_SESSION_TYPE", "wayland")
+		.env_remove("DISPLAY")
+		.env_remove("XAUTHORITY")
+		.env_remove("I3SOCK")
+		.env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+		.env_remove("TERN_IDENTITY")
+		.status()
+		.expect("wayland child runs");
+	assert!(status.success(), "wayland child failed: {status}");
+
+	let env = std::fs::read_to_string(&out).expect("wayland pane env");
+	assert!(env.contains("WAYLAND_DISPLAY=wayland-only-1\n"), "{env}");
+	assert!(env.contains("XDG_SESSION_TYPE=wayland\n"), "{env}");
+	assert!(env.contains("DISPLAY=\n"), "stale X11 DISPLAY leaked: {env}");
+	assert!(env.contains("XAUTHORITY=\n"), "stale X11 XAUTHORITY leaked: {env}");
+	assert!(env.contains("I3=\n"), "stale X11 I3SOCK leaked: {env}");
 }

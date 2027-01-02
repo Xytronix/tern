@@ -29,7 +29,7 @@ use crate::{
 
 /// Multi-click limits: AppKit's default double-click interval and a 4 pt
 /// slop.
-const MULTI_CLICK: MultiClick = MultiClick { interval: 0.5, slop: 4.0 };
+pub const MULTI_CLICK: MultiClick = MultiClick { interval: 0.5, slop: 4.0 };
 /// `KeyboardEvent.keyCode` of keys the IME is processing.
 const IME_KEY_CODE: u32 = 229;
 
@@ -90,6 +90,8 @@ pub fn install(shared: &Rc<Shared>) {
 	shared.listen(document, "cut", cut);
 	shared.listen(document, "paste", paste);
 	shared.listen(document, "fullscreenchange", fullscreen_change);
+	#[cfg(feature = "webview")]
+	shared.listen(&shared.window, "blur", super::webview::focused);
 	shared.listen(&shared.window, "languagechange", |shared, _| {
 		shared.dispatch(Event::LanguagesChanged);
 	});

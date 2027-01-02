@@ -20,7 +20,7 @@ use std::{
 
 use smallvec::SmallVec;
 use stencil_math::{Rect, Vec2};
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::Level;
 
 use crate::{
 	bidi::{self, Direction, Reset},
@@ -464,6 +464,10 @@ pub enum InlineItem {
 		start: bool,
 		/// Caller's span id.
 		span:  u32,
+		/// The bidi control this edge stands for (CSS `unicode-bidi`), such as
+		/// an isolate's U+2066 or U+2069. Only level resolution sees it: it is
+		/// no text of the paragraph.
+		bidi:  Option<char>,
 	},
 	/// A float among the content (CSS 2.1 §9.5): it takes no room on its
 	/// line; the [`Exclusions`] a paragraph is laid out around
@@ -482,7 +486,7 @@ pub enum InlineItem {
 ///
 /// Equality compares the cheap fields first (sizes, the stops per line),
 /// where paragraphs that differ nearly always do, and the glyphs last.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Paragraph {
 	/// Writing mode used for this paragraph.
 	pub writing_mode: WritingMode,
@@ -499,8 +503,6 @@ pub struct Paragraph {
 	/// width, when it read the width nowhere else: [`relayout_shaped`] keeps
 	/// the lines whose tests answer the same at another width.
 	breaks:           BreakRecord,
-	/// Range of `stops` per line.
-	line_stops:       Vec<Range<u32>>,
 	/// Line boxes in block progression order. Their coordinates, glyph
 	/// positions and the paragraph's metrics are in inline/block axes.
 	pub lines:        Vec<Line>,
@@ -518,6 +520,82 @@ pub struct Paragraph {
 	block_size:       f32,
 }
 
+impl PartialEq for Paragraph {
+	fn eq(&self, other: &Self) -> bool {
+		// Destructure every field so adding a field to `Paragraph` or `Line`
+		// forces updating this implementation. Compare cheap paragraph metrics
+		// and per-line geometry/stop ranges before touching any glyph runs or
+		// flat stop entries.
+		let Self {
+			writing_mode,
+			height,
+			width,
+			min_content,
+			max_content,
+			breaks,
+			lines,
+			stops,
+			stop_bands,
+			empty_caret,
+			bidi,
+			rtl,
+			block_size,
+		} = self;
+		let Self {
+			writing_mode: o_writing_mode,
+			height: o_height,
+			width: o_width,
+			min_content: o_min_content,
+			max_content: o_max_content,
+			breaks: o_breaks,
+			lines: o_lines,
+			stops: o_stops,
+			stop_bands: o_stop_bands,
+			empty_caret: o_empty_caret,
+			bidi: o_bidi,
+			rtl: o_rtl,
+			block_size: o_block_size,
+		} = other;
+		writing_mode == o_writing_mode
+			&& height == o_height
+			&& width == o_width
+			&& min_content == o_min_content
+			&& max_content == o_max_content
+			&& bidi == o_bidi
+			&& rtl == o_rtl
+			&& block_size == o_block_size
+			&& empty_caret == o_empty_caret
+			&& lines.len() == o_lines.len()
+			&& stops.len() == o_stops.len()
+			&& breaks == o_breaks
+			&& lines.iter().zip(o_lines).all(|(a, b)| {
+				let Line { y, height, baseline, width, stops, runs, boxes } = a;
+				let Line {
+					y: ob_y,
+					height: ob_height,
+					baseline: ob_baseline,
+					width: ob_width,
+					stops: ob_stops,
+					runs: ob_runs,
+					boxes: ob_boxes,
+				} = b;
+				y == ob_y
+					&& height == ob_height
+					&& baseline == ob_baseline
+					&& width == ob_width
+					&& stops == ob_stops
+					&& runs.len() == ob_runs.len()
+					&& boxes.len() == ob_boxes.len()
+			})
+			&& stop_bands == o_stop_bands
+			&& stops == o_stops
+			&& lines
+				.iter()
+				.zip(o_lines)
+				.all(|(a, b)| a.runs == b.runs && a.boxes == b.boxes)
+	}
+}
+
 /// One line box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Line {
@@ -529,8 +607,10 @@ pub struct Line {
 	pub baseline: f32,
 	/// Content width (excluding hanging spaces).
 	pub width:    f32,
+	/// Range into [`Paragraph::stops`] for this line.
+	stops:        Range<u32>,
 	/// Glyph runs in visual order.
-	pub runs:     Vec<GlyphRun>,
+	pub runs:     SmallVec<[GlyphRun; 1]>,
 	/// Atomic inline boxes on this line.
 	pub boxes:    Vec<PlacedBox>,
 }
@@ -995,6 +1075,8 @@ struct Prepared {
 	white_space:  WhiteSpace,
 	/// Only text and spaces, with no tabs, inline objects or forced breaks.
 	plain:        bool,
+	/// Whether the text holds a character that forces a line break.
+	forced:       bool,
 	/// First text item (paragraph strut and ellipsis style).
 	first_text:   Option<usize>,
 	/// Paragraph embedding level when the text has bidi content.
@@ -1034,6 +1116,12 @@ impl Shaped {
 		self.widths
 	}
 
+	/// Whether the content has no bidi levels and forces no line break: laid
+	/// out unwrapped it is at most one left-to-right line.
+	pub const fn is_single_ltr_line(&self) -> bool {
+		self.prepared.level.is_none() && !self.prepared.forced
+	}
+
 	/// Takes the sizes of the atomic boxes and floats in `items`, the items
 	/// this was shaped from but for those sizes: what shaping `items` again
 	/// gives, without shaping their text (a box's size feeds only its own
@@ -1057,6 +1145,43 @@ impl Shaped {
 		}
 		self.widths = prepared.intrinsic(self.anywhere);
 	}
+}
+
+/// The `font-weight` of bold text.
+pub const BOLD: f32 = 700.0;
+
+/// `text` in `style` cut into items where bytes `bold` of it (in order,
+/// apart, on char boundaries) turn [`BOLD`], and the byte each item starts
+/// at: laid out, [`Paragraph::join_spans`] makes them one text again.
+pub fn bold_items(
+	text: String,
+	style: TextStyle,
+	bold: &[Range<usize>],
+) -> (Vec<InlineItem>, Vec<usize>) {
+	if bold.is_empty() {
+		return (vec![InlineItem::Text { text, style, span: 0 }], vec![0]);
+	}
+	let heavy = TextStyle { weight: style.weight.max(BOLD), ..style.clone() };
+	let (mut items, mut starts) = (Vec::new(), Vec::new());
+	let mut push = |range: Range<usize>, style: &TextStyle| {
+		if !range.is_empty() {
+			let span = items.len() as u32;
+			items.push(InlineItem::Text {
+				text: text[range.clone()].to_owned(),
+				style: style.clone(),
+				span,
+			});
+			starts.push(range.start);
+		}
+	};
+	let mut at = 0;
+	for range in bold {
+		push(at..range.start, &style);
+		push(range.clone(), &heavy);
+		at = range.end;
+	}
+	push(at..text.len(), &style);
+	(items, starts)
 }
 
 /// Shapes `items` for [`layout_shaped`], which must get the same `items`
@@ -1180,8 +1305,10 @@ fn lay_out(
 	if previous.is_some_and(|(_, breaks)| standing == breaks.lines.len()) {
 		return None;
 	}
-	let mut ends: Vec<LineBreak> =
-		previous.map_or_else(Vec::new, |(_, breaks)| breaks.lines[..standing].to_vec());
+	let mut ends: SmallVec<[LineBreak; 16]> = SmallVec::new();
+	if let Some((_, breaks)) = previous {
+		ends.extend_from_slice(&breaks.lines[..standing]);
+	}
 	let mut start = ends.last().map_or(0, |line| line.end as usize);
 	while start < prepared.clusters.len() {
 		let mut reach = Reach::new();
@@ -1209,8 +1336,8 @@ fn lay_out(
 		.map(|(previous, _)| (previous, standing));
 	let mut paragraph =
 		prepared.build(fonts, items, &lines, max_width, para, false, shaped.widths, None, copied);
-	paragraph.breaks =
-		BreakRecord(Some(Breaks { room: available.is_some(), lines: ends.into_boxed_slice() }));
+	let lines = ends.into_vec().into_boxed_slice();
+	paragraph.breaks = BreakRecord(Some(Breaks { room: available.is_some(), lines }));
 	Some(paragraph)
 }
 
@@ -1374,10 +1501,10 @@ pub fn layout_around(
 }
 
 /// Most labels and short paragraphs never spill their line ranges to the heap.
-type LineRanges = SmallVec<[Range<usize>; 4]>;
+type LineRanges = SmallVec<[Range<usize>; 8]>;
 
-/// Scratch pen positions; short labels need no backing allocation.
-type Positions = SmallVec<[f32; 32]>;
+/// Scratch pen positions; typical lines need no backing allocation.
+type Positions = SmallVec<[f32; 128]>;
 
 /// Where a line laid out around floats goes ([`Prepared::break_around`]).
 #[derive(Clone, Copy, Debug)]
@@ -1440,6 +1567,7 @@ impl Prepared {
 					source,
 					para.white_space,
 					style.transform,
+					style.hidden,
 					&mut text,
 					&mut map,
 					&mut prev_space,
@@ -1663,7 +1791,12 @@ impl Prepared {
 			para.direction
 		};
 		let base = bidi::base_level(&text, direction);
-		let bidi_text = if base.is_some() && vertical && infos.iter().any(upright) {
+		// Only a right-to-left isolate needs levels in left-to-right text.
+		let controls = items.iter().any(|item| {
+			matches!(item, InlineItem::Edge { bidi: Some(control), .. }
+				if base.is_some() || *control == '\u{2067}')
+		});
+		let mut bidi_text = if base.is_some() && vertical && infos.iter().any(upright) {
 			// Upright text participates in bidi as strong LTR. Keep the
 			// original offsets and the actual content used by shaping.
 			let mut bidi_text = text.as_ref().to_owned();
@@ -1683,11 +1816,20 @@ impl Prepared {
 		} else {
 			None
 		};
+		let bidi_starts = if controls {
+			let source = bidi_text.as_deref().unwrap_or(&text);
+			let (with, moved) = with_controls(source, items, &ranges, &item_clusters, &starts);
+			bidi_text = Some(with);
+			Cow::Owned(moved)
+		} else {
+			Cow::Borrowed(starts.as_slice())
+		};
 		let level = bidi_text
 			.as_deref()
 			.map_or(base, |text| bidi::base_level(text, direction));
 		if let Some(base) = level {
-			assign_levels(&mut clusters, &starts, bidi_text.as_deref().unwrap_or(&text), base);
+			let text = bidi_text.as_deref().unwrap_or(&text);
+			assign_levels(&mut clusters, &bidi_starts, text, base);
 		}
 		let text_clusters = clusters.len() - non_text;
 		let mut prepared = Self {
@@ -1704,6 +1846,7 @@ impl Prepared {
 			items: infos,
 			white_space: para.white_space,
 			plain: non_text == 0 && !has_tabs && !forced,
+			forced,
 			first_text,
 			level: level.map(|base| base.number()),
 			writing_mode: para.writing_mode,
@@ -3147,7 +3290,6 @@ impl Prepared {
 			lines: Vec::with_capacity(lines.len()),
 			stops: Vec::with_capacity(stop_count),
 			stop_bands: SmallVec::with_capacity(lines.len()),
-			line_stops: Vec::with_capacity(lines.len()),
 			min_content,
 			max_content,
 			bidi: self.level.is_some(),
@@ -3177,9 +3319,7 @@ impl Prepared {
 			for line in kept {
 				paragraph.width = paragraph.width.max(line.width);
 			}
-			let stops = &previous.line_stops[..count];
-			paragraph.line_stops.extend_from_slice(stops);
-			let end = stops.last().map_or(0, |range| range.end as usize);
+			let end = kept.last().map_or(0, |line| line.stops.end as usize);
 			paragraph.stops.extend_from_slice(&previous.stops[..end]);
 			let bands = previous
 				.stop_bands
@@ -3289,7 +3429,7 @@ impl Prepared {
 				height,
 				baseline,
 				width,
-				runs: Vec::with_capacity(runs + usize::from(ellipsis.is_some())),
+				runs: SmallVec::with_capacity(runs + usize::from(ellipsis.is_some())),
 				..Line::default()
 			};
 			if reserve_per_line {
@@ -3319,9 +3459,7 @@ impl Prepared {
 					&mut paragraph,
 					&mut flat,
 				);
-				paragraph
-					.line_stops
-					.push(stops_start..paragraph.stops.len() as u32);
+				line.stops = stops_start..paragraph.stops.len() as u32;
 				y += line.height;
 				paragraph.width = paragraph.width.max(line.width);
 				if paragraph.lines.is_empty() {
@@ -3455,9 +3593,7 @@ impl Prepared {
 					rtl:     false,
 				});
 			}
-			paragraph
-				.line_stops
-				.push(stops_start..paragraph.stops.len() as u32);
+			line.stops = stops_start..paragraph.stops.len() as u32;
 
 			if let Some(found) = ellipsis {
 				// Runs stay in visual order: a middle ellipsis goes between the
@@ -3489,12 +3625,8 @@ impl Prepared {
 			Align::Center => ((room - width) * 0.5).max(0.0),
 			Align::Right => (room - width).max(0.0),
 		};
-		for (number, (line, stops)) in paragraph
-			.lines
-			.iter_mut()
-			.zip(&paragraph.line_stops)
-			.enumerate()
-		{
+		for (number, line) in paragraph.lines.iter_mut().enumerate() {
+			let stops = &line.stops;
 			// A line beside floats starts at its band's left edge and aligns in
 			// the band; its content's right edge is the paragraph's width.
 			let offset = match line_bands.get(number) {
@@ -3624,6 +3756,7 @@ impl Prepared {
 			},
 			para,
 		);
+		level_edges(clusters, levels);
 		bidi::visual_order(levels, order);
 		let advance = |index: usize| xs[index + 1] - xs[index];
 		// Logical width (hanging spaces and all) against the content width (or
@@ -3763,29 +3896,50 @@ fn box_top(info: &ItemInfo, line: &Line) -> f32 {
 	}
 }
 
+/// `text` with the bidi controls its edges stand for ([`InlineItem::Edge`]),
+/// and where each cluster starts in it.
+fn with_controls(
+	text: &str,
+	items: &[InlineItem],
+	ranges: &[SpanRange],
+	item_clusters: &[Range<usize>],
+	starts: &[u32],
+) -> (String, Vec<u32>) {
+	let mut out = String::with_capacity(text.len() + items.len() * '\u{2066}'.len_utf8());
+	let mut moved = Vec::with_capacity(starts.len());
+	for ((item, range), clusters) in items.iter().zip(ranges).zip(item_clusters) {
+		let shift = (out.len() - range.bytes.start) as u32;
+		moved.extend(starts[clusters.clone()].iter().map(|start| start + shift));
+		if let InlineItem::Edge { bidi: Some(control), .. } = item {
+			out.push(*control);
+		}
+		out.push_str(&text[range.bytes.clone()]);
+	}
+	moved.push(out.len() as u32);
+	(out, moved)
+}
+
 /// Gives every cluster its embedding level in a paragraph of level `base`
-/// over the processed `text`, and marks white space for rule L1. Edges take
-/// the level of the content they are glued to.
+/// over the processed `text`, and marks white space for rule L1.
 fn assign_levels(clusters: &mut [Cluster], starts: &[u32], text: &str, base: Level) {
 	let _span = tracing::trace_span!("bidi_levels", bytes = text.len()).entered();
-	let info = BidiInfo::new(text, Some(base));
-	for (cluster, &[start, end]) in clusters.iter_mut().zip(starts.array_windows()) {
-		let at = start as usize;
-		if end > start && at < info.levels.len() {
-			cluster.level = info.levels[at].number();
-			cluster.white = bidi::is_white(info.original_classes[at]);
-		} else {
-			cluster.level = base.number();
-		}
+	for (cluster, (level, white)) in clusters.iter_mut().zip(bidi::resolve(text, starts, base)) {
+		cluster.level = level;
+		cluster.white = white;
 	}
+}
+
+/// Gives each edge among a line's `clusters` the level of the content it is
+/// glued to, so it stays at that content's side.
+fn level_edges(clusters: &[Cluster], levels: &mut [u8]) {
 	for index in 1..clusters.len() {
 		if clusters[index].kind == Kind::EdgeEnd {
-			clusters[index].level = clusters[index - 1].level;
+			levels[index] = levels[index - 1];
 		}
 	}
 	for index in (0..clusters.len().saturating_sub(1)).rev() {
 		if clusters[index].kind == Kind::EdgeStart {
-			clusters[index].level = clusters[index + 1].level;
+			levels[index] = levels[index + 1];
 		}
 	}
 }
@@ -3932,10 +4086,27 @@ impl Paragraph {
 	/// password field lays out a mask per character of its value and
 	/// measures the value).
 	pub fn map_offsets(&mut self, span: u32, map: impl Fn(usize) -> usize) {
-		let map32 = |at: u32| map(at as usize) as u32;
-		for stop in self.stops.iter_mut().filter(|stop| stop.span == span) {
-			stop.start = map32(stop.start);
-			stop.end = map32(stop.end);
+		self.remap(|of, at| if of == span { (of, map(at)) } else { (of, at) });
+	}
+
+	/// Makes the paragraph's spans one, span 0: they are the pieces
+	/// [`bold_items`] cut one text into, span `i` from its byte `starts[i]`
+	/// on, and the paragraph then answers in the offsets of that text.
+	pub fn join_spans(&mut self, starts: &[usize]) {
+		if starts.len() > 1 {
+			self.remap(|span, at| (0, starts[span as usize] + at));
+		}
+	}
+
+	/// Takes every source position (span, byte offset) of the text through
+	/// `map`, which must keep their order and each span's bytes in one span.
+	fn remap(&mut self, map: impl Fn(u32, usize) -> (u32, usize)) {
+		let map32 = |span: u32, at: u32| map(span, at as usize).1 as u32;
+		for stop in &mut self.stops {
+			let span = stop.span;
+			stop.start = map32(span, stop.start);
+			stop.end = map32(span, stop.end);
+			stop.span = map(span, 0).0;
 		}
 		// A layout's runs share one buffer: taken from all of them, it changes
 		// in place. Runs given glyphs of their own keep those.
@@ -3947,20 +4118,17 @@ impl Paragraph {
 			}
 		}
 		let flat: &mut [PlacedGlyph] = shared.as_mut().map_or(&mut [], Arc::make_mut);
-		for run in self
-			.lines
-			.iter_mut()
-			.flat_map(|line| &mut line.runs)
-			.filter(|run| run.span == span)
-		{
-			run.text_range = map(run.text_range.start)..map(run.text_range.end);
+		for run in self.lines.iter_mut().flat_map(|line| &mut line.runs) {
+			let span = run.span;
+			run.text_range = map(span, run.text_range.start).1..map(span, run.text_range.end).1;
+			run.span = map(span, 0).0;
 			let range = run.glyphs.range();
 			let glyphs = match &mut run.glyphs.buffer {
 				Some(own) => &mut Arc::make_mut(own)[range],
 				None => &mut flat[range],
 			};
 			for glyph in glyphs {
-				glyph.cluster = map32(glyph.cluster);
+				glyph.cluster = map32(span, glyph.cluster);
 			}
 		}
 		if let Some(shared) = &shared {
@@ -3974,7 +4142,8 @@ impl Paragraph {
 	/// inline content area (for backgrounds, chips and underlines).
 	pub fn span_rects(&self, span: u32) -> Vec<Rect> {
 		let mut rects = Vec::new();
-		for stops in &self.line_stops {
+		for line in &self.lines {
+			let stops = &line.stops;
 			let mut bounds: Option<(Vec2, Vec2)> = None;
 			for (stop, band) in self.bounded_stops(stops.clone()) {
 				if stop.span != span || stop.newline {
@@ -4002,7 +4171,7 @@ impl Paragraph {
 	/// Content boxes of caret stops in inline/block coordinates.
 	pub fn logical_stop_boxes(&self, line: usize) -> impl Iterator<Item = (u32, Rect)> + '_ {
 		self
-			.bounded_stops(self.line_stops.get(line).cloned().unwrap_or(0..0))
+			.bounded_stops(self.lines.get(line).map_or(0..0, |l| l.stops.clone()))
 			.filter(|(stop, _)| !stop.newline)
 			.map(|(stop, band)| {
 				(stop.span, Rect::new(stop.x0, band.top, stop.x1 - stop.x0, band.bottom - band.top))
@@ -4013,7 +4182,7 @@ impl Paragraph {
 	/// one span on line `line`, without making every box: only the edges
 	/// along the line differ among the stops of a run in one band.
 	pub fn logical_span_boxes(&self, line: usize) -> impl Iterator<Item = (u32, Rect)> + '_ {
-		let range = self.line_stops.get(line).cloned().unwrap_or(0..0);
+		let range = self.lines.get(line).map_or(0..0, |l| l.stops.clone());
 		let first = self
 			.stop_bands
 			.partition_point(|b| b.start <= range.start)
@@ -4073,7 +4242,7 @@ impl Paragraph {
 
 	/// Line `line`'s caret stops (none past the last line).
 	fn stops_of(&self, line: usize) -> &[Stop] {
-		let range = self.line_stops.get(line).cloned().unwrap_or(0..0);
+		let range = self.lines.get(line).map_or(0..0, |l| l.stops.clone());
 		&self.stops[range.start as usize..range.end as usize]
 	}
 
@@ -4093,7 +4262,7 @@ impl Paragraph {
 			.iter()
 			.position(|line| y < line.y + line.height)
 			.unwrap_or(last);
-		let range = &self.line_stops[line];
+		let range = &self.lines[line].stops;
 		let stops = &self.stops[range.start as usize..range.end as usize];
 		let Some(final_stop) = stops.last() else {
 			return (0, 0);
@@ -4116,14 +4285,15 @@ impl Paragraph {
 	/// (in spaces a line dropped at its soft wrap, or collapsed ones, even a
 	/// whole span of them) sits after the content before it in source order,
 	/// else at the first line's start; `None` only without stops.
-	fn locate(&self, span: u32, offset: usize) -> Option<(usize, f32)> {
+	pub fn locate(&self, span: u32, offset: usize) -> Option<(usize, f32)> {
 		if self.bidi {
 			return self.locate_bidi(span, offset);
 		}
 		let at = (span, offset as u32);
 		let mut trailing = None;
 		let mut before: Option<((u32, u32), (usize, f32))> = None;
-		for (line, range) in self.line_stops.iter().enumerate() {
+		for (line, l) in self.lines.iter().enumerate() {
+			let range = &l.stops;
 			for stop in &self.stops[range.start as usize..range.end as usize] {
 				let end = (stop.span, stop.end);
 				let after = || {
@@ -4160,7 +4330,8 @@ impl Paragraph {
 		let at = (span, offset as u32);
 		let (mut trailing, mut newline) = (None, None);
 		let mut before: Option<((u32, u32), (usize, f32))> = None;
-		for (line, range) in self.line_stops.iter().enumerate() {
+		for (line, l) in self.lines.iter().enumerate() {
+			let range = &l.stops;
 			for stop in &self.stops[range.start as usize..range.end as usize] {
 				let end = (stop.span, stop.end);
 				let after = || {
@@ -4197,7 +4368,7 @@ impl Paragraph {
 	/// Line `line`'s index and the x of the caret at its logical start (its
 	/// first stop's left edge without bidi), when it exists.
 	fn line_head(&self, line: usize) -> Option<(usize, f32)> {
-		let range = self.line_stops.get(line)?;
+		let range = &self.lines.get(line)?.stops;
 		let stops = self.stops.get(range.start as usize..range.end as usize)?;
 		let x = if self.bidi {
 			stops.iter().min_by_key(|s| (s.span, s.start))?.leading()
@@ -4224,7 +4395,7 @@ impl Paragraph {
 	/// line's left and right ends gives without bidi. `None` past the last
 	/// line or on a line without stops.
 	pub fn line_bounds(&self, line: usize) -> Option<((u32, usize), (u32, usize))> {
-		let range = self.line_stops.get(line)?;
+		let range = &self.lines.get(line)?.stops;
 		let stops = &self.stops[range.start as usize..range.end as usize];
 		let first = stops.iter().min_by_key(|s| (s.span, s.start))?;
 		let end = match stops.iter().find(|s| s.newline) {
@@ -4306,15 +4477,16 @@ impl Paragraph {
 	/// there (the leading edge of the text after an offset wins over the
 	/// trailing edge of the text before it, which wins over the line break).
 	fn carets(&self, line: usize, out: &mut Vec<(f32, u32, u32)>) {
-		let Some(range) = self.line_stops.get(line) else {
+		let Some(l) = self.lines.get(line) else {
 			return;
 		};
+		let range = &l.stops;
 		let stops = &self.stops[range.start as usize..range.end as usize];
 		// An offset ending this line may start the next one.
 		let next = self
-			.line_stops
+			.lines
 			.get(line + 1)
-			.map_or_default(|r| &self.stops[r.start as usize..r.end as usize]);
+			.map_or_default(|l| &self.stops[l.stops.start as usize..l.stops.end as usize]);
 		let starts = |span: u32, at: u32| {
 			stops
 				.iter()
@@ -4403,7 +4575,7 @@ impl Paragraph {
 		let mut rects = Vec::new();
 		for line_index in start.0..=end.0 {
 			let line = &self.lines[line_index];
-			let range = &self.line_stops[line_index];
+			let range = &line.stops;
 			let stops = &self.stops[range.start as usize..range.end as usize];
 			let left = stops.first().map_or_default(|s| s.x0);
 			let right = stops.iter().map(|s| s.x1).fold(left, f32::max);
@@ -4426,12 +4598,16 @@ impl Paragraph {
 		if low == high {
 			return rects;
 		}
-		for (line, range) in self.lines.iter().zip(&self.line_stops) {
+		for line in &self.lines {
+			let range = &line.stops;
 			let first = rects.len();
 			for stop in &self.stops[range.start as usize..range.end as usize] {
 				if stop.newline
 					|| stop.x1 <= stop.x0
 					|| (stop.span, stop.start) < low
+					// Where one character draws as several, all but the last
+					// are empty at its start.
+					|| (stop.span, stop.start) >= high
 					|| (stop.span, stop.end) > high
 				{
 					continue;
@@ -4469,4 +4645,41 @@ fn hit_bidi(stops: &[Stop], x: f32) -> (u32, usize) {
 		last = stop;
 	}
 	(last.span, last.right_offset() as usize)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{InlineItem, ParagraphStyle, WhiteSpace, shape};
+	use crate::{
+		bidi::Direction,
+		fonts::{Family, FontSystem, TextStyle},
+	};
+
+	#[test]
+	fn single_ltr_line_excludes_forced_breaks_and_bidi() {
+		let mut fonts = FontSystem::new();
+		let face = std::path::Path::new("tests/fixtures/GeistVariable.ttf");
+		fonts
+			.add_face("Geist", face, (100.0, 900.0), false)
+			.unwrap();
+		let style = TextStyle {
+			families: vec![Family::Named("Geist".to_owned())],
+			size: 15.0,
+			..TextStyle::default()
+		};
+		let mut single = |text: &str, para: &ParagraphStyle| {
+			let item = InlineItem::Text { text: text.to_owned(), style: style.clone(), span: 0 };
+			shape(&mut fonts, &[item], para).is_single_ltr_line()
+		};
+		let plain = ParagraphStyle::default();
+		assert!(single("hello world 123", &plain));
+		assert!(!single("hello שלום", &plain));
+
+		let pre = ParagraphStyle { white_space: WhiteSpace::Pre, ..plain.clone() };
+		assert!(single("single line", &pre));
+		assert!(!single("line 1\nline 2", &pre));
+
+		let rtl = ParagraphStyle { direction: Direction::Rtl, ..plain };
+		assert!(!single("hello", &rtl));
+	}
 }

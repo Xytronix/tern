@@ -7,22 +7,25 @@
 //! The rename field is one `input.ft-rename` floating over the row's label
 //! inside `.ft-main` (never in the row pool, so recycling can't destroy
 //! it), with `div.ft-rename-msg` under it for validation; a new entry is the
-//! same field at the row where the item will sort, with `.phantom`.
+//! same field at the row where the item will sort, with `.phantom`. The
+//! rows make room ([`Naming`]): the field's fill lets a glass window's
+//! desktop through, and would let them through too.
 
 use std::path::{Path, PathBuf};
 
 use stencil_files::{
+	model::{Flat, Tree, View},
 	ops::{Op, validate_name},
 	proto,
 };
 use stencil_kit::{InlineEdit, InlineEditAction, InlineSelection, TREE_ROW, ToastLevel};
-use stencil_ui::{EventKind, NodeId, Tag, css::Property as P};
+use stencil_ui::{EventKind, NodeId, ScrollBehavior, Tag, css::Property as P};
 use stencil_window::{
 	ClipboardData,
 	system::{DialogResult, MessageBox, MessageKind},
 };
 
-use super::{Tern, file, input};
+use super::{Tern, TreeAction, file, input};
 use crate::{
 	filetree,
 	session::{file::FileRef, hosts},
@@ -36,17 +39,20 @@ use crate::{
 #[derive(Default)]
 pub struct OpsState {
 	/// The rename field showing.
-	field:             Option<Field>,
+	field: Option<Field>,
 	/// The body's scroll listener that keeps the field over its row.
-	attached:          bool,
+	attached: bool,
 	/// Paths copied from the tree (⌘C), pasted by ⌘V.
-	copied:            Option<(hosts::HostId, Vec<PathBuf>)>,
+	copied: Option<(hosts::HostId, Vec<PathBuf>)>,
 	/// A remote trash in flight: its host and items (a "no trash" failure
 	/// offers a permanent delete).
-	trashing:          Option<(hosts::HostId, Vec<PathBuf>)>,
-	/// ⌘V waits for the pasteboard: the window's next sync reads it and
-	/// calls [`paste_clipboard`].
-	pub paste_pending: bool,
+	trashing: Option<(hosts::HostId, Vec<PathBuf>)>,
+	/// Destination held while the window reads the pasteboard for
+	/// [`paste_clipboard`].
+	pub paste_pending: Option<FileRef>,
+	/// Files waiting for the browser, ordered across download actions.
+	#[cfg(wasm)]
+	pub(in crate::view) downloads: crate::view::web_download::Queue,
 }
 
 impl OpsState {
@@ -54,18 +60,45 @@ impl OpsState {
 	pub(super) const fn is_renaming(&self) -> bool {
 		self.field.is_some()
 	}
+
+	/// What the open field asks of the rows.
+	pub(super) fn naming(&self) -> Option<Naming> {
+		self.field.as_ref().map(|f| {
+			if f.gap {
+				Naming::New(f.row, f.depth)
+			} else {
+				Naming::Rename(f.row)
+			}
+		})
+	}
+}
+
+/// Which rows give way to the open name field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Naming {
+	/// The field stands in for this row's label.
+	Rename(usize),
+	/// The field inserts a row at this index and depth.
+	New(usize, u16),
 }
 
 /// The inline name field.
 struct Field {
 	/// `input.ft-rename`.
-	input: NodeId,
+	input:    NodeId,
 	/// `div.ft-rename-msg`.
-	msg:   NodeId,
-	/// The row it floats over (a phantom: the row it pushes down).
-	row:   usize,
+	msg:      NodeId,
+	/// The row it stands at in the tree shown now ([`follow`]).
+	row:      usize,
+	/// The indentation also determines the path over a new entry.
+	depth:    u16,
+	/// Tree and row generations at which the entry's place was found.
+	revision: (u64, u64),
+	/// Whether it has a row of its own there, pushing the others down: a new
+	/// entry's, or a renamed one's that no longer shows.
+	gap:      bool,
 	/// What committing does.
-	edit:  Edit,
+	edit:     Edit,
 }
 
 /// What the field edits.
@@ -81,6 +114,8 @@ enum Edit {
 		parent: PathBuf,
 		/// A folder rather than a file.
 		dir:    bool,
+		/// The name it opened with, which places it among the rows.
+		name:   String,
 	},
 }
 
@@ -165,11 +200,23 @@ pub fn undo(app: &mut Tern, redo: bool) {
 	}
 }
 
-/// The selected folder, else the selected file's folder, else the root:
-/// the folder's row (none for the root) and path.
-fn target_dir(app: &Tern) -> Option<(Option<usize>, PathBuf)> {
+/// Auto-reveal or a pending rename may select a row while a menu is open.
+#[derive(Clone, Copy)]
+pub(super) enum Destination {
+	/// The displayed root, regardless of the selection.
+	Root,
+	/// The selected folder or file's parent, falling back to the root.
+	Cursor,
+}
+
+/// The destination folder's row (none for the root) and path.
+fn target_dir(app: &Tern, dest: Destination) -> Option<(Option<usize>, PathBuf)> {
 	let root = app.session.files.root()?;
-	let Some(i) = input::cursor(app) else {
+	let cursor = match dest {
+		Destination::Root => None,
+		Destination::Cursor => input::cursor(app),
+	};
+	let Some(i) = cursor else {
 		return Some((None, root.key.path.clone()));
 	};
 	let (_, path, dir) = super::row_path(app, i)?;
@@ -189,9 +236,9 @@ fn target_dir(app: &Tern) -> Option<(Option<usize>, PathBuf)> {
 
 /// ⌘N / ⇧⌘N: a phantom entry named `untitled` / `untitled folder` in
 /// rename mode where it will sort.
-pub fn new_entry(app: &mut Tern, dir: bool) {
+pub(super) fn new_entry(app: &mut Tern, dir: bool, dest: Destination) {
 	commit_open(app);
-	let Some((folder, parent)) = target_dir(app) else {
+	let Some((folder, parent)) = target_dir(app, dest) else {
 		return;
 	};
 	if let Some(f) = folder {
@@ -206,17 +253,41 @@ pub fn new_entry(app: &mut Tern, dir: bool) {
 	let Some(root) = app.session.files.root() else {
 		return;
 	};
-	let view = filetree::view_of(&app.session.settings.file_tree);
+	let view = filetree::view_of(&app.session);
 	let (tree, flat, _) = root.shown();
-	let (dir_node, start, end, depth) = match folder.and_then(|f| flat.get(f).map(|r| (f, r))) {
-		Some((f, row)) => (row.tail, f + 1, flat.subtree_end(f), row.depth + 1),
-		None => (tree.root(), 0, flat.len(), 0),
-	};
+	let dir_node = folder
+		.and_then(|f| flat.get(f))
+		.map_or_else(|| tree.root(), |r| r.tail);
 	let base = if dir { "untitled folder" } else { "untitled" };
 	let name = free_name(base, |n| {
 		tree.child(dir_node, n.as_bytes(), true).is_some()
 			|| tree.child(dir_node, n.as_bytes(), false).is_some()
 	});
+	let (row, depth) = new_place(tree, flat, view, folder, dir, &name);
+	let label = if dir {
+		stencil_i18n::tr!("files_carly.files_ops.new_folder_name")
+	} else {
+		stencil_i18n::tr!("files_carly.files_ops.new_file_name")
+	};
+	let edit = Edit::New { parent, dir, name: name.clone() };
+	show_field(app, row, depth, &name, &label, dir, edit);
+	reveal(app);
+}
+
+/// The row and depth at which a new entry `name` sorts in the folder on row
+/// `folder` (the root for none).
+fn new_place(
+	tree: &Tree,
+	flat: &Flat,
+	view: View,
+	folder: Option<usize>,
+	dir: bool,
+	name: &str,
+) -> (usize, u16) {
+	let (start, end, depth) = match folder.and_then(|f| flat.get(f).map(|r| (f, r))) {
+		Some((f, row)) => (f + 1, flat.subtree_end(f), row.depth + 1),
+		None => (0, flat.len(), 0),
+	};
 	let row = (start..end)
 		.find(|&k| {
 			flat.get(k).is_some_and(|r| {
@@ -224,12 +295,7 @@ pub fn new_entry(app: &mut Tern, dir: bool) {
 			})
 		})
 		.unwrap_or(end);
-	let label = if dir {
-		stencil_i18n::tr!("files_carly.files_ops.new_folder_name")
-	} else {
-		stencil_i18n::tr!("files_carly.files_ops.new_file_name")
-	};
-	show_field(app, row, depth, &name, &label, dir, Edit::New { parent, dir });
+	(row, depth)
 }
 
 /// `base`, else `base 2`, `base 3`… until `taken` says no.
@@ -318,9 +384,11 @@ fn show_field(
 	edit: Edit,
 ) {
 	let body = super::body(app);
-	let Some(main) = app.ui.parent(body) else {
+	let (Some(main), Some(root)) = (app.ui.parent(body), app.session.files.root()) else {
 		return;
 	};
+	let (tree, flat, _) = root.shown();
+	let revision = (tree.generation(), flat.generation());
 	let phantom = matches!(edit, Edit::New { .. });
 	let doc = &mut app.ui;
 	let input = doc.mount_component::<InlineEdit>(
@@ -365,13 +433,95 @@ fn show_field(
 		app.ui
 			.on(body, EventKind::Scroll, |doc, _| crate::view::defer(doc, place));
 	}
-	app.tree.ops.field = Some(Field { input, msg, row, edit });
+	app.tree.ops.field = Some(Field { input, msg, row, depth, revision, gap: phantom, edit });
+	app.ui.toggle_class(body, "naming", phantom);
 	place(app);
+	super::rows::fill(app, None);
+}
+
+/// Keeps the field at its entry as the tree changes around it, in view if it
+/// was. A renamed entry that no longer shows leaves the field a row of its
+/// own, so what was typed stays.
+pub(super) fn follow(app: &mut Tern) {
+	let (Some(field), Some(root)) = (app.tree.ops.field.as_mut(), app.session.files.root()) else {
+		return;
+	};
+	let (tree, flat, _) = root.shown();
+	// Scrolling refills the viewport too. Only a changed model needs a search.
+	let revision = (tree.generation(), flat.generation());
+	if field.revision == revision {
+		return;
+	}
+	field.revision = revision;
+	let node = |path: &Path| tree.resolve(&filetree::under_root(root, root.key.host, path)?);
+	let (at, phantom) = match &field.edit {
+		Edit::Rename { from } => {
+			let row = node(from).and_then(|n| flat.find(tree, n));
+			(row.and_then(|i| Some((i, flat.get(i)?.depth))), false)
+		},
+		Edit::New { parent, dir, name } => {
+			let view = filetree::view_of(&app.session);
+			let at = node(parent).and_then(|n| {
+				let folder = if n == tree.root() {
+					None
+				} else {
+					Some(flat.find(tree, n)?)
+				};
+				Some(new_place(tree, flat, view, folder, *dir, name))
+			});
+			(at, true)
+		},
+	};
+	let gap = phantom || at.is_none();
+	let row = at.map_or_else(|| field.row.min(flat.len()), |(row, _)| row);
+	let depth = at.map_or(field.depth, |(_, depth)| depth);
+	if (row, gap, depth) == (field.row, field.gap, field.depth) {
+		return;
+	}
+	let (input, msg, old) = (field.input, field.msg, field.row);
+	field.row = row;
+	field.gap = gap;
+	field.depth = depth;
+	let body = super::body(app);
+	let stride = super::rows::stride(app);
+	let top = old as f32 * stride - app.ui.node(body).scroll[1];
+	let shown = top > -stride && top < app.ui.client_size(body).h;
+	app.ui.style(input).var("--d", u32::from(depth));
+	app.ui.style(msg).var("--d", u32::from(depth));
+	app.ui.toggle_class(body, "naming", gap);
+	place(app);
+	if shown {
+		reveal(app);
+	}
+}
+
+/// Scrolls the field into view once the rows are laid out. A new entry's can
+/// stand past the last row, where [`super::scroll_to`] has no row to reveal.
+fn reveal(app: &mut Tern) {
+	let (Some(row), Some(items)) = (app.tree.ops.field.as_ref().map(|f| f.row), super::items(app))
+	else {
+		return;
+	};
+	let body = super::body(app);
+	let stride = super::rows::stride(app);
+	app.ui.after_layout(items, move |doc| {
+		let scroll = doc.node(body).scroll[1];
+		let top = row as f32 * stride;
+		let height = doc.client_size(body).h;
+		let inset = doc
+			.node(body)
+			.style()
+			.computed
+			.px(P::ScrollPaddingBottom, height);
+		let to = scroll.max(top + stride + inset - height).min(top);
+		doc.scroll_to(body, 0.0, to, ScrollBehavior::Instant);
+		doc.emit(items, TreeAction::RevealDone { row, focus: false });
+	});
 }
 
 /// Keeps the field over its row as the body scrolls (the field's px are the
 /// sheet's: the scroll offset goes over the zoom).
-fn place(app: &mut Tern) {
+pub(super) fn place(app: &mut Tern) {
 	let Some(f) = app.tree.ops.field.as_ref() else {
 		return;
 	};
@@ -472,7 +622,7 @@ fn commit(app: &mut Tern) {
 				);
 			}
 		},
-		Edit::New { parent, dir } => {
+		Edit::New { parent, dir, .. } => {
 			let path = proto::join(&parent, name.as_bytes());
 			let what = if dir { "folder" } else { "file" };
 			filetree::run_op(
@@ -499,6 +649,9 @@ fn close(app: &mut Tern) -> Option<Field> {
 	let field = app.tree.ops.field.take()?;
 	app.ui.remove(field.input);
 	app.ui.remove(field.msg);
+	let body = super::body(app);
+	app.ui.remove_class(body, "naming");
+	super::rows::fill(app, None);
 	Some(field)
 }
 
@@ -629,9 +782,9 @@ fn confirm_delete(app: &mut Tern, host: hosts::HostId, items: Vec<PathBuf>, why:
 			"files_carly.files_ops.delete_what_permanently",
 			what = stencil_i18n::Arg::display(&what)
 		))
-		.dismiss(phone_sheet::Dismiss::Cancel)
-		.at(phone_sheet::Detent::Medium)
-		.class("fb-confirm");
+		.confirm()
+		.class("fb-confirm")
+		.skins(&[super::FILES]);
 		phone_sheet::open(app, spec, move |app: &mut Tern, parts| {
 			let ui = &mut app.ui;
 			let body = if why == Why::NoTrash {
@@ -651,7 +804,7 @@ fn confirm_delete(app: &mut Tern, host: hosts::HostId, items: Vec<PathBuf>, why:
 				}
 			}
 			let group =
-				phone_sheet::group(ui, parts.page, &stencil_i18n::tr!("files_carly.files_ops.delete"));
+				phone_sheet::group(ui, parts.foot, &stencil_i18n::tr!("files_carly.files_ops.delete"));
 			phone_sheet::Row::new(stencil_i18n::tr!(
 				"files_carly.files_ops.delete_what",
 				what = stencil_i18n::Arg::display(&what)
@@ -767,21 +920,29 @@ fn join_paths(paths: &[PathBuf]) -> String {
 }
 
 /// ⌘V: asks for the pasteboard; [`paste_clipboard`] pastes it.
-pub const fn paste(app: &mut Tern) {
-	app.tree.ops.paste_pending = true;
+pub(super) fn paste(app: &mut Tern, dest: Destination) {
+	let Some((_, path)) = target_dir(app, dest) else {
+		return;
+	};
+	if let Some(root) = app.session.files.root() {
+		app.tree.ops.paste_pending = Some(FileRef { host: root.key.host, path });
+	}
 }
 
-/// Pastes into the selected folder (or the selected file's folder).
+/// Pastes into the folder chosen before the clipboard read.
 ///
 /// The tree's cut rows move, its copied rows copy (when the pasteboard still
 /// holds them), else the pasteboard's files (Finder) copy in on a local root.
-pub fn paste_clipboard(app: &mut Tern, data: ClipboardData) {
-	let Some((_, into)) = target_dir(app) else {
+pub fn paste_clipboard(app: &mut Tern, dest: FileRef, data: ClipboardData) {
+	let FileRef { host, path: into } = dest;
+	if app
+		.session
+		.files
+		.root()
+		.is_none_or(|root| root.key.host != host)
+	{
 		return;
-	};
-	let Some(host) = app.session.files.root().map(|r| r.key.host) else {
-		return;
-	};
+	}
 	let ours = |paths: &[PathBuf]| data.files.is_empty() || data.files == paths;
 	if let Some((h, items)) = app.session.files.cut.clone()
 		&& h == host
@@ -933,7 +1094,7 @@ pub fn insert_paths(app: &mut Tern) {
 /// ⇧⏎: `cd` into the folder (or the file's folder) in the focused terminal
 /// block when it waits at its prompt.
 pub fn cd_here(app: &mut Tern) {
-	let Some((_, dir)) = target_dir(app) else {
+	let Some((_, dir)) = target_dir(app, Destination::Cursor) else {
 		return;
 	};
 	let Some(id) = terminal(app) else {
@@ -964,7 +1125,7 @@ pub fn cd_here(app: &mut Tern) {
 
 /// ⌘T: a new tab in the folder (or the file's folder).
 pub fn new_tab_here(app: &mut Tern) {
-	let Some((_, dir)) = target_dir(app) else {
+	let Some((_, dir)) = target_dir(app, Destination::Cursor) else {
 		return;
 	};
 	app.session.new_tab_in(dir);
@@ -973,7 +1134,7 @@ pub fn new_tab_here(app: &mut Tern) {
 
 /// Split here: a shell block beside the focused one in the folder.
 pub fn split_here(app: &mut Tern) {
-	let Some((_, dir)) = target_dir(app) else {
+	let Some((_, dir)) = target_dir(app, Destination::Cursor) else {
 		return;
 	};
 	app.session.split_in(crate::layout::Axis::Row, dir);
@@ -1021,10 +1182,27 @@ pub fn upload_files(app: &mut Tern, at_cursor: bool) {
 	}
 }
 
+/// Whether the tree has a selection the current platform can download.
+#[cfg(any(desktop, wasm))]
+pub fn can_download(app: &Tern) -> bool {
+	#[cfg(desktop)]
+	{
+		download_selection(app).is_some()
+	}
+	#[cfg(wasm)]
+	{
+		if super::super::phone::on(app) {
+			super::phone::download_selection(app).is_some()
+		} else {
+			web_download_rows(app).is_some()
+		}
+	}
+}
+
 /// The selected rows of a remote tree (else the cursor row), as Download
 /// takes them; `None` on this machine's tree or with nothing selected.
 #[cfg(desktop)]
-pub fn download_selection(app: &Tern) -> Option<(hosts::HostId, Vec<crate::daemon::open::Remote>)> {
+fn download_selection(app: &Tern) -> Option<(hosts::HostId, Vec<crate::daemon::open::Remote>)> {
 	let root = app.session.files.root()?;
 	if hosts::on_this_machine(root.key.host) {
 		return None;
@@ -1056,6 +1234,60 @@ pub fn download(app: &mut Tern) {
 	}
 }
 
+/// Whether the browser can save a tree row listed as `kind`: a file or a
+/// link to one, never a folder, socket or device.
+#[cfg(wasm)]
+pub(super) const fn web_downloadable(kind: stencil_files::listing::Kind) -> bool {
+	use stencil_files::listing::Kind;
+	matches!(kind, Kind::File | Kind::SymlinkFile)
+}
+
+/// The rows Download takes on the web: the whole selection, only when every
+/// row of it is a file.
+#[cfg(wasm)]
+fn web_download_rows(app: &Tern) -> Option<Vec<usize>> {
+	let root = app.session.files.root()?;
+	let (tree, flat, _) = root.shown();
+	let mut rows = filetree::top_most(root);
+	if rows.is_empty() {
+		rows.push(input::cursor(app)?);
+	}
+	rows
+		.iter()
+		.all(|&i| {
+			flat
+				.get(i)
+				.is_some_and(|row| web_downloadable(tree.kind(row.tail)))
+		})
+		.then_some(rows)
+}
+
+/// Gives the selected files to the browser's Downloads flow.
+#[cfg(wasm)]
+pub fn download(app: &mut Tern) {
+	let files = if super::super::phone::on(app) {
+		let Some((root, picked)) = super::phone::download_selection(app) else {
+			app.system.beep();
+			return;
+		};
+		picked
+			.iter()
+			.map(|rel| FileRef { host: root.key.host, path: root.abs(rel) })
+			.collect()
+	} else {
+		let Some(rows) = web_download_rows(app) else {
+			app.system.beep();
+			return;
+		};
+		rows
+			.into_iter()
+			.filter_map(|i| super::row_path(app, i))
+			.map(|(host, path, _)| FileRef { host, path })
+			.collect()
+	};
+	crate::view::web_download::enqueue(app, files);
+}
+
 /// Space: a file glimpses (focus stays) and Space again on it closes the
 /// glimpse (Quick Look); a folder toggles.
 pub fn toggle_glimpse(app: &mut Tern, row: usize) {
@@ -1067,19 +1299,17 @@ pub fn toggle_glimpse(app: &mut Tern, row: usize) {
 		return;
 	}
 	let file = FileRef { host, path };
-	let shown = app
-		.session
-		.glimpse()
-		.and_then(|g| app.session.pane(g.pane))
-		.and_then(|p| p.file())
-		.is_some_and(|b| b.file == file);
+	// The glimpse names the file its row links to.
+	let shown = file::glimpsed(app).is_some_and(|shown| {
+		shown.host == file.host
+			&& (shown.path == file.path || shown.path == file::resolve(app, &file))
+	});
 	if shown {
 		crate::view::glimpse::escape(app);
+		super::focus_rows(app);
 	} else {
-		crate::view::glimpse::set_invoker(app, app.tree.root);
-		file::open(app, file::Open::new(file, file::Where::Glimpse));
+		super::activate(app, row, file::Where::Glimpse, false);
 	}
-	super::focus_rows(app);
 }
 
 #[cfg(test)]

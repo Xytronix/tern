@@ -130,6 +130,7 @@ export type IconName =
    | 'info'
    | 'help'
    | 'bell'
+   | 'bell-off'
    | 'shield'
    | 'shield-alert'
    | 'slash'
@@ -375,7 +376,7 @@ export type IconName =
    | 'time_spent'
    | (string & {});
 
-/** A size bound: `"<n>ch"` cells, `"<n>lines"` text lines, or a fraction of the parent. */
+/** A size: `"<n>ch"` cells, `"<n>lines"` text lines, or a fraction of the parent. */
 export type Extent = `${number}ch` | `${number}lines` | number;
 
 /** Width and height bounds. */
@@ -467,8 +468,12 @@ export interface CommonProps {
    readonly href?: string;
    readonly grow?: number;
    readonly shrink?: number;
-   /** A fraction of the parent, or `content` for the node's own size. */
-   readonly basis?: number | 'content';
+   /**
+    * The size before growing and shrinking, or `content` for the node's own
+    * size without shrinking. Children of a wrapping row with a `"<n>ch"` basis
+    * wrap by each viewer's own width.
+    */
+   readonly basis?: Extent | 'content';
    readonly min?: Bounds;
    readonly max?: Bounds;
    /** `layout` makes the node a layout-transition container: descendants with a `motionKey` glide to their new boxes. */
@@ -583,12 +588,18 @@ export interface TextProps {
    readonly sources?: boolean;
 }
 
+/** A styled match in Markdown prose or code. */
+export interface MdMark extends SpanData {
+   /** Draw this icon over the first character, keeping the original text for copying. */
+   readonly leadingIcon?: IconName;
+}
+
 /** Props of `md`. */
 export interface MdProps {
    readonly text?: string;
    /** The source is still arriving. */
    readonly stream?: boolean;
-   readonly marks?: readonly (string | SpanData)[];
+   readonly marks?: readonly (string | MdMark)[];
    /** The folder a shell code block's Run runs in (`~` the home, relative under the pane's folder); default the pane's. */
    readonly cwd?: string;
    /** `false`: shell code blocks offer no Run. */
@@ -1292,6 +1303,8 @@ export interface Decor {
    readonly to: number;
    readonly s: SpanToken;
    readonly fx?: SpanFx;
+   /** Draw this icon over the first character, keeping the original text for copying. */
+   readonly leadingIcon?: IconName;
    /** The id of an image blob the range stands for (an attachment drawn as a token): copying the range copies the image. */
    readonly blob?: string;
 }

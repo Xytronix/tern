@@ -67,7 +67,7 @@ pub enum Store {
 	///
 	/// [`Settings::browser_profiles`]: crate::settings::Settings::browser_profiles
 	Named(String),
-	/// Kept in memory only, gone with the web view.
+	/// A separate store for one view. Android requests deletion on close.
 	Private,
 	/// The agents' own ([`AGENT`]), unless the user made a profile so named.
 	Agent,
@@ -172,6 +172,16 @@ fn folder(rest: &str) -> Option<(Option<String>, PathBuf)> {
 fn folder_label(root: &Path) -> String {
 	if let Some((_, name)) = root.to_str().and_then(crate::pathlink::windows_split) {
 		return name.to_owned();
+	}
+	// A server's share is a root, named by its share.
+	if let Some((_, share)) = root
+		.to_str()
+		.filter(|path| path.starts_with(r"\\"))
+		.and_then(|path| path.trim_end_matches(['/', '\\']).rsplit_once(['/', '\\']))
+		&& !share.is_empty()
+		&& !share.contains(':')
+	{
+		return share.to_owned();
 	}
 	root
 		.file_name()

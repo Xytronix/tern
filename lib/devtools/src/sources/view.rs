@@ -190,13 +190,7 @@ impl Panel {
 				<div ref={&mut empty}/>
 			</div>
 		);
-		let tabs = ui.mount_component::<Tabs<()>>(
-			main_root,
-			Tabs::<()>::default()
-				.label(tr!("sources.open_files"))
-				.class("dt-src-tabs")
-				.tab_class("dt-src-tab"),
-		);
+		let tabs = ui.mount_component::<Tabs<()>>(main_root, file_tabs());
 		ui.insert_before(main_root, tabs, Some(head));
 		ui.on_action::<TabsAction>(tabs, |doc, action| {
 			let action = action.clone();
@@ -367,7 +361,8 @@ pub(crate) fn tick(ui: &mut UiDocument, dt: &mut FrontState, now: f64) -> bool {
 	let Some(file) = p.active.and_then(|i| p.files.get_mut(i)) else {
 		return false;
 	};
-	let busy = file.code.tick(ui, now, true);
+	let window = ui.window_focused();
+	let busy = file.code.tick(ui, now, window);
 	if file
 		.code
 		.with_view(ui, |_, view| view.laid_out())
@@ -502,6 +497,14 @@ fn open(ui: &mut UiDocument, dt: &mut FrontState, key: Key) -> Option<usize> {
 	Some(i)
 }
 
+fn file_tabs() -> Tabs<()> {
+	Tabs::<()>::default()
+		.label(tr!("sources.open_files"))
+		.class("dt-src-tabs")
+		.tab_class("dt-src-tab")
+		.bare(true)
+}
+
 /// Rebuilds the open-file strip while preserving the editor panes.
 fn render_tabs(ui: &mut UiDocument, p: &mut Panel) {
 	let items = p
@@ -517,15 +520,7 @@ fn render_tabs(ui: &mut UiDocument, p: &mut Panel) {
 		.active
 		.and_then(|i| p.files.get(i))
 		.map_or_else(String::new, |file| file.id.to_string());
-	ui.patch_component::<Tabs<()>>(
-		p.tabs,
-		Tabs::<()>::default()
-			.tabs(items)
-			.selected(selected)
-			.label(tr!("sources.open_files"))
-			.class("dt-src-tabs")
-			.tab_class("dt-src-tab"),
-	);
+	ui.patch_component::<Tabs<()>>(p.tabs, file_tabs().tabs(items).selected(selected));
 	for (index, file) in p.files.iter_mut().enumerate() {
 		let Some(tab) = tab_button(ui, p.tabs, &file.id.to_string()) else {
 			continue;

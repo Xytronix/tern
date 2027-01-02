@@ -8,13 +8,11 @@
 //! started again unless helpers keep dying young ([`Attempts`]), and a tray
 //! attached while the setting is off is told to quit. The loop never reads
 //! the setting: a watch of `settings.json` reads it on its own thread when
-//! the file changes and notes the loop ([`Note::TrayIcon`]). Only a
+//! the file changes and notes the loop ([`super::Note::HostPolicies`]). Only a
 //! `tern daemon` process serving its user's own socket in a graphical
 //! session has a helper ([`Tray::of`]); a daemon inside another program
 //! never starts any ([`Tray::none`]).
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use std::sync::Arc;
 use std::{
 	io,
 	path::{Path, PathBuf},
@@ -22,11 +20,6 @@ use std::{
 	time::{Duration, Instant},
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use stencil_os::watch::FileWatch;
-
-#[cfg(doc)]
-use super::Note;
 use super::{
 	ClientKind, Daemon, Reply,
 	wire::{QUICK_LEVEL, Show, TRAY_LEVEL},
@@ -34,11 +27,6 @@ use super::{
 
 /// How often the daemon looks whether its helper still runs.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
-
-/// How long `settings.json` rests after a change before it is read: a
-/// save replaces it once, an editor may write it in pieces.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-const SETTLE: Duration = Duration::from_millis(200);
 
 /// How long a helper runs before its end stops counting against the next
 /// start: one that lived this long showed its icon.
@@ -86,9 +74,9 @@ impl Attempts {
 
 /// The daemon's tray helper.
 pub(super) struct Tray {
-	/// The executable and the socket a helper is started with; `None`: this
-	/// daemon starts none.
-	launch:    Option<(PathBuf, PathBuf)>,
+	/// The executable a helper is started with; `None`: this daemon starts
+	/// none.
+	launch:    Option<PathBuf>,
 	/// The helper started last and when, until it is seen to have exited.
 	helper:    Option<(Child, Instant)>,
 	/// The helpers that ended young.
@@ -103,24 +91,19 @@ pub(super) struct Tray {
 	/// Settings › Sessions › Show in the menu bar, as `settings.json` last
 	/// said.
 	wanted:    bool,
-	/// Watches `settings.json` for that setting.
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	_watch:    Option<FileWatch>,
 }
 
 impl Tray {
 	/// No helper, ever: a daemon inside another program (tests, stand-ins).
 	pub(super) const fn none() -> Self {
 		Self {
-			launch: None,
-			helper: None,
-			attempts: Attempts { failed: 0, next: None },
-			looked: None,
+			launch:    None,
+			helper:    None,
+			attempts:  Attempts { failed: 0, next: None },
+			looked:    None,
 			dismissed: None,
-			retired: false,
-			wanted: false,
-			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-			_watch: None,
+			retired:   false,
+			wanted:    false,
 		}
 	}
 
@@ -131,17 +114,18 @@ impl Tray {
 	/// icon) in a graphical session ([`graphical`]), as the
 	/// executable this process runs now, while the setting is on: `wanted`
 	/// as the daemon read its settings starting up, then as a watch of
-	/// `settings.json` tells the loop through `notes`
-	/// ([`Note::TrayIcon`]). In a macOS bundle Tern's helper app `Tern Tray`
+	/// `settings.json` tells the loop ([`super::Note::HostPolicies`]).
+	/// In a macOS bundle Tern's helper app `Tern Tray`
 	/// runs it, `tern-tray` ([`stencil_platform::helper_program`]): the tray
 	/// uses `AppKit`, so run as Tern.app it would check in with Launch Services
 	/// as Tern, and opening Tern would activate it instead of opening a window.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	pub(super) fn of(socket: &Path, wanted: bool, notes: &Arc<super::Notes>) -> Self {
-		let own = stencil_os::user::Env::current()
-			.path(crate::daemon::SOCKET_ENV)
-			.is_none()
-			&& crate::daemon::socket_path().as_deref() == Some(socket);
+	pub(super) fn of(socket: &Path, wanted: bool) -> Self {
+		let own = crate::daemon::is_own_daemon(
+			socket,
+			stencil_os::user::Env::current(),
+			crate::daemon::elevated(),
+		);
 		let launch = (own && graphical())
 			.then(std::env::current_exe)
 			.and_then(|exe| {
@@ -152,10 +136,9 @@ impl Tray {
 			})
 			.map(|exe| {
 				let tern = <crate::view::Tern as stencil_window::App>::identity();
-				(stencil_platform::helper_program(&tern, &exe), socket.to_path_buf())
+				stencil_platform::helper_program(&tern, &exe)
 			});
-		let watch = launch.as_ref().and_then(|_| watch_setting(notes));
-		Self { launch, wanted, _watch: watch, ..Self::none() }
+		Self { launch, wanted, ..Self::none() }
 	}
 
 	/// The setting is `on` now: the loop's next look
@@ -243,10 +226,10 @@ impl Daemon {
 		if attached.is_some() || tray.helper.is_some() || !tray.attempts.may_start(now) {
 			return;
 		}
-		let Some((exe, socket)) = &tray.launch else {
+		let Some(exe) = &tray.launch else {
 			return;
 		};
-		match launch(exe, socket) {
+		match launch(exe) {
 			Ok(child) => {
 				tracing::info!(pid = child.id(), "tray helper started");
 				tray.helper = Some((child, now));
@@ -348,37 +331,29 @@ impl Daemon {
 	}
 }
 
-/// Watches `settings.json` for the tray setting: each time the file
-/// changes it is read on the watch's own thread and the loop told what it
-/// says ([`Note::TrayIcon`]). `None` when it cannot be watched: the helper
-/// then follows what the daemon read starting up.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn watch_setting(notes: &Arc<super::Notes>) -> Option<FileWatch> {
-	let path = crate::settings::file()?;
-	let notes = Arc::clone(notes);
-	let watch = stencil_os::watch::files(SETTLE, move |_| {
-		notes.send(super::Note::TrayIcon(crate::settings::Settings::saved_tray_icon()));
-	})
-	.inspect_err(|error| tracing::warn!(error = %error, "cannot watch the settings for the tray"))
-	.ok()?;
-	watch.add(&path);
-	Some(watch)
-}
-
-/// Starts `exe`'s `tern tray` for the daemon on `socket`, as the daemon
-/// itself is started (`client::start_daemon`): no stdio, on Unix its own
-/// process group, on Windows no console.
-///
-/// # Errors
-/// When the process cannot start.
-fn launch(exe: &Path, socket: &Path) -> io::Result<Child> {
+/// `exe`'s `tern tray`, with no stdio. It finds this daemon as windows do
+/// ([`crate::daemon::socket_path`]), for only the user's own daemon starts
+/// one ([`Tray::of`]). [`crate::daemon::SOCKET_ENV`] stays unset: a daemon
+/// or window the helper starts would inherit it, and that daemon would take
+/// itself for one moved elsewhere and show no tray.
+fn helper_command(exe: &Path) -> Command {
 	let mut command = Command::new(exe);
 	command
 		.arg("tray")
-		.env(crate::daemon::SOCKET_ENV, socket)
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
 		.stderr(Stdio::null());
+	command
+}
+
+/// Starts `exe`'s `tern tray` ([`helper_command`]) as the daemon itself is
+/// started (`client::start_daemon`): on Unix in its own process group, on
+/// Windows with no console.
+///
+/// # Errors
+/// When the process cannot start.
+fn launch(exe: &Path) -> io::Result<Child> {
+	let mut command = helper_command(exe);
 	#[cfg(unix)]
 	{
 		use std::os::unix::process::CommandExt as _;
@@ -475,6 +450,52 @@ mod tests {
 		assert!(!attempts.may_start(now + Duration::from_secs(3600)), "never again");
 	}
 
+	/// A daemon the tray helper starts inherits the helper's environment: it
+	/// shows a tray again on the user's own socket, elevated or not, and one
+	/// moved with [`crate::daemon::SOCKET_ENV`] shows none.
+	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	#[test]
+	fn a_daemon_the_helper_starts_shows_a_tray_of_its_own() {
+		use std::ffi::{OsStr, OsString};
+
+		use stencil_os::user::Env;
+
+		use crate::daemon::{SOCKET_ENV, is_own_daemon, own_socket_path_in};
+
+		let user = |key: &str| match key {
+			"USERNAME" => Some(OsString::from("alice")),
+			"HOME" => Some(OsString::from("/home/alice")),
+			"XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+			_ => None,
+		};
+		let command = helper_command(Path::new("tern"));
+		// The daemon's environment, with what the command changes in it.
+		let helper = |key: &str| match command.get_envs().find(|(name, _)| *name == key) {
+			Some((_, value)) => value.map(OsStr::to_owned),
+			None => user(key),
+		};
+		for elevated in [false, true] {
+			let own = own_socket_path_in(Env::new(&user), elevated).expect("the user's own socket");
+			if cfg!(windows) {
+				let pipe = if elevated {
+					r"\\.\pipe\tern-alice-admin"
+				} else {
+					r"\\.\pipe\tern-alice"
+				};
+				assert_eq!(own, Path::new(pipe));
+			}
+			assert!(is_own_daemon(&own, Env::new(&helper), elevated), "elevated: {elevated}");
+			let moved = |key: &str| {
+				if key == SOCKET_ENV {
+					Some(own.clone().into_os_string())
+				} else {
+					user(key)
+				}
+			};
+			assert!(!is_own_daemon(&own, Env::new(&moved), elevated), "moved, elevated: {elevated}");
+		}
+	}
+
 	/// Connection `conn` of `daemon` says hello as `kind` for window key
 	/// `window` (with an `identity`: through the network service); its
 	/// frames arrive on the receiver.
@@ -493,6 +514,7 @@ mod tests {
 			window: window.to_owned(),
 			fresh: false,
 			every: false,
+			native: false,
 		};
 		daemon.note(Note::Request(conn, hello));
 		heard(&rx);

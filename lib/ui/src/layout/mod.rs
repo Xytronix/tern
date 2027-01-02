@@ -11,7 +11,9 @@
 //!   relative to its layout parent's border-box origin (pre-transform,
 //!   pre-scroll), in CSS px; the layout parent is [`layout_parent`] (the DOM
 //!   parent, except `position: fixed` boxes, which are relative to the root at
-//!   viewport coordinates, and nodes inside inline formatting contexts);
+//!   viewport coordinates, and nodes inside inline formatting contexts); an
+//!   absolute box whose containing block is an inline element, which has no
+//!   box, has the IFC holder for its layout parent;
 //! - an inline element (`display: inline`) has no box of its own: its content
 //!   is part of the nearest block ancestor's [`InlineLayout`] (the IFC root)
 //!   and its fragments come from [`InlineLayout::span_rects`]; atomic inline
@@ -211,7 +213,9 @@ pub struct InlineLayout {
 	/// element; runs whose span is an element (the holder's strut or the
 	/// ellipsis) use that element's style.
 	pub spans:     Vec<NodeId>,
-	/// Content origin of the formatting context inside the owner's border box.
+	/// Content origin of the formatting context inside the owner's border box:
+	/// where the lines are placed from, so past the content edge when it holds
+	/// the offset of a centered or right-aligned line.
 	pub origin:    Vec2,
 	/// Inline elements with their span ranges and box edges.
 	elements:      Vec<inline::InlineElement>,
@@ -247,6 +251,25 @@ impl InlineLayout {
 		};
 		inline::index_fragments(&mut layout);
 		layout
+	}
+
+	/// Lays out other content in place of this one's: [`Self::new`] in the
+	/// existing buffers.
+	fn replace(
+		&mut self,
+		paragraph: Rc<text::Paragraph>,
+		spans: &[NodeId],
+		origin: Vec2,
+		elements: &[inline::InlineElement],
+	) {
+		self.origin = origin;
+		self.spans.clear();
+		self.spans.extend_from_slice(spans);
+		self.elements.clear();
+		self.elements.extend_from_slice(elements);
+		self.paragraph = paragraph;
+		self.stop_bounds.set(None);
+		inline::index_fragments(self);
 	}
 
 	/// The top-left and bottom-right corners of the union of the
@@ -351,6 +374,8 @@ pub struct LayoutState {
 	calcs:         convert::Calcs,
 	/// Converted styles recent boxes share ([`tree::SharedStyle`]).
 	shared:        tree::StyleShare,
+	/// Reusable item and track buffers for the layout algorithms.
+	scratch:       stencil_layout::Scratch,
 }
 
 impl LayoutState {

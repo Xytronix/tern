@@ -16,10 +16,11 @@ use super::{
 	sign_in::auth_need,
 };
 use crate::{
+	agy,
 	composer::Attachment,
 	model::{self, Entry, Tone, User},
 	osc, prompt,
-	transcript::{End, now_ms},
+	transcript::{Carry, End, now_ms},
 	view::dock::{Delivery, Queued},
 };
 
@@ -30,6 +31,8 @@ pub(super) struct Steer {
 	/// The images the agent got, for its user card.
 	pub(super) images: Vec<Option<String>>,
 	pub(super) media:  Vec<model::Attachment>,
+	/// What was sent, for a later rewind once the agent takes it.
+	pub(super) sent:   Vec<acp::ContentBlock>,
 	/// How many prompts ahead of the follow-ups were queued before it.
 	pub(super) before: usize,
 }
@@ -93,6 +96,9 @@ pub(super) struct Gate {
 	pub(super) steers:   bool,
 	/// A refused steer asked for a sign-in, which the queue waits for.
 	pub(super) owed:     bool,
+	/// The submission is a command the agent runs only as a prompt of its
+	/// own, or goes behind one ([`App::held`]).
+	pub(super) held:     bool,
 }
 
 impl Gate {
@@ -100,8 +106,9 @@ impl Gate {
 	/// unanswered steer: while one is out, and while there is no session,
 	/// submissions queue. A new turn waits for the settings the chat set to
 	/// land. A running turn takes one that interrupts as a steer when the
-	/// agent supports them, else stops for it; a follow-up, and anything
-	/// while the turn is already stopping, waits for it to end.
+	/// agent supports them, else stops for it; a follow-up, a command the
+	/// agent wouldn't run from a steer with what is sent after it, and
+	/// anything while the turn is already stopping, waits for it to end.
 	pub(super) const fn lane(self, delivery: Delivery) -> Lane {
 		if !self.session || self.steering {
 			return Lane::Queue;
@@ -116,7 +123,7 @@ impl Gate {
 		if self.stopping || matches!(delivery, Delivery::FollowUp) {
 			Lane::Queue
 		} else if self.steers {
-			Lane::Steer
+			if self.held { Lane::Queue } else { Lane::Steer }
 		} else {
 			Lane::Interrupt
 		}
@@ -270,6 +277,19 @@ impl App {
 		}
 	}
 
+	/// Rejects a blank draft before taking it; empty Enter still controls the
+	/// queue.
+	pub(super) fn submit_draft(&mut self, ui: &mut Ui, delivery: Delivery) {
+		if !self.draft.composer.text.is_empty()
+			&& self.draft.composer.text.trim().is_empty()
+			&& self.draft.composer.attachments().is_empty()
+		{
+			return;
+		}
+		let text = self.draft.composer.take();
+		self.submit(ui, &text, delivery);
+	}
+
 	/// Sends what the user wrote with the composer's images: a local command
 	/// runs here; else it goes where [`Gate::lane`] says for `delivery`. An
 	/// empty submit that interrupts while a turn runs and prompts are queued
@@ -277,7 +297,8 @@ impl App {
 	pub(super) fn submit(&mut self, ui: &mut Ui, raw: &str, delivery: Delivery) {
 		let text = raw.trim();
 		if text.is_empty() && self.draft.composer.attachments().is_empty() {
-			if delivery == Delivery::Interrupt
+			if raw.is_empty()
+				&& delivery == Delivery::Interrupt
 				&& self.prompts.turn.is_some()
 				&& !self.prompts.queue.is_empty()
 			{
@@ -292,8 +313,10 @@ impl App {
 			text: text.to_owned(),
 			attachments: self.draft.composer.take_attachments(),
 			delivery,
+			held: delivery == Delivery::Interrupt && self.held(text),
 		};
-		match self.gate().lane(delivery) {
+		let gate = Gate { held: prompt.held, ..self.gate() };
+		match gate.lane(delivery) {
 			Lane::Steer => self.steer(prompt),
 			Lane::Interrupt => {
 				enqueue(&mut self.prompts.queue, prompt);
@@ -320,8 +343,11 @@ impl App {
 	fn gate(&self) -> Gate {
 		Gate {
 			// A promptly edited message must not reach the old session while
-			// its replacement is still opening.
-			session:  self.session.id.is_some() && !self.opening_session(),
+			// its replacement is still opening; a prompt waits while the
+			// agent's program is gone (Restart reopens the session first).
+			session:  self.session.id.is_some()
+				&& self.agent.client.is_some()
+				&& !self.opening_session(),
 			settling: self.settling(),
 			turn:     self.prompts.turn.is_some(),
 			stopping: self.prompts.turn.as_ref().is_some_and(|t| t.stopping),
@@ -332,6 +358,8 @@ impl App {
 				.as_ref()
 				.is_some_and(|init| ext::steering(init) || ext::prompt_steering(init)),
 			owed:     self.sign_in.owed,
+			// About a submission: [`App::submit`] fills it in.
+			held:     false,
 		}
 	}
 
@@ -345,6 +373,37 @@ impl App {
 			.is_some_and(|init| !ext::steering(init) && ext::prompt_steering(init))
 	}
 
+	/// Whether `text` waits for the running turn to end instead of steering
+	/// into it ([`Gate::held`]): a slash command for an agent that runs none
+	/// from a steer (Codex passes steered text to the model unparsed), and
+	/// what is sent while such a command, or a prompt behind it, still waits.
+	/// `/plan`, then `design X`, plans X.
+	fn held(&self, text: &str) -> bool {
+		let Some(init) = self.agent.init.as_ref() else {
+			return false;
+		};
+		if ext::steers_commands(init) {
+			return false;
+		}
+		let queue = &self.prompts.queue;
+		if queue[..ahead(queue)].last().is_some_and(|q| q.held) {
+			return true;
+		}
+		let Some(name) = text
+			.strip_prefix('/')
+			.and_then(|rest| rest.split_whitespace().next())
+		else {
+			return false;
+		};
+		let commands = &self.transcript.session.commands;
+		if commands.is_empty() {
+			return ext::codex_builtin(name);
+		}
+		commands
+			.iter()
+			.any(|command| !command.name.starts_with('$') && command.name.eq_ignore_ascii_case(name))
+	}
+
 	/// Whether a `session/prompt` is in flight. An agent steered with another
 	/// prompt answers the one before it at once: only the last answer ends
 	/// the turn.
@@ -354,7 +413,7 @@ impl App {
 
 	/// `text` and `attachments` as prompt blocks for this agent, with a
 	/// notice when images had to stay behind.
-	fn build(&mut self, text: &str, attachments: Vec<Attachment>) -> prompt::Prompt {
+	pub(super) fn build(&mut self, text: &str, attachments: Vec<Attachment>) -> prompt::Prompt {
 		let none = acp::PromptCapabilities::default();
 		let caps = self.agent.caps().map_or(&none, |c| &c.prompt_capabilities);
 		let mut built = prompt::build(text, &self.launch.cwd, attachments, caps);
@@ -394,10 +453,14 @@ impl App {
 			return;
 		}
 		let request = ext::SteerRequest::new(session, built.blocks);
-		let before = ahead(&self.prompts.queue);
-		self.prompts.steering =
-			Some(Steer { prompt, images: built.images, media: built.media, before });
 		self.request(ext::STEERING, &request, Pending::Steer);
+		self.prompts.steering = Some(Steer {
+			prompt,
+			images: built.images,
+			media: built.media,
+			sent: request.prompt,
+			before: ahead(&self.prompts.queue),
+		});
 	}
 
 	/// Sends `prompt` as another `session/prompt` while the turn runs. The
@@ -416,6 +479,7 @@ impl App {
 		});
 		let request = acp::PromptRequest::new(session, built.blocks);
 		self.request(acp::AGENT_METHOD_NAMES.session_prompt, &request, Pending::Prompt(None));
+		self.transcript.keep_files(request.prompt);
 	}
 
 	/// The agent answered the steer: taken, it joins the transcript (its own
@@ -431,10 +495,38 @@ impl App {
 				attachments: steer.media,
 				..User::live(steer.prompt.text, steer.images, now_ms())
 			});
+			self.transcript.keep_files(steer.sent);
 		} else {
 			steer.requeue(&mut self.prompts.queue);
 		}
 		self.drain_queue(ui);
+	}
+
+	/// What goes ahead of `new` in a session that began without the
+	/// conversation before it ([`Transcript::rewind_context`]): for Antigravity
+	/// as much as it reads along.
+	///
+	/// [`Transcript::rewind_context`]: crate::transcript::Transcript::rewind_context
+	pub(super) fn earlier_messages(&self, new: &prompt::Prompt) -> Vec<acp::ContentBlock> {
+		let room = if self.antigravity() {
+			agy::REWOUND_PROMPT.saturating_sub(new.text_len())
+		} else {
+			usize::MAX
+		};
+		let none = acp::PromptCapabilities::default();
+		let limits = &self.agent.images;
+		let client = self.agent.client.as_ref();
+		self.transcript.rewind_context(&Carry {
+			room,
+			caps: self.agent.caps().map_or(&none, |c| &c.prompt_capabilities),
+			images: ext::ImageLimits {
+				max_bytes:  limits.max_bytes,
+				max_images: limits
+					.max_images
+					.map(|max| max.saturating_sub(new.images.len())),
+			},
+			terminal: &|id: &str| Some(client?.terminal(id)?.output.to_owned()),
+		})
 	}
 
 	/// Sends `prompt` as `session/prompt`.
@@ -446,19 +538,22 @@ impl App {
 		if built.blocks.is_empty() {
 			return;
 		}
-		if let Some(history) = self.transcript.rewind_context() {
-			built.blocks.insert(0, history);
-		}
+		let mut blocks = self.earlier_messages(&built);
+		let earlier = blocks.len();
+		blocks.append(&mut built.blocks);
 		self.transcript.submit_user(User {
 			attachments: built.media,
 			..User::live(prompt.text.clone(), built.images, now_ms())
 		});
-		let request = acp::PromptRequest::new(session, built.blocks);
+		let request = acp::PromptRequest::new(session, blocks);
 		self.request(
 			acp::AGENT_METHOD_NAMES.session_prompt,
 			&request,
 			Pending::Prompt(Some(prompt.text)),
 		);
+		self
+			.transcript
+			.keep_files(request.prompt.into_iter().skip(earlier));
 		self.index_session(None);
 		self.prompts.turn = Some(Turn {
 			started:   Instant::now(),

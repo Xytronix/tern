@@ -150,10 +150,6 @@ pub enum FontAction {
 /// or not, and operators a coding font may join into ligatures.
 const CODE_SPECIMEN: &str = "0O 1lI {} -> <= != =>";
 
-/// The most families [`FontPicker::suggest`] lists: a list showing each in
-/// its own face loads every one.
-pub const SUGGESTIONS: usize = 40;
-
 /// A picker's state, on its input.
 struct PickerState {
 	/// What it is.
@@ -267,16 +263,16 @@ impl FontPicker {
 	}
 
 	/// The families `fonts` has for the family at byte `caret` of `text`
-	/// (all of them, in order, when it names none or one of them), at most
-	/// [`SUGGESTIONS`], each with the text a pick of it leaves: a stacked
-	/// editor's suggestions, where no dropdown fits.
+	/// (all of them, in order, when it names none or one of them), each with
+	/// the text a pick of it leaves: a stacked editor's suggestions, where no
+	/// dropdown fits. Laying a family's name out in its own face loads that
+	/// font, so a list of them lays out only the rows near view.
 	pub fn suggest(self, fonts: &FontSystem, text: &str, caret: usize) -> Vec<(FamilyInfo, String)> {
 		let families = ordered(fonts.families(), self.kind);
 		let (range, name) = entry(text, caret, self.list);
 		let rows = rows(&families, self.kind, name);
 		rank(name, &rows)
 			.into_iter()
-			.take(SUGGESTIONS)
 			.map(|(i, _)| {
 				let family = families[i].clone();
 				let mut picked = text.to_owned();
@@ -469,7 +465,7 @@ fn contains(name: &str, needle: &[char]) -> Option<(u8, Vec<usize>)> {
 		.unzip();
 	let start = key.windows(needle.len()).position(|w| w == needle)?;
 	let first = at[start];
-	let tier = if start == 0 {
+	let tier = if first == at[0] {
 		0
 	} else {
 		let (prev, this) = (chars[first - 1], chars[first]);
@@ -1243,5 +1239,17 @@ mod tests {
 				assert_eq!(rows[hits[0].0].label, "Işık Sans", "{query}");
 			}
 		});
+	}
+
+	#[test]
+	fn a_match_from_inside_a_name_s_first_character_ranks_as_its_start() {
+		// `İ` lowercases to `i` and a combining dot, which the query starts with.
+		let families = ["Mİsk", "İsk Sans"].map(|name| family(name, false));
+		let rows = rows(&families, FontKind::Text, "");
+		let hits: Vec<_> = rank("\u{307}s", &rows)
+			.into_iter()
+			.map(|(i, m)| (rows[i].label.as_str(), m.hits))
+			.collect();
+		assert_eq!(hits, [("İsk Sans", vec![0, 1]), ("Mİsk", vec![1, 2])]);
 	}
 }

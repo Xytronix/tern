@@ -4,24 +4,25 @@
 //!
 //! The column (`.tn-inspector`) hangs just outside the stage (`left:100%`,
 //! the Files pane's mirror, `stage.css`) and the stage gives up its width
-//! as an inline `margin-right`, so it keeps the stage's top and bottom
-//! under every layout's bars and the panes' percentages lay out beside it.
+//! as an inline `margin-right` ([`super::stage::make_room`]), so it keeps
+//! the stage's top and bottom under every layout's bars and the panes'
+//! percentages lay out beside it. A Files pane on the right stands beyond
+//! it: the inspector stays beside its chat, and Files stays put as the
+//! inspector folds.
 //! The host stays empty for [`super::inspector::sync`] to fill; its resize
 //! edge is a sibling (`.tn-insp-grip`): dragged to change the width,
 //! double-clicked back to the default, ← and → while it has the keys.
 //!
-//! **When it shows.** The setting turns it on
-//! ([`Settings::agent_inspector`](crate::settings::Settings), off by
-//! default: Settings › Appearance › Programs, the palette); while it is
-//! off, nothing of it is in the window. It then shows while the focused pane
-//! is an omp chat with the tray ([`super::inspector::available`], where the
-//! tab bar also offers to hide it) and the chat keeps at least
-//! [`MIN_INSPECTOR_CHAT`] beside the narrowest inspector ([`fit`]). Folded
-//! anywhere else (the phone shell, an embedded or quick terminal, a block
-//! that is no omp chat, a narrow window), the setting and the width stay as
-//! they are and it comes back as the context does. The width
-//! ([`Settings::inspector_width`](crate::settings::Settings)) is what the
-//! user asked for; a narrower window narrows the column without changing it.
+//! **When it shows.** The window's Agent Inspector toggle turns it on
+//! (off by default: Settings › Appearance › Programs, the palette). While
+//! on, it shows if the focused pane is an omp chat with the tray
+//! ([`super::inspector::available`], where the tab bar offers to hide it)
+//! and the chat keeps at least [`MIN_INSPECTOR_CHAT`] beside the narrowest
+//! inspector ([`fit`]). Folded anywhere else (the phone shell, an embedded
+//! or quick terminal, a block that is no omp chat, a narrow window), the
+//! toggle and width stay as they are and it comes back as the context does.
+//! The width is what the user asked for; a narrower window narrows the
+//! column without changing it.
 //!
 //! **When it renders.** [`Dock`]'s reaction runs after the stage on every
 //! presentation and on screen-only ones too (omp's tray arrives as output),
@@ -30,7 +31,14 @@
 //! did not change. Folding never takes the keys from the grid; it gives
 //! them back when they were in the column.
 
-use stencil_ui::{EventKind, Key, NodeId, PointerButton, css::Property as P, ui};
+use stencil_kit::motion::{flip_spring, presented};
+use stencil_ui::{
+	EventKind, Key, NodeId, PointerButton,
+	anim::{AnimId, Fill},
+	css::Property as P,
+	gfx::Rect,
+	ui,
+};
 
 use super::{
 	Tern,
@@ -45,12 +53,13 @@ const KEY_STEP: i16 = 16;
 #[derive(Clone, Copy, Debug)]
 struct Grip {
 	/// Viewport `x` where the drag started.
-	x0:   f32,
+	x0:    f32,
 	/// The column's width when the drag started (px).
-	w0:   u16,
-	/// [`crate::settings::Settings::inspector_width`] before the drag
-	/// (restored when it is canceled).
-	prev: u16,
+	w0:    u16,
+	/// The width asked for before the drag.
+	prev:  u16,
+	/// The width asked for by the current drag.
+	width: u16,
 }
 
 impl Grip {
@@ -71,16 +80,19 @@ impl Grip {
 #[derive(Debug, Default)]
 pub struct Dock {
 	/// `.tn-inspector`, the host [`super::inspector::sync`] fills.
-	host:  NodeId,
+	host:   NodeId,
 	/// `.tn-insp-grip`, the resize edge beside it.
-	grip:  NodeId,
+	grip:   NodeId,
 	/// The stage's width without the column (px, as last laid out; 0 before
 	/// the first layout).
-	full:  f32,
+	full:   f32,
 	/// The room the column takes (px; 0 while folded) and the pane it shows.
-	shown: Option<(u64, u16)>,
+	shown:  Option<(u64, u16)>,
 	/// Active drag of the resize edge.
-	drag:  Option<Grip>,
+	drag:   Option<Grip>,
+	/// The travel of the column and its resize edge beside a Files pane
+	/// sliding on the right ([`ride`]).
+	travel: [Option<AnimId>; 2],
 }
 
 impl Reaction for Dock {
@@ -152,7 +164,7 @@ pub(in crate::view) fn install(app: &mut Tern) {
 		ev.prevent();
 		ev.stop();
 		super::defer(doc, move |app| {
-			let asked = app.session.settings.inspector_width;
+			let asked = app.session.window_chrome().inspector_width;
 			let shown = app.insp_dock.shown.map_or(asked, |(_, w)| w);
 			set_width(app, stepped(asked, shown, step));
 		});
@@ -173,6 +185,37 @@ pub fn room(app: &Tern) -> f32 {
 	app.insp_dock.shown.map_or(0.0, |(_, w)| f32::from(w))
 }
 
+/// Where the column shows (viewport px), a travel under way ([`ride`])
+/// ending there; `None` while folded.
+pub fn stand(app: &mut Tern) -> Option<Rect> {
+	app.insp_dock.shown?;
+	let host = app.insp_dock.host;
+	let shown = presented(&app.ui, host).map(|p| p.rect);
+	for anim in std::mem::take(&mut app.insp_dock.travel)
+		.into_iter()
+		.flatten()
+	{
+		app.ui.anim_cancel(anim);
+	}
+	Some(shown.unwrap_or_else(|| app.ui.rect(host).raw()))
+}
+
+/// Has the column and its resize edge travel from where the column stood
+/// (`from`, [`stand`]) into their place over `ms`.
+///
+/// On the spring of the stage's panes beside them: a Files pane on the right
+/// took its room beyond the column or gave it back.
+pub fn ride(app: &mut Tern, from: Rect, ms: f64) {
+	let Dock { host, grip, .. } = app.insp_dock;
+	let dx = from.x - app.ui.rect(host).raw().x;
+	let spring = super::stage::glide_spring(ms);
+	app.insp_dock.travel = [host, grip].map(|node| {
+		let to = app.ui.rect(node).raw();
+		flip_spring(&mut app.ui, node, to.translate(dx, 0.0), to, spring, Fill::None)
+			.map(|(anim, _)| anim)
+	});
+}
+
 /// Whether keyboard focus is in the column or on its resize edge.
 pub fn has_focus(app: &Tern) -> bool {
 	let Dock { host, grip, .. } = app.insp_dock;
@@ -184,15 +227,14 @@ pub fn has_focus(app: &Tern) -> bool {
 /// Turns the column on or off and saves it (the palette's Show/Hide Agent
 /// Inspector, the tab bar's toggle, the inspector's own close button).
 pub fn toggle(app: &mut Tern) {
-	app.session.settings.agent_inspector = !app.session.settings.agent_inspector;
-	app.session.save_settings();
+	app.change_chrome(|c| c.agent_inspector = !c.agent_inspector);
 	sync(app);
 	app.render();
 }
 
 /// What the toggles do now: "Hide Agent Inspector" while it is on.
 pub fn toggle_label(app: &Tern) -> std::borrow::Cow<'static, str> {
-	if app.session.settings.agent_inspector {
+	if app.session.window_chrome().agent_inspector {
 		stencil_i18n::tr!("core.inspector_dock.hide")
 	} else {
 		stencil_i18n::tr!("core.inspector_dock.show")
@@ -231,10 +273,17 @@ fn fit(want: u16, full: f32, share: f32) -> Option<u16> {
 	Some(want.clamp(min, max).min(cap))
 }
 
+/// The width requested by the current drag, or the window's saved width.
+fn asked_width(app: &Tern) -> u16 {
+	app.insp_dock
+		.drag
+		.map_or(app.session.window_chrome().inspector_width, |g| g.width)
+}
+
 /// The pane the column shows for and its width, or `None` where it folds.
-/// Reads the tray only while the setting is on.
+/// Reads the tray only while the toggle is on.
 fn wanted(app: &Tern) -> Option<(u64, u16)> {
-	if !app.session.settings.agent_inspector || !supported(app) || app.insp_dock.full <= 0.0 {
+	if !app.session.window_chrome().agent_inspector || !supported(app) || app.insp_dock.full <= 0.0 {
 		return None;
 	}
 	let pane = app.session.focus_id()?;
@@ -242,7 +291,7 @@ fn wanted(app: &Tern) -> Option<(u64, u16)> {
 	if !super::inspector::available(app, pane) {
 		return None;
 	}
-	fit(app.session.settings.inspector_width, app.insp_dock.full, share).map(|w| (pane, w))
+	fit(asked_width(app), app.insp_dock.full, share).map(|w| (pane, w))
 }
 
 /// Places the column where it is wanted, then has it render.
@@ -258,9 +307,7 @@ fn sync(app: &mut Tern) {
 	}
 }
 
-/// Gives the column its room beside the stage (`None`: folds it). A margin,
-/// not a custom property: a custom property changing on the stage restyles
-/// every element under it, a margin restyles the stage alone.
+/// Gives the column its room beside the stage (`None`: folds it).
 fn place(app: &mut Tern, want: Option<(u64, u16)>) {
 	let Dock { host, grip, .. } = app.insp_dock;
 	let was_room = app.insp_dock.shown.map(|(_, w)| w);
@@ -280,10 +327,7 @@ fn place(app: &mut Tern, want: Option<(u64, u16)>) {
 	}
 	app.insp_dock.shown = want;
 	if room != was_room {
-		let stage = app.stage.root();
-		app.ui
-			.style(stage)
-			.set(P::MarginRight, room.map_or(0.0, f32::from));
+		super::stage::make_room(app);
 		if let Some(w) = room {
 			app.ui.style(host).set(P::Width, f32::from(w));
 			app.ui.set_attr(grip, "aria-valuenow", u32::from(w));
@@ -295,8 +339,7 @@ fn place(app: &mut Tern, want: Option<(u64, u16)>) {
 	if folds {
 		super::inspector::hide(&mut app.ui, host);
 	}
-	if !on && let Some(drag) = app.insp_dock.drag.take() {
-		app.session.settings.inspector_width = drag.prev;
+	if !on && app.insp_dock.drag.take().is_some() {
 		app.ui.remove_class(grip, "dragging");
 		let html = app.ui.root();
 		app.ui.remove_class(html, "tn-insp-drag");
@@ -310,7 +353,7 @@ fn place(app: &mut Tern, want: Option<(u64, u16)>) {
 /// Shows the tab bar's hide button while the setting is on and the focused
 /// pane is an omp chat the column can stand beside.
 fn sync_toggles(app: &mut Tern) {
-	let offered = app.session.settings.agent_inspector
+	let offered = app.session.window_chrome().agent_inspector
 		&& supported(app)
 		&& app
 			.session
@@ -341,12 +384,9 @@ fn stepped(asked: u16, shown: u16, step: i16) -> u16 {
 
 /// Keeps a new width (within [`INSPECTOR_WIDTH_RANGE`]) and places the
 /// column at it, as far as the chat beside it lets it.
-fn set_width(app: &mut Tern, width: u16) {
+pub(in crate::view) fn set_width(app: &mut Tern, width: u16) {
 	let width = width.clamp(INSPECTOR_WIDTH_RANGE.0, INSPECTOR_WIDTH_RANGE.1);
-	if app.session.settings.inspector_width != width {
-		app.session.settings.inspector_width = width;
-		app.session.save_settings();
-	}
+	app.change_chrome(|c| c.inspector_width = width);
 	sync(app);
 	app.render();
 }
@@ -356,7 +396,8 @@ fn grip_down(app: &mut Tern, x: f32, current: NodeId) {
 	let Some((_, w)) = app.insp_dock.shown else {
 		return;
 	};
-	app.insp_dock.drag = Some(Grip { x0: x, w0: w, prev: app.session.settings.inspector_width });
+	let width = app.session.window_chrome().inspector_width;
+	app.insp_dock.drag = Some(Grip { x0: x, w0: w, prev: width, width });
 	app.ui.set_pointer_capture(current);
 	app.ui.add_class(current, "dragging");
 	let html = app.ui.root();
@@ -371,16 +412,16 @@ fn grip_move(app: &mut Tern, x: f32) {
 	};
 	// A float casts saturating: a drag past either end stops at the range.
 	let width = (f32::from(grip.w0) + (grip.x0 - x)).round() as u16;
-	app.session.settings.inspector_width =
-		width.clamp(INSPECTOR_WIDTH_RANGE.0, INSPECTOR_WIDTH_RANGE.1);
+	let width = width.clamp(INSPECTOR_WIDTH_RANGE.0, INSPECTOR_WIDTH_RANGE.1);
+	app.insp_dock.drag = Some(Grip { width, ..grip });
 	let want = wanted(app);
 	// A drag never folds the column: past what the chat allows it stops.
-	if want.is_some() && app.insp_dock.shown != want {
+	if let Some((pane, _)) = want
+		&& app.insp_dock.shown != want
+	{
 		place(app, want);
-		if let Some((pane, _)) = want {
-			let host = app.insp_dock.host;
-			super::inspector::sync(app, host, pane);
-		}
+		let host = app.insp_dock.host;
+		super::inspector::sync(app, host, pane);
 	}
 }
 
@@ -393,16 +434,13 @@ fn grip_up(app: &mut Tern, current: NodeId, cancel: bool) {
 	app.ui.remove_class(current, "dragging");
 	let html = app.ui.root();
 	app.ui.remove_class(html, "tn-insp-drag");
-	let reached = app.insp_dock.shown.map_or(grip.w0, |(_, w)| w);
-	app.session.settings.inspector_width = grip.prev;
-	set_width(
-		app,
-		if cancel {
-			grip.prev
-		} else {
-			grip.keeps(reached)
-		},
-	);
+	if cancel {
+		sync(app);
+		app.render();
+	} else {
+		let reached = app.insp_dock.shown.map_or(grip.w0, |(_, w)| w);
+		set_width(app, grip.keeps(reached));
+	}
 }
 
 #[cfg(test)]
@@ -448,7 +486,7 @@ mod tests {
 	fn a_window_holding_the_column_back_keeps_the_width_asked_for() {
 		// Asked for 480, shown 300: a press on the edge that moves nothing
 		// and ← change neither; a drag and → take what is shown.
-		let grip = Grip { x0: 900.0, w0: 300, prev: 480 };
+		let grip = Grip { x0: 900.0, w0: 300, prev: 480, width: 480 };
 		assert_eq!(grip.keeps(300), 480);
 		assert_eq!(grip.keeps(290), 290);
 		assert_eq!(stepped(480, 300, KEY_STEP), 480);

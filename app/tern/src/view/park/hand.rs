@@ -774,7 +774,8 @@ fn lay(app: &mut Tern) {
 				0
 			} else {
 				let label = p.label();
-				let title = p.mark().map_or(label.as_str(), |m| m.title);
+				let mark = p.mark();
+				let title = mark.as_ref().map_or(label.as_str(), |m| m.title.as_ref());
 				lines(&digest.line, [&label, title], wide)
 			};
 			Entry { pane, group: digest.group, height: height(digest, n) }
@@ -896,10 +897,10 @@ fn place_cards(doc: &mut Document, session: &Session, hand: &Hand, pile: &pile::
 }
 
 /// Caption shared by a visible card and the live preview, read from the pane.
-fn caption<'a>(s: &Session, p: &'a Pane, label: &'a str) -> (&'a str, Cow<'a, str>) {
+fn caption<'a>(s: &Session, p: &'a Pane, label: &'a str) -> (Cow<'a, str>, Cow<'a, str>) {
 	match p.mark() {
-		Some(mark) => (mark.code, Cow::Borrowed(mark.title)),
-		None => (label, Cow::Owned(s.place(p).label)),
+		Some(mark) => (mark.code, mark.title),
+		None => (Cow::Borrowed(label), Cow::Owned(s.place(p).label)),
 	}
 }
 
@@ -914,7 +915,7 @@ fn face_card(
 	let label = p.label();
 	let (name, sub) = caption(s, p, &label);
 	let mark = p.mark();
-	let title = mark.map_or(label.as_str(), |m| m.title);
+	let title = mark.as_ref().map_or(label.as_str(), |m| m.title.as_ref());
 	let n = lines(&digest.line, [&label, title], width);
 	doc.toggle_class(node, "pk-l0", n == 0);
 	doc.toggle_class(node, "pk-l2", n == 2);
@@ -943,7 +944,7 @@ fn face_card(
 			<div class="pk-fr pk-tf">
 				<div class="pk-th">
 					<span class="pk-ti">{deck::IconStack(&tile)}</span>
-					<span class="pk-n">{name}</span>
+					<span class="pk-n">{&*name}</span>
 					<span class="pk-at">{&digest.at}</span>
 				</div>
 				<div class="pk-tt">{sub}</div>
@@ -971,7 +972,7 @@ fn face_card(
 						<span class="pk-ticks" aria-hidden="true">
 							for (i, &tick) in digest.trail.iter().enumerate(), key = i {
 								<i class={reach(tick)} class:bad={tick.went == Went::Wrong}
-									class:now={i + 1 == digest.trail.len() && tick.went == Went::Running}/>
+									class:now={p.alive() && i + 1 == digest.trail.len() && tick.went == Went::Running}/>
 							}
 						</span>
 						<span class="pk-calls">{(digest.calls > 0).then(|| tr!("blocks.park.call_count", count = digest.calls))}</span>
@@ -1003,7 +1004,7 @@ fn face_card(
 			</div>
 			<div class="pk-bk pk-tb" aria-hidden="true">
 				<span class="pk-ic">{deck::Face(&icon)}</span>
-				<span class="pk-n">{name}</span>
+				<span class="pk-n">{&*name}</span>
 			</div>
 		</div>
 	);

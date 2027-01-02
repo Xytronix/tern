@@ -108,16 +108,16 @@
 //! directory, under its saved screen and scrollback (without the prompt a
 //! shell sat at; omp transcripts as read-only surfaces): any pane with an
 //! accepted OSC 7577 record resumes that program verbatim (including omp's
-//! `--restore`); otherwise an agent pane whose session file is still there runs
-//! its command again with `--resume`, and every other pane starts a login shell
-//! that reopens its chat or restartable command at its first prompt.
-//! A program whose directory is not there (an unmounted drive or checkout)
-//! runs nowhere else: a login shell at home stands in, saying so, and the
-//! pane is saved as it was kept until the directory is back, when its
-//! program starts there in its place (`server::persist`); a command its
-//! user runs in that shell keeps the shell instead.
-//! It offers each saved structure to the next window of its key, the login
-//! shells marked restored.
+//! `--restore`), a `tern acp` chat in the running Tern; otherwise an agent pane
+//! whose session file is still there runs its command again with `--resume`,
+//! and every other pane starts a login shell that reopens its chat or
+//! restartable command at its first prompt. A program whose directory is not
+//! there (an unmounted drive or checkout) runs nowhere else: a login shell at
+//! home stands in, saying so, and the pane is saved as it was kept until the
+//! directory is back, when its program starts there in its place
+//! (`server::persist`); a command its user runs in that shell keeps the shell
+//! instead. It offers each saved structure to the next window of its key, the
+//! login shells marked restored.
 //!
 //! # Upgrades
 //!
@@ -164,7 +164,7 @@
 //!
 //! The daemon shows itself in the menu bar or system tray through a helper
 //! process, `tern tray`, which it starts itself (never a window): this
-//! executable with [`SOCKET_ENV`] naming the daemon's socket, while
+//! executable with [`SOCKET_ENV`] unset, as the daemon's own is, while
 //! Settings › Sessions › Show in the menu bar (`tray_icon`) is on, the
 //! daemon is its user's own (`tern daemon` on [`socket_path`] with
 //! [`SOCKET_ENV`] unset; an in-process stand-in, a daemon beside it on
@@ -251,7 +251,10 @@
 //! without echoing it) comes as
 //! [`Reply::PasswordInput`](wire::Reply::PasswordInput) after the
 //! histories and whenever it changes, so windows protect the keystrokes
-//! typed into it.
+//! typed into it. A window at [`wire::FOREGROUND_LEVEL`] also hears which
+//! program is in front of a pane's terminal
+//! ([`Reply::Foreground`](wire::Reply::Foreground)) with the pane's sync and
+//! whenever it changes, for its plugins.
 //!
 //! A window at [`wire::PULL_LEVEL`] (42) pulls the screens instead, so the
 //! one the user looks at comes first and a reconnect costs only what it
@@ -590,27 +593,41 @@
 //! goes to the window its `block` lives in: the one whose `open` answered
 //! with it, until a `close` of it succeeds; else to the focused window of
 //! the script's key, else that key's window that said hello last, else the
-//! same among every key's (a JSON script always says the first window's
-//! key, though its pane may show in another window or the first may be
-//! closed). With no such window on this machine, the op goes to a client
+//! same among every key's. For a JSON script, the key is the current window
+//! of the `open` owner, then that of the pane that launched the script
+//! (identified from the socket peer), else the first window. With no
+//! such window on this machine, the op goes to a client
 //! on another machine that runs browser ops (from
 //! [`wire::REMOTE_BROWSERS_LEVEL`] on; a desktop Tern attached over `tern
 //! remote serve` says so while this host's pages load through it) and
 //! shows the session the op belongs to, the window key of the pane its
-//! `owner` names, else the script's: the one showing that pane, else the
-//! focused one, else the one that said hello last; one showing another
+//! `owner` names, else the pane that launched the JSON script, else the
+//! script's key: the one showing that pane, else the focused one, else
+//! the one that said hello last; one showing another
 //! session never gets it. There the window runs it on this host's blocks
 //! alone, in this daemon's ids (`crate::view::automation`). Remote clients
 //! never send ops: only this machine's scripts drive browsers, so a client
-//! cannot drive another client's pages through this daemon. With no
-//! window the op fails at once (`no_window`), and a window
+//! cannot drive another client's pages through this daemon.
+//!
+//! A script picks the window itself, for the logins of its pages, with two
+//! ops the daemon handles. `{"op":"clients"}` answers `{"ok":{"epoch",
+//! "clients"}}`: this run of the daemon and every connected client that runs
+//! browser ops, whichever session it shows.
+//! `{"op":"on_client","epoch","conn","request":OP}` relays `OP` to client
+//! `conn` alone, never falling back to another: `epoch` must be this run's
+//! (connection numbers start over with the daemon), the client must show the
+//! session the op belongs to, and `OP`'s `block` must not live in another
+//! window. Anything else fails with `no_window`, a local window of another
+//! key included.
+//!
+//! With no window the op fails at once (`no_window`), and a window
 //! leaving fails the ops it held (`window_closed`). The daemon never times
 //! an op out: callers do. What the ops do is the window's
 //! (`crate::view::automation`): `open` floats a browser picture in picture
 //! over the block `owner` names (as `TERN_PANE` does) without taking focus
 //! (or, with `how`, docks a focused browser block beside, below or over it,
 //! refused as `unsupported` for a web page of a pane on this machine while
-//! web links open in the default browser),
+//! links to it open in the default browser),
 //! `blocks` lists every browser block of the window (the user's too), and
 //! the rest drive the page of the `block` they name, any browser block.
 //!
@@ -736,6 +753,8 @@ pub mod client;
 pub mod copy;
 #[cfg(native)]
 pub mod ctl;
+#[cfg(unix)]
+pub mod demo;
 pub mod git;
 pub mod identity;
 #[cfg(native)]
@@ -767,6 +786,8 @@ mod scope;
 pub mod script;
 #[cfg(native)]
 mod server;
+#[cfg(native)]
+pub(crate) use server::save_image;
 pub mod sqlite;
 #[cfg(native)]
 mod state;
@@ -805,12 +826,24 @@ pub use state::{handoff_token, own_acp, read_state, state_dir, window_journals};
 use state::{held_marker, is_held};
 use stencil_os::user::Env;
 use stencil_platform::Agent;
+#[cfg(windows)]
+use transport::sid::elevated;
 #[cfg(native)]
 pub use whoami::main as whoami;
 
 /// Environment variable naming the daemon's socket (tests, several
 /// daemons side by side).
 pub const SOCKET_ENV: &str = "TERN_DAEMON_SOCKET";
+
+/// Turns launch words into a command line for a pane's shell, using POSIX
+/// quoting for shells without a known flavor. A single word is shell text.
+#[cfg(native)]
+pub(crate) fn shell_command_line(shell: &str, words: &[String]) -> Option<String> {
+	match state::Flavor::of(shell) {
+		Some(flavor) => flavor.command_line(words),
+		None => crate::browse::command_line(words),
+	}
+}
 
 /// The quick terminal's window key.
 ///
@@ -856,23 +889,47 @@ pub const LOGIN: Agent = Agent::login("login", &["daemon", "--login"]);
 /// its state apart (`tern-%USERNAME%-admin.state`); the two never attach to
 /// each other's daemon.
 pub fn socket_path() -> Option<PathBuf> {
-	let env = Env::current();
-	let path = socket_path_in(env)?;
-	#[cfg(windows)]
-	if env.path(SOCKET_ENV).is_none() && transport::sid::elevated() {
-		let mut name = path.into_os_string();
-		name.push("-admin");
-		return Some(PathBuf::from(name));
+	Env::current().path(SOCKET_ENV).or_else(own_socket_path)
+}
+
+/// Where the user's own daemon listens: [`socket_path`] unmoved by
+/// [`SOCKET_ENV`].
+fn own_socket_path() -> Option<PathBuf> {
+	own_socket_path_in(Env::current(), elevated())
+}
+
+/// [`own_socket_path`] for a process in `env`, `elevated` or not.
+fn own_socket_path_in(env: Env<'_>, elevated: bool) -> Option<PathBuf> {
+	let path = default_socket_path_in(env)?;
+	if !elevated {
+		return Some(path);
 	}
-	Some(path)
+	let mut name = path.into_os_string();
+	name.push("-admin");
+	Some(PathBuf::from(name))
+}
+
+/// Whether this process runs elevated, which only Windows tells apart.
+#[cfg(not(windows))]
+const fn elevated() -> bool {
+	false
+}
+
+/// Whether a `tern daemon` on `socket`, started in `env`, is its user's own:
+/// the one that shows a tray ([module docs](self#tray)).
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn is_own_daemon(socket: &std::path::Path, env: Env<'_>, elevated: bool) -> bool {
+	env.path(SOCKET_ENV).is_none() && own_socket_path_in(env, elevated).as_deref() == Some(socket)
 }
 
 /// [`socket_path`] for `env`: the network service finds a user's daemon
 /// from that user's login environment.
 pub fn socket_path_in(env: Env<'_>) -> Option<PathBuf> {
-	if let Some(path) = env.path(SOCKET_ENV) {
-		return Some(path);
-	}
+	env.path(SOCKET_ENV).or_else(|| default_socket_path_in(env))
+}
+
+/// [`socket_path_in`] unmoved by [`SOCKET_ENV`].
+pub(crate) fn default_socket_path_in(env: Env<'_>) -> Option<PathBuf> {
 	if cfg!(windows) {
 		let user = env.var("USERNAME")?;
 		return Some(PathBuf::from(format!(r"\\.\pipe\tern-{}", user.display())));
@@ -929,9 +986,13 @@ pub fn release() {
 /// it; `None` when they are not, and one may start.
 #[cfg(desktop)]
 pub(crate) fn held_refusal(socket: &std::path::Path, host: &str) -> Option<String> {
-	held_on(socket).then(|| {
-		format!("Sessions on {host} were stopped there. Open Tern on it to start them again.")
-	})
+	held_on(socket).then(|| held_message(host))
+}
+
+/// The same refusal whether the service or the account's child found the hold.
+#[cfg(desktop)]
+fn held_message(host: &str) -> String {
+	format!("Sessions on {host} were stopped there. Open Tern on it to start them again.")
 }
 
 /// A browser automation error answer ([module docs](self#browser-automation)):
@@ -965,13 +1026,20 @@ pub fn private_socket(dir: &std::path::Path) -> PathBuf {
 	dir.join("daemon.sock")
 }
 
+/// `daemon --remote-login` found the account's sessions held.
+#[cfg(native)]
+const HELD_EXIT: u8 = 3;
+
 /// `tern daemon [--socket PATH] [--handoff PATH] [--login]`: serves until
 /// nothing needs it. `tern daemon stop [--socket PATH]` stops the one
 /// serving there for its user instead ([`cli::stop`]).
 ///
 /// `--handoff` names what the image before an upgrade in place left this
 /// one (the daemon passes it to itself); `--login` (what [`LOGIN`] runs)
-/// starts the daemon on the socket unless one answers there, and exits.
+/// starts the daemon on the socket unless one answers there, and exits. The
+/// system service's logins run `--remote-login` (serves unless the account's
+/// sessions are held) and `--remote-upgrade` (has an older daemon there
+/// become this build, and exits: [`remote::upgrade_own`]).
 /// The daemon exits when no window is attached and no
 /// program runs, when a window asks it to stop, or (on Unix) on
 /// SIGTERM, SIGHUP or SIGINT, which exit with 128 plus the signal after the
@@ -982,12 +1050,18 @@ pub fn main() -> ExitCode {
 	let mut socket = None;
 	let mut handoff = None;
 	let mut login = false;
+	let mut remote_login = false;
+	#[cfg(all(unix, hosts))]
+	let mut remote_upgrade = false;
 	let mut stop = false;
 	while let Some(arg) = args.next() {
 		match arg.as_str() {
 			"--socket" => socket = args.next().map(PathBuf::from),
 			"--handoff" => handoff = args.next().map(PathBuf::from),
 			"--login" => login = true,
+			"--remote-login" => remote_login = true,
+			#[cfg(all(unix, hosts))]
+			"--remote-upgrade" => remote_upgrade = true,
 			"stop" => stop = true,
 			other => {
 				stencil_trace::errln!(
@@ -1011,10 +1085,27 @@ pub fn main() -> ExitCode {
 	if login {
 		return start_at_login(&socket);
 	}
+	#[cfg(all(unix, hosts))]
+	if remote_upgrade {
+		remote::upgrade_own(&socket);
+		return ExitCode::SUCCESS;
+	}
 	// launchd starts the launch agent in `/`; whatever started it, the
 	// daemon's helpers inherit the home directory.
 	if let Err(error) = std::env::set_current_dir(crate::session::home_dir()) {
 		tracing::warn!(error = %error, "cannot work from the home directory");
+	}
+	// Only the child has the account's credentials, environment and final
+	// working directory. Check before serving would clear the marker.
+	if remote_login && let Some(marker) = held_marker(&socket) {
+		match state::check_held(&marker) {
+			Ok(true) => return ExitCode::from(HELD_EXIT),
+			Ok(false) => {},
+			Err(error) => {
+				tracing::error!(error = %error, "cannot check for stopped sessions");
+				return ExitCode::FAILURE;
+			},
+		}
 	}
 	// Typed keys and the output they bring wait on the daemon's threads:
 	// they run in the class they ask for even when a window, not launchd,

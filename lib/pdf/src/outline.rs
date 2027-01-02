@@ -13,6 +13,9 @@ use crate::{
 const MAX_OUTLINE_DEPTH: usize = 64;
 const MAX_OUTLINE_NODES: usize = 65_536;
 const MAX_TREE_DEPTH: usize = 64;
+/// Above the Roman numeral range, use decimal for alphabetic labels too:
+/// PDF repeats a single letter once per group of 26, even for a large `/St`.
+const MAX_STYLED_PAGE_NUMBER: u32 = 3999;
 
 /// How a PDF destination positions and scales the target page view (ISO 32000-1
 /// §12.3.2.2).
@@ -90,26 +93,30 @@ pub struct OutlineItem {
 
 /// Parses a PDF destination object (explicit array, dictionary with `/D`, or
 /// named destination).
+///
+/// Returns `None` when `/D` dictionaries form a cycle or nest deeper than
+/// [`MAX_TREE_DEPTH`].
 pub(crate) fn parse_destination(
 	obj: &Object,
 	xref: &XRef,
 	page_refs: &HashMap<ObjRef, usize>,
 	named_dests: Option<&HashMap<String, Destination>>,
 ) -> Option<Destination> {
-	let resolved = xref.resolve(obj).ok()?;
-	match resolved.as_ref() {
-		Object::Name(name) => Some(resolve_named_dest(name.as_ref(), named_dests)),
-		Object::String(bytes) => {
-			let key = decode_pdf_string(bytes);
-			Some(resolve_named_dest(&key, named_dests))
-		},
-		Object::Dict(dict) => {
-			let inner = dict.get("D")?;
-			parse_destination(inner, xref, page_refs, named_dests)
-		},
-		Object::Array(arr) => parse_explicit_dest_array(arr, xref, page_refs),
-		_ => None,
+	let mut resolved = xref.resolve(obj).ok()?;
+	for depth in 0..=MAX_TREE_DEPTH {
+		let inner = match resolved.as_ref() {
+			Object::Name(name) => return Some(resolve_named_dest(name.as_ref(), named_dests)),
+			Object::String(bytes) => {
+				let key = decode_pdf_string(bytes);
+				return Some(resolve_named_dest(&key, named_dests));
+			},
+			Object::Array(arr) => return parse_explicit_dest_array(arr, xref, page_refs),
+			Object::Dict(dict) if depth < MAX_TREE_DEPTH => xref.resolve(dict.get("D")?).ok()?,
+			_ => return None,
+		};
+		resolved = inner;
 	}
+	None
 }
 
 fn resolve_named_dest(
@@ -509,7 +516,7 @@ fn walk_number_tree(
 }
 
 fn to_roman(mut n: u32, upper: bool) -> String {
-	if n == 0 || n >= 4000 {
+	if n == 0 || n > MAX_STYLED_PAGE_NUMBER {
 		return n.to_string();
 	}
 	const TABLE: &[(u32, &str)] = &[
@@ -540,6 +547,9 @@ fn to_roman(mut n: u32, upper: bool) -> String {
 fn to_alpha(n: u32, upper: bool) -> String {
 	if n == 0 {
 		return String::new();
+	}
+	if n > MAX_STYLED_PAGE_NUMBER {
+		return n.to_string();
 	}
 	let zero_based = n - 1;
 	let count = (zero_based / 26) as usize + 1;

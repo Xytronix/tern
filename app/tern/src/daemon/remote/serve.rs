@@ -71,6 +71,7 @@ use super::{
 	install, profile,
 	relay::{default_infra, user_agent},
 	service::Service,
+	user_keys::UserKeys,
 };
 use crate::daemon::identity::{self, sanitize};
 
@@ -88,8 +89,8 @@ mod update;
 /// [`tailscale::TIMEOUT`](stencil_net::tailscale::TIMEOUT)); beyond them
 /// clients fall back to SSH keys.
 const MAX_WHOIS: usize = 4;
-/// How long the service gives its relay link to come up before it says
-/// why not (startup does not wait for it).
+/// How long the service gives its relay link to come up, at startup and
+/// after each loss, before it says why not (startup does not wait for it).
 const RELAY_UP: Duration = Duration::from_secs(10);
 /// How long a silent connection lives (clients keep alive every second).
 const IDLE: Duration = Duration::from_secs(30);
@@ -101,16 +102,16 @@ enum Mode {
 	/// ([`crate::settings::Settings::share_sessions`]).
 	User {
 		/// The user.
-		account:    Account,
+		account: Account,
 		/// Who may act as them.
-		policy:     Policy,
-		/// Their `authorized_keys`.
-		authorized: PathBuf,
+		policy:  Policy,
+		/// The keys that log in.
+		keys:    UserKeys,
 		/// The service's state directory: its "Connect from mobile" offers
 		/// ([`pair`](super::pair)).
-		state:      PathBuf,
+		state:   PathBuf,
 		/// Where it connects for a login (`--access`'s `forward`).
-		forward:    Forward,
+		forward: Forward,
 	},
 	/// Root: any user the policy (re-read per connection) allows, through a
 	/// real login.
@@ -162,7 +163,7 @@ impl Server {
 		Service {
 			version: crate::VERSION.to_owned(),
 			commit: crate::commit().unwrap_or_default().to_owned(),
-			target: crate::update::target().to_owned(),
+			target: crate::service::target().to_owned(),
 			#[cfg(unix)]
 			system: matches!(self.mode, Mode::System { .. }),
 			#[cfg(windows)]
@@ -189,9 +190,30 @@ struct Args {
 	/// `--relay`, `--relay-ca`: the relay clients with no direct way reach
 	/// the service through (none with `--relay none`).
 	relay:           Infra,
+	/// Whether `--relay` was given.
+	named_relay:     bool,
 	/// How the service finds addresses to offer: no STUN servers with
 	/// `--no-stun`, no router port mapping with `--no-portmap`.
 	punch:           PunchConfig,
+}
+
+impl Args {
+	/// Holds a user's own service to
+	/// [`Settings::relay`](crate::settings::Settings::relay) off: no relay, no
+	/// STUN server, no router port mapping.
+	///
+	/// # Errors
+	/// What to print: `--relay` named a relay, which the setting refuses, also
+	/// when a running service starts again because the setting changed.
+	fn keep_off_relay(&mut self) -> Result<(), String> {
+		if self.named_relay && self.relay.relay.is_some() {
+			return Err(stencil_i18n::tr!("daemon.remote_serve.relay_off").into_owned());
+		}
+		self.relay = Infra::none();
+		self.punch.stun_servers = Some(Vec::new());
+		self.punch.portmap = false;
+		Ok(())
+	}
 }
 
 /// The variable naming the service's state directory when `--state-dir`
@@ -398,6 +420,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 		authorized_keys: None,
 		state_dir:       None,
 		relay:           default_infra(),
+		named_relay:     false,
 		punch:           PunchConfig::for_server(),
 	};
 	let mut ca = None;
@@ -423,6 +446,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 			"--state-dir" => out.state_dir = Some(PathBuf::from(value()?)),
 			"--relay" => {
 				let value = value()?;
+				out.named_relay = true;
 				out.relay.relay = if value == "none" {
 					None
 				} else {
@@ -463,7 +487,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 ///
 /// # Errors
 /// What to print: the file cannot be read, or holds no certificate.
-fn relay_ca(path: &Path) -> Result<CertificateDer<'static>, String> {
+pub(super) fn relay_ca(path: &Path) -> Result<CertificateDer<'static>, String> {
 	let why = |error: String| format!("--relay-ca: {}: {error}", path.display());
 	let bytes = std::fs::read(path).map_err(|e| why(e.to_string()))?;
 	let cert = if bytes.starts_with(b"-----BEGIN") {
@@ -604,9 +628,10 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		);
 		ExitCode::FAILURE
 	};
-	let args = match parse(args) {
+	let mut args = match parse(args) {
 		Ok(args) => args,
 		Err(error) => {
+			tracing::error!(error = %error, "remote server startup failed");
 			errln!(
 				"{}",
 				stencil_i18n::tr!(
@@ -617,6 +642,22 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			return ExitCode::from(2);
 		},
 	};
+	// A user's own service goes by their relay setting; the system service
+	// (root) does not read it.
+	let allowed = args.user.then(super::relay::allowed);
+	if allowed == Some(false)
+		&& let Err(error) = args.keep_off_relay()
+	{
+		errln!(
+			"{}",
+			stencil_i18n::tr!(
+				"daemon.remote_serve.serve_2",
+				error = stencil_i18n::Arg::display(&error),
+			)
+		);
+		errln!("{}", stencil_i18n::tr!("daemon.remote_serve.see_help"));
+		return ExitCode::from(2);
+	}
 	#[cfg(unix)]
 	let mode = if args.user {
 		user_mode(&args)
@@ -653,10 +694,12 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		},
 	};
 	// Found before any install renames this executable aside.
-	let takes = std::env::current_exe()
+	let exe = std::env::current_exe()
 		.and_then(|exe| exe.canonicalize())
-		.ok()
-		.and_then(|exe| super::update::updatable(&exe))
+		.ok();
+	let takes = exe
+		.as_deref()
+		.and_then(super::update::updatable)
 		.map(|install| {
 			if args.user {
 				Takes::Build(install)
@@ -732,6 +775,11 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			proxy: args.relay.proxy.clone(),
 			user_agent: Some(user_agent()),
 		});
+		// A user's own service follows their settings; the system's has none.
+		let mut finds = args.punch;
+		if args.user && finds.stun_servers.is_none() {
+			finds.stun_servers = super::relay::stun_servers(&crate::settings::Settings::load());
+		}
 		// The link lives as long as the endpoint: until the service stops.
 		let punch::Bound { endpoint, link, direct, punch } = match gate::bind_dual_stack(
 			config,
@@ -739,7 +787,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			DEFAULT_PORT,
 			relaying,
 			Candidates::Interfaces,
-			args.punch,
+			finds,
 		) {
 			Ok(bound) => bound,
 			Err(error) => {
@@ -805,11 +853,28 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			accept_loop(Arc::clone(&server), endpoint.clone(), Some(direct)),
 			tracing::debug_span!("remote_accept"),
 		));
-		tokio::select! {
-			() = asked => {},
-			() = server.updates.restart.now.notified() => {},
+		// A user's own service whose setting changed starts again, to serve as
+		// it says now. An update being installed restarts it by itself.
+		let turned = async {
+			let (Some(was), Some(exe)) = (allowed, exe) else {
+				return std::future::pending().await;
+			};
+			loop {
+				super::relay::changed_from(was).await;
+				if !server.updates.restart.busy() {
+					return exe;
+				}
+				// The update's own restart picks the setting up; should it
+				// fail, look again.
+				server.updates.restart.failed.notified().await;
+			}
+		};
+		let turned = tokio::select! {
+			() = asked => None,
+			() = server.updates.restart.now.notified() => None,
+			exe = turned => Some(exe),
 			_ = accepting => return Err(ExitCode::FAILURE),
-		}
+		};
 		tracing::info!("remote server stopping");
 		errln!("{}", stencil_i18n::tr!("daemon.remote_serve.serve_stopping"));
 		tracing::Instrument::instrument(
@@ -822,8 +887,17 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		if let Some(link) = &link {
 			link.stop();
 		}
-		let again = server.updates.restart.exe.lock().take();
-		Ok(again)
+		let updated = server.updates.restart.exe.lock().take();
+		Ok(updated
+			.map(|exe| {
+				let why =
+					stencil_i18n::tr!("daemon.remote_serve_update.serve_starting_again_updated_build");
+				(exe, why)
+			})
+			.or_else(|| {
+				let why = stencil_i18n::tr!("daemon.remote_serve.relay_changed");
+				turned.map(|exe| (exe, why))
+			}))
 	});
 	// The endpoint, the connections and every task go with the runtime
 	// (and on Windows the control pipe after them): what starts next finds
@@ -832,7 +906,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	#[cfg(windows)]
 	drop(held);
 	match served {
-		Ok(Some(exe)) => start_again(&exe),
+		Ok(Some((exe, why))) => start_again(&exe, &why),
 		Ok(None) => ExitCode::SUCCESS,
 		Err(code) => code,
 	}
@@ -858,13 +932,10 @@ fn user_mode(args: &Args) -> Result<(Mode, PathBuf), String> {
 		},
 		None => (Policy::own_keys(&account.name), Forward::default()),
 	};
-	let authorized = args
-		.authorized_keys
-		.clone()
-		.unwrap_or_else(|| account.home.join(".ssh").join("authorized_keys"));
 	let dir = state_dir(true, args.state_dir.as_deref())
 		.ok_or("no config directory for the host key; pass --state-dir DIR")?;
-	Ok((Mode::User { account, policy, authorized, state: dir.clone(), forward }, dir))
+	let keys = UserKeys::new(args.authorized_keys.as_deref(), &account.home, Some(&dir));
+	Ok((Mode::User { account, policy, keys, state: dir.clone(), forward }, dir))
 }
 
 /// The system service `args` ask for, from its state directory and policy
@@ -942,15 +1013,32 @@ fn asked_to_stop(held: &mut control::Held) -> io::Result<impl Future<Output = ()
 	})
 }
 
-/// Says once whether the service's link to the relay at `url` came up
-/// within [`RELAY_UP`]: `relay link up`, else why not and what to do
+/// Says each time the service's link to the relay at `url` comes up
+/// (`relay link up`), and, when it is not up within [`RELAY_UP`] of the
+/// start or of a loss, why not and what to do
 /// ([`relay::diag::hint_localized`]). The link keeps redialing either way.
+/// Runs until the service stops.
 async fn watch_relay(link: RelayLink, url: url::Url) {
-	let deadline = tokio::time::Instant::now() + RELAY_UP;
-	while !link.is_up() && tokio::time::Instant::now() < deadline {
-		tokio::time::sleep(Duration::from_millis(100)).await;
-	}
-	if link.is_up() {
+	let mut within = RELAY_UP;
+	loop {
+		let number = match link.wait_welcomed(within).await {
+			Ok(number) => number,
+			Err(error) => {
+				let hint = relay::diag::hint_localized(&error);
+				tracing::warn!(relay = %url, error = %error, "relay link not up: {hint}");
+				errln!(
+					"{}",
+					stencil_i18n::tr!(
+						"daemon.remote_serve.serve_relay_clients_endpoint_id_reach",
+						url = stencil_i18n::Arg::display(&url),
+						error = stencil_i18n::Arg::display(&error),
+						hint = stencil_i18n::Arg::display(&hint),
+					)
+				);
+				within = Duration::MAX;
+				continue;
+			},
+		};
 		tracing::info!(relay = %url, "relay link up");
 		errln!(
 			"{}",
@@ -959,19 +1047,8 @@ async fn watch_relay(link: RelayLink, url: url::Url) {
 				url = stencil_i18n::Arg::display(&url),
 			)
 		);
-	} else {
-		let error = link.last_error().unwrap_or(RelayError::Timeout(RELAY_UP));
-		let hint = relay::diag::hint_localized(&error);
-		tracing::warn!(relay = %url, error = %error, "relay link not up: {hint}");
-		errln!(
-			"{}",
-			stencil_i18n::tr!(
-				"daemon.remote_serve.serve_relay_clients_endpoint_id_reach",
-				url = stencil_i18n::Arg::display(&url),
-				error = stencil_i18n::Arg::display(&error),
-				hint = stencil_i18n::Arg::display(&hint),
-			)
-		);
+		link.wait_down(number).await;
+		within = RELAY_UP;
 	}
 }
 

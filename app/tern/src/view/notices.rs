@@ -1,9 +1,10 @@
 //! System notifications for what calls for you while Tern is in the
 //! background.
 //!
-//! A program in a pane starting to wait on you (an agent blocked or asking;
-//! Settings › Agents › Notifications › Needs attention,
-//! `agents.notify_needs_attention`, on by default) and, when asked for, one
+//! A program in a pane starting to wait on you (an agent blocked or asking, a
+//! command that stopped to ask for a password; Settings › Agents ›
+//! Notifications › Needs attention, `agents.notify_needs_attention`, on by
+//! default) and, when asked for, one
 //! saying its turn ended (Turn finished, `agents.notify_turn_finished`).
 //!
 //! They follow the needs-attention inbox ([`crate::inbox`]): an entry
@@ -18,10 +19,9 @@
 //! sound when asked for (Sound while Tern is in front,
 //! `agents.sound_in_front`, off by default): one for what would have posted
 //! ([`calls`]), so the two never sound together.
-//! Entries already in the inbox when the window opens never post. On a
-//! desktop a notification goes with its entry ([`outlived`]): once the
-//! program no longer waits, or the user saw it, dismissed it or closed its
-//! pane.
+//! Entries already in the inbox when the window opens never post. A
+//! notification goes with its entry ([`outlived`]): once the program no
+//! longer waits, or the user saw it, dismissed it or closed its pane.
 //!
 //! **On a phone** (iOS, Android) the one window's focus does not say the app
 //! left the screen, so "Tern is active" is the app's last phase
@@ -81,7 +81,7 @@ use super::{
 };
 use crate::{
 	attention::{self, Answer, Prompt},
-	inbox::{Entry, notice_body, without_icons},
+	inbox::{Entry, Kind, notice_body, without_icons},
 	session::{
 		Alert, Session,
 		hosts::{Host, HostId, HostState, host_of},
@@ -266,8 +266,7 @@ impl Reaction for Notices {
 /// that [`posts_here`] lets through, oldest first (so a pane's newest
 /// stays).
 ///
-/// Then takes back those that [`outlived`] their entry; a phone takes its
-/// own back when the user returns to it ([`phase`]). While Tern is active,
+/// Then takes back those that [`outlived`] their entry. While Tern is active,
 /// the entries play one sound instead, when the user asked for it.
 pub fn sync(app: &mut Tern) {
 	#[cfg(not(hosts))]
@@ -305,10 +304,10 @@ pub fn sync(app: &mut Tern) {
 		let (key, sound) = CHIME;
 		app.system.play_sound(key, sound);
 	}
-	let desktop = app.notices.phase.is_none();
 	for (pane, last) in outlived(&app.session, &mut app.notices.posted) {
-		if desktop && !last.answered {
+		if !last.answered {
 			app.system.remove_notification(&id(pane));
+			app.notices.shown.retain(|&shown| shown != pane);
 		}
 	}
 }
@@ -338,6 +337,7 @@ const fn active(phase: Option<AppPhase>, focused: bool) -> bool {
 /// gone (seen, dismissed or closed meanwhile).
 pub fn phase(app: &mut Tern, phase: AppPhase) {
 	app.notices.phase = Some(phase);
+	app.session.set_app_active(phase == AppPhase::Active);
 	#[cfg(native)]
 	super::push::presence(app, phase == AppPhase::Active);
 	if phase != AppPhase::Active {
@@ -395,8 +395,12 @@ fn due(
 	pushed: &[(HostId, Pushes)],
 	posted: &mut HashMap<u64, Posted>,
 ) -> Vec<Notification> {
-	let pushes = |pane: u64| {
-		let host = host_of(pane);
+	let pushes = |e: &Entry| {
+		// A host pushes what its programs say, not that one asks for a password.
+		if e.kind() == Kind::PasswordWait {
+			return Pushes::default();
+		}
+		let host = host_of(e.pane);
 		pushed
 			.iter()
 			.find(|(of, _)| *of == host)
@@ -406,7 +410,7 @@ fn due(
 		.entries()
 		.iter()
 		.rev()
-		.filter(|e| e.seq >= from && posts_here(e.alert, active, &s.settings.agents, pushes(e.pane)))
+		.filter(|e| e.seq >= from && posts_here(e.alert, active, &s.settings.agents, pushes(e)))
 		.filter_map(|e| Some((e, notification(s, e)?)))
 		.filter_map(|(e, n)| {
 			let repeat = posted
@@ -435,7 +439,7 @@ fn news(s: &Session, from: u64, heard: &mut HashMap<u64, String>) -> bool {
 		let Some(row) = Row::of(s, e) else {
 			continue;
 		};
-		let body = notice_body(row.alert, &row.label, &row.detail);
+		let body = body(e, &row);
 		if heard.get(&e.first) != Some(&body) {
 			heard.insert(e.first, body);
 			news = true;
@@ -542,10 +546,20 @@ pub fn take_raise(app: &mut Tern) -> bool {
 	std::mem::take(&mut app.notices.raise)
 }
 
+/// What a notification says of entry `e`, shown as `row`: of a password
+/// prompt its line alone, which says already that it waits.
+fn body(e: &Entry, row: &Row) -> String {
+	if e.kind() == Kind::PasswordWait {
+		row.detail.clone()
+	} else {
+		notice_body(row.alert, &row.label, &row.detail)
+	}
+}
+
 /// The notification for entry `e`; `None` once its pane is gone.
 fn notification(s: &Session, e: &Entry) -> Option<Notification> {
 	let row = Row::of(s, e)?;
-	let body = notice_body(row.alert, &row.label, &row.detail);
+	let body = body(e, &row);
 	let session = s
 		.pane_tab(row.pane)
 		.map(|t| t.space)

@@ -343,9 +343,17 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		.and_then(|o| o.get("caret"))
 		.and_then(Value::as_str)
 		.map(str::to_owned);
-	ps.at_composer = (anchor.and_then(Value::as_str) == Some("composer") || anchor_caret.is_some())
+	let at_composer = (anchor.and_then(Value::as_str) == Some("composer") || anchor_caret.is_some())
 		&& ps.phone.is_none();
-	ps.anchor_caret = if ps.at_composer { anchor_caret } else { None };
+	let anchor_caret = anchor_caret.filter(|_| at_composer);
+	// Another anchor is another place: no height held for the last one picks
+	// the side of this one.
+	let reanchored = at_composer != ps.at_composer || anchor_caret != ps.anchor_caret;
+	if reanchored {
+		ps.hold_h = 0.0;
+	}
+	ps.at_composer = at_composer;
+	ps.anchor_caret = anchor_caret;
 	if !ps.at_composer && ps.placed.take().is_some() {
 		ui.remove_class(root, "at-composer");
 		ui.remove_class(root, "drop");
@@ -509,7 +517,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 	let moved =
 		changed(&mut ps.drawn, "scope", get("scope")) | changed(&mut ps.drawn, "tab", get("tab"));
 	ps.reveal_scope |= moved;
-	ps.rescoped |= moved && !opened;
+	ps.reshaped |= moved && !opened;
 	let scope_style = p.str("scopeStyle");
 	let rail = scope_style == Some("rail");
 	ui.toggle_class(root, "sc-rail", rail);
@@ -575,7 +583,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 
 	// Catalog.
 	let reset = changed(&mut ps.drawn, "items", get("items"));
-	let now = cx.env.now;
+	let now = cx.st.host.lost_at.unwrap_or(cx.env.now);
 	if reset {
 		ps.items = p
 			.arr("items")
@@ -654,6 +662,9 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		} else {
 			ps.asked = None;
 		}
+		// Non-windowed rows are keyed by id, even across group headers.
+		// Keep the first position; a window must preserve absolute slots.
+		let mut seen = HashSet::default();
 		let mut entries = if let Some((at, size)) = window {
 			let mut entries = vec![Entry::Pending; size];
 			for (slot, o) in entries.iter_mut().skip(at).zip(order) {
@@ -673,7 +684,8 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 				.iter()
 				.filter_map(|o| match o {
 					Value::String(id) => (ps.items.contains_key(id)
-						&& !(folded && id.starts_with("fallback:")))
+						&& !(folded && id.starts_with("fallback:"))
+						&& seen.insert(id.as_str()))
 					.then(|| Entry::Item(id.clone())),
 					Value::Object(g) => {
 						let g = Props(g);
@@ -686,15 +698,12 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 				})
 				.collect()
 		} else {
-			let mut ids: Vec<(usize, String)> = p
-				.arr("items")
+			p.arr("items")
 				.iter()
-				.enumerate()
-				.filter_map(|(i, v)| Some((i, v.get("id")?.as_str()?.to_owned())))
-				.filter(|(_, id)| ps.items.contains_key(id))
-				.collect();
-			ids.sort_by_key(|(i, _)| *i);
-			ids.into_iter().map(|(_, id)| Entry::Item(id)).collect()
+				.filter_map(|item| item.get("id")?.as_str())
+				.filter(|&id| ps.items.contains_key(id) && seen.insert(id))
+				.map(|id| Entry::Item(id.to_owned()))
+				.collect()
 		};
 		if ps.up {
 			entries.reverse();
@@ -836,7 +845,12 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 	if changed(&mut ps.drawn, "level", get("level"))
 		&& let Some(lv) = &mut ps.level
 	{
+		let shown = lv.shown();
 		picker_level::draw(ui, lv, p.obj("level"));
+		ps.reshaped |= shown != lv.shown() && !opened;
+	}
+	if opened || reanchored {
+		ps.level_held = ps.level.as_ref().is_some_and(picker_level::Level::shown);
 	}
 	if let Some(ph) = &mut ps.phone {
 		picker_phone::render(ui, ph, &ps.drawn, p.get("level").is_some(), cx.surface.speaks_omp());
@@ -1316,7 +1330,7 @@ fn draw_scopes(
 		let title = match &scope.reason {
 			Some(reason) => {
 				let reason = if reason.is_empty() {
-					format!("{plain} is unavailable")
+					tr!("picker.unavailable", label = plain.as_str())
 				} else {
 					reason.clone()
 				};

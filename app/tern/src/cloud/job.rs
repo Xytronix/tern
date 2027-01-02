@@ -62,6 +62,7 @@ use crate::{
 	session::{
 		Launch,
 		hosts::{self, StartTab},
+		shell_events,
 	},
 	update,
 };
@@ -608,6 +609,9 @@ fn send_tab(
 	answers: &Receiver<Answer>,
 ) -> Result<Ready, Halt> {
 	watch.check()?;
+	// The machine would be reached through the relay alone: none is made
+	// while the setting is off.
+	remote::cloud_gate()?;
 	let builds = builds()?;
 	watch.check()?;
 	let primary = primary_root(&order.plan);
@@ -858,6 +862,7 @@ fn send_tab(
 			plugin: None,
 			limits: None,
 			reopens: None,
+			folder_of: None,
 		});
 		let status = applied(&client, &feed, pane, watch, emit)?;
 		if attempt == 0 && status == i32::from(NEEDS_HISTORY) {
@@ -1004,9 +1009,9 @@ fn failed_build(provider: &Provider, project: &ProjectKey) -> Result<(Definition
 }
 
 /// The tab's omp panes (window ids `panes`) as this machine's daemon lists
-/// them (`listed`): each running one that reported its session file, and
-/// whether it is mid-turn (its program says so, or wrote output within
-/// [`OMP_QUIET_MS`]).
+/// them (`listed`): each running one that reported a session file this
+/// machine's omp can pack (not one in WSL), and whether it is mid-turn (its
+/// program says so, or wrote output within [`OMP_QUIET_MS`]).
 fn omp_panes(panes: &[u64], listed: &[PaneInfo]) -> Vec<(Ended, bool)> {
 	panes
 		.iter()
@@ -1015,6 +1020,7 @@ fn omp_panes(panes: &[u64], listed: &[PaneInfo]) -> Vec<(Ended, bool)> {
 				.iter()
 				.find(|info| info.pane == hosts::native(pane) && info.exited.is_none())?;
 			let file = info.omp_session_file.clone()?;
+			shell_events::host_omp_session(&file)?;
 			Some((Ended { pane, file }, info.working || info.quiet_ms < OMP_QUIET_MS))
 		})
 		.collect()
@@ -2134,6 +2140,7 @@ mod tests {
 			title: String::new(),
 			followed: false,
 			omp_session_file: file.map(str::to_owned),
+			acp_session: None,
 			quiet_ms,
 			working,
 			hibernated: false,
@@ -2143,13 +2150,21 @@ mod tests {
 		}
 	}
 
+	/// A session file of this machine's own omp.
+	const HOST_SESSION: &str = if cfg!(windows) {
+		"C:/s/a.jsonl"
+	} else {
+		"/s/a.jsonl"
+	};
+
 	#[test]
 	fn conversations_travel_only_from_the_tabs_omp_panes() {
 		let tab = [hosts::tagged(0, 1), hosts::tagged(0, 2), hosts::tagged(0, 3)];
+		let file = HOST_SESSION;
 		let mut exited = listed(3, Some("/s/c.jsonl"), 60_000, false);
 		exited.exited = Some(0);
 		let daemon = [
-			listed(1, Some("/s/a.jsonl"), 60_000, false),
+			listed(1, Some(file), 60_000, false),
 			// A shell: no session file.
 			listed(2, None, 0, true),
 			// Its omp ended.
@@ -2158,7 +2173,7 @@ mod tests {
 			listed(4, Some("/s/d.jsonl"), 60_000, false),
 		];
 		assert_eq!(omp_panes(&tab, &daemon), [(
-			Ended { pane: tab[0], file: String::from("/s/a.jsonl") },
+			Ended { pane: tab[0], file: file.to_owned() },
 			false
 		)]);
 	}
@@ -2167,7 +2182,7 @@ mod tests {
 	fn an_omp_pane_is_mid_turn_while_it_works_or_just_wrote() {
 		let tab = [hosts::tagged(0, 1)];
 		let busy = |quiet_ms, working| {
-			omp_panes(&tab, &[listed(1, Some("/s/a.jsonl"), quiet_ms, working)])[0].1
+			omp_panes(&tab, &[listed(1, Some(HOST_SESSION), quiet_ms, working)])[0].1
 		};
 		assert!(busy(100, false));
 		assert!(busy(60_000, true));

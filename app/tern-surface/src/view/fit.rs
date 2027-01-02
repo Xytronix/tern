@@ -37,8 +37,14 @@ pub(super) fn fit_popup_rows(cx: &mut Cx<'_>) -> bool {
 	true
 }
 
-/// Redraws the nodes whose focus changed (editors show their caret).
+/// Redraws the nodes whose focus changed (editors show their caret). What the
+/// focus takes is read each time: its containers' props may change alone.
 pub(super) fn refocus(cx: &mut Cx<'_>) -> bool {
+	let doc = cx.doc();
+	cx.st.editing.markdown_prompt = doc
+		.focus()
+		.and_then(|id| doc.get(id))
+		.is_some_and(|node| kinds::editor::takes_markdown_prompt(doc, node));
 	let focus = cx.doc().focus().map(str::to_owned);
 	if focus == cx.st.editing.focus {
 		return false;
@@ -287,7 +293,7 @@ pub(super) fn scroll(cx: &mut Cx<'_>) {
 	if to.clamp(0.0, cx.ui.max_scroll(scroller)[1]) != top
 		&& let Some(m) = cx.st.nodes.values_mut().find(|m| m.slot == Some(scroller))
 	{
-		crate::kinds::scroll::program_scrolled(m);
+		crate::kinds::scroll::program_scrolled(cx.ui, m);
 	}
 	cx.ui.scroll_to(scroller, left, to, ScrollBehavior::Instant);
 }

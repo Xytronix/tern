@@ -7,22 +7,23 @@
 //! The scripts live in `lib/term/shell` and are embedded here. [`install`]
 //! writes them out, and [`inject`] rewrites one shell's spawn so that it reads
 //! them: zsh through `ZDOTDIR`, bash through `ENV` plus `--posix`, fish through
-//! `XDG_DATA_DIRS`, PowerShell through `-NoExit -Command` after its profiles,
-//! xonsh through `--rc` (the integration reads the user's own run control
-//! files first), nushell through `-e` (which nu runs once it has read the
-//! user's files). wsl.exe starts the user's login shell in WSL through
-//! [`WSL_START`], which integrates a bash, a zsh or a fish as on Linux.
-//! Every script puts the user's own startup files back in charge and clears the
-//! variables it was started with, so integration applies to the shell the
-//! terminal started and to no other. Once those files have run, each puts the
-//! directories [`crate::PATH_PREPEND_ENV`] names first on `PATH` again.
+//! `XDG_DATA_DIRS` (plus `-C` when it resumes a program), PowerShell through
+//! `-NoExit -Command` after its profiles, xonsh through `--rc` (the integration
+//! reads the user's own run control files first), nushell through `-e` (which
+//! nu runs once it has read the user's files). wsl.exe starts the user's login
+//! shell in WSL through [`WSL_START`], which integrates a bash, a zsh or a fish
+//! as on Linux. Every script puts the user's own startup files back in charge
+//! and clears the variables it was started with, so integration applies to the
+//! shell the terminal started and to no other. Once those files have run, each
+//! puts the directories [`crate::PATH_PREPEND_ENV`] names first on `PATH`
+//! again.
 
 use std::{
 	fs, io,
 	path::{Path, PathBuf},
 };
 
-use crate::pty::env::Env;
+use crate::{pty::env::Env, resume::RESUME_FILE_ENV};
 
 /// The zsh shim, installed as `$ZDOTDIR/.zshenv`.
 const ZSH_ZSHENV: &str = include_str!("../shell/zsh/.zshenv");
@@ -216,6 +217,12 @@ const WSL_START: &str = concat!(
 	"exec $s",
 );
 
+/// What fish runs through `-C`, once it has read the user's files, to resume a
+/// program: the integration's own hooks are event handlers, whose commands
+/// fish gives no foreground process group. A fish that read no integration
+/// (`--no-config`, or not interactive) has no such function.
+const FISH_RESUME: &str = "functions -q __ksi_resume; and __ksi_resume";
+
 /// What an integrated cmd's `PROMPT` starts with: its directory as OSC 9;9
 /// (`$e` is ESC, `$P` the current drive and path), which cmd has no other
 /// way to report.
@@ -368,7 +375,7 @@ pub(crate) fn inject(program: &str, args: &mut Vec<String>, env: &mut Env, dir: 
 	let applied = match shell {
 		Shell::Zsh => inject_zsh(env, dir),
 		Shell::Bash => inject_bash(args, env, dir, program.starts_with('-')),
-		Shell::Fish => inject_fish(env, dir),
+		Shell::Fish => inject_fish(args, env, dir),
 		Shell::Pwsh => inject_powershell(args, env, dir),
 		Shell::Xonsh => inject_xonsh(args, dir),
 		Shell::Nu => inject_nu(args, env, dir, &flags),
@@ -598,8 +605,12 @@ fn inject_bash(args: &mut Vec<String>, env: &mut Env, dir: &Path, program_login:
 }
 
 /// Puts the integration on fish's data path, where fish reads
-/// `fish/vendor_conf.d` from.
-fn inject_fish(env: &mut Env, dir: &Path) -> bool {
+/// `fish/vendor_conf.d` from. With a program to resume
+/// ([`RESUME_FILE_ENV`]), fish runs [`FISH_RESUME`] too.
+fn inject_fish(args: &mut Vec<String>, env: &mut Env, dir: &Path) -> bool {
+	if env.text(RESUME_FILE_ENV).is_some() {
+		args.splice(0..0, ["-C", FISH_RESUME].map(str::to_owned));
+	}
 	let root = dir.to_string_lossy().into_owned();
 	let existing = env.text("XDG_DATA_DIRS").unwrap_or("").to_owned();
 	let mut dirs: Vec<&str> = existing
@@ -1542,6 +1553,17 @@ mod tests {
 		let mut args = Vec::new();
 		assert!(inject("fish", &mut args, &mut env, &dir));
 		assert_eq!(env.text("XDG_DATA_DIRS"), Some(root));
+		assert!(args.is_empty(), "nothing to resume");
+	}
+
+	#[test]
+	fn inject_fish_resumes_a_program_before_the_first_prompt() {
+		let dir = scratch("fish-resume");
+		let mut env = base_env(Path::new("/tmp"));
+		env.set(RESUME_FILE_ENV, "/tmp/resume.args");
+		let mut args = vec!["-l".to_owned()];
+		assert!(inject("fish", &mut args, &mut env, &dir));
+		assert_eq!(args, ["-C", FISH_RESUME, "-l"]);
 	}
 
 	#[test]
@@ -1913,6 +1935,45 @@ mod tests {
 		assert!(output.contains("H:? what's in *.rs\r\n"), "history lost the line:\n{output:?}");
 		let _ = fs::remove_dir_all(&home);
 		let _ = fs::remove_dir_all(&integration);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn fish_hints_single_commands_but_not_multiline_pastes() {
+		let Some(fish) = which_fish() else {
+			return;
+		};
+		let integration = scratch("fish-multiline-hints");
+		install(&integration).expect("install");
+		let home = scratch("fish-multiline-hints-home");
+		let config = home.join(".config/fish");
+		fs::create_dir_all(&config).expect("create config");
+		fs::write(
+			config.join("config.fish"),
+			concat!(
+				"set -g TERN_LENSES 1\n",
+				"function systemctl\n\techo \"SYSTEMD_PAGER=[$SYSTEMD_PAGER]\"\nend\n",
+				"function git\n\techo \"GIT_PAGER=[$GIT_PAGER]\"\nend\n",
+			),
+		)
+		.expect("write config");
+		let lines = [
+			"systemctl status warp-svc.service",
+			"\x1b[200~git log \\\n  --oneline\x1b[201~",
+			"\x1b[200~systemctl \\\n  status warp-svc.service\x1b[201~",
+			"\x1b[200~command -v warp-cli\nsystemctl status warp-svc.service\x1b[201~",
+			"\x1b[200~systemctl status\nsystemctl status\x1b[201~",
+			"\x1b[200~systemctl status \\\\\nsystemctl status\x1b[201~",
+			"\x1b[200~systemctl status # \\\nsystemctl status\x1b[201~",
+			"exit",
+		];
+		let output = run_prompted(&fish, &[], &home, &home, &integration, &lines);
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+		assert!(!output.contains("switch:"), "{output:?}");
+		assert_eq!(output.matches("GIT_PAGER=[cat]\r\n").count(), 1, "{output:?}");
+		assert_eq!(output.matches("SYSTEMD_PAGER=[cat]\r\n").count(), 2, "{output:?}");
+		assert_eq!(output.matches("SYSTEMD_PAGER=[]\r\n").count(), 7, "{output:?}");
 	}
 
 	/// A stand-in for `tern` in `home` (`home/tern`, for `TERN_ACP` and
@@ -2437,6 +2498,63 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(unix)]
+	fn bash_ble_marks_the_first_prompt_when_startup_files_attach_the_editor() {
+		if !Path::new("/bin/bash").exists() {
+			return;
+		}
+		let integration = scratch("bash-ble-first-prompt");
+		install(&integration).expect("install");
+		let home = home("bash-ble-first-prompt-home", ".bashrc");
+		// Replay ble.sh's startup contract: defer to PROMPT_COMMAND during
+		// injection; otherwise draw immediately. Once attached, the editor
+		// owns the prompt and Bash's own PS1 output is suppressed.
+		fs::write(
+			home.join(".bashrc"),
+			r#"BLE_VERSION=0.4
+PS1='ble> '
+blehook() {
+	case $1 in PRECMD+=*) precmd=${1#*=} ;; esac
+}
+draw_prompt() {
+	eval "${precmd-}"
+	local rendered=${PS1//\\[/}
+	printf '%s' "${rendered//\\]/}" >&2
+	exec 2>/dev/null
+}
+ble-attach() {
+	if [[ ${kitty_bash_inject-} ]]; then
+		PROMPT_COMMAND=draw_prompt
+	else
+		draw_prompt
+	fi
+}
+ble-attach
+"#,
+		)
+		.unwrap();
+		let output = run_shell(
+			"/bin/bash",
+			&[],
+			&home,
+			&home,
+			&integration,
+			"printf 'FIRST_PROMPT_%s\\n' OK; exit\n",
+			"enabled",
+		);
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+
+		let (before, after) = output
+			.split_once("ble> ")
+			.expect("editor drew its first prompt");
+		assert!(before.ends_with("\x1b]133;A\x07"), "{output:?}");
+		assert!(after.starts_with("\x1b]133;B\x07"), "{output:?}");
+		assert!(!before.contains("\x1b]133;D;"), "{output:?}");
+		assert!(after.contains("FIRST_PROMPT_OK"), "{output:?}");
+	}
+
+	#[test]
 	fn bash_ble_reports_only_accepted_lines_between_prompt_hooks() {
 		if !Path::new("/bin/bash").exists() {
 			return;
@@ -2487,6 +2605,71 @@ exit
 		]);
 		let _ = fs::remove_dir_all(&home);
 		let _ = fs::remove_dir_all(&integration);
+	}
+
+	/// Asserts the native prompt started. Only `native-prompt.bash` writes
+	/// this, so it proves the integration found the script beside it.
+	fn assert_native_prompt(output: &str) {
+		assert!(output.contains("\x1b_npp;s;"), "the native prompt did not start:\n{output:?}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn bash_finds_the_native_prompt_beside_a_path_with_a_backslash() {
+		// A Unix directory name may hold a literal `\`, even alongside spaces.
+		if !Path::new("/bin/bash").exists() {
+			return;
+		}
+		let integration = scratch("bash-cache\\dir with spaces");
+		install(&integration).expect("install");
+		let home = home("bash-backslash-home", ".bashrc");
+		let output =
+			run_shell("/bin/bash", &[], &home, &home, &integration, "exit\n", "native-prompt=rainbow");
+		assert_native_prompt(&output);
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn bash_finds_the_native_prompt_beside_a_windows_env_path() {
+		// Tern passes `ENV` as the Windows spelling
+		// (`C:\Users\me\bash\kitty.bash`), where `%/*` finds no `/`.
+		let Some(bash) = git_bash() else {
+			return;
+		};
+		let integration = scratch("bash-windows-path with spaces");
+		install(&integration).expect("install");
+		let home = home("bash-windows-path-home", ".bashrc");
+		let mut env = base_env(&home);
+		env.set(FLAGS, "native-prompt=rainbow");
+		let mut args = vec!["--noprofile".to_owned(), "-il".to_owned()];
+		assert!(inject(&bash, &mut args, &mut env, &integration));
+		// Run the final prompt hook after login startup, routing its bytes to
+		// stdout instead of /dev/tty: the system ConPTY can swallow APCs.
+		let probe = r#"_ksi_emit() { builtin printf '%s' "$1"; }; _ksi_arm"#;
+		let output = std::process::Command::new(bash)
+			.args(args)
+			.args(["-c", probe])
+			.env_clear()
+			.envs(env.entries().iter().map(|(name, value)| (name, value)))
+			.current_dir(&home)
+			.output()
+			.expect("run Git Bash");
+		assert_native_prompt(&String::from_utf8_lossy(&output.stdout));
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+	}
+
+	/// Git for Windows' bash, which is what a Windows pane runs.
+	#[cfg(windows)]
+	fn git_bash() -> Option<String> {
+		let root = std::env::var_os("ProgramFiles")?;
+		["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe"]
+			.into_iter()
+			.map(|relative| Path::new(&root).join(relative))
+			.find(|path| path.is_file())
+			.map(|path| path.to_string_lossy().into_owned())
 	}
 
 	#[test]
@@ -2923,6 +3106,105 @@ exit
 		}
 	}
 
+	/// The pager or progress variable each command of `cmds` was given (`unset`
+	/// for none), in order, in every shell installed here, with the lenses
+	/// `off`. `stubs` are the programs `cmds` run with the variable each one
+	/// prints.
+	fn run_hinted(
+		name: &str,
+		off: &str,
+		stubs: &[(&str, &str)],
+		cmds: &[&str],
+	) -> Vec<(&'static str, Vec<String>)> {
+		let integration = scratch(name);
+		install(&integration).expect("install");
+		let home = scratch(&format!("{name}-home"));
+		let write = |file: &str, vars: &str, stub: &dyn Fn(&str, &str) -> String| {
+			let script: String = stubs.iter().map(|&(prog, var)| stub(prog, var)).collect();
+			let path = home.join(file);
+			fs::create_dir_all(path.parent().expect("parent")).expect("create home");
+			fs::write(path, format!("{vars}\n{script}")).expect("write rc");
+		};
+		let input = format!("{}\nexit\n", cmds.join("\n"));
+		let lines = [cmds, &["exit"]].concat();
+		let mut runs = Vec::new();
+		for (shell, rc) in [("/bin/zsh", ".zshrc"), ("/bin/bash", ".bashrc")] {
+			if !Path::new(shell).exists() {
+				continue;
+			}
+			write(rc, &format!("TERN_LENSES=1 TERN_LENSES_OFF='{off}'"), &|prog, var| {
+				format!("{prog}() {{ echo \"HINT=[${{{var}-unset}}]\"; }}\n")
+			});
+			runs.push((shell, run_shell(shell, &[], &home, &home, &integration, &input, "enabled")));
+		}
+		if let Some(fish) = which_fish() {
+			// fish 4's prompt runs `jj` for its VCS part; keep it off the stub.
+			let vars = format!(
+				"set -gx TERN_LENSES 1\nset -gx TERN_LENSES_OFF '{off}'\nfunction fish_vcs_prompt; end"
+			);
+			write(".config/fish/config.fish", &vars, &|prog, var| {
+				format!(
+					"function {prog}; if set -q {var}; echo \"HINT=[${var}]\"; else; echo \
+					 \"HINT=[unset]\"; end; end\n"
+				)
+			});
+			runs.push(("fish", run_shell(&fish, &[], &home, &home, &integration, &input, "enabled")));
+		}
+		if let Some(nu) = which("nu") {
+			let vars = format!(
+				"$env.config.show_banner = false\n$env.TERN_LENSES = \"1\"\n$env.TERN_LENSES_OFF = \
+				 \"{off}\""
+			);
+			for config in [".config/nushell", "Library/Application Support/nushell"] {
+				write(&format!("{config}/config.nu"), &vars, &|prog, var| {
+					format!(
+						"def --wrapped {prog} [...args] {{ print $\"HINT=[($env.{var}? | default \
+						 'unset')]\" }}\n"
+					)
+				});
+				fs::write(home.join(config).join("env.nu"), "").expect("write env.nu");
+			}
+			let ready = "\x1b[?2004h";
+			runs
+				.push(("nu", run_prompted_at(&nu, &["-l"], &home, &home, &integration, &lines, ready)));
+		}
+		if let Some(pwsh) = which("pwsh") {
+			let vars = format!("$env:TERN_LENSES = '1'\n$env:TERN_LENSES_OFF = '{off}'");
+			write(".config/powershell/Microsoft.PowerShell_profile.ps1", &vars, &|prog, var| {
+				format!(
+					"function {prog} {{ Write-Output (\"HINT=[\" + $(if ($env:{var}) {{ $env:{var} }} \
+					 else {{ 'unset' }}) + \"]\") }}\n"
+				)
+			});
+			runs.push(("pwsh", run_prompted(&pwsh, &["-NoLogo"], &home, &home, &integration, &lines)));
+		}
+		if let Some(xonsh) = which("xonsh") {
+			let vars = format!("$TERN_LENSES = '1'\n$TERN_LENSES_OFF = '{off}'");
+			write(".xonshrc", &vars, &|prog, var| {
+				format!(
+					"aliases['{prog}'] = lambda args: print(f\"HINT=[{{__xonsh__.env.get('{var}', \
+					 'unset')}}]\")\n"
+				)
+			});
+			runs.push(("xonsh", run_prompted(&xonsh, &["-l"], &home, &home, &integration, &lines)));
+		}
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+		runs
+			.into_iter()
+			.map(|(shell, output)| {
+				assert!(!output.contains("shift count"), "{shell}: {output:?}");
+				let hints = output
+					.split("HINT=[")
+					.skip(1)
+					.filter_map(|rest| rest.split_once(']'))
+					.map(|(hint, _)| hint.to_owned())
+					.collect();
+				(shell, hints)
+			})
+			.collect()
+	}
+
 	#[test]
 	fn jj_hints_pager_only_for_lensed_subcommands() {
 		// `jj st`/`status`, `jj log`, and `jj diff` get `JJ_PAGER=cat` so user
@@ -2939,94 +3221,63 @@ exit
 			"jj evolog",
 			"jj -R",
 		];
-		let mut runs = Vec::new();
-		let integration = scratch("jj-pager");
-		install(&integration).expect("install");
-		let home = scratch("jj-pager-home");
-		fs::create_dir_all(&home).expect("create home");
-		let line_input = format!("{}\nexit\n", cmds.join("\n"));
-		for (shell, rc) in [("/bin/zsh", ".zshrc"), ("/bin/bash", ".bashrc")] {
-			if !Path::new(shell).exists() {
-				continue;
+		let expected = [&["cat"; 6][..], &["unset"; 3][..]].concat();
+		for (shell, hints) in run_hinted("jj-pager", "", &[("jj", "JJ_PAGER")], &cmds) {
+			assert_eq!(hints, expected, "{shell}");
+		}
+	}
+
+	#[test]
+	fn commands_keep_their_pager_with_their_lens_off() {
+		// Each command with the lens that reads it and the hint it gets while
+		// that lens is on; no lens reads `gh pr diff`.
+		let cases = [
+			("git diff --no-ext-diff", "git.diff", "cat"),
+			("git log", "git.log", "cat"),
+			("git -C . branch", "git.branch", "cat"),
+			("git grep x", "search.grep", "cat"),
+			("git ls-files", "git.files", "cat"),
+			("jj st", "jj.status", "cat"),
+			("jj log", "jj.log", "cat"),
+			("gh pr list", "gh.list", "cat"),
+			("gh pr view 1", "gh.view", "cat"),
+			("gh pr diff", "", "cat"),
+			("man ls", "docs.man", "cat"),
+			("journalctl", "docs.systemd", "cat"),
+			("bat a.txt", "view.file", "never"),
+			("psql -l", "view.sql", "cat"),
+			("ls", "files.ls", "1"),
+			("docker build .", "docker.build", "plain"),
+		];
+		let stubs = [
+			("git", "GIT_PAGER"),
+			("jj", "JJ_PAGER"),
+			("gh", "GH_PAGER"),
+			("man", "MANPAGER"),
+			("journalctl", "SYSTEMD_PAGER"),
+			("bat", "BAT_PAGING"),
+			("psql", "PSQL_PAGER"),
+			("ls", "CLICOLOR"),
+			("docker", "BUILDKIT_PROGRESS"),
+		];
+		let cmds = cases.map(|(cmd, ..)| cmd);
+		// Every lens on; one of each pair of siblings off; the others off.
+		for off in [
+			"",
+			"git.diff git.branch git.files jj.status gh.list docs.man view.file files.ls",
+			"git.log search.grep jj.log gh.view docs.systemd view.sql docker.build",
+		] {
+			let expected = cases.map(|(_, lens, hint)| {
+				if off.split_whitespace().any(|id| id == lens) {
+					"unset"
+				} else {
+					hint
+				}
+			});
+			for (shell, hints) in run_hinted("lens-off", off, &stubs, &cmds) {
+				assert_eq!(hints, expected, "{shell} with {off:?} off");
 			}
-			let script = "TERN_LENSES=1\njj() { echo \"JJ_PAGER=[${JJ_PAGER-unset}]\"; }\n";
-			fs::write(home.join(rc), script).expect("write rc");
-			runs.push((
-				shell,
-				run_shell(shell, &[], &home, &home, &integration, &line_input, "enabled"),
-			));
 		}
-		if let Some(fish) = which_fish() {
-			fs::create_dir_all(home.join(".config/fish")).expect("create");
-			// fish 4's prompt runs `jj` for its VCS part; keep it off the stub.
-			let script = "set -gx TERN_LENSES 1\nfunction fish_vcs_prompt; end\nfunction jj; if set \
-			              -q JJ_PAGER; echo \"JJ_PAGER=[$JJ_PAGER]\"; else; echo \
-			              \"JJ_PAGER=[unset]\"; end; end\n";
-			fs::write(home.join(".config/fish/config.fish"), script).expect("write fish");
-			runs.push((
-				"fish",
-				run_shell(&fish, &[], &home, &home, &integration, &line_input, "enabled"),
-			));
-		}
-		if let Some(nu) = which("nu") {
-			for config in [".config/nushell", "Library/Application Support/nushell"] {
-				let dir = home.join(config);
-				fs::create_dir_all(&dir).expect("create nu");
-				fs::write(dir.join("env.nu"), "").expect("write env.nu");
-				fs::write(
-					dir.join("config.nu"),
-					concat!(
-						"$env.config.show_banner = false\n",
-						"$env.TERN_LENSES = \"1\"\n",
-						"def jj [...args] { print $\"JJ_PAGER=[($env.JJ_PAGER? | default 'unset')]\" }\n",
-					),
-				)
-				.expect("write config.nu");
-			}
-			let mut lines: Vec<&str> = cmds.to_vec();
-			lines.push("exit");
-			runs.push((
-				"nu",
-				run_prompted_at(&nu, &["-l"], &home, &home, &integration, &lines, "\x1b[?2004h"),
-			));
-		}
-		if let Some(pwsh) = which("pwsh") {
-			let profile = home.join(".config/powershell");
-			fs::create_dir_all(&profile).expect("create pwsh");
-			fs::write(
-				profile.join("Microsoft.PowerShell_profile.ps1"),
-				concat!(
-					"$env:TERN_LENSES = '1'\n",
-					"function jj { Write-Output (\"JJ_PAGER=[\" + $(if ($env:JJ_PAGER) { $env:JJ_PAGER \
-					 } else { 'unset' }) + \"]\") }\n",
-				),
-			)
-			.expect("write pwsh");
-			let mut lines: Vec<&str> = cmds.to_vec();
-			lines.push("exit");
-			runs.push(("pwsh", run_prompted(&pwsh, &["-NoLogo"], &home, &home, &integration, &lines)));
-		}
-		if let Some(xonsh) = which("xonsh") {
-			fs::write(
-				home.join(".xonshrc"),
-				concat!(
-					"$TERN_LENSES = '1'\n",
-					"aliases['jj'] = lambda args: print(f\"JJ_PAGER=[{__xonsh__.env.get('JJ_PAGER', \
-					 'unset')}]\")\n",
-				),
-			)
-			.expect("write xonsh");
-			let mut lines: Vec<&str> = cmds.to_vec();
-			lines.push("exit");
-			runs.push(("xonsh", run_prompted(&xonsh, &["-l"], &home, &home, &integration, &lines)));
-		}
-		for (shell, output) in runs {
-			assert!(!output.contains("shift count"), "{shell}: {output:?}");
-			assert_eq!(output.matches("JJ_PAGER=[cat]").count(), 6, "{shell}: {output:?}");
-			assert_eq!(output.matches("JJ_PAGER=[unset]").count(), 3, "{shell}: {output:?}");
-		}
-		let _ = fs::remove_dir_all(&home);
-		let _ = fs::remove_dir_all(&integration);
 	}
 
 	#[test]
@@ -3159,9 +3410,107 @@ exit
 		assert!(!output.contains("\x1b]133;C\x1b\\"), "{output:?}");
 		// An empty line ran nothing, so nothing ended (and `exit` never does).
 		assert_eq!(output.matches("\x1b]133;D").count(), 1, "{output:?}");
+		// nu's cursor key reset would end a command's native view: it comes once
+		// the command has finished, before the next prompt.
+		let (_, ran) = output.split_once("\x1b]133;C;").expect("a command");
+		let (ran, after) = ran.split_once("\x1b]133;D;").expect("its end");
+		let (after, _) = after.split_once("\x1b]133;A").expect("the next prompt");
+		assert!(!ran.contains("\x1b[?1l"), "reset cursor keys in a command:\n{output:?}");
+		assert!(after.contains("\x1b[?1l"), "never reset cursor keys:\n{output:?}");
 		let _ = fs::remove_dir_all(&home);
 		let _ = fs::remove_dir_all(&cwd);
 		let _ = fs::remove_dir_all(&integration);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn nu_reports_external_commands_without_the_caret() {
+		// `^git` runs the program git: the lenses and the pager hints know it
+		// by its name.
+		use std::os::unix::fs::PermissionsExt;
+		let Some(nu) = which("nu") else {
+			return;
+		};
+		let integration = scratch("nu-external");
+		install(&integration).expect("install");
+		let home = scratch("nu-external-home");
+		let git = home.join("bin/git");
+		fs::create_dir_all(home.join("bin")).expect("create bin");
+		fs::write(&git, "#!/bin/sh\necho \"PAGER=[${GIT_PAGER-unset}]\"\n").expect("write git");
+		fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).expect("chmod");
+		let rc = format!(
+			"$env.config.show_banner = false\n$env.TERN_LENSES = '1'\n$env.PATH = ($env.PATH | \
+			 prepend '{}')\n",
+			home.join("bin").display()
+		);
+		for config in [".config/nushell", "Library/Application Support/nushell"] {
+			let config = home.join(config);
+			fs::create_dir_all(&config).expect("create");
+			fs::write(config.join("env.nu"), "").expect("write env.nu");
+			fs::write(config.join("config.nu"), &rc).expect("write config.nu");
+		}
+		let lines = [
+			"^git log",
+			"A=1 ^\"git\" show",
+			r#"A="β\" ^y" ^git log"#,
+			"^git '-C' '/some dir' 'log'",
+			"echo ^git",
+			"A=1 echo (^git log)",
+			"^git log | lines",
+			"$env.TERN_LENSES_OFF = 'git.log'",
+			"^git log",
+			"exit",
+		];
+		let output = run_prompted_at(&nu, &["-l"], &home, &home, &integration, &lines, "\x1b[?2004h");
+		for mark in [
+			"cmdline='^git log';cmdline_expanded='git log'",
+			r#"cmdline='A=1 ^"git" show';cmdline_expanded='A=1 "git" show'"#,
+			r#"cmdline='A="β\" ^y" ^git log';cmdline_expanded='A="β\" ^y" git log'"#,
+			"cmdline_url=echo%20%5Egit",
+			"cmdline_url=A%3D1%20echo%20%28%5Egit%20log%29",
+		] {
+			let mark = format!("\x1b]133;C;{mark}\x07");
+			assert!(output.contains(&mark), "nu did not report {mark:?}:\n{output:?}");
+		}
+		assert_eq!(
+			alias_pagers(&output),
+			["cat", "cat", "cat", "cat", "unset", "unset", "unset"],
+			"{output:?}"
+		);
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn powershell_keeps_the_saved_title_until_the_resumed_program_sets_one() {
+		let dir = scratch("powershell-resume");
+		install(&dir).expect("install");
+		let file = dir.join("resume.args");
+		fs::write(&file, "cmd.exe\n/d\n/c\necho\nresumed\n").expect("resume file");
+		let output = std::process::Command::new("powershell.exe")
+			.args(["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_COMMAND])
+			.env(POWERSHELL_SCRIPT, dir.join("powershell/kitty-integration.ps1"))
+			.env(crate::resume::RESUME_FILE_ENV, &file)
+			.env(FLAGS, "enabled")
+			.output()
+			.expect("run PowerShell");
+		let _ = fs::remove_dir_all(&dir);
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		let (running, finished) = stdout
+			.split_once("\x1b]133;D;0\x07")
+			.expect("command succeeded");
+		assert!(running.contains("resumed\r\n"), "{stdout:?}");
+		let mut screen = crate::Screen::new(80, 24);
+		screen.feed(b"\x1b]2;Design notes\x07");
+		screen.feed(running.as_bytes());
+		assert!(screen.command_running());
+		assert_eq!(screen.command_line(), Some("cmd.exe /d /c echo resumed"));
+		assert_eq!(screen.title(), "Design notes");
+		screen.feed(b"\x1b]133;D;0\x07");
+		screen.feed(finished.as_bytes());
+		assert!(!screen.command_running());
+		assert_ne!(screen.title(), "Design notes", "back to the prompt directory");
 	}
 
 	#[test]

@@ -14,14 +14,25 @@
 //!   {status?, utilization?, resetsAt?}}}`. Agents that advertise
 //!   `agentCapabilities.quota` also answer `quota/status` and push
 //!   `quota/status_update` ([`QuotaStatus`], ACP unstable).
+//! - Auto-compaction: Claude's `usage_update._meta.claudeCode.autoCompact`
+//!   `{enabled, threshold}` ([`auto_compact_threshold`]).
 //! - Subagents: `session/update`s tagged `subagent_spawned`
 //!   `{subagentSessionId, name, task, prompt?}` and `subagent_state_update`
 //!   `{subagentSessionId, state}` on the owner session.
+//! - Claude's own turns: `_claude/sdkMessage` `{sessionId, message}` carries
+//!   the Claude Code messages a session asked for ([`claude_turns_meta`],
+//!   [`ClaudeMessage`]).
 //! - API keys: auth methods carrying `_meta["api-key"]` take a key in
 //!   `authenticate._meta["api-key"]` ([`ApiKeyPrompt`]; Gemini too).
 //! - Fork points: `session/fork._meta.jetbrains.air.fork {version: 1,
 //!   messageId, messageFingerprint?, messageOccurrence?}` forks up to a message
 //!   ([`fork_meta`], [`fingerprint`]); both read it from any client.
+//!
+//! ACP beyond the schema crate:
+//!
+//! - Session cursors: `cursor_update` session updates announce the positions
+//!   `session/fork` takes as its `cursorId` ([`Cursor`]), to a client that
+//!   declared `session.cursors`.
 //!
 //! Other agents:
 //!
@@ -38,7 +49,12 @@
 //!   ([`error_auth_methods`]).
 //! - Antigravity: its step list as `update_steps` tool calls ([`steps`]),
 //!   steering by another `session/prompt` ([`prompt_steering`]), and AIR's fork
-//!   points by `messageId` alone, from 1.6.0 ([`message_cut`]).
+//!   points by `messageId` alone, from 1.6.0 ([`cut`]).
+//! - Mistral Vibe: `session/fork._meta.messageId` forks after the turn of that
+//!   user message ([`prompt_fork_meta`], [`cut`]).
+//! - `OpenCode`: the folder a session belongs to in the error refusing it
+//!   elsewhere ([`session_folder`]), and `session/list` entries tagged
+//!   `_meta["opencode/child-session"]` ([`child_session`]).
 //!
 //! Parsing is lenient: unknown strings and missing optional fields degrade
 //! to `None` (or [`AuthKind::Other`]) instead of failing.
@@ -52,7 +68,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{acp, news::Version};
+use crate::{RpcError, acp, catalog::CODEX_ADAPTER, news::Version};
 
 /// `value[key]` as an owned string; `None` when absent or not a string.
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -64,16 +80,58 @@ fn text(value: &Value, key: &str) -> Option<String> {
 /// before its first prompt, as a saved model does.
 const ANTIGRAVITY_CUT: (u64, u64, u64) = (1, 6, 0);
 
-/// Whether the agent's `session/fork` takes a fork point ([`fork_meta`])
-/// without its launch saying so.
+/// What a copy keeps when `session/fork` names a message to cut at.
 ///
-/// Antigravity advertises only the plain fork, so its version decides.
-pub fn message_cut(init: &acp::InitializeResponse) -> bool {
-	init.agent_info.as_ref().is_some_and(|info| {
-		info.name == ANTIGRAVITY
-			&& Version::parse(&info.version)
-				.is_some_and(|v| (v.major, v.minor, v.patch) >= ANTIGRAVITY_CUT)
-	})
+/// ACP's fork capability alone copies the whole session, and an agent that
+/// doesn't know the message's `_meta` would do so too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+	/// The session up to an answer's message ([`fork_meta`]): the calls its
+	/// turn made after it are dropped (Claude).
+	Message,
+	/// The session up to the end of the turn holding an answer's message
+	/// ([`fork_meta`]; Codex, Antigravity).
+	Turn,
+	/// The session up to the end of the turn a user message started
+	/// ([`prompt_fork_meta`]; Mistral Vibe).
+	Prompt,
+}
+
+/// How the agent's `session/fork` cuts, for one whose launch doesn't say so
+/// ([`Launch::cut`](crate::catalog::Launch::cut)).
+///
+/// These agents advertise only the plain fork. Antigravity's version decides;
+/// every Vibe that forks reads the message, or refuses.
+pub fn cut(init: &acp::InitializeResponse) -> Option<Cut> {
+	let info = init.agent_info.as_ref()?;
+	match info.name.as_str() {
+		ANTIGRAVITY => Version::parse(&info.version)
+			.is_some_and(|v| (v.major, v.minor, v.patch) >= ANTIGRAVITY_CUT)
+			.then_some(Cut::Turn),
+		VIBE => Some(Cut::Prompt),
+		_ => None,
+	}
+}
+
+/// The folder a session belongs to, when `err` refuses to load or resume it
+/// under another: `OpenCode`'s `-32602` with `data: {sessionId, cwd,
+/// directory}`. `None` for any other error.
+pub fn session_folder(err: &RpcError) -> Option<&str> {
+	if err.code != RpcError::INVALID_PARAMS {
+		return None;
+	}
+	let data = err.data.as_ref()?;
+	data.get("cwd")?;
+	data.get("directory")?.as_str()
+}
+
+/// Whether a `session/list` entry is a subagent's session (`OpenCode` lists
+/// them beside the user's own).
+pub fn child_session(info: &acp::SessionInfo) -> bool {
+	info
+		.meta
+		.as_ref()
+		.is_some_and(|meta| meta.contains_key("opencode/child-session"))
 }
 
 /// `_session/steering` (request).
@@ -92,7 +150,10 @@ pub fn steering(init: &acp::InitializeResponse) -> bool {
 }
 
 /// Antigravity's `agentInfo.name` (`agy acp`).
-const ANTIGRAVITY: &str = "Antigravity ACP Server";
+pub const ANTIGRAVITY: &str = "Antigravity ACP Server";
+
+/// Mistral Vibe's `agentInfo.name` (`vibe-acp`).
+const VIBE: &str = "@mistralai/mistral-vibe";
 
 /// Whether the agent steers its running turn with another `session/prompt`.
 ///
@@ -105,6 +166,36 @@ pub fn prompt_steering(init: &acp::InitializeResponse) -> bool {
 		.is_some_and(|info| info.name == ANTIGRAVITY)
 }
 
+/// Whether commands steer the running turn instead of waiting for it to end.
+///
+/// Codex's `_session/steering` passes the text to the model unparsed, so its
+/// commands wait for the turn to end. Other agents handle the command.
+pub fn steers_commands(init: &acp::InitializeResponse) -> bool {
+	init
+		.agent_info
+		.as_ref()
+		.is_none_or(|info| info.name != CODEX_ADAPTER)
+}
+
+/// Built-ins of codex-acp 2.13.0 (`getBuiltinCommands`). In ACP v1 the
+/// adapter publishes them asynchronously, after it finishes listing skills.
+pub fn codex_builtin(name: &str) -> bool {
+	const BUILTINS: &[&str] = &[
+		"plan",
+		"mcp",
+		"skills",
+		"status",
+		"review",
+		"review-branch",
+		"review-commit",
+		"compact",
+		"goal",
+		"rename",
+		"logout",
+	];
+	BUILTINS.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
+
 /// `_session/steering` params: `{sessionId, prompt, _meta: {steering:
 /// {idleBehavior: "promptRequired"}}}`.
 #[derive(Clone, Debug, Serialize)]
@@ -113,7 +204,7 @@ pub struct SteerRequest {
 	/// The session whose running turn takes the input.
 	session_id: acp::SessionId,
 	/// What to inject.
-	prompt:     Vec<acp::ContentBlock>,
+	pub prompt: Vec<acp::ContentBlock>,
 	/// Asks for `promptRequired` instead of a detached turn when idle.
 	#[serde(rename = "_meta")]
 	meta:       Value,
@@ -350,6 +441,17 @@ impl RateLimit {
 			resets_at: limit.get("resetsAt").and_then(Value::as_i64),
 		}
 	}
+}
+
+/// The token count at which Claude Code compacts the session by itself, from a
+/// `usage_update`'s `_meta.claudeCode.autoCompact`. `None` when auto-compaction
+/// is off or the agent reports no positive threshold.
+pub fn auto_compact_threshold(meta: Option<&acp::Meta>) -> Option<u64> {
+	let auto = meta?.get("claudeCode")?.get("autoCompact")?;
+	if !auto.get("enabled")?.as_bool()? {
+		return None;
+	}
+	auto.get("threshold")?.as_u64().filter(|&tokens| tokens > 0)
 }
 
 /// `quota/status` (request): the account's quota snapshot ([`QuotaStatus`]).
@@ -616,6 +718,104 @@ impl AgentTurn {
 	}
 }
 
+/// `_claude/sdkMessage` (notification): a Claude Code message the session
+/// asked for with [`claude_turns_meta`].
+pub const CLAUDE_SDK_MESSAGE: &str = "_claude/sdkMessage";
+
+/// The `_meta` of a Claude session request that asks for the messages
+/// [`ClaudeMessage`] reads.
+///
+/// AIR's `asyncTasks` capability reports Claude's own turns too, but declaring
+/// it makes the adapter end every background subagent on `session/cancel`.
+pub fn claude_turns_meta() -> acp::Meta {
+	let mut meta = acp::Meta::new();
+	meta.insert(
+		"claudeCode".to_owned(),
+		json!({ "emitRawSDKMessages": [
+			{ "type": "system", "subtype": "init" },
+			{ "type": "system", "subtype": "session_state_changed" },
+			{ "type": "result" },
+		] }),
+	);
+	meta
+}
+
+/// A Claude Code message about where its turns start and end
+/// ([`CLAUDE_SDK_MESSAGE`]). The turns of prompts and the ones Claude starts
+/// itself send the same ones.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClaudeMessage {
+	/// A cycle starts. It may have no work: its result is then a
+	/// [`ClaudeMessage::Placeholder`].
+	Init,
+	/// Claude Code went from idle to running.
+	Running,
+	/// Claude Code went idle, after the result of its last cycle. Not sent
+	/// between cycles, nor while background agents run.
+	Idle,
+	/// A cycle without a model call ended. Background tasks that finish
+	/// together each get one, before or after the cycle that answers them.
+	Placeholder,
+	/// A cycle ended.
+	Result {
+		/// How: `end_turn`, `cancelled` or `error`.
+		reason: &'static str,
+		/// What the session cost so far, in USD. The adapter sends the same
+		/// amount in the `usage_update` that follows.
+		cost:   Option<f64>,
+	},
+}
+
+impl ClaudeMessage {
+	/// From the params of `method`; `None` for other methods and messages.
+	pub fn parse(method: &str, params: &Value) -> Option<Self> {
+		if method != CLAUDE_SDK_MESSAGE {
+			return None;
+		}
+		let message = params.get("message")?;
+		let field = |key: &str| message.get(key).and_then(Value::as_str);
+		match (field("type")?, field("subtype")) {
+			("system", Some("init")) => Some(Self::Init),
+			("system", Some("session_state_changed")) => match field("state")? {
+				"running" => Some(Self::Running),
+				"idle" => Some(Self::Idle),
+				_ => None,
+			},
+			("result", subtype) => {
+				let error = message.get("is_error").and_then(Value::as_bool) == Some(true);
+				if !error && message.get("num_turns").and_then(Value::as_u64) == Some(0) {
+					return Some(Self::Placeholder);
+				}
+				let ended = field("terminal_reason");
+				// Auto mode refusing calls it couldn't check flags work that ran to
+				// its end, as the adapter's `isFailedResult` has it.
+				let unchecked = subtype == Some("success")
+					&& ended == Some("completed")
+					&& message
+						.get("permission_denials")
+						.and_then(Value::as_array)
+						.is_some_and(|denials| {
+							denials
+								.iter()
+								.any(|denial| denial.get("auto_mode_unchecked").is_some())
+						});
+				let reason = if matches!(ended, Some("aborted_streaming" | "aborted_tools")) {
+					"cancelled"
+				} else if error && !unchecked {
+					"error"
+				} else {
+					"end_turn"
+				};
+				Some(Self::Result {
+					reason,
+					cost: message.get("total_cost_usd").and_then(Value::as_f64),
+				})
+			},
+			_ => None,
+		}
+	}
+}
+
 /// fast-agent's `_meta.parentToolCallId` on a tool call: the call (an agent
 /// used as a tool) it runs under.
 pub fn parent_tool_call(meta: Option<&acp::Meta>) -> Option<String> {
@@ -818,6 +1018,62 @@ pub fn fork_meta(
 	meta
 }
 
+/// `_meta` for a `session/fork` that ends with the turn of the user message
+/// `message_id` (Mistral Vibe).
+pub fn prompt_fork_meta(message_id: &str) -> acp::Meta {
+	let mut meta = acp::Meta::new();
+	meta.insert(String::from("messageId"), json!(message_id));
+	meta
+}
+
+/// The `sessionUpdate` tag of a [`Cursor`].
+pub const CURSOR_UPDATE: &str = "cursor_update";
+
+/// A position in a session that `session/fork` can end a copy at: everything
+/// the agent did before it is in the copy, nothing after it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+	/// Its id, the fork's `cursorId`.
+	pub id: String,
+	/// Where it is.
+	pub at: Anchor,
+}
+
+/// What a [`Cursor`] is next to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Anchor {
+	/// Right before the user message with this `messageId`.
+	BeforeUser(String),
+	/// Right after the agent message with this `messageId`.
+	AfterMessage(String),
+	/// Right after the thought with this `messageId`.
+	AfterThought(String),
+	/// Right after the call with this `toolCallId`.
+	AfterTool(String),
+	/// Right after the compaction with this `compactionId`.
+	AfterCompaction(String),
+}
+
+impl Cursor {
+	/// The cursor a `cursor_update` announces; `None` for one that a fork
+	/// can't take, or at a place Tern doesn't know.
+	pub fn parse(update: &Value) -> Option<Self> {
+		update
+			.pointer("/capabilities/fork")
+			.filter(|fork| fork.is_object())?;
+		let anchor = update.get("anchor")?;
+		let at = match (anchor.get("type")?.as_str()?, anchor.get("position")?.as_str()?) {
+			("user_message", "before") => Anchor::BeforeUser(text(anchor, "messageId")?),
+			("agent_message", "after") => Anchor::AfterMessage(text(anchor, "messageId")?),
+			("agent_thought", "after") => Anchor::AfterThought(text(anchor, "messageId")?),
+			("tool_call", "after") => Anchor::AfterTool(text(anchor, "toolCallId")?),
+			("compaction", "after") => Anchor::AfterCompaction(text(anchor, "compactionId")?),
+			_ => return None,
+		};
+		Some(Self { id: text(update, "cursorId")?, at })
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -905,24 +1161,25 @@ mod tests {
 	}
 
 	#[test]
-	fn antigravity_cuts_at_a_message_from_1_6_0() {
+	fn a_fork_is_cut_only_for_agents_known_to_cut_it() {
 		let cuts = |info: Value| {
 			let mut init = json!({ "protocolVersion": 1 });
 			if !info.is_null() {
 				init["agentInfo"] = info;
 			}
-			message_cut(&serde_json::from_value(init).unwrap())
+			cut(&serde_json::from_value(init).unwrap())
 		};
 		for (name, version, cut) in [
-			(ANTIGRAVITY, "1.5.32", false),
-			(ANTIGRAVITY, "1.6.0", true),
-			(ANTIGRAVITY, "1.10.0", true),
-			(ANTIGRAVITY, "", false),
-			("claude-agent-acp", "1.6.1", false),
+			(ANTIGRAVITY, "1.5.32", None),
+			(ANTIGRAVITY, "1.6.0", Some(Cut::Turn)),
+			(ANTIGRAVITY, "1.10.0", Some(Cut::Turn)),
+			(ANTIGRAVITY, "", None),
+			("@mistralai/mistral-vibe", "3.2.10", Some(Cut::Prompt)),
+			("claude-agent-acp", "1.6.1", None),
 		] {
 			assert_eq!(cuts(json!({ "name": name, "version": version })), cut, "{name} {version}");
 		}
-		assert!(!cuts(Value::Null));
+		assert_eq!(cuts(Value::Null), None);
 	}
 
 	#[test]
@@ -1175,6 +1432,50 @@ mod tests {
 		);
 		assert_eq!(AgentTurn::parse("_qwencode/end_turn", &json!({ "sessionId": "s1" })), None);
 		assert_eq!(AgentTurn::parse("cursor/task", &start), None);
+	}
+
+	#[test]
+	fn claude_messages_tell_placeholders_and_failures_from_ended_work() {
+		let parse = |message: Value| {
+			ClaudeMessage::parse(CLAUDE_SDK_MESSAGE, &json!({ "sessionId": "s1", "message": message }))
+		};
+		let state = |state: &str| {
+			parse(json!({ "type": "system", "subtype": "session_state_changed", "state": state }))
+		};
+		let result = |reason: &'static str| Some(ClaudeMessage::Result { reason, cost: Some(0.5) });
+		assert_eq!(parse(json!({ "type": "system", "subtype": "init" })), Some(ClaudeMessage::Init));
+		assert_eq!(state("running"), Some(ClaudeMessage::Running));
+		assert_eq!(state("idle"), Some(ClaudeMessage::Idle));
+		assert_eq!(state("requires_action"), None);
+		assert_eq!(parse(json!({ "type": "assistant" })), None);
+
+		// As Claude Code sends them, less the fields nobody reads.
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 0,
+				"result": "", "total_cost_usd": 0.5 })),
+			Some(ClaudeMessage::Placeholder)
+		);
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "success", "is_error": false, "num_turns": 1,
+				"terminal_reason": "completed", "total_cost_usd": 0.5 })),
+			result("end_turn")
+		);
+		assert_eq!(
+			parse(json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+				"num_turns": 0, "terminal_reason": "aborted_streaming", "total_cost_usd": 0.5 })),
+			result("cancelled")
+		);
+
+		// Refused calls alone don't fail the work; an API error after them does.
+		let refused = |ended: &str, denial: Value| {
+			parse(json!({ "type": "result", "subtype": "success", "is_error": true, "num_turns": 3,
+				"terminal_reason": ended, "permission_denials": [denial], "total_cost_usd": 0.5 }))
+		};
+		let unchecked =
+			json!({ "tool_name": "Bash", "auto_mode_unchecked": { "reason": "timeout" } });
+		assert_eq!(refused("completed", unchecked.clone()), result("end_turn"));
+		assert_eq!(refused("api_error", unchecked), result("error"));
+		assert_eq!(refused("completed", json!({ "tool_name": "Bash" })), result("error"));
 	}
 
 	#[test]

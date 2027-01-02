@@ -615,23 +615,28 @@ fn swipe_deferred(app: &mut Tern, way: Way, phase: ScrollPhase, progress: f32) {
 		},
 		ScrollPhase::Ended | ScrollPhase::Canceled => {
 			let committed = phase == ScrollPhase::Ended;
-			let to = match app.peek.gesture.take() {
+			let (from, to) = match app.peek.gesture.take() {
 				Some((from, way)) => {
 					let commit = app.ui.host_config().tuning.swipe.commit;
-					settle(from, way, progress, committed, commit)
+					(from, settle(from, way, progress, committed, commit))
 				},
-				// A discrete three-finger swipe: one level.
+				// A discrete three-finger swipe: one level, if there is one.
 				None if committed => {
-					if way == Way::Deeper && app.session.tab().is_none() && level == Level::Closed {
+					let to = level.stepped(way.sign());
+					if to == level || (app.session.tab().is_none() && level == Level::Closed) {
 						return;
 					}
 					if level == Level::Closed {
 						open_views(app);
 					}
-					level.stepped(way.sign())
+					(level, to)
 				},
 				None => return,
 			};
+			// Also short of the engine's commit, where the swipe is `Canceled`.
+			if to != from {
+				super::termlinks::interrupt(app);
+			}
 			go(app, to, true);
 		},
 		_ => {},
@@ -1572,6 +1577,8 @@ pub fn tick(app: &mut Tern) -> bool {
 		Motion::Zoom { start, .. } => {
 			if now - start >= ARRIVE_MS {
 				closed(app);
+				// What follows whether the overview is open (the tab swipe).
+				app.edited();
 				return false;
 			}
 		},
@@ -1579,7 +1586,10 @@ pub fn tick(app: &mut Tern) -> bool {
 	apply(app);
 	if matches!(app.peek.motion, Motion::Still) {
 		match app.peek.level {
-			Level::Closed => closed(app),
+			Level::Closed => {
+				closed(app);
+				app.edited();
+			},
 			// Back at the strip: Mission Control's chrome unmounts.
 			Level::Peek => render_grid(app, false),
 			Level::Mission => {},
@@ -1706,6 +1716,67 @@ mod tests {
 		assert_eq!(arrow_of(Key::Char('l'), alt), None);
 		assert_eq!(arrow_of(Key::Char('L'), shift), None);
 		assert_eq!(arrow_of(Key::Char('x'), none), None);
+	}
+
+	/// The overview closes some frames after what closed it presented: a tab
+	/// swipe is free again once it has, without anything else happening.
+	#[test]
+	fn a_closed_overview_frees_the_tab_swipe() {
+		use stencil_ui::InputEvent;
+
+		use super::super::tabswipe::SwipeGateInput;
+		use crate::{session::Session, settings::Settings};
+
+		let settings = Settings { three_finger_swipes: true, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.session.new_tab();
+		app.render();
+		stencil_window::update(&mut app, 0.0);
+		let mut now = 0.0;
+		let mut settle = |app: &mut Tern| {
+			loop {
+				now += 1000.0 / 120.0;
+				app.ui.set_time(now);
+				if !tick(app) {
+					break;
+				}
+			}
+			app.drain_deferred();
+		};
+		let free = |app: &Tern| {
+			app.ui
+				.context::<SwipeGateInput>(app.ui.root())
+				.expect("a published gate")
+				.free
+		};
+		assert!(free(&app));
+		for zoom in [false, true] {
+			go(&mut app, Level::Peek, false);
+			app.render();
+			settle(&mut app);
+			assert!(is_open(&app) && !free(&app));
+			if zoom {
+				let card = app.ui.rect(app.stage.root()).raw();
+				zoom_in(&mut app, card, crate::layout::FULL);
+				assert!(zooming(&app));
+			} else {
+				go(&mut app, Level::Closed, false);
+				app.render();
+				assert!(is_open(&app), "it closes over some frames");
+			}
+			settle(&mut app);
+			assert!(!is_open(&app) && !zooming(&app));
+			assert!(free(&app));
+			let before = app.session.tab().unwrap().id;
+			app.ui.handle_input(InputEvent::Swipe {
+				x:         640.0,
+				y:         20.0,
+				direction: SwipeDirection::Left,
+			});
+			app.drain_deferred();
+			assert_ne!(app.session.tab().unwrap().id, before, "zoom: {zoom}");
+		}
 	}
 
 	#[test]

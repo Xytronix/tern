@@ -85,6 +85,11 @@ features = ["hlsl-out", "glsl-out", "spv-out"]
 [target.'cfg(windows)'.dependencies.windows]
 workspace = true
 
+# The Direct3D 11 surface test's check for a desktop session.
+[target.'cfg(windows)'.dev-dependencies.windows]
+workspace = true
+features = ["Win32_System_RemoteDesktop"]
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.naga]
 workspace = true
 features = ["glsl-out", "spv-out"]
@@ -145,6 +150,8 @@ stencil-image.workspace = true
 tempfile.workspace = true
 
 [features]
+# Device-failure injection for the window driver's tests.
+testing = []
 # External render nodes (`RenderNode`, `Scene::node`), which draw with the
 # GPU layer themselves.
 custom-gpu = []

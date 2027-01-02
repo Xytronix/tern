@@ -3,6 +3,7 @@
 
 use std::{
 	borrow::Cow,
+	collections::VecDeque,
 	ffi::{OsStr, OsString},
 	path::{Path, PathBuf},
 	sync::{Arc, Weak},
@@ -17,30 +18,49 @@ use stencil_thread::Qos;
 
 use crate::{
 	LspError,
-	client::{LspClient, ServerEvent},
-	registry::{language_id_for_text, resolve_server, server_group},
+	client::{LspClient, ServerEvent, StartupError},
+	registry::{LanguageMatch, match_language, resolve_server, server_group},
 	types::{Diagnostic, LspConfig, ServerCapabilities, ServerStatus},
 	uri::uri_to_path,
 };
 
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
+/// Bounds remembered failures so visiting many workspaces cannot accumulate
+/// history forever.
+const MAX_START_FAILURES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ServerKey {
 	group:             String,
 	workspace:         PathBuf,
 	/// One language's arguments/options cannot configure another's process.
-	override_language: Option<&'static str>,
+	override_language: Option<Cow<'static, str>>,
+}
+
+#[derive(PartialEq)]
+enum FailureScope {
+	Group(String),
+	Server(ServerKey),
+}
+
+struct Binding {
+	key:      ServerKey,
+	language: Cow<'static, str>,
 }
 
 struct TrackedDoc {
-	editor:   bool,
-	queries:  u32,
-	language: &'static str,
-	version:  i32,
-	text:     Rope,
-	server:   Option<ServerKey>,
+	editor:  bool,
+	queries: u32,
+	version: i32,
+	text:    Rope,
+	binding: Option<Binding>,
+}
+
+impl TrackedDoc {
+	fn server_key(&self) -> Option<&ServerKey> {
+		self.binding.as_ref().map(|b| &b.key)
+	}
 }
 
 enum State {
@@ -103,12 +123,43 @@ struct Inner {
 	idle_wake:     Option<Sender<()>>,
 	next_instance: u64,
 	diagnostics:   HashMap<PathBuf, Vec<Diagnostic>>,
-	/// Last startup error per server group, so reopening files does not repeat
-	/// the warning.
-	start_errors:  HashMap<String, String>,
+	/// Host discovery is shared; launched servers can fail independently.
+	start_errors:  VecDeque<(FailureScope, String)>,
 }
 
 impl Inner {
+	fn is_current(&self, key: &ServerKey, instance: u64) -> bool {
+		self
+			.servers
+			.get(key)
+			.is_some_and(|slot| slot.instance == instance)
+	}
+
+	fn record_failure(&mut self, scope: FailureScope, err: StartupError) -> (bool, String) {
+		let repeated = self.repeated_failure(scope, &err.cause);
+		let mut msg = err.cause;
+		if !err.stderr.is_empty() {
+			msg.push_str(": ");
+			msg.push_str(&err.stderr);
+		}
+		(repeated, msg)
+	}
+
+	fn repeated_failure(&mut self, scope: FailureScope, cause: &str) -> bool {
+		if let Some((_, previous)) = self.start_errors.iter_mut().find(|(s, _)| *s == scope) {
+			if previous == cause {
+				return true;
+			}
+			cause.clone_into(previous);
+		} else {
+			if self.start_errors.len() == MAX_START_FAILURES {
+				self.start_errors.pop_front();
+			}
+			self.start_errors.push_back((scope, cause.to_owned()));
+		}
+		false
+	}
+
 	fn wake_idle(&self) {
 		if let Some(wake) = &self.idle_wake {
 			let _ = wake.try_send(());
@@ -138,7 +189,7 @@ impl Inner {
 	}
 
 	fn client_for(&self, path: &Path) -> Option<&Arc<LspClient>> {
-		let key = self.docs.get(path)?.server.as_ref()?;
+		let key = self.docs.get(path)?.server_key()?;
 		match &self.servers.get(key)?.state {
 			State::Running(client) => Some(client),
 			_ => None,
@@ -146,8 +197,7 @@ impl Inner {
 	}
 
 	fn status_for(&self, path: &Path) -> Option<DocumentStatus> {
-		let doc = self.docs.get(path)?;
-		let key = doc.server.as_ref()?;
+		let Binding { key, language } = self.docs.get(path)?.binding.as_ref()?;
 		let slot = self.servers.get(key)?;
 		let (status, capabilities) = match &slot.state {
 			State::Starting { .. } => (ServerStatus::Starting, None),
@@ -156,7 +206,7 @@ impl Inner {
 		};
 		Some(DocumentStatus {
 			server: slot.name.clone(),
-			language: doc.language.to_owned(),
+			language: language.to_string(),
 			workspace: key.workspace.clone(),
 			status,
 			capabilities,
@@ -171,6 +221,9 @@ pub enum HostEnvironment {
 	/// A full login environment captured by the host, without daemon-only
 	/// variables.
 	Login(Cow<'static, [(String, String)]>),
+	/// A host that can finish populating PATH after discovery. On a miss,
+	/// the callback waits for a change or cancellation.
+	LoginPath(Cow<'static, [(String, String)]>, fn(&OsStr, &Receiver<()>) -> bool),
 }
 
 impl Default for HostEnvironment {
@@ -183,7 +236,7 @@ impl HostEnvironment {
 	fn path(&self) -> &OsStr {
 		match self {
 			Self::Inherit(path) => path,
-			Self::Login(vars) => vars
+			Self::Login(vars) | Self::LoginPath(vars, _) => vars
 				.iter()
 				.rev()
 				.find(|(k, _)| k == "PATH" || (cfg!(windows) && k.eq_ignore_ascii_case("PATH")))
@@ -195,7 +248,7 @@ impl HostEnvironment {
 	fn var(&self, name: &str) -> Option<OsString> {
 		match self {
 			Self::Inherit(_) => std::env::var_os(name),
-			Self::Login(vars) => vars
+			Self::Login(vars) | Self::LoginPath(vars, _) => vars
 				.iter()
 				.rev()
 				.find(|(k, _)| k == name || (cfg!(windows) && k.eq_ignore_ascii_case(name)))
@@ -206,7 +259,7 @@ impl HostEnvironment {
 	fn vars(&self) -> Option<&[(String, String)]> {
 		match self {
 			Self::Inherit(_) => None,
-			Self::Login(vars) => Some(vars.as_ref()),
+			Self::Login(vars) | Self::LoginPath(vars, _) => Some(vars.as_ref()),
 		}
 	}
 }
@@ -262,7 +315,7 @@ impl LspManager {
 				idle_wake: None,
 				next_instance: 1,
 				diagnostics: HashMap::default(),
-				start_errors: HashMap::default(),
+				start_errors: VecDeque::new(),
 			}),
 			out_tx,
 			out_rx,
@@ -334,28 +387,27 @@ impl LspManager {
 	/// Tracks an open buffer, binding it to a process if enabled.
 	pub fn did_open(self: &Arc<Self>, path: PathBuf, version: i32, text: Rope) {
 		let mut inner = self.inner.lock();
-		if let Some(doc) = inner.docs.get_mut(&path) {
+		let Inner { docs, servers, .. } = &mut *inner;
+		if let Some(doc) = docs.get_mut(&path) {
 			if doc.editor {
 				return;
 			}
 			doc.editor = true;
 			doc.version = version;
 			doc.text = text;
-			let key = doc.server.take();
-			if let Some(Slot { state: State::Running(client), .. }) =
-				key.as_ref().and_then(|k| inner.servers.get(k))
-			{
-				let _ = client.did_close(&path);
+			if let Some(Binding { key, language }) = &doc.binding {
+				if let Some(Slot { state: State::Running(client), .. }) = servers.get(key) {
+					let _ = client.did_close(&path);
+					let _ = client.did_open(&path, language, doc.version, &doc.text);
+				}
+				return;
 			}
 		} else {
-			let Some(language) = language_id_for_text(&path, &text) else {
-				return;
-			};
-			inner.docs.insert(path.clone(), TrackedDoc {
-				language,
+			// A later configuration can assign an extension to this open file.
+			docs.insert(path.clone(), TrackedDoc {
 				version,
 				text,
-				server: None,
+				binding: None,
 				editor: true,
 				queries: 0,
 			});
@@ -383,7 +435,7 @@ impl LspManager {
 		doc.version = version;
 		doc.text = after;
 		if let Some(Slot { state: State::Running(client), .. }) =
-			doc.server.as_ref().and_then(|k| servers.get(k))
+			doc.server_key().and_then(|k| servers.get(k))
 		{
 			let _ = client.did_change(path, version, before, changes, &doc.text);
 		}
@@ -413,13 +465,13 @@ impl LspManager {
 		if let Some(client) = inner.client_for(path) {
 			let _ = client.did_close(path);
 		}
-		let key = inner.docs.remove(path).and_then(|doc| doc.server);
+		let binding = inner.docs.remove(path).and_then(|doc| doc.binding);
 		self.clear_diagnostics(&mut inner.diagnostics, path);
-		if let Some(key) = key
+		if let Some(Binding { key, .. }) = binding
 			&& !inner
 				.docs
 				.values()
-				.any(|doc| doc.server.as_ref() == Some(&key))
+				.any(|doc| doc.server_key() == Some(&key))
 		{
 			self.retire(inner, &key);
 		}
@@ -487,23 +539,29 @@ impl LspManager {
 			return Err(LspError::Disabled);
 		}
 		let missing = || LspError::NoServer(path.display().to_string());
+		if inner
+			.docs
+			.get(&path)
+			.is_some_and(|doc| doc.binding.is_none())
+		{
+			// An open script may have gained its interpreter line since.
+			self.attach(&mut inner, &path);
+		}
 		if let Some(doc) = inner.docs.get_mut(&path) {
-			if doc.server.is_none() {
+			if doc.binding.is_none() {
 				return Err(missing());
 			}
 			doc.queries += 1;
 		} else {
-			let language = language_id_for_text(&path, &text).ok_or_else(missing)?;
 			inner.docs.insert(path.clone(), TrackedDoc {
-				language,
 				version: 0,
 				text,
-				server: None,
+				binding: None,
 				editor: false,
 				queries: 1,
 			});
 			self.attach(&mut inner, &path);
-			if inner.docs[&path].server.is_none() {
+			if inner.docs[&path].binding.is_none() {
 				inner.docs.remove(&path);
 				return Err(missing());
 			}
@@ -533,8 +591,7 @@ impl LspManager {
 				}
 				let doc = inner.docs.get(path).ok_or_else(missing)?;
 				let slot = doc
-					.server
-					.as_ref()
+					.server_key()
 					.and_then(|k| inner.servers.get(k))
 					.ok_or_else(missing)?;
 				match &slot.state {
@@ -602,7 +659,12 @@ impl LspManager {
 		}
 		let key = match path {
 			Some(path) => {
-				let Some(key) = inner.docs.get(path).and_then(|doc| doc.server.clone()) else {
+				let Some(key) = inner
+					.docs
+					.get(path)
+					.and_then(TrackedDoc::server_key)
+					.cloned()
+				else {
 					return false;
 				};
 				Some(key)
@@ -612,7 +674,7 @@ impl LspManager {
 		let paths: Vec<_> = inner
 			.docs
 			.iter()
-			.filter(|(_, doc)| key.is_none() || doc.server == key)
+			.filter(|(_, doc)| key.is_none() || doc.server_key() == key.as_ref())
 			.map(|(path, _)| path.clone())
 			.collect();
 		let clients = self.detach(&mut inner, key.as_ref());
@@ -649,21 +711,22 @@ impl LspManager {
 
 	fn detach(&self, inner: &mut Inner, target: Option<&ServerKey>) -> Vec<Arc<LspClient>> {
 		for (path, doc) in &mut inner.docs {
-			let Some(key) = &doc.server else { continue };
-			if target.is_some_and(|target| target != key) {
+			let Some(Binding { key, language }) = doc
+				.binding
+				.take_if(|b| target.is_none_or(|target| target == &b.key))
+			else {
 				continue;
-			}
+			};
 			let _ = self.out_tx.send(ManagerEvent::Status {
 				path: path.clone(),
 				info: DocumentStatus {
-					server:       inner.servers[key].name.clone(),
-					workspace:    key.workspace.clone(),
-					language:     doc.language.to_owned(),
+					server:       inner.servers[&key].name.clone(),
+					workspace:    key.workspace,
+					language:     language.into_owned(),
 					status:       ServerStatus::Stopped,
 					capabilities: None,
 				},
 			});
-			doc.server = None;
 			self.clear_diagnostics(&mut inner.diagnostics, path);
 		}
 		let mut clients = Vec::new();
@@ -690,7 +753,7 @@ impl LspManager {
 
 	fn publish_group(&self, inner: &Inner, key: &ServerKey) {
 		for (path, doc) in &inner.docs {
-			if doc.server.as_ref() == Some(key) {
+			if doc.server_key() == Some(key) {
 				self.publish(inner, path);
 			}
 		}
@@ -698,27 +761,34 @@ impl LspManager {
 
 	fn attach(self: &Arc<Self>, inner: &mut Inner, path: &Path) {
 		let doc = inner.docs.get_mut(path).expect("tracked document");
-		let Some((group, workspace)) = server_group(path, doc.language, &inner.config) else {
+		let Some(language) = match_language(path, Some(&doc.text), Some(&inner.config)) else {
 			return;
+		};
+		let Some((group, workspace)) = server_group(path, language.id(), &inner.config) else {
+			return;
+		};
+		let language = match language {
+			LanguageMatch::Configured(id) => Cow::Owned(id.to_owned()),
+			LanguageMatch::Builtin(id) => Cow::Borrowed(id),
 		};
 		let override_language = inner
 			.config
 			.servers
-			.get(doc.language)
+			.get(language.as_ref())
 			.filter(|o| o.args.is_some() || o.initialization_options.is_some())
-			.map(|_| doc.language);
+			.map(|_| language.clone());
 		let key = ServerKey { group, workspace, override_language };
-		doc.server = Some(key.clone());
-		let language = doc.language;
 		if let Some(slot) = inner.servers.get_mut(&key) {
 			if let State::Running(client) = &slot.state {
-				let _ = client.did_open(path, language, doc.version, &doc.text);
+				let _ = client.did_open(path, &language, doc.version, &doc.text);
 			}
+			doc.binding = Some(Binding { key, language });
 			if slot.idle_since.take().is_some() {
 				inner.wake_idle();
 			}
 			self.publish(inner, path);
 		} else {
+			doc.binding = Some(Binding { key: key.clone(), language: language.clone() });
 			self.start(inner, key, language, Vec::new());
 		}
 	}
@@ -727,9 +797,11 @@ impl LspManager {
 		self: &Arc<Self>,
 		inner: &mut Inner,
 		key: ServerKey,
-		lang: &'static str,
+		lang: Cow<'static, str>,
 		restarts: Vec<Instant>,
 	) {
+		use crate::registry::ResolveError;
+
 		let instance = inner.next_instance;
 		inner.next_instance += 1;
 		let (alive, stop) = flume::bounded(0);
@@ -745,24 +817,60 @@ impl LspManager {
 		let config = inner.config.clone();
 		let host_env = self.host_env;
 		let worker_key = key.clone();
+		let mut retried = false;
 		let started = stencil_thread::Builder::new(format!("lsp-{}", key.group), Qos::Utility).spawn(
-			move || {
+			move || loop {
 				if stop.is_disconnected() {
 					return;
 				}
 				let (tx, rx) = flume::unbounded();
 				let env = host_env(&worker_key.group);
-				let zed = crate::registry::zed_languages(|name| env.var(name));
-				let launch =
-					match resolve_server(lang, &worker_key.workspace, &config, env.path(), &zed) {
-						Ok(spec) => {
-							let result = LspClient::start(&spec, env.vars(), tx, &stop)
-								.map_err(|err| err.to_string());
-							(spec.name, result)
-						},
-						Err(err) => (worker_key.group.clone(), Err(err)),
-					};
-				Self::serve(&owner, &worker_key, instance, lang, launch, &rx);
+				let var = |name: &str| env.var(name);
+				let home = stencil_os::user::Env::new(&var)
+					.home()
+					.filter(|dir| dir.is_absolute());
+				let home = home.as_deref();
+				let zed = crate::registry::zed_languages(home, var);
+				let launch = match resolve_server(
+					&lang,
+					&worker_key.workspace,
+					&config,
+					env.path(),
+					home,
+					&zed,
+				) {
+					Ok(spec) => {
+						// A later lookup can fail while this server is
+						// initializing.
+						{
+							let Some(mgr) = owner.upgrade() else { return };
+							let mut inner = mgr.inner.lock();
+							if !inner.is_current(&worker_key, instance) {
+								return;
+							}
+							inner.start_errors.retain(
+								|(scope, _)| !matches!(scope, FailureScope::Group(g) if g == &worker_key.group),
+							);
+						}
+						let result = LspClient::start(&spec, env.vars(), tx, &stop)
+							.map_err(|err| (FailureScope::Server(worker_key.clone()), err));
+						(spec.name, result)
+					},
+					Err(ResolveError::PathMiss(_))
+						if !retried
+							&& let HostEnvironment::LoginPath(_, wait) = env
+							&& wait(env.path(), &stop) =>
+					{
+						retried = true;
+						continue;
+					},
+					Err(ResolveError::PathMiss(cause) | ResolveError::Other(cause)) => {
+						let scope = FailureScope::Group(worker_key.group.clone());
+						let err = StartupError { cause, stderr: String::new() };
+						(worker_key.group.clone(), Err((scope, err)))
+					},
+				};
+				return Self::serve(&owner, &worker_key, instance, lang, launch, &rx);
 			},
 		);
 		if let Err(err) = started {
@@ -778,38 +886,38 @@ impl LspManager {
 		owner: &Weak<Self>,
 		key: &ServerKey,
 		instance: u64,
-		lang: &'static str,
-		(name, launch): (String, Result<Arc<LspClient>, String>),
+		lang: Cow<'static, str>,
+		(name, launch): (String, Result<Arc<LspClient>, (FailureScope, StartupError)>),
 		rx: &Receiver<ServerEvent>,
 	) {
 		{
 			let Some(mgr) = owner.upgrade() else { return };
 			let mut inner = mgr.inner.lock();
-			if !inner
-				.servers
-				.get(key)
-				.is_some_and(|slot| slot.instance == instance)
-			{
+			if !inner.is_current(key, instance) {
 				return;
 			}
 			inner.servers.get_mut(key).expect("current instance").name = name;
 			match launch {
 				Ok(client) => {
-					inner.start_errors.remove(&key.group);
+					inner.start_errors.retain(
+						|(scope, _)| !matches!(scope, FailureScope::Server(server) if server == key),
+					);
 					for (path, doc) in &inner.docs {
-						if doc.server.as_ref() == Some(key) {
-							let _ = client.did_open(path, doc.language, doc.version, &doc.text);
+						if let Some(binding) = &doc.binding
+							&& binding.key == *key
+						{
+							let _ = client.did_open(path, &binding.language, doc.version, &doc.text);
 						}
 					}
 					let slot = inner.servers.get_mut(key).expect("current instance");
 					slot.state = State::Running(client);
 				},
-				Err(msg) => {
-					if inner.start_errors.get(&key.group) == Some(&msg) {
+				Err((scope, err)) => {
+					let (repeated, msg) = inner.record_failure(scope, err);
+					if repeated {
 						tracing::debug!(server = %key.group, error = %msg, "LSP server failed to start again");
 					} else {
 						tracing::warn!(server = %key.group, error = %msg, "LSP server failed to start");
-						inner.start_errors.insert(key.group.clone(), msg.clone());
 					}
 					inner.servers.get_mut(key).expect("current instance").state = State::Failed(msg);
 					mgr.publish_group(&inner, key);
@@ -821,11 +929,7 @@ impl LspManager {
 		while let Ok(ev) = rx.recv() {
 			let Some(mgr) = owner.upgrade() else { return };
 			let mut inner = mgr.inner.lock();
-			if !inner
-				.servers
-				.get(key)
-				.is_some_and(|slot| slot.instance == instance)
-			{
+			if !inner.is_current(key, instance) {
 				return;
 			}
 			match ev {
@@ -840,7 +944,7 @@ impl LspManager {
 						continue;
 					};
 					if !doc.editor
-						|| doc.server.as_ref() != Some(key)
+						|| doc.server_key() != Some(key)
 						|| params.version.is_some_and(|v| v != doc.version)
 					{
 						continue;
@@ -864,7 +968,7 @@ impl LspManager {
 					let Inner { docs, diagnostics, .. } = &mut *inner;
 					let mut used = false;
 					for (path, doc) in docs.iter() {
-						if doc.server.as_ref() == Some(key) {
+						if doc.server_key() == Some(key) {
 							used = true;
 							mgr.clear_diagnostics(diagnostics, path);
 						}
@@ -896,4 +1000,35 @@ impl Drop for LspManager {
 	fn drop(&mut self) {
 		self.shutdown_all();
 	}
+}
+
+#[test]
+fn changed_start_failure_warns_once_for_the_same_scope() {
+	let mgr = LspManager::new(LspConfig::default());
+	let mut inner = mgr.inner.lock();
+	let mut fail = |cause: &str| {
+		inner.record_failure(FailureScope::Group("ts".into()), StartupError {
+			cause:  cause.into(),
+			stderr: String::new(),
+		})
+	};
+	assert_eq!(fail("not found"), (false, "not found".into()));
+	assert_eq!(fail("permission denied"), (false, "permission denied".into()));
+	assert_eq!(fail("permission denied"), (true, "permission denied".into()));
+}
+
+#[test]
+fn start_failures_evict_the_oldest_scope_even_if_repeated() {
+	let mgr = LspManager::new(LspConfig::default());
+	let mut inner = mgr.inner.lock();
+	let mut repeat =
+		|id: usize| inner.repeated_failure(FailureScope::Group(id.to_string()), "missing");
+	for id in 0..64 {
+		assert!(!repeat(id));
+	}
+	assert!(repeat(0));
+	assert!(!repeat(64));
+	assert!(repeat(1));
+	assert!(repeat(64));
+	assert!(!repeat(0));
 }

@@ -145,43 +145,135 @@ api! {
 	}
 }
 
-/// `WEBKIT_NETWORK_PROXY_MODE_CUSTOM`.
-pub const PROXY_CUSTOM: c_uint = 2;
+#[cfg(not(windows))]
+api! {
+	/// WebKit's feature toggle API (optional on older system builds).
+	struct FeatureApi {
+		fn webkit_settings_get_all_features() -> *mut c_void;
+		fn webkit_feature_list_get_length(*mut c_void) -> usize;
+		fn webkit_feature_list_get(*mut c_void, usize) -> *mut c_void;
+		fn webkit_feature_get_identifier(*mut c_void) -> *const c_char;
+		fn webkit_feature_ref(*mut c_void) -> *mut c_void;
+		fn webkit_feature_unref(*mut c_void);
+		fn webkit_feature_list_unref(*mut c_void);
+		fn webkit_settings_set_feature_enabled(*mut c_void, *mut c_void, c_int);
+	}
+}
 
-/// Hands `set` network proxy settings sending every connection of a store
-/// through `proxy` (no host excepted; its credentials in the proxy's URI,
-/// which libsoup answers the proxy's `407` with), freed once set.
-pub fn with_proxy(api: &ProxyApi, proxy: WebProxy<'_>, set: impl FnOnce(*mut c_void)) {
-	let uri = glib::c_string(&proxy_uri(proxy));
-	let none: [*const c_char; 1] = [std::ptr::null()];
-	// SAFETY: a NUL-terminated URI and an empty NUL-terminated list, which
-	// the settings copy.
-	let settings = unsafe { (api.webkit_network_proxy_settings_new)(uri.as_ptr(), none.as_ptr()) };
+/// Retained `WebKitFeature` handles looked up once per engine and toggled on
+/// each view's `WebKitSettings`.
+#[cfg(not(windows))]
+pub struct FeatureSet {
+	api:      FeatureApi,
+	features: Vec<*mut c_void>,
+}
+
+#[cfg(not(windows))]
+impl FeatureSet {
+	/// Looks up every feature whose identifier is in `names`, retaining only
+	/// the matched handles after releasing the list. Returns `None` when the
+	/// library lacks the feature API or matches none of `names`.
+	pub fn load(lib: crate::dl::Library, names: &[&CStr]) -> Option<Self> {
+		let api = FeatureApi::load(lib).ok()?;
+		// SAFETY: the list owns its entries and their identifier strings.
+		// Each matched entry gets its own reference before the list goes.
+		let features = unsafe {
+			let list = (api.webkit_settings_get_all_features)();
+			if list.is_null() {
+				return None;
+			}
+			let mut found = Vec::new();
+			for i in 0..(api.webkit_feature_list_get_length)(list) {
+				let entry = (api.webkit_feature_list_get)(list, i);
+				let id = (api.webkit_feature_get_identifier)(entry);
+				if !id.is_null() && names.contains(&CStr::from_ptr(id)) {
+					found.push((api.webkit_feature_ref)(entry));
+				}
+			}
+			(api.webkit_feature_list_unref)(list);
+			found
+		};
+		(!features.is_empty()).then_some(Self { api, features })
+	}
+
+	/// Enables or disables every retained feature on `settings`.
+	///
+	/// # Safety
+	///
+	/// `settings` must be a live `WebKitSettings` pointer from the same
+	/// library `load` opened.
+	pub unsafe fn set_enabled(&self, settings: *mut c_void, enabled: bool) {
+		let on = c_int::from(enabled);
+		for &feature in &self.features {
+			// SAFETY: `settings` is live per the caller's contract and each
+			// `feature` is retained by `self`.
+			unsafe { (self.api.webkit_settings_set_feature_enabled)(settings, feature, on) };
+		}
+	}
+}
+
+#[cfg(not(windows))]
+impl Drop for FeatureSet {
+	fn drop(&mut self) {
+		for &feature in &self.features {
+			// SAFETY: each handle is a reference taken by `load`.
+			unsafe { (self.api.webkit_feature_unref)(feature) };
+		}
+	}
+}
+
+/// `WEBKIT_NETWORK_PROXY_MODE_DEFAULT`: the system's.
+const PROXY_DEFAULT: c_uint = 0;
+/// `WEBKIT_NETWORK_PROXY_MODE_CUSTOM`.
+const PROXY_CUSTOM: c_uint = 2;
+
+/// View px WebKit scrolls per wheel tick when it does not step by the
+/// view's size (`Scrollbar::pixelsPerLineStep()`).
+pub const LINE_STEP: f64 = 40.0;
+
+/// View px the GTK and WPE ports scroll per tick of a mouse's wheel along an
+/// axis `view` px long (`Scrollbar::pixelsPerLineStep(int)`): `view^(2/3)` in
+/// whole px, [`LINE_STEP`] before the view has a size.
+pub fn line_step(view: f64) -> f64 {
+	if view >= 1.0 {
+		view.trunc().powf(2.0 / 3.0).trunc()
+	} else {
+		LINE_STEP
+	}
+}
+
+/// Hands `set` the proxy mode and settings sending a store's connections
+/// through `proxy` (its credentials in the proxy's URI, which libsoup
+/// answers an HTTP proxy's `407` with and GIO a SOCKS5 proxy's handshake),
+/// or the system's way without one. A proxy of a realm carries every
+/// address, one without all but this machine's own. The settings are freed
+/// once set.
+pub fn with_proxy(
+	api: &ProxyApi,
+	proxy: Option<WebProxy<'_>>,
+	set: impl FnOnce(c_uint, *mut c_void),
+) {
+	let Some(proxy) = proxy else {
+		set(PROXY_DEFAULT, std::ptr::null_mut());
+		return;
+	};
+	let uri = glib::c_string(&proxy.url());
+	let own = [c"localhost".as_ptr(), c"127.0.0.0/8".as_ptr(), c"::1".as_ptr(), std::ptr::null()];
+	let direct = if proxy.realm.is_some() {
+		&own[3..]
+	} else {
+		&own[..]
+	};
+	// SAFETY: a NUL-terminated URI and a null-terminated list of
+	// NUL-terminated hosts, which the settings copy.
+	let settings = unsafe { (api.webkit_network_proxy_settings_new)(uri.as_ptr(), direct.as_ptr()) };
 	if settings.is_null() {
 		tracing::warn!("WebKit made no proxy settings; the page loads directly");
 		return;
 	}
-	set(settings);
+	set(PROXY_CUSTOM, settings);
 	// SAFETY: the settings made above, which the setter copied.
 	unsafe { (api.webkit_network_proxy_settings_free)(settings) };
-}
-
-/// `proxy` as a URI: `http://user:password@127.0.0.1:port`, the credentials
-/// percent-encoded.
-fn proxy_uri(proxy: WebProxy<'_>) -> String {
-	use std::fmt::Write as _;
-
-	let encode = |text: &str| {
-		text.bytes().fold(String::new(), |mut out, byte| {
-			if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-				out.push(char::from(byte));
-			} else {
-				let _ = write!(out, "%{byte:02X}");
-			}
-			out
-		})
-	};
-	format!("http://{}:{}@127.0.0.1:{}", encode(proxy.user), encode(proxy.password), proxy.port)
 }
 
 /// Erases every entry of `types` (the engine's `WEBKIT_WEBSITE_DATA_ALL`)

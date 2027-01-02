@@ -9,17 +9,21 @@
 //! complex selectors.
 
 use std::{
+	borrow::Cow,
 	cmp::Ordering,
 	hash::{Hash, Hasher},
+	iter,
 	sync::Arc,
 };
 
-use cssparser::{Parser, Token};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 use crate::{
 	CssList, CssText, ParseError,
-	diagnostic::{ResultAt, reject, unexpected},
+	diagnostic::{ResultAt, Text, reject, unexpected},
+	parse::parse_comma_small,
+	parser::{CowStr, Parser, Token, parse_nth},
 };
 
 /// How a compound relates to the one before it.
@@ -247,7 +251,7 @@ pub trait SelectorTree {
 	/// Preceding element siblings, nearest first.
 	fn preceding(&self, element: Self::Element) -> impl Iterator<Item = Self::Element>;
 	/// Following element siblings, nearest first.
-	fn following(&self, element: Self::Element) -> impl Iterator<Item = Self::Element>;
+	fn following(&self, element: Self::Element) -> impl Iterator<Item = Self::Element> + Clone;
 	/// Counts eligible siblings before `element`, reading from the last
 	/// sibling when `last` is set.
 	fn count_prior_siblings(
@@ -403,12 +407,10 @@ pub enum SelectorScope<E> {
 	Document,
 	/// An invalidation subject, whose initial child link requires this root.
 	Subject(E),
-}
-
-#[derive(Clone, Copy)]
-enum MatchScope<E> {
-	Unanchored(SelectorScope<E>),
-	Relative { anchor: E, stop: E },
+	/// What follows the leading sibling steps of a `:has()` argument, tested
+	/// on an element below this one: every compound stands below it, and the
+	/// first link starts at it.
+	Below(E),
 }
 
 /// Matches selectors right-to-left without allocating or storing tree state.
@@ -439,7 +441,53 @@ impl<T: SelectorTree> SelectorMatcher<T> {
 		scope: SelectorScope<T::Element>,
 		subject_proven: bool,
 	) -> bool {
-		self.matches_parts(parts, element, MatchScope::Unanchored(scope), subject_proven)
+		let Some(((link, compound), before)) = parts.split_last() else {
+			return false;
+		};
+		if !subject_proven && !self.compound_matches(compound, element) {
+			return false;
+		}
+		let tree = &self.0;
+		if before.is_empty() {
+			return match (scope, link) {
+				(SelectorScope::Subject(root) | SelectorScope::Below(root), Combinator::Child) => {
+					tree.parent(element) == Some(root)
+				},
+				(SelectorScope::Below(top), Combinator::Part) => {
+					iter::successors(tree.parent(element), |&at| tree.parent(at))
+						.find(|&at| tree.is_component_host(at))
+						== Some(top)
+				},
+				_ => true,
+			};
+		}
+		let test = |e| self.matches(before, e, scope, false);
+		let inside = |e| !matches!(scope, SelectorScope::Below(top) if e == top);
+		match link {
+			Combinator::Child => tree.parent(element).is_some_and(|p| inside(p) && test(p)),
+			Combinator::NextSibling => tree.preceding(element).next().is_some_and(test),
+			Combinator::SubsequentSibling => tree.preceding(element).any(test),
+			Combinator::Part => {
+				let mut at = tree.parent(element);
+				while let Some(parent) = at.filter(|&p| inside(p)) {
+					if tree.is_component_host(parent) {
+						return test(parent);
+					}
+					at = tree.parent(parent);
+				}
+				false
+			},
+			Combinator::Descendant => {
+				let mut at = tree.parent(element);
+				while let Some(parent) = at.filter(|&p| inside(p)) {
+					if test(parent) {
+						return true;
+					}
+					at = tree.parent(parent);
+				}
+				false
+			},
+		}
 	}
 
 	/// Tests one compound without a surrounding combinator.
@@ -483,63 +531,50 @@ impl<T: SelectorTree> SelectorMatcher<T> {
 		i64::try_from(n).unwrap_or(i64::MAX - 1) + 1
 	}
 
-	fn matches_parts<C: SelectorCompound<T>>(
+	/// Whether `test` passes for a later sibling of `anchor` that `run`, the
+	/// sibling steps a `:has()` argument starts with, can end at.
+	///
+	/// The siblings are read forward. A `~` may skip any number of them, so
+	/// the first place the steps before it match leaves the most to those
+	/// after it, and no other is tried: the cost is the siblings times the
+	/// steps.
+	pub fn any_sibling_end<C: SelectorCompound<T>>(
 		&self,
-		parts: &[(Combinator, C)],
-		element: T::Element,
-		scope: MatchScope<T::Element>,
-		proven: bool,
+		mut run: &[(Combinator, C)],
+		anchor: T::Element,
+		mut test: impl FnMut(T::Element) -> bool,
 	) -> bool {
-		let Some(((link, compound), before)) = parts.split_last() else {
-			return false;
-		};
-		if !proven && !self.compound_matches(compound, element) {
-			return false;
-		}
-		let tree = &self.0;
-		if before.is_empty() {
-			return match (scope, link) {
-				(
-					MatchScope::Unanchored(SelectorScope::Subject(root))
-					| MatchScope::Relative { anchor: root, .. },
-					Combinator::Child,
-				) => tree.parent(element) == Some(root),
-				(MatchScope::Relative { anchor, .. }, Combinator::NextSibling) => {
-					tree.preceding(element).next() == Some(anchor)
-				},
-				(MatchScope::Relative { anchor, .. }, Combinator::SubsequentSibling) => {
-					tree.preceding(element).any(|s| s == anchor)
-				},
-				_ => true,
-			};
-		}
-		let test = |e| self.matches_parts(before, e, scope, false);
-		let inside = |e| !matches!(scope, MatchScope::Relative { stop, .. } if e == stop);
-		match link {
-			Combinator::Child => tree.parent(element).is_some_and(|p| inside(p) && test(p)),
-			Combinator::NextSibling => tree.preceding(element).next().is_some_and(test),
-			Combinator::SubsequentSibling => tree.preceding(element).any(test),
-			Combinator::Part => {
-				let mut at = tree.parent(element);
-				while let Some(parent) = at.filter(|&p| inside(p)) {
-					if tree.is_component_host(parent) {
-						return test(parent);
+		let mut rest = self.0.following(anchor);
+		while let Some(((link, _), adjacent)) = run.split_first() {
+			// A step and the `+` ones tied to it match consecutive siblings.
+			let tied = adjacent
+				.iter()
+				.take_while(|(link, _)| *link == Combinator::NextSibling)
+				.count();
+			let (chain, later) = run.split_at(1 + tied);
+			loop {
+				let mut at = rest.clone();
+				let end = chain.iter().try_fold(anchor, |_, (_, compound)| {
+					at.next().filter(|&e| self.compound_matches(compound, e))
+				});
+				if let Some(end) = end {
+					if !later.is_empty() {
+						rest = at;
+						break;
 					}
-					at = tree.parent(parent);
-				}
-				false
-			},
-			Combinator::Descendant => {
-				let mut at = tree.parent(element);
-				while let Some(parent) = at.filter(|&p| inside(p)) {
-					if test(parent) {
+					if test(end) {
 						return true;
 					}
-					at = tree.parent(parent);
 				}
-				false
-			},
+				// Only the first step can be a `+`: it starts right after the
+				// anchor or nowhere.
+				if *link == Combinator::NextSibling || rest.next().is_none() {
+					return false;
+				}
+			}
+			run = later;
 		}
+		false
 	}
 
 	fn has<C: SelectorCompound<T>>(
@@ -551,37 +586,17 @@ impl<T: SelectorTree> SelectorMatcher<T> {
 		if parts.is_empty() || arg.pseudo_element().is_some() {
 			return false;
 		}
-		let RelativeSearch { span, far, depth } = arg.relative_search();
-		if span == 0 {
-			return self.has_under(
-				parts,
-				MatchScope::Relative { anchor, stop: anchor },
-				anchor,
-				false,
-				depth,
-			);
-		}
-		let Some(stop) = self.0.parent(anchor) else {
-			return false;
+		let RelativeSearch { span, depth, .. } = arg.relative_search();
+		let (run, below) = parts.split_at(span);
+		let under = |top| {
+			let test = |e| self.matches(below, e, SelectorScope::Below(top), false);
+			below.is_empty() || self.search_subtree(top, false, depth, 16, &test)
 		};
-		self
-			.0
-			.following(anchor)
-			.skip(span - 1)
-			.take(if far { usize::MAX } else { 1 })
-			.any(|top| self.has_under(parts, MatchScope::Relative { anchor, stop }, top, true, depth))
-	}
-
-	fn has_under<C: SelectorCompound<T>>(
-		&self,
-		parts: &[(Combinator, C)],
-		scope: MatchScope<T::Element>,
-		top: T::Element,
-		include_top: bool,
-		depth: Option<usize>,
-	) -> bool {
-		let test = |e| self.matches_parts(parts, e, scope, false);
-		self.search_subtree(top, include_top, depth, 16, &test)
+		if run.is_empty() {
+			under(anchor)
+		} else {
+			self.any_sibling_end(run, anchor, under)
+		}
 	}
 
 	fn search_subtree(
@@ -836,6 +851,41 @@ pub struct Compound {
 }
 
 impl Compound {
+	/// Bytes in the buffers cloned when nesting copies this compound.
+	fn payload(&self) -> usize {
+		let mut bytes = self
+			.tag
+			.iter()
+			.chain(self.id.iter())
+			.map(|s| s.len())
+			.sum::<usize>();
+		bytes += size_of_val(&*self.classes) + size_of_val(&*self.attrs) + size_of_val(&*self.pseudo);
+		bytes += self.classes.iter().map(|s| s.len()).sum::<usize>();
+		bytes += self
+			.attrs
+			.iter()
+			.map(|a| a.name.len() + a.value.len())
+			.sum::<usize>();
+		for pseudo in &self.pseudo {
+			match pseudo {
+				PseudoClass::Is(args)
+				| PseudoClass::Not(args)
+				| PseudoClass::Where(args)
+				| PseudoClass::Has(args) => {
+					bytes += size_of_val(&**args);
+					for arg in args {
+						bytes += size_of_val(&*arg.parts) + part_payload(&arg.parts);
+					}
+				},
+				PseudoClass::NthChild(_, Some(of)) | PseudoClass::NthLastChild(_, Some(of)) => {
+					bytes += size_of_val(&**of) + of.iter().map(Self::payload).sum::<usize>();
+				},
+				_ => {},
+			}
+		}
+		bytes
+	}
+
 	/// Selectors 4 specificity as `(ids, classes, types)`.
 	#[must_use]
 	pub fn specificity(&self) -> (u32, u32, u32) {
@@ -938,12 +988,7 @@ pub fn selector_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Vec<Selector>> 
 	input.parse_comma_separated(|i| {
 		let draft = draft(i, Place::Plain)?;
 		let specificity = pack_specificity(draft.own_specificity());
-		let parts = draft
-			.parts
-			.into_iter()
-			.map(|(c, compound, _)| (c, compound))
-			.collect();
-		Ok(Selector { parts, pseudo_element: draft.pseudo_element, specificity })
+		Ok(Selector { parts: draft.parts.into(), pseudo_element: draft.pseudo_element, specificity })
 	})
 }
 
@@ -961,7 +1006,8 @@ pub fn selector_list<'i>(input: &mut Parser<'i>) -> ResultAt<'i, Vec<Selector>> 
 ///
 /// # Errors
 /// Syntax errors; a parent with a pseudo-element (`&` cannot stand for one);
-/// a selector that starts with a combinator and also holds `&`.
+/// a selector that starts with a combinator and also holds `&`; a list
+/// whose expanded selectors would exceed the nesting budget.
 pub fn nested_selector_list<'i>(
 	input: &mut Parser<'i>,
 	parents: &[Selector],
@@ -969,13 +1015,55 @@ pub fn nested_selector_list<'i>(
 	if parents.iter().any(|p| p.pseudo_element.is_some()) {
 		return reject!("error.rules_cannot_nest_inside_a_pseudo_element_s");
 	}
-	let drafts = input.parse_comma_separated(|i| draft(i, Place::Nested))?;
+	// Even one parent can be expensive to copy. Validate the whole list before
+	// expanding any draft, keeping the common single draft on the stack.
+	let drafts = parse_comma_small::<Draft, 1>(input, |i| draft(i, Place::Nested))?;
+	// Each explicit (or implied) `&` independently chooses a parent. Count
+	// compounds too: a few very long selectors can cost more than a wide list.
+	let parent_parts: usize = parents.iter().map(|p| p.parts.len()).sum();
+	let parent_bytes = parents
+		.iter()
+		.map(|p| part_payload(&p.parts))
+		.sum::<usize>();
+	let mut bytes_left = 64usize << 20;
+	let mut selectors_left = 1usize << 17;
+	let mut parts_left = 1usize << 19;
+	for draft in &drafts {
+		draft.validate_nested()?;
+		let amps = draft.amps.len().max(1);
+		let mut copies = 1usize;
+		for _ in 0..amps {
+			copies = copies.saturating_mul(parents.len());
+			if copies > selectors_left {
+				return reject!("error.nested_selector_expansion_too_large");
+			}
+		}
+		let own = draft.parts.len() - draft.amps.len();
+		let per_parent = copies.checked_div(parents.len()).unwrap_or_default();
+		let parts = copies
+			.saturating_mul(own)
+			.saturating_add(per_parent.saturating_mul(amps).saturating_mul(parent_parts));
+		let bytes = copies
+			.saturating_mul(part_payload(&draft.parts))
+			.saturating_add(per_parent.saturating_mul(amps).saturating_mul(parent_bytes));
+		if parts > parts_left || bytes > bytes_left {
+			return reject!("error.nested_selector_expansion_too_large");
+		}
+		selectors_left -= copies;
+		parts_left -= parts;
+		bytes_left -= bytes;
+	}
 	let amp = unpack(parents.iter().map(|p| p.specificity).max().unwrap_or(0));
+	// Conflicting types and IDs can discard every parent/draft combination.
 	let mut out = Vec::new();
 	for draft in drafts {
-		draft.nest(parents, amp, &mut out)?;
+		draft.nest(parents, amp, &mut out);
 	}
 	Ok(out)
+}
+
+fn part_payload(parts: &[(Combinator, Compound)]) -> usize {
+	parts.iter().map(|(_, c)| c.payload()).sum()
 }
 
 /// Where a selector stands, which decides what it may hold.
@@ -1014,14 +1102,15 @@ impl Place {
 }
 
 /// A complex selector as written, before `&` is resolved: compounds with the
-/// combinator before each and whether it holds `&`, a leading combinator
-/// (`> .x` in a nested rule) and the trailing pseudo-element.
+/// combinator before each, indices of compounds holding `&`, a leading
+/// combinator (`> .x` in a nested rule) and the trailing pseudo-element.
 struct Draft {
 	/// Combinator before the first compound (relative nested selectors).
 	leading:        Option<Combinator>,
-	/// Compounds left to right as in [`Selector::parts`], each flagged when
-	/// it holds `&`.
-	parts:          Vec<(Combinator, Compound, bool)>,
+	/// Compounds left to right as in [`Selector::parts`].
+	parts:          Vec<(Combinator, Compound)>,
+	/// Indices into [`Self::parts`] that held `&` (empty outside nesting).
+	amps:           SmallVec<[usize; 2]>,
 	/// Pseudo-element applying to the last compound.
 	pseudo_element: Option<PseudoElement>,
 }
@@ -1029,54 +1118,92 @@ struct Draft {
 impl Draft {
 	/// Specificity of what is written, `&` counting for nothing.
 	fn own_specificity(&self) -> (u32, u32, u32) {
-		let own = self
-			.parts
-			.iter()
-			.fold((0, 0, 0), |sum, (link, compound, _)| {
-				let (a, b, c) = compound.specificity();
-				// The lowered [part~=name] represents a pseudo-element, not an
-				// attribute.
-				add(
-					sum,
-					if *link == Combinator::Part {
-						(a, b - 1, c + 1)
-					} else {
-						(a, b, c)
-					},
-				)
-			});
+		let own = self.parts.iter().fold((0, 0, 0), |sum, (link, compound)| {
+			let (a, b, c) = compound.specificity();
+			// The lowered [part~=name] represents a pseudo-element, not an
+			// attribute.
+			add(
+				sum,
+				if *link == Combinator::Part {
+					(a, b - 1, c + 1)
+				} else {
+					(a, b, c)
+				},
+			)
+		});
 		add(own, (0, 0, u32::from(self.pseudo_element.is_some())))
+	}
+
+	/// Checks that a nested selector does not combine a leading combinator
+	/// with `&`.
+	fn validate_nested<'i>(&self) -> ResultAt<'i, ()> {
+		if !self.amps.is_empty() && self.leading.is_some() {
+			return reject!("error.a_nested_selector_starting_with_a_combinator_cannot");
+		}
+		Ok(())
 	}
 
 	/// Pushes this selector resolved against `parents` (`amp`: what one `&`
 	/// counts) onto `out`.
-	fn nest<'i>(
-		self,
-		parents: &[Selector],
-		amp: (u32, u32, u32),
-		out: &mut Vec<Selector>,
-	) -> ResultAt<'i, ()> {
-		let amps = count(self.parts.iter().filter(|(_, _, has_amp)| *has_amp).count());
-		if amps > 0 && self.leading.is_some() {
-			return reject!("error.a_nested_selector_starting_with_a_combinator_cannot");
-		}
+	fn nest(self, parents: &[Selector], amp: (u32, u32, u32), out: &mut Vec<Selector>) {
+		let amps = count(self.amps.len());
 		let mut specificity = self.own_specificity();
 		for _ in 0..amps.max(1) {
 			specificity = add(specificity, amp);
 		}
 		let specificity = pack_specificity(specificity);
+		// Fast path for the common single-parent nesting case (e.g. `&:hover`,
+		// `&.active`, `> .child`): avoid intermediate `partial`/`next` Vecs and
+		// move `self.parts` without cloning its compounds.
+		if let [parent] = parents {
+			if amps == 0 {
+				let mut parts = Vec::with_capacity(parent.parts.len() + self.parts.len());
+				parts.extend_from_slice(&parent.parts);
+				for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
+					let combinator = match self.leading {
+						Some(leading) if i == 0 => leading,
+						_ => combinator,
+					};
+					parts.push((combinator, compound));
+				}
+				out.push(Selector {
+					parts: parts.into(),
+					pseudo_element: self.pseudo_element,
+					specificity,
+				});
+				return;
+			}
+			let mut parts = Vec::with_capacity(
+				self.parts.len() - self.amps.len() + parent.parts.len() * self.amps.len(),
+			);
+			let mut indices = self.amps.iter().copied().peekable();
+			for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
+				if indices.next_if_eq(&i).is_none() {
+					parts.push((combinator, compound));
+				} else if !splice_into(&mut parts, combinator, &parent.parts, Cow::Owned(compound)) {
+					return;
+				}
+			}
+			out.push(Selector {
+				parts: parts.into(),
+				pseudo_element: self.pseudo_element,
+				specificity,
+			});
+			return;
+		}
 		let mut partial: Vec<Vec<(Combinator, Compound)>> = if amps == 0 {
 			// No `&`: the selector is relative to the parent.
 			parents.iter().map(|p| p.parts.to_vec()).collect()
 		} else {
 			vec![Vec::new()]
 		};
-		for (i, (combinator, compound, has_amp)) in self.parts.into_iter().enumerate() {
+		let mut amp_indices = self.amps.iter().copied().peekable();
+		for (i, (combinator, compound)) in self.parts.into_iter().enumerate() {
 			let combinator = match self.leading {
 				Some(leading) if i == 0 => leading,
 				_ => combinator,
 			};
-			if !has_amp {
+			if amp_indices.next_if_eq(&i).is_none() {
 				for parts in &mut partial {
 					parts.push((combinator, compound.clone()));
 				}
@@ -1097,7 +1224,77 @@ impl Draft {
 			pseudo_element: self.pseudo_element,
 			specificity,
 		}));
-		Ok(())
+	}
+}
+
+/// Appends a parent selector standing for `&` onto `out`: the parent's first
+/// compound takes `combinator`, and its subject also gets `extra` (what is
+/// written next to `&`). Returns `false` when the subject and `extra` exclude
+/// each other (two different types or ids): that expansion never matches.
+fn splice_into(
+	out: &mut Vec<(Combinator, Compound)>,
+	combinator: Combinator,
+	parent: &[(Combinator, Compound)],
+	extra: Cow<'_, Compound>,
+) -> bool {
+	let Some(((last_c, last_compound), init)) = parent.split_last() else {
+		return true;
+	};
+	for (i, (c, compound)) in init.iter().enumerate() {
+		let c = if i == 0 { combinator } else { *c };
+		out.push((c, compound.clone()));
+	}
+	let c = if init.is_empty() { combinator } else { *last_c };
+	let mut subject = last_compound.clone();
+	for (mine, theirs) in [(&subject.tag, &extra.tag), (&subject.id, &extra.id)] {
+		if let (Some(a), Some(b)) = (mine, theirs)
+			&& a != b
+		{
+			return false;
+		}
+	}
+	match extra {
+		Cow::Owned(extra) => {
+			if subject.tag.is_none() {
+				subject.tag = extra.tag;
+			}
+			if subject.id.is_none() {
+				subject.id = extra.id;
+			}
+			extend_list_owned(&mut subject.classes, extra.classes);
+			extend_list_owned(&mut subject.attrs, extra.attrs);
+			extend_list_owned(&mut subject.pseudo, extra.pseudo);
+		},
+		Cow::Borrowed(extra) => {
+			if subject.tag.is_none() {
+				subject.tag.clone_from(&extra.tag);
+			}
+			if subject.id.is_none() {
+				subject.id.clone_from(&extra.id);
+			}
+			if !extra.classes.is_empty() {
+				subject.classes.extend(extra.classes.iter().cloned());
+			}
+			if !extra.attrs.is_empty() {
+				subject.attrs.extend(extra.attrs.iter().cloned());
+			}
+			if !extra.pseudo.is_empty() {
+				subject.pseudo.extend(extra.pseudo.iter().cloned());
+			}
+		},
+	}
+	out.push((c, subject));
+	true
+}
+
+fn extend_list_owned<T: Clone>(dst: &mut CssList<T>, src: CssList<T>) {
+	if src.is_empty() {
+		return;
+	}
+	if dst.is_empty() {
+		*dst = src;
+	} else {
+		dst.extend(src.into_vec());
 	}
 }
 
@@ -1113,26 +1310,7 @@ fn splice(
 ) -> Option<Vec<(Combinator, Compound)>> {
 	let mut out = Vec::with_capacity(parts.len() + parent.len());
 	out.extend_from_slice(parts);
-	for (i, (c, compound)) in parent.iter().enumerate() {
-		let c = if i == 0 { combinator } else { *c };
-		if i + 1 < parent.len() {
-			out.push((c, compound.clone()));
-			continue;
-		}
-		let mut subject = compound.clone();
-		for (mine, theirs) in [(&mut subject.tag, &extra.tag), (&mut subject.id, &extra.id)] {
-			match (&*mine, theirs) {
-				(Some(a), Some(b)) if a != b => return None,
-				(None, Some(b)) => *mine = Some(b.clone()),
-				_ => {},
-			}
-		}
-		subject.classes.extend(extra.classes.iter().cloned());
-		subject.attrs.extend(extra.attrs.iter().cloned());
-		subject.pseudo.extend(extra.pseudo.iter().cloned());
-		out.push((c, subject));
-	}
-	Some(out)
+	splice_into(&mut out, combinator, parent, Cow::Borrowed(extra)).then_some(out)
 }
 
 /// Parses one complex selector standing at `place`.
@@ -1155,12 +1333,16 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 	};
 	input.skip_whitespace();
 	let mut parts = Vec::new();
+	let mut amps = SmallVec::new();
 	let mut combinator = Combinator::Descendant;
 	let mut pseudo_element = None;
 	loop {
 		let mut amp = false;
 		let (host, pe, part) = compound(input, place, &mut amp)?;
-		parts.push((combinator, host, amp));
+		if amp {
+			amps.push(parts.len());
+		}
+		parts.push((combinator, host));
 		if let Some(name) = part {
 			let mut subject = Compound::default();
 			subject.attrs.push(AttrSelector {
@@ -1183,7 +1365,7 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 				subject.pseudo = suffix.pseudo;
 			}
 			input.expect_exhausted()?;
-			parts.push((Combinator::Part, subject, false));
+			parts.push((Combinator::Part, subject));
 			break;
 		}
 		if pe.is_some() {
@@ -1198,7 +1380,7 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 		let mut next = None;
 		loop {
 			let state = input.state();
-			let token = input.next_including_whitespace().ok().cloned();
+			let token = input.next_including_whitespace_owned().ok();
 			match token {
 				Some(Token::WhiteSpace(_)) => saw_whitespace = true,
 				Some(Token::Delim('>')) => {
@@ -1233,12 +1415,12 @@ fn draft<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Draft> {
 			Some(c) => combinator = c,
 			None if input.is_exhausted() => break,
 			None => {
-				let token = input.next()?.clone();
+				let token = input.next_owned()?;
 				return unexpected(token);
 			},
 		}
 	}
-	Ok(Draft { leading, parts, pseudo_element })
+	Ok(Draft { leading, parts, amps, pseudo_element })
 }
 
 /// Maps a pseudo-element name.
@@ -1268,7 +1450,7 @@ fn compound<'i>(
 	let mut pseudo_element = None;
 	loop {
 		let state = input.state();
-		let Ok(token) = input.next_including_whitespace().cloned() else {
+		let Ok(token) = input.next_including_whitespace_owned() else {
 			break;
 		};
 		match token {
@@ -1278,26 +1460,42 @@ fn compound<'i>(
 			Token::Delim('&') => {
 				return reject!("error.nesting_selector_outside_nested_rule");
 			},
-			Token::IDHash(id) => out.id = Some(id.to_string().into()),
+			Token::IDHash(id) => {
+				let id = Some(id.to_string().into());
+				if out.id.is_none() {
+					out.id = id;
+				} else {
+					// #a#b is equivalent to #a:is(#b), including specificity.
+					let extra = Compound { id, ..Compound::default() };
+					out.pseudo.push(PseudoClass::Is(CssList::from([Selector {
+						parts:          CssList::from([(Combinator::Descendant, extra)]),
+						pseudo_element: None,
+						specificity:    pack_specificity((1, 0, 0)),
+					}])));
+				}
+			},
 			Token::Delim('.') => {
-				let class = input.next_including_whitespace()?.clone();
+				let class = input.next_including_whitespace_owned()?;
 				match class {
-					Token::Ident(c) => out.classes.push(c.to_string().into()),
+					Token::Ident(c) => out.classes.push(c.into_owned().into()),
 					t => return unexpected(t),
 				}
 			},
 			Token::SquareBracketBlock => out.attrs.push(input.parse_nested_block(attribute)?),
 			Token::Colon => {
-				let next = input.next_including_whitespace()?.clone();
+				let next = input.next_including_whitespace_owned()?;
 				match next {
 					Token::Colon => {
-						let pe = match input.next()?.clone() {
+						let pe = match input.next_owned()? {
 							Token::Ident(name) => {
-								let name = name.to_ascii_lowercase();
-								match pseudo_element_named(&name) {
+								let mut buf = [0u8; 64];
+								match crate::ascii_lower(&name, &mut buf).and_then(pseudo_element_named) {
 									Some(pe) => pe,
 									None => {
-										return reject!("error.unsupported_pseudo_element", name = name);
+										return reject!(
+											"error.unsupported_pseudo_element",
+											name = Text::Lowercase(name),
+										);
 									},
 								}
 							},
@@ -1324,70 +1522,64 @@ fn compound<'i>(
 						break;
 					},
 					Token::Ident(name) => {
-						let lower = name.to_ascii_lowercase();
-						if matches!(lower.as_str(), "before" | "after") {
-							pseudo_element = pseudo_element_named(&lower);
+						let mut buf = [0u8; 64];
+						let lower = crate::ascii_lower(&name, &mut buf);
+						if matches!(lower, Some("before" | "after")) {
+							pseudo_element = lower.and_then(pseudo_element_named);
 							any = true;
 							break;
 						}
-						out.pseudo.push(match lower.as_str() {
-							"hover" => PseudoClass::Hover,
-							"active" => PseudoClass::Active,
-							"focus" => PseudoClass::Focus,
-							"focus-visible" => PseudoClass::FocusVisible,
-							"focus-within" => PseudoClass::FocusWithin,
-							"first-child" => PseudoClass::FirstChild,
-							"last-child" => PseudoClass::LastChild,
-							"only-child" => PseudoClass::OnlyChild,
-							"first-of-type" => PseudoClass::NthOfType(Nth::FIRST),
-							"last-of-type" => PseudoClass::NthLastOfType(Nth::FIRST),
-							"only-of-type" => PseudoClass::Is(CssList::from([Selector {
-								parts:          CssList::from([(Combinator::Descendant, Compound {
-									pseudo: CssList::from([
-										PseudoClass::NthOfType(Nth::FIRST),
-										PseudoClass::NthLastOfType(Nth::FIRST),
-									]),
-									..Compound::default()
-								})]),
-								pseudo_element: None,
-								// Despite the two predicates, this is one pseudo-class.
-								specificity:    pack_specificity((0, 1, 0)),
-							}])),
-							"root" => PseudoClass::Root,
-							"scope" => PseudoClass::Scope,
-							"host" => PseudoClass::Host,
-							"empty" => PseudoClass::Empty,
-							"checked" => PseudoClass::Checked,
-							"disabled" => PseudoClass::Disabled,
-							"-stencil-backdrop-dark" => PseudoClass::BackdropDark,
-							"-stencil-backdrop-light" => PseudoClass::BackdropLight,
-							"-stencil-backdrop-busy" => PseudoClass::BackdropBusy,
+						out.pseudo.push(match lower {
+							Some("hover") => PseudoClass::Hover,
+							Some("active") => PseudoClass::Active,
+							Some("focus") => PseudoClass::Focus,
+							Some("focus-visible") => PseudoClass::FocusVisible,
+							Some("focus-within") => PseudoClass::FocusWithin,
+							Some("first-child") => PseudoClass::FirstChild,
+							Some("last-child") => PseudoClass::LastChild,
+							Some("only-child") => PseudoClass::OnlyChild,
+							Some("first-of-type") => PseudoClass::NthOfType(Nth::FIRST),
+							Some("last-of-type") => PseudoClass::NthLastOfType(Nth::FIRST),
+							Some("only-of-type") => PseudoClass::Is(CssList::Static(ONLY_OF_TYPE)),
+							Some("root") => PseudoClass::Root,
+							Some("scope") => PseudoClass::Scope,
+							Some("host") => PseudoClass::Host,
+							Some("empty") => PseudoClass::Empty,
+							Some("checked") => PseudoClass::Checked,
+							Some("disabled") => PseudoClass::Disabled,
+							Some("-stencil-backdrop-dark") => PseudoClass::BackdropDark,
+							Some("-stencil-backdrop-light") => PseudoClass::BackdropLight,
+							Some("-stencil-backdrop-busy") => PseudoClass::BackdropBusy,
 							_ => {
-								return reject!("error.unsupported_pseudo_class", lower = lower);
+								return reject!(
+									"error.unsupported_pseudo_class",
+									lower = Text::Lowercase(name),
+								);
 							},
 						});
 					},
 					Token::Function(name) => {
-						let lower = name.to_ascii_lowercase();
+						let mut buf = [0u8; 64];
+						let lower = crate::ascii_lower(&name, &mut buf);
 						let inner = place.argument();
 						let mut args = |place| {
 							input
 								.parse_nested_block(|i| arguments(i, place))
 								.map(CssList::from)
 						};
-						let pseudo = match lower.as_str() {
-							"host" => {
+						let pseudo = match lower {
+							Some("host") => {
 								out.pseudo.push(PseudoClass::Host);
 								PseudoClass::Is(args(inner)?)
 							},
-							"not" => PseudoClass::Not(args(inner)?),
-							"is" => PseudoClass::Is(args(inner)?),
-							"where" => PseudoClass::Where(args(inner)?),
-							"has" if place.allows_has() => PseudoClass::Has(args(Place::Has)?),
-							"has" => {
+							Some("not") => PseudoClass::Not(args(inner)?),
+							Some("is") => PseudoClass::Is(args(inner)?),
+							Some("where") => PseudoClass::Where(args(inner)?),
+							Some("has") if place.allows_has() => PseudoClass::Has(args(Place::Has)?),
+							Some("has") => {
 								return reject!("error.has_cannot_stand_inside_a_has_argument");
 							},
-							_ => input.parse_nested_block(|i| structural(lower, i, inner))?,
+							_ => input.parse_nested_block(|i| structural(&name, lower, i, inner))?,
 						};
 						out.pseudo.push(pseudo);
 					},
@@ -1414,22 +1606,36 @@ fn compound<'i>(
 /// unless written, links each to the anchor). No `&`, no pseudo-element.
 fn arguments<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Vec<Selector>> {
 	input.parse_comma_separated(|i| {
-		let draft = draft(i, place)?;
+		let mut draft = draft(i, place)?;
 		if draft.pseudo_element.is_some() {
 			return reject!("error.pseudo_elements_are_not_allowed_in_a_selector");
 		}
 		let specificity = pack_specificity(draft.own_specificity());
-		let mut parts: CssList<_> = draft
-			.parts
-			.into_iter()
-			.map(|(combinator, compound, _)| (combinator, compound))
-			.collect();
 		if let Some(link) = draft.leading {
-			parts[0].0 = link;
+			draft.parts[0].0 = link;
 		}
-		Ok(Selector { parts, pseudo_element: None, specificity })
+		Ok(Selector { parts: draft.parts.into(), pseudo_element: None, specificity })
 	})
 }
+
+/// Static lowering of `:only-of-type` (`:is(:first-of-type:last-of-type)`),
+/// keeping specificity `(0, 1, 0)`.
+const ONLY_OF_TYPE: &[Selector] = &[Selector {
+	parts:          CssList::Static(&[(Combinator::Descendant, Compound {
+		tag:     None,
+		id:      None,
+		classes: CssList::Static(&[]),
+		attrs:   CssList::Static(&[]),
+		pseudo:  CssList::Static(&[
+			PseudoClass::NthOfType(Nth::FIRST),
+			PseudoClass::NthLastOfType(Nth::FIRST),
+		]),
+	})]),
+	pseudo_element: None,
+	// Despite the two predicates, this is one pseudo-class: pack_specificity((0,
+	// 1, 0)).
+	specificity:    1 << 10,
+}];
 
 /// Parses a comma-separated compound list (`of S` arguments) standing at
 /// `place`.
@@ -1449,9 +1655,14 @@ fn compound_list<'i>(input: &mut Parser<'i>, place: Place) -> ResultAt<'i, Vec<C
 /// standing at `place`. Any other name is reported as unsupported before its
 /// arguments are read, which another grammar (`:host(.a)`) would fail as an
 /// unexpected token.
-fn structural<'i>(name: String, input: &mut Parser<'i>, place: Place) -> ResultAt<'i, PseudoClass> {
+fn structural<'i>(
+	raw_name: &CowStr<'i>,
+	lower: Option<&str>,
+	input: &mut Parser<'i>,
+	place: Place,
+) -> ResultAt<'i, PseudoClass> {
 	let nth = |i: &mut Parser<'i>| -> ResultAt<'i, Nth> {
-		let (a, b) = cssparser::parse_nth(i)?;
+		let (a, b) = parse_nth(i)?;
 		Ok(Nth { a, b })
 	};
 	let of = |i: &mut Parser<'i>| -> ResultAt<'i, Option<CssList<Compound>>> {
@@ -1460,18 +1671,23 @@ fn structural<'i>(name: String, input: &mut Parser<'i>, place: Place) -> ResultA
 		}
 		Ok(None)
 	};
-	Ok(match name.as_str() {
-		"nth-child" => {
+	Ok(match lower {
+		Some("nth-child") => {
 			let n = nth(input)?;
 			PseudoClass::NthChild(n, of(input)?)
 		},
-		"nth-last-child" => {
+		Some("nth-last-child") => {
 			let n = nth(input)?;
 			PseudoClass::NthLastChild(n, of(input)?)
 		},
-		"nth-of-type" => PseudoClass::NthOfType(nth(input)?),
-		"nth-last-of-type" => PseudoClass::NthLastOfType(nth(input)?),
-		_ => return reject!("error.unsupported_pseudo_class_2", name = name),
+		Some("nth-of-type") => PseudoClass::NthOfType(nth(input)?),
+		Some("nth-last-of-type") => PseudoClass::NthLastOfType(nth(input)?),
+		_ => {
+			return reject!(
+				"error.unsupported_pseudo_class_2",
+				name = Text::Lowercase(raw_name.clone()),
+			);
+		},
 	})
 }
 

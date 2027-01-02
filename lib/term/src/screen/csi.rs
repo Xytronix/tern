@@ -136,6 +136,10 @@ impl Screen {
 				if let Some(n) = Self::one(csi) {
 					for _ in 0..n.max(1) {
 						self.tab(false);
+						// Further tabs stay in the last column.
+						if self.cursor.col + 1 == self.cols {
+							break;
+						}
 					}
 				}
 			},
@@ -411,6 +415,7 @@ impl Screen {
 
 	/// ED: erase in display.
 	pub(super) fn erase_display(&mut self, how: u32, private: bool) {
+		self.vt.printed += 1;
 		let how = if how == 22 {
 			self.move_into_scrollback();
 			2
@@ -474,6 +479,7 @@ impl Screen {
 
 	/// EL: erase in line.
 	fn erase_line(&mut self, how: u32, private: bool) {
+		self.vt.printed += 1;
 		let x = self.cursor_x();
 		let (start, len) = match how {
 			0 => (x, self.cols.saturating_sub(x)),
@@ -559,52 +565,36 @@ impl Screen {
 
 	/// DECCARA (`CSI Pt;Pl;Pb;Pr;…$r`, SGR with a region): applies SGR
 	/// parameters to a rectangle of cells when DECSACE says so, and to the
-	/// stream between the corners otherwise. Missing
-	/// corners default to the whole screen and, in origin mode, the rows are
-	/// offset by the top margin.
+	/// stream between the corners otherwise. Missing corners span the whole
+	/// screen, or just the scroll region in origin mode.
 	fn deccara(&mut self, params: &Params) {
-		// `(row, first column, last column)` for every row the operation
-		// touches, so the loop below is the same for both modes.
-		let top = self.region_coordinate(params.get(0), self.rows, true);
-		let bottom = self.region_coordinate(params.get(2), self.rows, true);
-		let left = self.region_coordinate(params.get(1), self.cols, false);
-		let right = self.region_coordinate(params.get(3), self.cols, false);
-		if top > bottom || left > right || top >= self.rows {
+		let corners = |start, end, first: usize, last: usize| {
+			let coordinate = |n: u32| first + (n.saturating_sub(1) as usize).min(last - first);
+			(coordinate(start), if end == 0 { last } else { coordinate(end) })
+		};
+		let (first, last) = if self.modes.origin {
+			(self.vt.top, self.vt.bottom)
+		} else {
+			(0, self.rows - 1)
+		};
+		let (top, bottom) = corners(params.get(0), params.get(2), first, last);
+		let (left, right) = corners(params.get(1), params.get(3), 0, self.cols - 1);
+		let rectangle = self.modes.decsace;
+		if top > bottom || (left > right && (rectangle || top == bottom)) {
 			return;
 		}
 		let sgr = params.iter().skip(4);
-		let rows: Vec<(usize, usize, usize)> = if self.modes.decsace {
-			// A strict rectangle: the same columns on every row.
-			(top..=bottom.min(self.rows - 1))
-				.map(|row| (row, left, right))
-				.collect()
-		} else if top == bottom {
-			vec![(top, left, right)]
-		} else {
-			let mut spans = vec![(top, left, self.cols - 1)];
-			spans.extend((top + 1..bottom).map(|row| (row, 0, self.cols - 1)));
-			spans.push((bottom.min(self.rows - 1), 0, right));
-			spans
-		};
-		for (row, from, to) in rows {
-			if from > to {
-				continue;
-			}
-			let to = to.min(self.cols - 1);
+		for row in top..=bottom {
+			let from = if rectangle || row == top { left } else { 0 };
+			let to = if rectangle || row == bottom {
+				right
+			} else {
+				self.cols - 1
+			};
 			for cell in &mut self.grid[row].cells_mut()[from..=to] {
 				apply_sgr_groups(cell.style_mut(), sgr.clone());
 			}
 		}
-	}
-
-	/// One 1-based DECCARA corner, defaulted and clamped to the grid;
-	/// vertical corners are offset by the top margin in origin mode.
-	fn region_coordinate(&self, value: u32, limit: usize, vertical: bool) -> usize {
-		let mut value = if value == 0 { limit } else { value as usize };
-		if vertical && self.modes.origin {
-			value += self.vt.top;
-		}
-		value.saturating_sub(1).min(limit - 1)
 	}
 }
 
@@ -750,6 +740,22 @@ mod tests {
 		assert_eq!(s.cursor(), Some((4, 4)));
 		s.feed(b"\x1b[2;2H");
 		assert_eq!(s.cursor(), Some((1, 1)));
+	}
+
+	#[test]
+	fn cht_stops_at_the_last_column() {
+		// Counted out in full, these take minutes.
+		let mut s = screen(20, 2, "ab");
+		s.feed("\x1b[4294967295I".repeat(16).as_bytes());
+		assert_eq!(s.cursor(), Some((0, 19)));
+		s.feed(b"c");
+		assert_eq!(rows(&s), [format!("ab{}c", " ".repeat(17)), String::new()]);
+		// With a stop in every column a count is as many columns.
+		let mut s = screen(20, 1, &" \x1bH".repeat(19));
+		s.feed(b"\r\x1b[7I");
+		assert_eq!(s.cursor(), Some((0, 7)));
+		s.feed(b"\x1b[12I");
+		assert_eq!(s.cursor(), Some((0, 19)));
 	}
 
 	#[test]
@@ -1006,6 +1012,13 @@ mod tests {
 	}
 
 	#[test]
+	fn unscroll_below_a_header_leaves_scrollback_alone() {
+		let s = screen(6, 4, "hist\r\nheader\r\na\r\nb\r\nfooter\x1b[2;3r\x1b[1+T");
+		assert_eq!(rows(&s), ["header", "", "a", "footer"]);
+		assert_eq!(s.history_len(), 1);
+	}
+
+	#[test]
 	fn unscroll_fills_from_the_scrollback() {
 		let mut s = screen(5, 3, "one\r\ntwo\r\nthree\r\nfour\r\nfive");
 		let viewport = rows(&s);
@@ -1156,6 +1169,42 @@ mod tests {
 		assert!(!s.modes.decsace);
 		let s = screen(3, 2, "\x1b[2*x");
 		assert!(s.modes.decsace);
+	}
+
+	/// The characters rendered in bold after changing a region's attributes.
+	fn deccara_bold(input: &[u8]) -> String {
+		let mut s = screen(6, 4, "abcdef\r\nghijkl\r\nmnopqr\r\nstuvwx");
+		s.feed(input);
+		(0..s.rows())
+			.flat_map(|row| s.runs(row))
+			.filter(|run| run.pen.attrs.contains(Attrs::BOLD))
+			.map(|run| run.text)
+			.collect()
+	}
+
+	#[test]
+	fn deccara_defaults_each_corner_to_its_own_edge() {
+		assert_eq!(deccara_bold(b"\x1b[;;;;1$r"), "abcdefghijklmnopqrstuvwx");
+		assert_eq!(deccara_bold(b"\x1b[;;2;3;1$r"), "abcdefghi");
+		assert_eq!(deccara_bold(b"\x1b[2*x\x1b[;;2;3;1$r"), "abcghi");
+		assert_eq!(deccara_bold(b"\x1b[2*x\x1b[2;5;;;1$r"), "klqrwx");
+	}
+
+	#[test]
+	fn deccara_stream_can_end_left_of_its_start_on_a_later_row() {
+		assert_eq!(deccara_bold(b"\x1b[1;5;2;2;1$r"), "efgh");
+		assert_eq!(deccara_bold(b"\x1b[1;5;3;2;1$r"), "efghijklmn");
+		assert_eq!(deccara_bold(b"\x1b[2*x\x1b[1;5;3;2;1$r"), "");
+		assert_eq!(deccara_bold(b"\x1b[1;5;1;2;1$r"), "");
+		assert_eq!(deccara_bold(b"\x1b[3;1;2;4;1$r"), "");
+	}
+
+	#[test]
+	fn deccara_origin_mode_uses_both_scroll_margins() {
+		assert_eq!(deccara_bold(b"\x1b[2;3r\x1b[?6h\x1b[;;;;1$r"), "ghijklmnopqr");
+		assert_eq!(deccara_bold(b"\x1b[2;3r\x1b[?6h\x1b[1;5;10;2;1$r"), "klmn");
+		assert_eq!(deccara_bold(b"\x1b[2;3r\x1b[?6h\x1b[2*x\x1b[2;;10;2;1$r"), "mn");
+		assert_eq!(deccara_bold(b"\x1b[2;3r\x1b[1;5;4;2;1$r"), "efghijklmnopqrst");
 	}
 
 	#[test]

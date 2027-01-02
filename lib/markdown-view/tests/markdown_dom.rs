@@ -1326,6 +1326,59 @@ fn click(doc: &mut Document, el: NodeId) {
 	doc.update(0.0);
 }
 
+/// A clicked code span's "Copied" chip stands 6px above the span's start,
+/// wherever in its block the span is, positioned list items included.
+#[test]
+fn the_copied_chip_stands_above_the_clicked_code_span() {
+	for i in 0..3 {
+		let mut doc = Document::new();
+		setup(&mut doc);
+		let body = doc.body();
+		let handle = MarkdownView::default()
+			.source("Some words before `response` here.\n\n- A list item with `page/` and `x` in it")
+			.copy_code(true)
+			.mount(&mut doc, body);
+		doc.update(0.0);
+		let code = with_class(&doc, handle.root, "copyable")[i];
+		click(&mut doc, code);
+		// Past the chip's rise into place.
+		doc.update(500.0);
+		let chip = doc
+			.children(code)
+			.iter()
+			.copied()
+			.find(|&c| doc.node(c).pseudo.is_some())
+			.expect("a chip");
+		let (code, chip) = (doc.rect(code).raw(), doc.rect(chip).raw());
+		assert!((chip.x - code.x).abs() <= 1.0, "{chip:?} over {code:?}");
+		assert!((chip.y + chip.h + 6.0 - code.y).abs() <= 1.0, "{chip:?} over {code:?}");
+	}
+}
+
+/// The Markdown a `<details>` folds can still be arriving: the summary
+/// opens it over the paragraph as last drawn, not the ones it replaced.
+#[test]
+fn a_details_opens_while_the_paragraph_in_it_streams() {
+	let mut doc = Document::new();
+	setup(&mut doc);
+	<stencil_markdown_view::Markdown as stencil_ui::Plugin>::install(&mut doc);
+	let body = doc.body();
+	let mut handle = MarkdownView::default()
+		.source("<details>\n<summary>More</summary>\n\nHidden")
+		.streaming(true)
+		.mount(&mut doc, body);
+	let details = handle.sections()[0].1;
+	handle.append(&mut doc, " content");
+	handle.append(&mut doc, " here");
+	doc.update(0.0);
+	assert_eq!(handle.sections()[0].1, details, "the details stays while its text streams");
+	let [summary] = with_class(&doc, details, "md-summary")[..] else {
+		panic!("one summary line");
+	};
+	click(&mut doc, summary);
+	assert!(!doc.has_class(handle.sections()[1].1, "md-shut"), "the summary opens it");
+}
+
 /// GitHub's `<details><summary>…</summary>`, Markdown, `</details>` starts
 /// closed, the Markdown between folded with it; its summary opens it and
 /// shows that Markdown, and closes it again.
@@ -1959,4 +2012,77 @@ fn code_blocks_highlight_in_the_background() {
 			.all(|&(_, l)| elements(doc, l).is_empty()),
 		"an unknown language stays plain"
 	);
+}
+
+/// How far right of the document's left edge its leftmost glyph starts.
+fn leftmost_glyph(src: &str) -> f32 {
+	let (mut doc, md) = mount(src);
+	doc.glyph_info(md)
+		.iter()
+		.map(|glyph| glyph.position.x)
+		.reduce(f32::min)
+		.expect("a drawn glyph")
+}
+
+/// Numbers of several digits start no further left than a single digit does,
+/// so they stay inside whatever box holds the list.
+#[test]
+fn wide_list_numbers_stay_inside_the_list() {
+	let list = |first: usize, last: usize| {
+		(first..=last).fold(String::new(), |mut src, n| {
+			let _ = writeln!(src, "{n}. item");
+			src
+		})
+	};
+	let single = leftmost_glyph(&list(1, 9));
+	for (first, last) in [(1, 10), (98, 100), (9999, 10000)] {
+		let wide = leftmost_glyph(&list(first, last));
+		assert!(wide >= single - 0.5, "{last} starts at {wide}, a single digit at {single}");
+	}
+}
+
+/// A list hangs its markers on the side its source prose reads from: code
+/// blocks with their headers, inline code and commit chips do not decide.
+#[test]
+fn list_direction_comes_from_its_prose() {
+	let rtl = |src: &str| {
+		let (doc, md) = mount(src);
+		!with_class(&doc, md, "rtl").is_empty()
+	};
+	assert!(rtl("- שלום abc"));
+	assert!(rtl("- `f474651040` שלום."));
+	assert!(rtl("1. ```sh\n   ls\n   ```\n\n   שלום."));
+	assert!(rtl("- src/a.rs:4 שלום"));
+	assert!(!rtl("- abc שלום"));
+	assert!(!rtl("- `שלום` 12"));
+}
+
+#[test]
+fn a_right_to_left_marker_does_not_reverse_a_fenced_command() {
+	let (mut doc, md) = mount("1. שלום\n\n   ```text\n   --help\n   ```");
+	let item = with_class(&doc, md, "li-t")[0];
+	let li = doc.parent(item).unwrap();
+	let marker = doc.children(li)[0];
+	let pre = doc.query_all(".md pre").unwrap()[0];
+	let line = doc.rect(item).raw();
+	assert!(doc.rect(marker).raw().x >= line.right() - 1.0, "number on the right");
+	let code = doc.glyph_info(pre);
+	assert!(code.first().expect("command").position.x < line.w / 2.0);
+	assert!(code.iter().map(|g| g.source.start).is_sorted(), "dashes before help");
+}
+
+/// Inline code keeps its own order inside a right-to-left list.
+#[test]
+fn inline_code_reads_left_to_right_in_a_right_to_left_list() {
+	let (mut doc, md) = mount("- הריצו `--help` עכשיו");
+	doc.add_sheet("markdown.css", stencil_markdown_view::SHEET.css);
+	doc.update(0.0);
+	let list = with_class(&doc, md, "rtl")[0];
+	let glyphs = doc.glyph_info(list);
+	let code: Vec<usize> = glyphs
+		.iter()
+		.filter(|g| doc.text_content(g.node) == "--help")
+		.map(|g| g.source.start)
+		.collect();
+	assert_eq!(code, [0, 1, 2, 3, 4, 5], "source bytes in visual order");
 }

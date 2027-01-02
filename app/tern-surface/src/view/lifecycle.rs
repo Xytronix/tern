@@ -52,6 +52,7 @@ impl View {
 				covered:       false,
 				folds:         HashMap::default(),
 				fold_scan:     fold::Scan::default(),
+				fold_stats:    fold::Stats::default(),
 				fold_touched:  HashSet::default(),
 				fold_index:    fold::Index::default(),
 				fold_closed:   fold::Closed::default(),
@@ -90,12 +91,13 @@ impl View {
 						if kind == EventKind::PointerDown {
 							kinds::web::pressed(&mut st, doc, &rc, ev.target);
 						}
-						acts::outside(&mut st, doc, ev, in_layer);
+						acts::outside(&mut st, doc, kind, ev.target, ev.mods);
 					}
 				});
 			}
 			let rc = Rc::clone(&st);
-			// A click on a link opens it ([`State::link_click`]).
+			// A click on a link opens it ([`State::link_click`]); a finger's on a
+			// message shows its footer ([`crate::times::tap`]).
 			ui.on_event(el, EventKind::Click, move |doc, ev| {
 				let Ok(mut st) = rc.try_borrow_mut() else {
 					return;
@@ -103,6 +105,8 @@ impl View {
 				if let Some(open) = st.link_click(doc, ev) {
 					st.out.push(open);
 					ev.stop();
+				} else if el == main {
+					crate::times::tap(&mut st, doc, ev);
 				}
 			});
 		}
@@ -129,6 +133,35 @@ impl View {
 	/// into [`Self::pace_hidden`].
 	pub fn pace(&mut self, on: bool) {
 		self.st.borrow_mut().transcript.pacing.visible = on;
+	}
+
+	/// The pane first opens this surface, on a client that warmed nothing up;
+	/// `page`: it covers the pane; `watched`: the pane was in sight as the
+	/// surface came. A chat's conversation from before shows as one switched
+	/// to does ([`Self::switch_chat`]): any the pane comes into sight with,
+	/// else saved turns or a restored screen's. A chat that only starts plays
+	/// its opening. Notices of any surface from before the pane came into
+	/// sight stay hidden; those that came as the user watched show.
+	pub fn open_cold(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		surface: &Surface,
+		page: bool,
+		watched: bool,
+	) {
+		let doc = surface.doc();
+		let held = !page
+			&& surface.chat()
+			&& opening(doc).is_none()
+			&& doc.get("main").is_some_and(|main| {
+				!watched
+					|| restoring_history(doc)
+					|| doc.children(main).any(|node| doc.from_snapshot(node))
+			});
+		if held {
+			self.switch_chat(ui, surface);
+		}
+		self.st.borrow_mut().host.notices_through = (!watched).then(|| doc.epoch());
 	}
 
 	/// The pane is switching to this chat. Present its existing messages
@@ -177,6 +210,51 @@ impl View {
 		let view = Self::mount(ui, hosts);
 		view.st.borrow_mut().host.copy = true;
 		view
+	}
+
+	/// Show an edit still held by the host without treating it as sent or
+	/// as a draft to resend if the connection drops. A prompt can be drawn
+	/// before it has focus or accepts editing.
+	pub fn queued(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		surface: &Surface,
+		draft: Option<(&str, usize)>,
+	) {
+		if draft.is_none() && self.st.borrow().editing.queued.is_none() {
+			return;
+		}
+		let doc = surface.doc();
+		self.follow_doc(ui, doc);
+		let mut st = self.st.borrow_mut();
+		let next = draft.and_then(|(text, cursor)| {
+			fn prompt<'a>(doc: &'a Document, node: &'a Node) -> Option<&'a str> {
+				if node.kind() == Kind::Editor && part::in_prompt_composer(doc, node) {
+					return Some(node.id());
+				}
+				doc.children(node).find_map(|child| prompt(doc, child))
+			}
+			let id = prompt(doc, doc.get("dock")?)?;
+			Some((id, text, kinds::editing::byte_to_utf16(text, cursor)))
+		});
+		if st
+			.editing
+			.queued
+			.as_deref()
+			.map(|(id, e)| (id.as_str(), e.text.as_str(), e.cursor))
+			== next
+		{
+			return;
+		}
+		if let Some(old) = st.editing.queued.take() {
+			st.editing.redraw.push(old.0);
+		}
+		if let Some((id, text, cursor)) = next {
+			let echo = kinds::editing::Echo { text: text.to_owned(), cursor };
+			st.editing.queued = Some(Box::new((id.to_owned(), echo)));
+			st.editing.redraw.push(id.to_owned());
+		}
+		st.dirty = true;
 	}
 
 	/// Diffs `surface` into the DOM (see the module docs): the frame's
@@ -239,6 +317,12 @@ impl View {
 		// the change.
 		st.look.force |= st.host.phone != env.phone;
 		st.host.phone = env.phone;
+		st.look.force |= st.look.plain_ask != env.plain_ask;
+		st.look.plain_ask = env.plain_ask;
+		// Lost with its program, every clock redraws at the count it stopped at.
+		let lost = env.surfaces.lost();
+		st.look.force |= st.host.lost_at.is_some() != lost;
+		st.host.lost_at = lost.then(|| st.host.lost_at.unwrap_or(env.now));
 		st.host.visible = env.visible;
 		let returned = returned || st.host.follow(env, surface.doc().epoch());
 		// A hibernated surface's controls stay live: what they send is the
@@ -385,6 +469,11 @@ impl View {
 			st.look.force = true;
 			changed = true;
 		}
+		// A class on the regions or the last messages: nothing redraws.
+		if st.look.times != env.times {
+			st.look.times = env.times;
+			changed = true;
+		}
 		// The intro is the regions' class alone: nothing redraws.
 		if st.look.intro != env.intro {
 			st.look.intro = env.intro;
@@ -431,6 +520,7 @@ impl View {
 			env.reduce_motion.then_some("sf-still"),
 			(!env.visible).then_some("sf-paused"),
 			st.host.hibernated.then_some("sf-hibernated"),
+			st.host.lost_at.is_some().then_some("sf-lost"),
 			(!env.focused).then_some("sf-unfocused"),
 			folded.then_some("sf-folded"),
 			(!env.window_focused).then_some("sf-blurred"),
@@ -438,13 +528,11 @@ impl View {
 			env.theme_markdown.then_some("sf-md-theme"),
 			expand_thoughts.then_some("sf-thoughts-open"),
 			env.wrap_code.then_some("sf-wrap-code"),
+			env.times.class(),
 			fresh.then_some("sf-fresh"),
 			env.compact.then_some("sf-compact"),
 			st.look.skin.map(Chat::class),
-			st.look
-				.skin
-				.filter(|chat| chat.sized())
-				.and_then(|_| env.chat_width.class()),
+			st.look.skin.and_then(|_| env.chat_width.class()),
 			chat_skin.then_some(env.intro.class()),
 		];
 		if st.sync.classes != classes {
@@ -514,6 +602,7 @@ impl View {
 				changed |= sync_region(&mut cx, region, el, reflow);
 				if i == 1 {
 					kinds::forms_phone::sync(&mut cx);
+					kinds::forms_phone::sync_prompt(&mut cx);
 				}
 				if i == 2 {
 					let layer = cx.st.regions[2];
@@ -547,6 +636,7 @@ impl View {
 				}
 			}
 		}
+		changed |= crate::times::sync(&mut cx);
 		// After the editors matched their expectations against the frame.
 		if drew.is_some() {
 			program_drew(&mut cx);
@@ -572,6 +662,7 @@ impl View {
 		decos |= sync_notes(&mut cx);
 		decos |= sync_provider(&mut cx);
 		decos |= sync_ask_bar(&mut cx);
+		changed |= dialog::sync_ask(&mut cx);
 		decos |= crate::rewind::sync(&mut cx);
 		// The bar holds other decos, or its items measure anew: fit it again.
 		if decos || reflow {
@@ -579,7 +670,10 @@ impl View {
 		}
 		changed |= decos;
 		sync_fold(&mut cx);
-		changed |= refocus(&mut cx);
+		if refocus(&mut cx) {
+			kinds::forms_phone::sync_typed(&mut cx);
+			changed = true;
+		}
 		send_unsent(&mut cx);
 		changed |= redraw_edited(&mut cx);
 		let blobs = env.surfaces.blob_version();
@@ -769,9 +863,15 @@ impl View {
 			return false;
 		}
 		st.fit.settled = None;
-		// On a switch the grid just positioned the transcript at its end.
-		// Don't materialize the previous clip before that placement lands.
-		if (synced || st.transcript.fill.replacing) && ui.needs_flush() {
+		// The grid just placed the transcript (at its end on a switch, or on
+		// the same reply below history that arrived above it), so the window
+		// the engine wants is still the previous clip's. Mounting it would
+		// drop what shows, only to mount it anew once that placement lands.
+		// A view with nothing mounted yet has nothing to drop.
+		let shows = !ui.children(st.regions[0]).is_empty();
+		if (synced || st.transcript.fill.replacing || shows && ui.items_pending(st.regions[0]))
+			&& ui.needs_flush()
+		{
 			return true;
 		}
 		if !ui.node(st.regions[0]).layout().has_box {
@@ -803,6 +903,7 @@ impl View {
 				&& (surface.doc().get("main").is_some() || cx.st.nodes.contains_key("main"))
 			{
 				changed |= sync_region(&mut cx, "main", main, reflow);
+				changed |= crate::times::sync(&mut cx);
 				crate::transition::collect(&mut cx);
 			}
 			changed |= sync_slot(&mut cx);
@@ -838,6 +939,9 @@ impl View {
 		changed |= find::fit(&mut cx);
 		changed |= crate::notes::fit(&mut cx);
 		end_fill(&mut cx);
+		if !cx.st.transcript.fill.hidden {
+			kinds::web::settle(&mut cx);
+		}
 		let settled = (cx.ui.generation() == at && !cx.ui.needs_flush())
 			.then(|| Settled::of(&*cx.ui, cx.st.regions, surface.doc().epoch()));
 		cx.st.fit.settled = settled;
@@ -928,7 +1032,12 @@ impl View {
 		// A hibernated program advances nothing: its timers, rates and
 		// streams hold as it left them, and only local motion asks for frames.
 		let hibernated = st.host.hibernated;
-		if !hibernated && let Some(t) = st.clocks.timers.tick(ui, now) {
+		// A lost one's timers hold too, but what it had sent still settles:
+		// rates reach their value, streams type out.
+		if !hibernated
+			&& st.host.lost_at.is_none()
+			&& let Some(t) = st.clocks.timers.tick(ui, now)
+		{
 			due(t);
 		}
 		for (el, rate, unit, settled) in st.clocks.rates.values_mut().filter(|_| !hibernated) {
@@ -1014,7 +1123,7 @@ impl View {
 		f: impl FnOnce(&mut Self, &mut stencil_ui::Document) -> T,
 	) -> Result<T, bool> {
 		if self.reload.replace(false) {
-			self.remount(ui);
+			self.remount(ui, None);
 		}
 		let pending = {
 			let mut st = self.st.borrow_mut();
@@ -1038,7 +1147,8 @@ impl View {
 	/// Starts over on a document read anew (a snapshot restored it: the
 	/// window reattached or reconnected to the daemon): its stamps restart,
 	/// so the nodes' stamps the view drew by, and every kind's state kept
-	/// by them, say nothing about it, even at the exact same sequence.
+	/// by them, say nothing about it, even at the exact same sequence. The
+	/// pages of its `web` nodes go on ([`kinds::web::carry`]).
 	fn follow_doc(&mut self, ui: &mut stencil_ui::Document, doc: &Document) {
 		let now = doc.epoch().instance();
 		if self.read.is_some_and(|instance| instance != now) && self.crash.is_none() {
@@ -1049,7 +1159,7 @@ impl View {
 				let st = self.st.borrow();
 				!st.transcript.fill.hidden && !ui.mounted_items(st.regions[0]).is_empty()
 			};
-			if self.remount(ui) && shown {
+			if self.remount(ui, Some(doc)) && shown {
 				self.st.borrow_mut().replay(ui, doc.epoch());
 			}
 		}
@@ -1057,8 +1167,10 @@ impl View {
 	}
 
 	/// Remounts without keeping half-written drawing state. Only the host's
-	/// wire id, copy flag and outstanding media releases survive.
-	fn remount(&mut self, ui: &mut stencil_ui::Document) -> bool {
+	/// wire id, copy flag and outstanding media releases survive, and with a
+	/// document that goes on from the last one (`next`) the pages of the
+	/// `web` nodes it still holds.
+	fn remount(&mut self, ui: &mut stencil_ui::Document, next: Option<&Document>) -> bool {
 		let (regions, sf, copy, paced) = {
 			let st = self.st.borrow();
 			(st.regions, st.sf.clone(), st.host.copy, st.transcript.pacing)
@@ -1066,6 +1178,7 @@ impl View {
 		let [Some(main), Some(dock), Some(layer)] = regions.map(|el| ui.parent(el)) else {
 			return false;
 		};
+		let webs = next.map(|doc| kinds::web::carry(ui, &mut self.st.borrow_mut(), doc));
 		let old = std::mem::replace(self, Self::mount(ui, Hosts { main, dock, layer }));
 		let out = catch(|| old.unmount(ui)).unwrap_or_else(|_| {
 			for el in regions {
@@ -1079,6 +1192,7 @@ impl View {
 		st.sf = sf;
 		st.host.copy = copy;
 		st.transcript.pacing = paced;
+		st.resources.webs = webs.unwrap_or_default();
 		st.out = out;
 		true
 	}
@@ -1091,7 +1205,7 @@ impl View {
 			panic = why,
 			"a surface view panicked; it shows a crashed page instead"
 		);
-		if !self.remount(ui) {
+		if !self.remount(ui, None) {
 			self.st.borrow_mut().fault = Fault::Shown { told: true };
 			return;
 		}
@@ -1132,8 +1246,8 @@ impl View {
 			kinds::web::discard(ui, &mut st.resources.webs, m);
 		}
 		kinds::web::clear(ui, &mut st.resources.webs, st.regions);
-		// A virtualized fold retains detached heads/lines for its next
-		// mount. They are not descendants of the regions we discard below.
+		// A head's pictures and held steps, and the line of a step that shows
+		// none, can be detached: no descendants of the regions discarded below.
 		for head in std::mem::take(&mut st.transcript.folds).into_values() {
 			head.remove(ui, st);
 		}

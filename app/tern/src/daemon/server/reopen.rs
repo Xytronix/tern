@@ -57,9 +57,13 @@ impl Daemon {
 		spawn: &Spawn,
 		identity: Identity,
 		window: String,
+		session_env: Option<&[(String, String)]>,
 	) -> Result<(), String> {
 		let Some(mut reopened) = self.take_reopened(spawn) else {
-			return self.start(spawn, identity, window);
+			return self.start_with(spawn, identity, window, SpawnContext {
+				session_env,
+				..SpawnContext::default()
+			});
 		};
 		// The plugins' `reopen` filters and its resume file name the new block.
 		reopened.pane = spawn.pane;
@@ -72,9 +76,12 @@ impl Daemon {
 			if let Some(path) = restart.resume_file {
 				let _ = std::fs::remove_file(path);
 			}
-			return self.start(spawn, identity, window);
+			return self.start_with(spawn, identity, window, SpawnContext {
+				session_env,
+				..SpawnContext::default()
+			});
 		}
-		self.start_restart(spawn.clone(), restart, identity, window)
+		self.start_restart(spawn.clone(), restart, identity, window, session_env, None)
 	}
 
 	/// The pane `spawn` reopens: the one it restarts, as it runs now, or a

@@ -10,16 +10,24 @@ use std::{
 
 use flume::{Receiver, Sender};
 use rusqlite::{Connection, OpenFlags};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use stencil_acp::{acp, registry};
+use stencil_encoding::hex;
 use stencil_hash::HashMap;
 use stencil_thread::{Builder, Qos, Wake};
 
-use crate::model::ToolStatus;
+use crate::{config::select_of, model::ToolStatus};
 
+pub mod history;
 pub(crate) mod quota;
 mod steps;
 use steps::Progress;
 pub use steps::Step;
+
+/// How many bytes of text go into a prompt that passes earlier messages along.
+/// Antigravity (1.5.32 to 1.6.4) cuts one after 190 KB, and what the user just
+/// wrote stands at its end.
+pub const REWOUND_PROMPT: usize = 128 * 1024;
 
 const POLL: Duration = Duration::from_millis(500);
 const DISCOVERY: u8 = 30;
@@ -36,6 +44,49 @@ pub(crate) fn default_model(home: &Path) -> Option<String> {
 	let settings: Settings = serde_json::from_slice(&bytes).ok()?;
 	let model = settings.model.trim();
 	(!model.is_empty()).then(|| model.to_owned())
+}
+
+/// `agy` can reopen a chat on its defaults. Remember only its model and
+/// thinking level, never an approval mode or other agent configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Selection {
+	pub(crate) model:  acp::SessionConfigValueId,
+	pub(crate) effort: Option<acp::SessionConfigValueId>,
+}
+
+impl Selection {
+	pub(crate) fn current(config: &[acp::SessionConfigOption]) -> Option<Self> {
+		use acp::SessionConfigOptionCategory::{Model, ThoughtLevel};
+		let value = |category| select_of(config, &category).map(|(_, s)| s.current_value.clone());
+		Some(Self { model: value(Model)?, effort: value(ThoughtLevel) })
+	}
+
+	/// Encode the opaque session id so it stays one file even on Windows.
+	fn path(state: &Path, id: &acp::SessionId) -> PathBuf {
+		let name = hex::encode(id.0.as_bytes());
+		state.join("agy").join(format!("{name}.json"))
+	}
+
+	pub(crate) fn load(state: &Path, id: &acp::SessionId) -> Option<Self> {
+		let bytes = std::fs::read(Self::path(state, id)).ok()?;
+		serde_json::from_slice(&bytes).ok()
+	}
+
+	pub(crate) fn save(&self, state: &Path, id: &acp::SessionId) {
+		let path = Self::path(state, id);
+		let bytes = serde_json::to_vec(self).expect("model and effort ids are strings");
+		if let Err(error) = registry::write_atomic(&path, &bytes) {
+			tracing::warn!(%error, "cannot save the Antigravity chat's model and thinking level");
+		}
+	}
+
+	pub(crate) fn remove(state: &Path, id: &acp::SessionId) {
+		if let Err(error) = std::fs::remove_file(Self::path(state, id))
+			&& error.kind() != io::ErrorKind::NotFound
+		{
+			tracing::warn!(%error, "cannot remove the Antigravity chat's saved model");
+		}
+	}
 }
 
 /// One batch of new records and the child's current state (`Pending` if
@@ -189,6 +240,7 @@ impl Store {
 							.collect();
 					}
 				}
+				link_deliveries(root, parent, &watch.session, &mut steps);
 				// Idle or killed only says that the child stopped; its log, once
 				// read to the end, says whether it finished first. Settling on a
 				// partly read log would end its still running tools.
@@ -313,59 +365,110 @@ fn children(root: &Path, parent: &str) -> Option<HashMap<String, ToolStatus>> {
 	Some(children)
 }
 
-fn launch(root: &Path, parent: &str, session: &str) -> Option<String> {
-	#[derive(Deserialize)]
-	#[serde(rename_all = "camelCase")]
-	struct Message {
-		recipient:       String,
-		source_metadata: Source,
-	}
-	#[derive(Deserialize)]
-	struct Source {
-		tool: Tool,
-	}
-	#[derive(Deserialize)]
-	#[serde(rename_all = "camelCase")]
-	struct Tool {
-		conversation_id: String,
-		tool_call:       Call,
-	}
-	#[derive(Deserialize)]
-	struct Call {
-		name: String,
-		id:   String,
-	}
+#[derive(Deserialize)]
+struct MessageSource {
+	tool: MessageTool,
+}
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageTool {
+	conversation_id: String,
+	tool_call:       MessageCall,
+}
+
+#[derive(Deserialize)]
+struct MessageCall {
+	name: String,
+	id:   String,
+}
+
+fn messages<M: serde::de::DeserializeOwned>(
+	root: &Path,
+	session: &str,
+) -> Option<impl Iterator<Item = M>> {
 	let dir =
 		directory(root.to_owned(), &["brain", session, ".system_generated", "messages"]).ok()?;
-	for entry in dir.read_dir().ok()?.flatten() {
+	Some(dir.read_dir().ok()?.flatten().filter_map(|entry| {
 		let path = entry.path();
 		if path.ends_with("read.json")
 			|| path.extension().is_none_or(|ext| ext != "json")
 			|| !entry.file_type().is_ok_and(|kind| kind.is_file())
 		{
-			continue;
+			return None;
 		}
-		let Ok(file) = File::open(path) else { continue };
-		let Ok(msg) = serde_json::from_reader::<_, Message>(BufReader::new(file.take(8 << 20)))
-		else {
+		let file = File::open(path).ok()?;
+		serde_json::from_reader(BufReader::new(file.take(8 << 20))).ok()
+	}))
+}
+
+fn launch(root: &Path, parent: &str, session: &str) -> Option<String> {
+	#[derive(Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Launch {
+		recipient:       String,
+		source_metadata: MessageSource,
+	}
+	messages::<Launch>(root, session)?.find_map(|msg| {
+		let tool = msg.source_metadata.tool;
+		(msg.recipient == session
+			&& tool.conversation_id == parent
+			&& tool.tool_call.name == "invoke_subagent")
+			.then_some(tool.tool_call.id)
+	})
+}
+
+/// The log says where a message arrived; the receipt names the sending call.
+/// Read receipts only when this batch contains a later message from the parent.
+fn link_deliveries(root: &Path, parent: &str, session: &str, steps: &mut [Step]) {
+	#[derive(Deserialize)]
+	#[serde(rename_all = "camelCase")]
+	struct Delivery {
+		sender:          String,
+		recipient:       String,
+		#[serde(deserialize_with = "steps::timestamp")]
+		timestamp:       u64,
+		content:         String,
+		source_metadata: MessageSource,
+	}
+	let mut receipts = None;
+	for step in steps {
+		let Some((second, text)) = step.parent_message(parent) else {
 			continue;
 		};
-		let tool = msg.source_metadata.tool;
-		if msg.recipient == session
-			&& tool.conversation_id == parent
-			&& tool.tool_call.name == "invoke_subagent"
+		let receipts = receipts.get_or_insert_with(|| {
+			messages::<Delivery>(root, session)
+				.into_iter()
+				.flatten()
+				.filter(|msg| {
+					let tool = &msg.source_metadata.tool;
+					msg.sender == parent
+						&& msg.recipient == session
+						&& tool.conversation_id == parent
+						&& tool.tool_call.name == "send_message"
+						&& !tool.tool_call.id.is_empty()
+				})
+				.collect::<Vec<_>>()
+		});
+		let mut matches = receipts
+			.iter()
+			.filter(|msg| msg.timestamp / 1000 == second && msg.content == text);
+		// Ambiguous receipts (e.g. identical messages in the same second) do
+		// not prove which call produced the delivery.
+		if let Some(msg) = matches.next()
+			&& matches.next().is_none()
+			&& let Step::SystemMessage { call, .. } = step
 		{
-			return Some(tool.tool_call.id);
+			*call = Some(msg.source_metadata.tool.tool_call.id.clone());
 		}
 	}
-	None
 }
 
 /// One bounded batch of the full log (`transcript.jsonl` beside it cuts long
 /// arguments and results short). Keep the cursor before a partial final line
 /// until agy appends its newline, including when a UTF-8 character is split
-/// across writes.
+/// across writes. A line longer than a batch is skipped whole, so the steps
+/// after it still arrive.
 fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> io::Result<bool> {
 	let path = directory(root.to_owned(), &["brain", session, ".system_generated", "logs"])?
 		.join("transcript_full.jsonl");
@@ -388,10 +491,31 @@ fn tail(root: &Path, session: &str, offset: &mut u64, steps: &mut Vec<Step>) -> 
 			return Ok(false);
 		}
 		if !line.ends_with(b"\n") {
-			if *offset != start {
-				return Ok(true);
+			// A final line still being written keeps the cursor before it until
+			// its newline arrives.
+			let unfinished: io::Result<bool> = if *offset == start {
+				Err(io::ErrorKind::UnexpectedEof.into())
+			} else {
+				Ok(true)
+			};
+			if n < 8 << 20 {
+				return unfinished;
 			}
-			return Err(io::ErrorKind::UnexpectedEof.into());
+			// Longer than a batch: skip it whole rather than wait on it forever.
+			let mut skipped = n as u64;
+			loop {
+				line.clear();
+				let m = reader.by_ref().take(8 << 20).read_until(b'\n', &mut line)?;
+				if m == 0 {
+					return unfinished;
+				}
+				skipped += m as u64;
+				if line.ends_with(b"\n") {
+					break;
+				}
+			}
+			*offset += skipped;
+			continue;
 		}
 		steps.push(serde_json::from_slice(&line)?);
 		*offset += n as u64;
@@ -480,6 +604,63 @@ mod tests {
 		let updates = poll(&mut store, root);
 		assert_eq!(updates[0].session, CHILD);
 		assert_eq!(updates[0].call, "different");
+	}
+
+	#[test]
+	fn only_parent_deliveries_with_an_exact_receipt_identify_the_sending_call() {
+		use std::io::Write as _;
+
+		use serde_json::json;
+
+		let tmp = tempfile::tempdir().unwrap();
+		let (_db, launch, log) = fixture(tmp.path());
+		let record = |index, sender, text| {
+			json!({"type":"SYSTEM_MESSAGE", "step_index":index, "content":format!(
+				"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-02T03:04:05Z sender={sender} \
+				 priority=LOW content={text}\n</SYSTEM_MESSAGE>"
+			)})
+		};
+		let rows = [
+			record(0, PARENT, "Check punctuation."),
+			record(2, OTHER, "Check punctuation."),
+			record(3, PARENT, "Check punctuation."),
+			record(4, PARENT, "Check dates."),
+			record(5, PARENT, "Check names."),
+			record(6, PARENT, "Check colors."),
+			record(7, PARENT, "Check numbers."),
+			record(8, PARENT, "Check spelling."),
+			record(9, PARENT, "Check dimensions."),
+		];
+		let mut log = File::create(log).unwrap();
+		for row in rows {
+			writeln!(log, "{row}").unwrap();
+		}
+		drop(log);
+		for (id, sender, recipient, source, second, text) in [
+			("send", PARENT, CHILD, PARENT, "05", "Check punctuation."),
+			("wrong-sender", OTHER, CHILD, PARENT, "05", "Check dates."),
+			("wrong-recipient", PARENT, OTHER, PARENT, "05", "Check names."),
+			("wrong-source", PARENT, CHILD, OTHER, "05", "Check colors."),
+			("wrong-time", PARENT, CHILD, PARENT, "06", "Check numbers."),
+			("wrong-text", PARENT, CHILD, PARENT, "05", "Check spelling!"),
+			("ambiguous-1", PARENT, CHILD, PARENT, "05", "Check dimensions."),
+			("ambiguous-2", PARENT, CHILD, PARENT, "05", "Check dimensions."),
+		] {
+			let receipt = json!({"sender":sender, "recipient":recipient, "content":text,
+				"timestamp":format!("2026-01-02T03:04:{second}.500Z"),
+				"sourceMetadata":{"tool":{"conversationId":source,
+					"toolCall":{"name":"send_message", "id":id}}}});
+			fs::write(launch.with_file_name(format!("{id}.json")), receipt.to_string()).unwrap();
+		}
+		let mut store = Store::default();
+		store.track("call".into());
+		let updates = poll(&mut store, tmp.path());
+		let delivered = updates[0]
+			.steps
+			.iter()
+			.filter_map(|step| step.delivered(PARENT))
+			.collect::<Vec<_>>();
+		assert_eq!(delivered, [(3, "send", "Check punctuation.")]);
 	}
 
 	#[test]
@@ -591,10 +772,27 @@ mod tests {
 		let update = poll(&mut store, root).remove(0);
 		let mut transcript = crate::transcript::Transcript::new();
 		for step in update.steps {
-			transcript.apply_step(step, PARENT, CHILD);
+			transcript.apply_step(step, PARENT, CHILD, None);
 		}
 		let input = transcript.tool("agy:2").unwrap().raw_input.clone();
 		assert_eq!(input, Some(serde_json::json!({"CommandLine": command})));
+	}
+
+	#[test]
+	fn a_line_longer_than_one_batch_is_skipped_and_the_next_step_still_parses() {
+		let tmp = tempfile::tempdir().unwrap();
+		let root = tmp.path();
+		let (_db, _, log) = fixture(root);
+		let long = format!("{{\"content\":\"{}\"}}\n", "x".repeat(9 << 20));
+		fs::write(&log, format!("{long}{LINE}")).unwrap();
+		let mut offset = 0;
+		let mut steps = Vec::new();
+		tail(root, CHILD, &mut offset, &mut steps).expect("skipping the long line");
+		assert!(steps.is_empty(), "the overlong line is not a step");
+		assert_eq!(offset, long.len() as u64);
+		tail(root, CHILD, &mut offset, &mut steps).expect("the step after it");
+		assert_eq!(steps.len(), 1);
+		assert_eq!(offset, fs::metadata(&log).unwrap().len());
 	}
 
 	#[test]

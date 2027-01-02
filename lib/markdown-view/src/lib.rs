@@ -32,7 +32,8 @@
 //!   with [`MarkdownView::fences`] each render records the blocks it drew
 //!   ([`MarkdownHandle::take_fences`]) for a host adding its own controls. With
 //!   [`MarkdownView::code_icons`] their Copy is an icon (`button.code-icon`, a
-//!   check once copied) named by its word.
+//!   check once copied) named by its word, and so is a language with an icon
+//!   (`span.code-lang`, `.tinted` with its GitHub color in `--lang`).
 //! - Code spans: newlines shown as spaces; `code.ref[data-go]` for artifact
 //!   paths; a `span.chip` color chip before a hex color; a commit hash (7 to 40
 //!   lowercase hex digits, digits and letters both, outside a link) a commit
@@ -164,12 +165,12 @@ use stencil_color::{Rgba, Rgba8};
 use stencil_diagram_view::attach_fence;
 use stencil_diff::layout;
 use stencil_highlight::{self as highlight, Grammar};
-use stencil_icons::{Icon, IconSet};
+use stencil_icons::{Icon, IconSet, language_color};
 use stencil_kit::{Button, ButtonHandle, IconButton, Tabs, decorative_icon, lazy_box};
 use stencil_markdown::{
 	Align, Block, CalloutKind, Cell, Definitions, DiffFile, DiffLine, DiffLineKind,
 	Document as MarkdownDocument, ImageSize, Inline, LengthUnit, ListItem, Options, Pane, Pill,
-	RunKind, SourceMap, StepsPart, Tile, TreeNode,
+	RunKind, SourceMap, StepsPart, Tile, TreeNode, extra_digits,
 	markup::{self, Element},
 	plain,
 };
@@ -455,6 +456,8 @@ pub enum Picture {
 		/// Shared, parsed vector image; no host-owned upload to release.
 		svg: Svg,
 	},
+	/// Waiting for a read to start or resume: keep a still chip and refresh it.
+	Queued,
 	/// Still loading: a placeholder holds `size` when known (no layout jump
 	/// when it arrives), else a chip shows.
 	Loading {
@@ -484,12 +487,19 @@ impl From<Picture> for Answer {
 /// A host's claim on an image ([`Answer::hold`]): what it keeps alive lives
 /// while any clone of the claim does.
 #[derive(Clone)]
-pub struct Hold(#[expect(dead_code, reason = "held for its reference count")] Rc<dyn Any>);
+pub struct Hold(Rc<dyn Any>);
 
 impl Hold {
 	/// A claim keeping `owner` alive, counted in its strong count.
 	pub fn new<T: Any>(owner: Rc<T>) -> Self {
 		Self(owner)
+	}
+
+	/// The host's owner of the picture actually drawn at `frame`, for
+	/// context actions that need the original without resolving its URL again.
+	pub fn owner_at<T: Any>(doc: &Document, frame: NodeId) -> Option<Rc<T>> {
+		let paint = doc.painted::<FramePaint>(frame)?;
+		Rc::clone(&paint.hold.as_ref()?.0).downcast().ok()
 	}
 }
 
@@ -505,7 +515,7 @@ impl PartialEq for Picture {
 			(Self::Ready { key: a, size: sa }, Self::Ready { key: b, size: sb }) => a == b && sa == sb,
 			(Self::Vector { svg: a }, Self::Vector { svg: b }) => a.ptr_eq(b),
 			(Self::Loading { size: a }, Self::Loading { size: b }) => a == b,
-			(Self::Missing, Self::Missing) => true,
+			(Self::Queued, Self::Queued) | (Self::Missing, Self::Missing) => true,
 			_ => false,
 		}
 	}
@@ -601,9 +611,10 @@ pub struct Hooks {
 	/// their tools, Open too, are titled with their words, so a host's sheet
 	/// may draw them as their icons.
 	pub sources:       bool,
-	/// Code blocks' Copy is an icon (a check once copied), its word its
-	/// tooltip and accessible name, for a compact head
-	/// ([`MarkdownView::code_icons`]).
+	/// Code blocks' language and Copy are icons (Copy a check once copied),
+	/// their words their tooltips and accessible names, for a compact head
+	/// ([`MarkdownView::code_icons`]). A language without an icon keeps its
+	/// word.
 	pub code_icons:    bool,
 	/// A plain click on a code span copies its text through
 	/// [`Self::on_copy`] ([`MarkdownView::copy_code`]).
@@ -922,9 +933,7 @@ impl Images {
 				return false;
 			}
 			let answer = on_image(doc, &slot.src);
-			let loading = matches!(answer.picture, Picture::Loading { .. });
-			show(doc, slot, answer);
-			loading
+			show(doc, slot, answer)
 		});
 	}
 }
@@ -944,9 +953,7 @@ fn fill(doc: &mut Document, hooks: &Hooks, mut slot: Slot) -> Option<Slot> {
 		Some(f) => f(doc, &slot.src),
 		None => Picture::Missing.into(),
 	};
-	let loading = matches!(answer.picture, Picture::Loading { .. });
-	show(doc, &mut slot, answer);
-	loading.then_some(slot)
+	show(doc, &mut slot, answer).then_some(slot)
 }
 
 /// A lone image as Markdown draws `![name](src)`: `span.md-img[role=img]`
@@ -973,16 +980,18 @@ enum ImageChild {
 }
 
 /// Shows `answer`'s picture in an image slot, keeping its hold: in the slot
-/// while it loads, in the frame's paint once drawn.
-fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
+/// while it waits, in the frame's paint once drawn. Returns whether to refresh
+/// it.
+fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) -> bool {
 	let Answer { picture, hold } = answer;
 	let size = match &picture {
 		Picture::Ready { size, .. } | Picture::Loading { size: Some(size) } => Some(*size),
 		Picture::Vector { svg } => Some(svg.size()),
-		Picture::Loading { size: None } | Picture::Missing => None,
+		Picture::Loading { size: None } | Picture::Queued | Picture::Missing => None,
 	};
 	let loading = matches!(picture, Picture::Loading { .. });
-	let (waiting, drawn) = if loading { (hold, None) } else { (None, hold) };
+	let pending = loading || picture == Picture::Queued;
+	let (waiting, drawn) = if pending { (hold, None) } else { (None, hold) };
 	slot.hold = waiting;
 	doc.toggle_class(slot.el, "loading", loading);
 	doc.toggle_class(slot.el, "missing", picture == Picture::Missing);
@@ -1016,7 +1025,7 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 				},
 			);
 		}
-		return;
+		return pending;
 	};
 	if slot.frame.is_none() {
 		let frame = std::cell::Cell::new(None);
@@ -1046,7 +1055,7 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 		slot.frame = frame.into_inner();
 	}
 	let Some(frame) = slot.frame else {
-		return;
+		return pending;
 	};
 	doc.set_intrinsic(frame, Some(size));
 	// A requested size may give the frame another ratio: the picture fits
@@ -1063,8 +1072,9 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 		Picture::Vector { svg } => {
 			doc.set_painted(frame, FramePaint { art: Art::Vector(svg), fit, hold: drawn });
 		},
-		Picture::Loading { .. } | Picture::Missing => doc.clear_painted(frame),
+		Picture::Loading { .. } | Picture::Queued | Picture::Missing => doc.clear_painted(frame),
 	}
+	pending
 }
 
 /// The vector image a frame shows while it is measured ([`plate`]).
@@ -1155,7 +1165,6 @@ struct FramePaint {
 	/// (`object-fit: contain`) instead of filling it.
 	fit:  Option<gfx::Size>,
 	/// The host's claim on what it draws.
-	#[expect(dead_code, reason = "held for its reference count")]
 	hold: Option<Hold>,
 }
 
@@ -1383,7 +1392,7 @@ impl MarkdownView {
 		self
 	}
 
-	/// Draws code blocks' Copy as an icon ([`Hooks::code_icons`]).
+	/// Draws code blocks' language and Copy as icons ([`Hooks::code_icons`]).
 	#[must_use]
 	pub const fn code_icons(mut self, icons: bool) -> Self {
 		self.hooks.code_icons = icons;
@@ -1446,7 +1455,10 @@ impl MarkdownView {
 			held: false,
 			defs: self.defs,
 			source: self.source,
+			settled: 0,
 			open_start: 0,
+			open_blocks: None,
+			marked: false,
 			source_defs: Definitions::default(),
 			dirty: false,
 			states: Vec::new(),
@@ -1488,8 +1500,20 @@ pub struct MarkdownHandle {
 	defs:         Rc<Definitions>,
 	/// The source drawn.
 	source:       String,
-	/// Start of the last streaming-stable chunk.
+	/// Start of the last streaming-stable chunk: no append changes the
+	/// chunks before it.
+	settled:      usize,
+	/// Start of the last chunk with an unfinished last line split off as it
+	/// starts a block ([`stencil_markdown::ChunkIter::eager`]): the blocks
+	/// before it stay while that line grows, unless it turns out to continue
+	/// them.
 	open_start:   usize,
+	/// Top-level blocks drawn from `open_start` on, when known without
+	/// parsing them again.
+	open_blocks:  Option<usize>,
+	/// The source from `settled` on contains `]:`: without one it holds
+	/// no link reference definition an append could complete.
+	marked:       bool,
 	/// Definitions in the whole rendered source.
 	source_defs:  Definitions,
 	/// Configuration changed since the last render.
@@ -1543,7 +1567,10 @@ pub fn refresh_locale(doc: &mut Document, root: NodeId) {
 /// Localized chrome only; user text and explicitly labeled figures are not
 /// marked.
 enum LocalText {
+	/// The label of a fence without a language.
 	Fence,
+	/// The same drawn as an icon: its tooltip and accessible name.
+	FenceIcon,
 	/// A Copy button: "Copy", "Copied" while `copied`.
 	Copy {
 		label:  NodeId,
@@ -1591,12 +1618,20 @@ fn show_word(doc: &mut Document, node: NodeId, label: NodeId, word: Word, text: 
 	if word != Word::Tip {
 		doc.set_text(label, text);
 	}
-	if word != Word::Label {
-		doc.set_attr(node, "title", text.to_owned());
+	match word {
+		Word::Label => {},
+		Word::Tip => name_icon(doc, node, text),
+		Word::Both => {
+			doc.set_attr(node, "title", text.to_owned());
+		},
 	}
-	if word == Word::Tip {
-		doc.set_attr(node, "aria-label", text.to_owned());
-	}
+}
+
+/// Names `node`, drawn as an icon alone, `text`: its tooltip and accessible
+/// name.
+fn name_icon(doc: &mut Document, node: NodeId, text: &str) {
+	doc.set_attr(node, "title", text.to_owned());
+	doc.set_attr(node, "aria-label", text.to_owned());
 }
 
 fn set_local_text(doc: &mut Document, node: NodeId, text: LocalText) {
@@ -1607,6 +1642,7 @@ fn set_local_text(doc: &mut Document, node: NodeId, text: LocalText) {
 fn update_local_text(doc: &mut Document, node: NodeId) {
 	match doc.state::<LocalText>(node) {
 		Some(LocalText::Fence) => doc.set_text(node, &stencil_i18n::tr!("fence.text")),
+		Some(LocalText::FenceIcon) => name_icon(doc, node, &stencil_i18n::tr!("fence.text")),
 		Some(&LocalText::Copy { label, word, copied }) => {
 			let text = if copied {
 				stencil_i18n::tr!("controls.copied")
@@ -1707,7 +1743,7 @@ impl MarkdownHandle {
 		self.opts = opts;
 	}
 
-	/// Sets whether code blocks' Copy is an icon (see
+	/// Sets whether code blocks' language and Copy are icons (see
 	/// [`MarkdownView::code_icons`]) for the next [`Self::set_source`].
 	pub const fn set_code_icons(&mut self, icons: bool) {
 		self.dirty |= self.hooks.code_icons != icons;
@@ -1922,43 +1958,59 @@ impl MarkdownHandle {
 		self.render(doc);
 	}
 
-	/// Appends streamed markdown and updates the view.
+	/// Appends streamed markdown and updates the view, returning the index of
+	/// the first rebuilt section in [`Self::sections`] (`0` on a full render,
+	/// `self.sections().len()` when nothing changed).
 	///
-	/// Closed chunks retain their DOM and metadata; only the last open chunk
-	/// is reparsed. If reference definitions change, the whole document is
+	/// Closed chunks retain their DOM and metadata, the one before an
+	/// unfinished line that starts a block too; only the open chunk is
+	/// reparsed. If reference definitions change, the whole document is
 	/// rebuilt because links in earlier chunks can change. After changing
 	/// options or finishing a stream, call this with an empty delta (or
 	/// [`Self::set_source`]) to apply the new configuration.
-	pub fn append(&mut self, doc: &mut Document, delta: &str) {
+	pub fn append(&mut self, doc: &mut Document, delta: &str) -> usize {
 		if delta.is_empty() && !self.dirty {
-			return;
+			return self.sections.len();
 		}
-		if self.dirty {
-			self.source.push_str(delta);
-			self.render(doc);
-			return;
-		}
-
-		let start = self.open_start;
-		let old_tail_defs = self.opts.definitions(&self.source[start..]);
+		let end = self.source.len();
+		self.source.push_str(delta);
 		// A skipped title can occur after a definitions-only chunk; the
 		// chunk parser cannot determine whether it was the first block.
-		if start > 0 && self.opts.skip_title {
-			self.source.push_str(delta);
+		if self.dirty || (self.open_start > 0 && self.opts.skip_title) {
 			self.render(doc);
-			return;
+			return 0;
 		}
-		let mut defs = (*self.defs).clone();
-		defs.append(self.source_defs.clone());
-		let mut opts = self.opts;
-		if start > 0 {
-			opts.skip_title = false;
-		}
-		let old_tail = stencil_markdown::parse_with(&self.source[start..], &opts, &defs);
-		let Some(keep) = self.sections.len().checked_sub(old_tail.blocks.len()) else {
-			self.source.push_str(delta);
+		// Every `]:` in the tail was there before, is in `delta` or straddles
+		// the two. Without one, neither tail holds a definition.
+		let settled = self.settled;
+		let def_marker = self.marked
+			|| delta.contains("]:")
+			|| (delta.starts_with(':') && self.source[settled..end].ends_with(']'));
+		if def_marker
+			&& self.opts.definitions(&self.source[settled..end])
+				!= self.opts.definitions(&self.source[settled..])
+		{
 			self.render(doc);
-			return;
+			return 0;
+		}
+		// The line that was unfinished may continue the chunk before it after
+		// all (`2` becoming a list's next item, two backticks a bare fence):
+		// both are drawn anew then.
+		let open = self.open_start;
+		let (next_settled, next_open, kept) = self.last_chunks(settled, open);
+		let start = if kept { open } else { settled };
+		let old_blocks = self
+			.open_blocks
+			.filter(|_| start == open)
+			.unwrap_or_else(|| {
+				let defs = merged_defs(&self.defs, &self.source_defs);
+				stencil_markdown::parse_with(&self.source[start..end], &self.opts, &defs)
+					.blocks
+					.len()
+			});
+		let Some(keep) = self.sections.len().checked_sub(old_blocks) else {
+			self.render(doc);
+			return 0;
 		};
 		// A definitions-only tail has no block at which to snapshot the
 		// renderer's counters.
@@ -1967,37 +2019,35 @@ impl MarkdownHandle {
 		} else if let Some(state) = self.states.get(keep).cloned() {
 			state
 		} else {
-			self.source.push_str(delta);
 			self.render(doc);
-			return;
+			return 0;
 		};
-		self.source.push_str(delta);
-		if old_tail_defs != self.opts.definitions(&self.source[start..]) {
-			self.render(doc);
-			return;
-		}
-		self.open_start = start
-			+ self
-				.opts
-				.chunk_iter(&self.source[start..])
-				.eager()
-				.last()
-				.map_or(0, |range| range.start);
+		(self.settled, self.open_start) = (next_settled, next_open);
+		self.marked = def_marker && self.source[self.settled..].contains("]:");
 
-		let removed: Vec<_> = self.sections[keep..]
-			.iter()
-			.map(|(_, node)| *node)
-			.collect();
-		self.images.0.retain(|slot| {
-			!doc
-				.inclusive_ancestors(slot.el)
-				.any(|node| removed.contains(&node))
-		});
-		self.fences.retain(|fence| {
-			!doc
-				.inclusive_ancestors(fence.card)
-				.any(|node| removed.contains(&node))
-		});
+		// The details still open here fold the blocks built below, no longer
+		// the ones they replace.
+		for (_, blocks) in state.wraps.iter().filter_map(|w| w.fold.as_ref()) {
+			blocks
+				.borrow_mut()
+				.retain(|(block, _)| self.sections[keep..].iter().all(|(_, el)| el != block));
+		}
+		if !self.images.0.is_empty() || !self.fences.is_empty() {
+			let removed: Vec<_> = self.sections[keep..]
+				.iter()
+				.map(|(_, node)| *node)
+				.collect();
+			self.images.0.retain(|slot| {
+				!doc
+					.inclusive_ancestors(slot.el)
+					.any(|node| removed.contains(&node))
+			});
+			self.fences.retain(|fence| {
+				!doc
+					.inclusive_ancestors(fence.card)
+					.any(|node| removed.contains(&node))
+			});
+		}
 		self.block_keys.truncate(keep);
 		doc.reconcile_children(
 			self.root,
@@ -2017,7 +2067,14 @@ impl MarkdownHandle {
 		self.source_rows.truncate(state.rows);
 		self.origins.truncate(state.pieces);
 
-		let mut parsed = stencil_markdown::parse_with(&self.source[start..], &opts, &defs);
+		let mut parsed = stencil_markdown::parse_with(
+			&self.source[start..],
+			&self.opts,
+			&merged_defs(&self.defs, &self.source_defs),
+		);
+		// Known only when the open chunk starts where this parse does; past it,
+		// the next append counts the open chunk's own.
+		self.open_blocks = (self.open_start == start).then_some(parsed.blocks.len());
 		offset_mermaids(&mut parsed.blocks, state.mermaid);
 		let mut states = Vec::new();
 		let mut builder = Builder::new(doc, &self.hooks, &mut self.highlights)
@@ -2054,20 +2111,31 @@ impl MarkdownHandle {
 		self.fences.extend(built.fences);
 		self.states.extend(states);
 		self.register_blocks(doc, keep);
+		keep
+	}
+
+	/// Where the source's last chunk starts, scanning from chunk start `from`:
+	/// the streaming-stable one ([`Self::settled`]) and the open one
+	/// ([`Self::open_start`]), the same unless the last line is unfinished and
+	/// starts a block. Also whether a chunk starts at `mark`.
+	fn last_chunks(&self, from: usize, mark: usize) -> (usize, usize, bool) {
+		let (mut settled, mut open, mut marked) = (from, from, from == mark);
+		for chunk in self.opts.chunk_iter(&self.source[from..]).eager() {
+			settled = open;
+			open = from + chunk.start;
+			marked |= open == mark;
+		}
+		if self.source[open..].contains('\n') {
+			settled = open;
+		}
+		(settled, open, marked)
 	}
 
 	/// Builds the document's DOM anew.
 	fn render(&mut self, doc: &mut Document) {
 		self.dirty = false;
-		// The open chunk is the last one, and its last line may still be
-		// unfinished: take the boundary before it as soon as that line starts a
-		// block.
-		self.open_start = self
-			.opts
-			.chunk_iter(&self.source)
-			.eager()
-			.last()
-			.map_or(0, |range| range.start);
+		(self.settled, self.open_start, _) = self.last_chunks(0, 0);
+		self.marked = self.source[self.settled..].contains("]:");
 		self.source_defs = self.opts.definitions(&self.source);
 		self.block_keys.clear();
 		doc.reconcile_children::<u64, NodeId>(
@@ -2077,6 +2145,7 @@ impl MarkdownHandle {
 			|_, _, _, _| {},
 		);
 		let parsed = stencil_markdown::parse_with(&self.source, &self.opts, &self.defs);
+		self.open_blocks = (self.open_start == 0).then_some(parsed.blocks.len());
 		let mut states = Vec::new();
 		let mut builder = Builder::new(doc, &self.hooks, &mut self.highlights)
 			.streaming(self.streaming)
@@ -2117,6 +2186,20 @@ impl MarkdownHandle {
 			|_, _, _, &el| el,
 			|_, _, _, _| {},
 		);
+	}
+}
+
+/// Borrows whichever definition table is non-empty, merging only when both
+/// external and source-local definitions are populated.
+fn merged_defs<'a>(external: &'a Definitions, source: &'a Definitions) -> Cow<'a, Definitions> {
+	if source.is_empty() {
+		Cow::Borrowed(external)
+	} else if external.is_empty() {
+		Cow::Borrowed(source)
+	} else {
+		let mut merged = external.clone();
+		merged.append(source.clone());
+		Cow::Owned(merged)
 	}
 }
 
@@ -2706,8 +2789,8 @@ impl<'b> Builder<'b> {
 	/// ([`Hooks::copy_code`]): one press with no modifier that left nothing
 	/// selected (a drag selects instead; a double click's second press
 	/// selects the span), on a span outside a link that did not land on one
-	/// a host drew in it (`[href]`, `[data-href]`: a file path that opens).
-	/// It reads `.copied` for [`COPIED_MS`].
+	/// a host drew in it (`[href]`, `[data-href]`: a file path or URL that
+	/// opens). It reads `.copied` for [`COPIED_MS`].
 	fn copyable(&mut self, code: NodeId, text: String) {
 		self.doc.add_class(code, "copyable");
 		let on_copy = self.hooks.on_copy.clone();
@@ -3396,7 +3479,9 @@ impl<'b> Builder<'b> {
 				p
 			},
 			Block::List { start, tight, tasks, items } => {
-				self.list(parent, *start, ListShape { tight: *tight, tasks: *tasks }, items)
+				let list = self.list(parent, *start, ListShape { tight: *tight, tasks: *tasks }, items);
+				self.doc.toggle_class(list, "rtl", block.reads_rtl());
+				list
 			},
 			Block::Callout { kind, title, blocks } => {
 				let callout = self.el(parent, Tag::Div, &["callout", kind.class()]);
@@ -3516,6 +3601,14 @@ impl<'b> Builder<'b> {
 		let first = start.filter(|&n| n != 1);
 		if let Some(n) = first {
 			self.doc.set_attr(list, "start", n.to_string());
+		}
+		if let Some(extra) = start.and_then(|n| extra_digits(n, items.len())) {
+			// Markers hang to the left of their items: the margin keeps the
+			// longest number starting where a single digit does.
+			self
+				.doc
+				.style(list)
+				.set(P::MarginInlineStart, Length::Ch(extra as f32));
 		}
 		// A long list's items are lazy one by one, like a long code block's
 		// line groups: its block alone would lay out every item once shown.
@@ -3787,12 +3880,7 @@ impl<'b> Builder<'b> {
 		let head = self.el(wrap, Tag::Div, &["code-head"]);
 		let label = self.el(head, Tag::Span, &[]);
 		let lang = lang.to_ascii_lowercase();
-		if lang.is_empty() {
-			let text = self.doc.append_text(label, "");
-			set_local_text(self.doc, text, LocalText::Fence);
-		} else {
-			self.text(label, &lang);
-		}
+		self.language(label, &lang);
 		let source_range = self.backing.and_then(|source| source.substr_range(text));
 		let full: Arc<str> = Arc::from(text);
 		let copied = 0..text.len();
@@ -3877,6 +3965,38 @@ impl<'b> Builder<'b> {
 			self.highlight(Grammar::Name(lang), lines);
 		}
 		wrap
+	}
+
+	/// Draws code block language `lang` (lowercased; empty for none) in its
+	/// head's `label`: its word, or its icon with [`Hooks::code_icons`] when it
+	/// has one.
+	fn language(&mut self, label: NodeId, lang: &str) {
+		let icon = self
+			.hooks
+			.code_icons
+			.then(|| Icon::for_language(if lang.is_empty() { "text" } else { lang }))
+			.flatten();
+		let Some(icon) = icon else {
+			if lang.is_empty() {
+				let text = self.doc.append_text(label, "");
+				set_local_text(self.doc, text, LocalText::Fence);
+			} else {
+				self.text(label, lang);
+			}
+			return;
+		};
+		self.doc.add_class(label, "code-lang");
+		self.doc.set_attr(label, "role", "img");
+		if let Some(color) = language_color(lang) {
+			self.doc.add_class(label, "tinted");
+			self.doc.style(label).var("--lang", &color.to_string());
+		}
+		self.icon(label, icon, &[]);
+		if lang.is_empty() {
+			set_local_text(self.doc, label, LocalText::FenceIcon);
+		} else {
+			name_icon(self.doc, label, lang);
+		}
 	}
 
 	/// Mounts a Copy button in `head` that hands `text[range]` to
@@ -4774,6 +4894,180 @@ mod tests {
 	}
 
 	#[test]
+	fn append_tracks_split_reference_definition_across_tokens() {
+		let mut doc = Document::new();
+		let mut handle = streaming(&mut doc, "[reference][id]\n\n[id]");
+		assert!(!has_tag(&doc, handle.root, "a"));
+		// Split `]` + `:` across tokens, then complete the URL in a later delta.
+		handle.append(&mut doc, ": https://ex");
+		assert!(has_tag(&doc, handle.root, "a"));
+		handle.append(&mut doc, "ample.com/path\n");
+		let link = doc.query_all("a").unwrap()[0];
+		assert_eq!(
+			doc.attr(link, "href").and_then(|v| v.text()).as_deref(),
+			Some("https://example.com/path")
+		);
+	}
+
+	#[test]
+	fn append_matches_set_source_for_loose_ordered_list() {
+		let doc = assert_streamed_matches_full("1. first\n\n2", &[". second\n"]);
+		assert_eq!(doc.query_all("ol").unwrap().len(), 1);
+		assert_eq!(doc.query_all("li").unwrap().len(), 2);
+	}
+
+	#[test]
+	fn append_keeps_a_fence_indented_less_than_the_list_before_it() {
+		let doc = assert_streamed_matches_full("- item\n ~~~sh\none\n\ntw", &["o"]);
+		assert!(has_tag(&doc, doc.body(), "pre"));
+	}
+
+	#[test]
+	fn append_matches_set_source_for_orphan_bare_fence_and_ref_def() {
+		let _ =
+			assert_streamed_matches_full("Prose\n\n``", &["`\n[a]: https://example.com\n# Heading\n"]);
+		let doc = assert_streamed_matches_full("Prose [ref][a]\n\n``", &[
+			"`\n[a]: https://example.com\n\n# Heading\n\n| k | v |\n| --- | --- |\n| 1 | 2 |\n",
+		]);
+		assert!(has_tag(&doc, doc.body(), "h1"));
+		assert!(has_tag(&doc, doc.body(), "table"));
+		let links = doc.query_all("a").unwrap();
+		assert_eq!(links.len(), 1);
+		assert_eq!(
+			doc.attr(links[0], "href").and_then(|v| v.text()).as_deref(),
+			Some("https://example.com")
+		);
+	}
+
+	#[test]
+	fn append_matches_set_source_for_grouped_tab_directives() {
+		let doc = assert_streamed_matches_full(":::tab A\nx\n:::\n\n:", &["::tab B\ny\n:::\n"]);
+		assert_eq!(doc.query_all(".md-tabs").unwrap().len(), 1);
+		assert_eq!(doc.query_all(".md-tab").unwrap().len(), 2);
+	}
+
+	#[test]
+	fn append_assigns_unique_mermaid_indices_across_boundary() {
+		let first = "```mermaid\ngraph TD\nA-->B\n```\n";
+		let second = "\n```mermaid\ngraph TD\nC-->D\n```\n";
+		let third = "\n```mermaid\ngraph TD\nE-->F\n```\n";
+		let doc = assert_streamed_matches_full(first, &[second]);
+		let indices: Vec<_> = doc
+			.query_all("[data-m]")
+			.unwrap()
+			.into_iter()
+			.map(|el| doc.attr(el, "data-m").unwrap().text().unwrap().into_owned())
+			.collect();
+		assert_eq!(indices, ["0", "1"]);
+		let doc3 = assert_streamed_matches_full(first, &[second, third]);
+		let indices3: Vec<_> = doc3
+			.query_all("[data-m]")
+			.unwrap()
+			.into_iter()
+			.map(|el| {
+				doc3
+					.attr(el, "data-m")
+					.unwrap()
+					.text()
+					.unwrap()
+					.into_owned()
+			})
+			.collect();
+		assert_eq!(indices3, ["0", "1", "2"]);
+	}
+
+	fn dom_snapshot(doc: &Document, id: NodeId) -> String {
+		use std::fmt::Write as _;
+
+		fn write_node(doc: &Document, id: NodeId, out: &mut String) {
+			let node = doc.node(id);
+			match &node.kind {
+				NodeKind::Text(t) => {
+					let _ = write!(out, "{t:?}");
+				},
+				NodeKind::Element(tag) => {
+					let mut classes: Vec<_> =
+						node.classes.iter().map(|c| c.text().to_string()).collect();
+					classes.sort();
+					let mut attrs: Vec<_> = node
+						.attrs
+						.iter()
+						.filter_map(|(k, v)| Some((k.text().to_string(), v.text()?.into_owned())))
+						.collect();
+					attrs.sort();
+					let _ = write!(out, "<{} class={classes:?} attrs={attrs:?}>", tag.name());
+					for &child in doc.children(id) {
+						if doc.node(child).pseudo.is_none() {
+							write_node(doc, child, out);
+						}
+					}
+					let _ = write!(out, "</{}>", tag.name());
+				},
+			}
+		}
+
+		let mut out = String::new();
+		write_node(doc, id, &mut out);
+		out
+	}
+
+	#[test]
+	fn append_matches_set_source_for_recovered_svg_across_blank_line() {
+		let opts = stencil_markdown::Options { recover_svg: true, ..Default::default() };
+		let doc =
+			assert_streamed_matches_full_with(opts, "- foo", &["\n\n```svg\n<svg></svg>\n\nhello\n"]);
+		assert_eq!(doc.query_all("ul").unwrap().len(), 1);
+		assert_eq!(doc.query_all("p").unwrap().len(), 0);
+	}
+
+	fn assert_streamed_matches_full(initial: &str, deltas: &[&str]) -> Document {
+		assert_streamed_matches_full_with(stencil_markdown::Options::default(), initial, deltas)
+	}
+
+	fn assert_streamed_matches_full_with(
+		opts: stencil_markdown::Options,
+		initial: &str,
+		deltas: &[&str],
+	) -> Document {
+		let mount = |doc: &mut Document, source: &str| {
+			Markdown::register();
+			let body = doc.body();
+			MarkdownView::default()
+				.source(source)
+				.options(opts)
+				.streaming(true)
+				.mount(doc, body)
+		};
+		let mut full_src = String::from(initial);
+		for delta in deltas {
+			full_src.push_str(delta);
+		}
+		let mut full_doc = Document::new();
+		let mut full_handle = mount(&mut full_doc, "");
+		full_handle.set_source(&mut full_doc, &full_src);
+		let expected = dom_snapshot(&full_doc, full_handle.root);
+
+		let mut streamed_doc = Document::new();
+		let mut streamed_handle = mount(&mut streamed_doc, initial);
+		for delta in deltas {
+			streamed_handle.append(&mut streamed_doc, delta);
+		}
+		assert_eq!(streamed_handle.source(), full_src);
+		assert_eq!(dom_snapshot(&streamed_doc, streamed_handle.root), expected);
+
+		let mut from_empty_doc = Document::new();
+		let mut from_empty = mount(&mut from_empty_doc, "");
+		from_empty.append(&mut from_empty_doc, initial);
+		for delta in deltas {
+			from_empty.append(&mut from_empty_doc, delta);
+		}
+		assert_eq!(from_empty.source(), full_src);
+		assert_eq!(dom_snapshot(&from_empty_doc, from_empty.root), expected);
+
+		streamed_doc
+	}
+
+	#[test]
 	fn empty_append_applies_stream_finalization() {
 		let mut doc = Document::new();
 		let mut handle = streaming(&mut doc, "```mermaid\ngraph TD\nA-->B");
@@ -4939,8 +5233,10 @@ mod tests {
 
 			let doc: &Document = &doc;
 			assert_eq!(doc.text_content(labels[0]), fence);
-			assert_eq!(doc.text_content(labels[1]), fence);
-			assert_eq!(doc.text_content(labels[2]), "text");
+			for name in ["title", "aria-label"] {
+				assert_eq!(attr(doc, labels[1], name), fence);
+				assert_eq!(attr(doc, labels[2], name), "text");
+			}
 			assert_eq!(doc.text_content(copy), copied);
 			assert!(doc.text_content(icon_copy).is_empty());
 			for name in ["title", "aria-label"] {

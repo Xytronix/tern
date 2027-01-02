@@ -578,6 +578,9 @@ fn event_json(event: &Event) -> Value {
 			"chars": chars, "mods": mods(m), "repeat": repeat, "down": down,
 		}),
 		Event::Text(text) => json!({ "kind": "text", "text": text }),
+		Event::ReplaceText { suffix, text } => {
+			json!({ "kind": "replace-text", "suffix": suffix, "text": text })
+		},
 		Event::Preedit { text, cursor } => {
 			json!({ "kind": "preedit", "text": text, "cursor": cursor })
 		},
@@ -590,6 +593,7 @@ fn event_json(event: &Event) -> Value {
 		Event::Appearance { dark } => json!({ "kind": "appearance", "dark": dark }),
 		Event::WindowMoved => json!({ "kind": "window-moved" }),
 		Event::CloseRequested => json!({ "kind": "close-requested" }),
+		Event::QuitRequested => json!({ "kind": "quit-requested" }),
 		Event::Menu(id) => json!({ "kind": "menu", "id": id }),
 		other => json!({ "kind": "other", "debug": debug(other) }),
 	}

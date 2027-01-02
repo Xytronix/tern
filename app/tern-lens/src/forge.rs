@@ -315,9 +315,9 @@ fn gh_checks(lines: &[OutputLine], status: Option<i32>, _ctx: &Ctx) -> Option<No
 		return None;
 	}
 	let (text, t) = match counts {
-		[_, f, _] if f > 0 => (format!("{f} failing"), "error"),
-		[_, 0, p] if p > 0 => (format!("{p} pending"), "pending"),
-		[s, ..] => (format!("{s} passed"), "success"),
+		[_, f, _] if f > 0 => (stencil_i18n::tr!("forge.failing", count = f), "error"),
+		[_, 0, p] if p > 0 => (stencil_i18n::tr!("forge.pending", count = p), "pending"),
+		[s, ..] => (stencil_i18n::tr!("forge.passed", count = s), "success"),
 	};
 	let head = vec![span(
 		summary.unwrap_or_else(|| stencil_i18n::tr!("forge.checks").into_owned()),
@@ -575,10 +575,13 @@ fn jj_status(lines: &[OutputLine], status: Option<i32>, ctx: &Ctx) -> Option<Nod
 		{
 			changes.push((kind, path.to_string()));
 		} else if in_conflicts {
-			let path = t.split_whitespace().next().unwrap_or(t);
+			let conflict = t.trim_start();
+			let (path, detail) = conflict
+				.split_once(char::is_whitespace)
+				.unwrap_or((conflict, ""));
 			conflicts.push(Item {
 				label: vec![build::path(path, cwd)],
-				detail: vec![span(t[path.len()..].trim(), "muted")],
+				detail: vec![span(detail.trim_start(), "muted")],
 				tone: Some("error"),
 				icon: Some("alert".into()),
 				..Item::default()
@@ -595,16 +598,16 @@ fn jj_status(lines: &[OutputLine], status: Option<i32>, ctx: &Ctx) -> Option<Nod
 	let mut out = Vec::new();
 	if !changes.is_empty() {
 		let mut badges = Vec::new();
-		for (k, name, t) in [
-			("M", "modified", "warning"),
-			("A", "added", "success"),
-			("D", "deleted", "error"),
-			("R", "renamed", "info"),
-			("C", "copied", "info"),
+		for (k, key, t) in [
+			("M", "forge.modified", "warning"),
+			("A", "forge.added", "success"),
+			("D", "forge.deleted", "error"),
+			("R", "forge.renamed", "info"),
+			("C", "forge.copied", "info"),
 		] {
 			let n = changes.iter().filter(|(c, _)| *c == k).count();
 			if n > 0 {
-				badges.push(build::badge(format!("{n} {name}"), t));
+				badges.push(build::badge(stencil_i18n::tr!(key, count = n), t));
 			}
 		}
 		let mut tail = Vec::new();
@@ -691,6 +694,7 @@ mod tests {
 			cwd: Some(Path::new("/tmp")),
 			line,
 			expands: false,
+			globs: Vec::new(),
 		}
 	}
 
@@ -869,6 +873,31 @@ mod tests {
 		assert!(
 			view(open(&cmd("jj st")).unwrap(), "Error: There is no jj repo in \".\"\n", 1).is_none()
 		);
+	}
+
+	#[test]
+	fn jj_status_conflict_path_without_detail() {
+		let view = run("jj st", "There are unresolved conflicts at these paths:\n café\n");
+		let item = &find(&view, "item")[0]["p"];
+		assert_eq!(item["label"][0]["t"], "café");
+		assert_eq!(item["detail"][0]["t"], "");
+	}
+
+	#[test]
+	fn jj_status_conflict_detail_excludes_the_path() {
+		let view = run(
+			"jj status",
+			concat!(
+				"There are unresolved conflicts at these paths:\n",
+				"café   2-sided conflict\n",
+				"  foo   2-sided conflict\n",
+			),
+		);
+		let items = find(&view, "item");
+		assert_eq!(items[0]["p"]["label"][0]["t"], "café");
+		assert_eq!(items[0]["p"]["detail"][0]["t"], "2-sided conflict");
+		assert_eq!(items[1]["p"]["label"][0]["t"], "foo");
+		assert_eq!(items[1]["p"]["detail"][0]["t"], "2-sided conflict");
 	}
 
 	#[test]

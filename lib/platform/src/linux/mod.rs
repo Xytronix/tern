@@ -50,6 +50,7 @@ pub mod secrets;
 mod shared;
 #[cfg(feature = "spelling")]
 pub mod spelling;
+mod theme_cursors;
 #[cfg(feature = "tray")]
 mod tray;
 mod wayland;
@@ -67,6 +68,7 @@ use std::{ffi::c_void, num::NonZeroU32, ptr::NonNull, sync::OnceLock};
 pub(crate) use host::QueuedCommand;
 pub use host::{Host, Proxy, Window};
 pub use wayland::on_presentation_error;
+pub(crate) use window::MULTI_CLICK;
 
 use crate::{App, HostError, WindowOptions};
 

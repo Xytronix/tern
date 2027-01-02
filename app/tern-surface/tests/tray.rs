@@ -4,8 +4,16 @@
 
 use serde_json::{Value, json};
 use stencil_math::Vec2;
-use stencil_ui::{InputEvent, Key, Modifiers, NodeId};
-use tern_surface::{Chat, Output, tray, view::MenuItem};
+use stencil_ui::{
+	InputEvent, Key, Modifiers, NodeId, ScrollPhase, TextPos,
+	a11y::accesskit::Role,
+	color::Rgba,
+	css::{Keyword, Property, PseudoElement},
+};
+use tern_surface::{
+	Chat, Output, tray,
+	view::{DESIGN_FONT, MenuItem},
+};
 
 use crate::support::Pane;
 
@@ -358,6 +366,133 @@ fn the_selection_goes_back_to_the_first_card_once_the_keyboard_and_pointer_have_
 	p.sync();
 	p.view.tick(&mut p.app.ui, p.now);
 	assert_eq!(selected(&p).as_deref(), Some("a"));
+}
+
+/// The background `el` computes.
+fn fill(p: &Pane, el: NodeId) -> Rgba {
+	p.app
+		.ui
+		.node(el)
+		.style()
+		.computed
+		.color(Property::BackgroundColor)
+}
+
+/// Card `id`'s background ([`fill`]).
+fn card_fill(p: &Pane, id: &str) -> Rgba {
+	fill(p, p.el(id).expect("card drawn"))
+}
+
+/// The scrubber's segment of the card at `i`.
+fn seg(p: &Pane, i: usize) -> NodeId {
+	p.app.ui.query_all(".sf-tray-segs > i").expect("selector")[i]
+}
+
+/// Clicks the scrubber's segment `i` with the mouse, moving onto it first,
+/// and syncs.
+fn scrub(p: &mut Pane, i: usize) {
+	let s = seg(p, i);
+	let at = p.app.ui.rect(s).raw().center();
+	p.move_to(at);
+	p.press(at, 1);
+	p.release(at);
+	p.sync();
+}
+
+#[test]
+fn at_rest_on_the_main_session_the_main_bar_is_lit_and_the_first_card_reads_as_any_other() {
+	let mut p = pane(&[("a", "failed"), ("b", "running"), ("c", "running"), ("d", "failed")]);
+	room(&mut p, 400.0);
+	later(&mut p, 300.0);
+	assert_eq!(selected(&p).as_deref(), Some("a"), "the first card holds the selection");
+	assert_eq!(card_fill(&p, "a"), card_fill(&p, "c"), "unlit: the face of any other card");
+	assert_ne!(fill(&p, main_bar(&p)), card_fill(&p, "c"), "the MAIN bar is lit: where you are");
+	let ui = &p.app.ui;
+	assert!(!ui.has_class(seg(&p, 0), "sel"), "its segment shows no selection");
+	let shape = ui
+		.query_all(".sf-tray-segs > i > .sf-fg")
+		.expect("selector")[0];
+	assert!(
+		!ui.node(shape)
+			.style()
+			.computed
+			.is(Property::Display, Keyword::None),
+		"the failed segment keeps its shape"
+	);
+}
+
+#[test]
+fn a_card_picked_on_the_scrubber_is_lit_until_the_tray_rests_again() {
+	let mut p = four();
+	room(&mut p, 400.0);
+	let editor = p.app.ui.focused();
+	let tray_el = p.el("tray").expect("tray drawn");
+	let away = Vec2::new(p.app.ui.rect(tray_el).raw().center().x, 2.0);
+	// A failed card past the first, then the first, where the selection rests
+	// anyway: the pointer moves on over card c, d stays a plain card.
+	for (i, id) in [(1, "b"), (0, "a")] {
+		scrub(&mut p, i);
+		let c = p.el("c").expect("card c");
+		let over = p.app.ui.rect(c).raw().center();
+		p.move_to(over);
+		later(&mut p, 300.0);
+		assert_eq!(selected(&p).as_deref(), Some(id));
+		assert_ne!(card_fill(&p, id), card_fill(&p, "d"), "{id}: the user's pick is lit");
+		assert!(p.app.ui.has_class(seg(&p, i), "sel"), "{id}: its segment shows the selection");
+		assert_eq!(p.app.ui.focused(), editor, "{id}: the keyboard stays in the composer");
+		assert!(!p.view.tray_focused(&p.app.ui));
+		p.move_to(away);
+		later(&mut p, tray::REST_MS);
+		later(&mut p, 300.0);
+		assert_eq!(selected(&p).as_deref(), Some("a"), "{id}: the selection rests on the first card");
+		for card in ["a", "b"] {
+			assert_eq!(card_fill(&p, card), card_fill(&p, "d"), "{id}: {card} unlit at rest");
+		}
+		assert!(!p.app.ui.has_class(seg(&p, 0), "sel"), "{id}: no selection on the scrubber");
+	}
+}
+
+#[test]
+fn the_keyboard_coming_in_lights_the_first_card_until_the_tray_rests_again() {
+	let mut p = four();
+	room(&mut p, 400.0);
+	// On the program's bump, then straight into the row as Tab goes.
+	for by_tab in [false, true] {
+		if by_tab {
+			let row = strip(&p);
+			p.app.ui.focus(row);
+			p.app.ui.dispatch_pending();
+			p.sync();
+		} else {
+			bump(&mut p, 1);
+		}
+		later(&mut p, 300.0);
+		assert_eq!(selected(&p).as_deref(), Some("a"));
+		assert_ne!(card_fill(&p, "a"), card_fill(&p, "c"), "the keyboard's card is lit");
+		key(&mut p, Key::Escape);
+		assert!(!p.view.tray_focused(&p.app.ui), "the keyboard went back");
+		later(&mut p, tray::REST_MS);
+		later(&mut p, 300.0);
+		assert_eq!(selected(&p).as_deref(), Some("a"));
+		assert_eq!(card_fill(&p, "a"), card_fill(&p, "c"), "at rest it reads as any other card");
+	}
+}
+
+#[test]
+fn a_group_emptied_again_leaves_the_tray_at_rest() {
+	let mut p = batch_tray(&[("a", "failed"), ("b", "running"), ("c", "running")]);
+	assert_eq!(tier(&p), "tier-full");
+	let command = Modifiers { primary: true, ..Modifiers::default() };
+	modified_click(&mut p, "b", command);
+	modified_click(&mut p, "b", command);
+	key(&mut p, Key::Tab);
+	assert!(!p.view.tray_focused(&p.app.ui), "the keyboard went back");
+	p.move_to(Vec2::new(790.0, 2.0));
+	later(&mut p, tray::REST_MS);
+	later(&mut p, 300.0);
+	let first = seg(&p, 0);
+	assert!(!p.app.ui.has_class(first, "sel"), "no card is marked on the scrubber");
+	assert_eq!(card_fill(&p, "a"), card_fill(&p, "c"), "nor lit");
 }
 
 /// Gives the pane `room` CSS px over what the dock holds from the tray down
@@ -1242,6 +1377,97 @@ fn single_card_model_menu_passes_the_ref_even_without_batch_capability() {
 	assert_eq!(events(&mut p), [act("tray.model", "c")]);
 }
 
+/// Gives card `id` the menu omp sends for a live agent, without Stop turn
+/// when `stop` is false.
+fn agent_menu(p: &mut Pane, id: &str, stop: bool) {
+	let mut menu = vec![json!({"id": format!("agent.steer={id}"), "label": "Steer"})];
+	if stop {
+		menu.push(json!({"id": format!("tray.stop={id}"), "label": "Stop turn"}));
+	}
+	menu.push(json!({"id": format!("tray.kill={id}"), "label": "Kill", "danger": true}));
+	p.frame(json!([["set", id, {"actions": {"menu": menu}}]]));
+	p.sync();
+}
+
+#[test]
+fn an_agent_that_can_only_be_killed_offers_kill_alone_and_asks_again() {
+	let mut p = batch_tray(&[("a", "running"), ("b", "running"), ("c", "running")]);
+	agent_menu(&mut p, "a", true);
+	agent_menu(&mut p, "b", false);
+	let (a, b) = (p.el("a").unwrap(), p.el("b").unwrap());
+	let (_, acts) = hold(&mut p, a).expect("a local agent's menu");
+	assert_eq!(acts, ["tray.stop=a"]);
+	let (_, acts) = hold(&mut p, b).expect("an elsewhere agent's menu");
+	assert_eq!(acts, ["tray.kill=b"]);
+	p.view.menu_chosen("tray", None, "tray.kill=b");
+	p.sync();
+	assert_eq!(events(&mut p), [] as [Value; 0], "the first press only asks again");
+	p.view.menu_chosen("tray", None, "tray.kill=b");
+	p.sync();
+	assert_eq!(events(&mut p), [act("tray.kill", "b")]);
+	// A group's Stop acts on every picked agent: a range passes it over.
+	modified_click(&mut p, "a", Modifiers { primary: true, ..Modifiers::default() });
+	modified_click(&mut p, "c", Modifiers { shift: true, ..Modifiers::default() });
+	grouped(&p, &["a", "c"]);
+}
+
+#[test]
+fn every_form_of_menu_entry_says_whether_an_agent_can_be_stopped() {
+	for (menu, offered) in [
+		(json!(["agent.steer=b", "tray.kill=b"]), "tray.kill=b"),
+		(json!(["tray.stop=b", {"id": "tray.kill=b"}]), "tray.stop=b"),
+		(json!([{"act": "tray.stop=b"}, "tray.kill=b"]), "tray.stop=b"),
+		(json!([{"id": "more", "items": ["tray.stop=b"]}, "tray.kill=b"]), "tray.stop=b"),
+		(json!([{"id": "tray.stop=b", "hidden": true}, "tray.kill=b"]), "tray.kill=b"),
+	] {
+		let mut p = batch_tray(&[("a", "running"), ("b", "running")]);
+		p.frame(json!([["set", "b", {"actions": {"menu": menu}}]]));
+		p.sync();
+		let b = p.el("b").unwrap();
+		let (_, acts) = hold(&mut p, b).expect("the agent's menu");
+		assert_eq!(acts, [offered], "{menu}");
+	}
+}
+
+#[test]
+fn stop_names_esc_only_where_esc_stops() {
+	let named = |p: &Pane, side: PseudoElement| {
+		let stop = p.el("stop").expect("Stop drawn");
+		let ui = &p.app.ui;
+		ui.children(stop)
+			.iter()
+			.any(|&c| ui.node(c).pseudo == Some(side))
+	};
+	let header = json!({"id": "focus", "k": "row", "p": {"role": "omp.composer.focus"}, "c": [
+		{"id": "agent", "k": "text", "p": {"role": "omp.composer.agent", "text": "Scout"}},
+	]});
+	// The header counts wherever in the composer it sits.
+	let wrapped = json!({"id": "top", "k": "col", "c": [header]});
+	for (chat, side) in [(Chat::Spine, PseudoElement::After), (Chat::Console, PseudoElement::Before)]
+	{
+		let mut p = Pane::new();
+		p.chat = chat;
+		p.frame(json!([["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "n", "k": "col", "p": {"role": "omp.editor", "tone": "pending"}, "c": [
+				{"id": "bar", "k": "row", "p": {"role": "omp.composer.bar"}, "c": [
+					{"id": "stop", "k": "text", "p": {"role": "omp.composer.stop", "text": "Stop",
+						"actions": {"click": "interrupt"}}},
+				]},
+			]},
+		]}]]));
+		p.sync();
+		assert!(named(&p, side), "{chat:?}: the main session's Stop names its key");
+		for shown in [&header, &wrapped] {
+			p.frame(json!([["add", shown["id"], "n", "bar", shown]]));
+			p.sync();
+			assert!(!named(&p, side), "{chat:?}: esc leaves a viewed subagent");
+			p.frame(json!([["del", shown["id"]]]));
+			p.sync();
+			assert!(named(&p, side), "{chat:?}: back on the main session");
+		}
+	}
+}
+
 fn batch_tray(cards: &[(&str, &str)]) -> Pane {
 	let mut p = Pane::new();
 	p.chat = Chat::Console;
@@ -1536,6 +1762,61 @@ fn the_main_bar_goes_back_to_the_main_session_only_while_viewing_a_subagent() {
 }
 
 #[test]
+fn going_back_through_the_main_bar_picks_no_card() {
+	// The keyboard hands itself back (↓), or focus goes elsewhere.
+	for by_key in [true, false] {
+		let mut p = four();
+		room(&mut p, 400.0);
+		view(&mut p, "c", &[]);
+		let bar = main_bar(&p);
+		let at = p.app.ui.rect(bar).raw().center();
+		p.move_to(at);
+		p.press(at, 1);
+		p.release(at);
+		p.sync();
+		unview(&mut p);
+		if by_key {
+			key(&mut p, Key::Down);
+		} else {
+			p.app.ui.blur();
+			p.app.ui.dispatch_pending();
+			p.sync();
+		}
+		assert!(!p.view.tray_focused(&p.app.ui), "the keyboard left the row");
+		p.frame(json!([["set", "tray", {"label": "again"}]]));
+		p.sync();
+		later(&mut p, 300.0);
+		// The pointer is still on the bar.
+		assert_eq!(selected(&p).as_deref(), Some("a"), "the selection rests on the first card");
+		for id in ["a", "c"] {
+			assert_eq!(card_fill(&p, id), card_fill(&p, "d"), "{id} reads as any other card");
+		}
+		assert!(!p.app.ui.has_class(seg(&p, 2), "sel"), "nor is c marked on the scrubber");
+		assert_ne!(fill(&p, bar), card_fill(&p, "d"), "the MAIN bar is lit");
+	}
+}
+
+#[test]
+fn without_a_way_back_the_main_bar_is_not_where_the_user_is() {
+	let mut p = four();
+	room(&mut p, 400.0);
+	view(&mut p, "c", &[]);
+	p.frame(json!([["del", "n.focus.exit"]]));
+	p.sync();
+	later(&mut p, 2.0 * tray::REST_MS);
+	later(&mut p, 300.0);
+	assert_eq!(viewed(&p).as_deref(), Some("c"));
+	let bar = main_bar(&p);
+	assert_eq!(fill(&p, bar), card_fill(&p, "d"), "the MAIN bar is unlit");
+	assert!(p.app.ui.attr(bar, "aria-current").is_none());
+	assert!(p.app.ui.has_class(seg(&p, 2), "sel"), "the viewed card keeps its selection");
+	unview(&mut p);
+	later(&mut p, 2.0 * tray::REST_MS);
+	later(&mut p, 300.0);
+	assert_ne!(fill(&p, bar), card_fill(&p, "d"), "back on the main session it is lit");
+}
+
+#[test]
 fn the_cards_share_the_row_beside_the_main_bar() {
 	let mut p = four();
 	room(&mut p, 400.0);
@@ -1548,6 +1829,365 @@ fn the_cards_share_the_row_beside_the_main_bar() {
 	let per = (row.w / tray::MIN_CARD).floor();
 	assert_eq!(per, 3.0, "a row of {}", row.w);
 	assert!((per * card - row.w).abs() < 1.0, "{per} cards share the row: {card} of {}", row.w);
+}
+
+fn summary() -> Value {
+	let mut done = card("done", "done");
+	done["p"]["count"] = json!(45);
+	done["p"]["aria"] = json!("45 done");
+	done["c"][0]["c"][0]["p"]["text"] = json!("45 done");
+	done
+}
+
+#[test]
+fn the_done_summary_leaves_room_for_three_cards_at_640px() {
+	let mut p = fleet(vec![card("a", "running"), card("b", "failed"), card("c", "done"), summary()]);
+	tray_width(&mut p, 640.0);
+	let done = p.el("done").unwrap();
+	let bar = main_bar(&p);
+	let row = strip(&p);
+	let cards = ["a", "b", "c"].map(|id| p.el(id).unwrap());
+	let ui = &mut p.app.ui;
+	let (left, right) = (ui.rect(bar).raw(), ui.rect(done).raw());
+	assert_eq!(right.w, left.w);
+	assert_eq!(right.h, ui.rect(row).raw().h);
+	assert_eq!(right.right(), ui.rect(row).raw().right());
+	assert_eq!(ui.max_scroll(row)[0], 0.0);
+	for card in cards {
+		assert!(ui.rect(card).raw().w >= tray::MIN_CARD);
+	}
+	assert_eq!(p.child_text(done, "sf-tray-rail-label"), "45 done");
+	p.frame(json!([["set", "done", {"count": 123, "aria": "123 done"}],
+		["set", "done.name", {"text": "123 done"}]]));
+	p.sync();
+	assert_eq!(p.child_text(done, "sf-tray-rail-label"), "123 done");
+	assert_eq!(p.app.ui.rect(done).raw(), right);
+}
+
+#[test]
+fn the_done_bar_shows_its_whole_count_in_every_language() {
+	// Draws once, so that the catalog is registered.
+	drop(fleet(vec![card("a", "running"), summary()]));
+	let locales = stencil_i18n::available_locales();
+	assert!(locales.len() >= 43, "{} languages", locales.len());
+	let mut cut = Vec::new();
+	for locale in locales {
+		for ui_font in [DESIGN_FONT, 18.0, 32.0] {
+			stencil_i18n::with_locale(locale.clone(), || {
+				let mut p = Pane::new();
+				p.ui_font = ui_font;
+				p.app.ui.set_viewport(2400.0, 2400.0, 1.0);
+				let mut p = dock(
+					p,
+					Some(json!({"id": "tray", "k": "col", "p": {"role": "omp.tray"},
+						"c": [card("a", "running"), summary()]})),
+				);
+				room(&mut p, 1200.0);
+				for count in [2, 12, 102, 2048] {
+					// What omp names it in a quiet tray.
+					let name = format!("{count} more done");
+					let aria = format!("{name}, finished and delivered, TrayOld");
+					p.frame(json!([["set", "done", {"count": count, "aria": aria}],
+						["set", "done.name", {"text": name}]]));
+					p.sync();
+					p.sync();
+					let done = p.el("done").unwrap();
+					let label = p.child(done, "sf-tray-rail-label");
+					let ui = &p.app.ui;
+					assert_eq!(
+						ui.attr(done, "aria-label")
+							.and_then(|v| v.text())
+							.as_deref(),
+						Some(aria.as_str())
+					);
+					let bar = ui.rect_now(done).raw();
+					assert!(
+						(bar.h - 64.0 * ui_font / DESIGN_FONT).abs() < 1.0,
+						"the full tier: {bar:?}"
+					);
+					let text = ui.children(label)[0];
+					let said = ui.text_content(label);
+					let chars =
+						ui.char_rects(TextPos::new(ui, text, 0), TextPos::new(ui, text, said.len()));
+					let digits: String = chars
+						.iter()
+						.map(|(_, range, _)| &said[range.clone()])
+						.filter(|c| c.bytes().all(|b| b.is_ascii_digit()))
+						.collect();
+					let inside = chars
+						.iter()
+						.map(|(_, _, rect)| *rect)
+						.chain([ui.rect_now(label).raw()])
+						.all(|r| {
+							r.x >= bar.x - 0.5
+								&& r.right() <= bar.right() + 0.5
+								&& r.y >= bar.y
+								&& r.bottom() <= bar.bottom()
+						});
+					if !inside || digits != count.to_string() {
+						cut.push(format!("{locale:?} at {ui_font}px: {said:?} shows {digits:?}"));
+					}
+				}
+			});
+		}
+	}
+	assert!(cut.is_empty(), "{} labels cut: {:#?}", cut.len(), &cut[..cut.len().min(12)]);
+}
+
+#[test]
+fn the_done_bar_and_the_cards_keep_their_widths_while_the_tray_folds() {
+	/// Each card's place in the row and width, and the bar's label's size.
+	fn widths(p: &mut Pane, ids: &[String]) -> Vec<(f32, f32)> {
+		let row = strip(p);
+		let label = p.child(p.el("done").unwrap(), "sf-tray-rail-label");
+		let cards: Vec<_> = ids.iter().map(|id| p.el(id).unwrap()).collect();
+		let ui = &mut p.app.ui;
+		let left = ui.rect(row).raw().x;
+		let mut out: Vec<_> = cards
+			.into_iter()
+			.map(|card| ui.rect(card).raw())
+			.map(|r| (r.x - left, r.w))
+			.collect();
+		let label = ui.rect(label).raw();
+		out.push((label.w, label.h));
+		out
+	}
+	let height = |p: &mut Pane| {
+		let row = p.app.ui.query_all(".sf-tray-cards").expect("selector")[0];
+		p.app.ui.rect(row).raw().h
+	};
+	// One card, three that fit beside the bar, and a row that scrolls.
+	for n in [1, 3, 9] {
+		let mut ids: Vec<_> = (0..n).map(|i| format!("a{i}")).collect();
+		let mut cards: Vec<_> = ids.iter().map(|id| card(id, "running")).collect();
+		cards.push(summary());
+		ids.push("done".to_owned());
+		let mut p = fleet(cards);
+		tray_width(&mut p, 640.0);
+		let (open, full) = (widths(&mut p, &ids), height(&mut p));
+		// Folds, turns back halfway, turns again halfway, folds away, unfolds.
+		for (focused, steps) in [(false, 3), (true, 2), (false, 8), (true, 8)] {
+			p.focused = focused;
+			p.sync();
+			for step in 0..=steps {
+				let at = format!("{n} cards, focused {focused}, step {step}");
+				assert_eq!(tier(&p), if focused { "tier-full" } else { "tier-dots" }, "{at}");
+				assert_eq!(widths(&mut p, &ids), open, "{at}");
+				if step < steps {
+					later(&mut p, 30.0);
+				}
+			}
+			let h = height(&mut p);
+			match (focused, steps) {
+				(false, 8) => assert_eq!(h, 0.0, "folded away"),
+				(true, 8) => assert_eq!(h, full, "unfolded"),
+				_ => assert!(h > 0.0 && h < full, "turned halfway: {h} of {full}"),
+			}
+		}
+	}
+}
+
+#[test]
+fn the_done_list_keeps_the_rows_keyboard_and_scroll_position() {
+	let mut cards: Vec<_> = (0..9).map(|i| card(&format!("a{i}"), "running")).collect();
+	cards.push(summary());
+	let mut p = fleet(cards);
+	bump(&mut p, 1);
+	let row = strip(&p);
+	let done = p.el("done").unwrap();
+	for _ in 0..5 {
+		key(&mut p, Key::Right);
+	}
+	let left = p.app.ui.node(row).scroll[0];
+	assert!(left > 0.0);
+	p.frame(json!([["del", "a8"], ["set", "done", {"count": 46, "aria": "46 done"}],
+		["set", "done.name", {"text": "46 done"}]]));
+	p.sync();
+	assert_eq!(selected(&p).as_deref(), Some("a5"));
+	assert_eq!(p.app.ui.node(row).scroll[0], left);
+	key(&mut p, Key::End);
+	let end = p.app.ui.node(row).scroll[0];
+	assert_eq!(end, p.app.ui.max_scroll(row)[0]);
+	for mouse in [false, true] {
+		let open = if mouse {
+			click(&mut p, "done")
+		} else {
+			key(&mut p, Key::Enter)
+		};
+		assert_eq!(open, [act("tray.peek", "done")]);
+		peek(&mut p, "done");
+		assert!(panel_open(&p));
+		assert_eq!(
+			p.app
+				.ui
+				.attr(done, "aria-expanded")
+				.and_then(|v| v.text())
+				.as_deref(),
+			Some("true")
+		);
+		assert_eq!(p.app.ui.node(row).scroll[0], end);
+		let close = if mouse {
+			click(&mut p, "done")
+		} else {
+			key(&mut p, Key::Escape)
+		};
+		assert_eq!(close, [act("tray.peek", "")]);
+		p.frame(json!([["del", "tray.peek"], ["set", "tray", {"peek": null}]]));
+		p.sync();
+		assert!(!panel_open(&p));
+		assert_eq!(p.app.ui.focused(), Some(row));
+		assert_eq!(selected(&p).as_deref(), Some("done"));
+		assert_eq!(p.app.ui.node(row).scroll[0], end);
+	}
+}
+
+/// Makes the tray `width` px wide (at most its own 720) through the dock, so
+/// that it stays so when the tray draws again.
+fn tray_width(p: &mut Pane, width: f32) {
+	let tray = p.el("tray").expect("tray drawn");
+	let ui = &mut p.app.ui;
+	let dock = ui.query_all(".sf-dock").expect("selector")[0];
+	let around = |ui: &mut stencil_ui::Document| ui.rect(dock).raw().w - ui.rect(tray).raw().w;
+	ui.set_style(dock, "width:600px");
+	let around = around(ui);
+	ui.set_style(dock, format!("width:{}px", width + around));
+	p.sync();
+	p.sync();
+	assert_eq!(p.app.ui.rect(tray).raw().w, width);
+}
+
+#[test]
+fn a_summary_of_one_agent_keeps_the_card_that_names_it() {
+	// omp before `count` sends the same card without it.
+	for count in [json!(1), Value::Null] {
+		let mut done = card("done", "done");
+		done["p"]["item"] = json!("done");
+		done["p"]["count"] = count.clone();
+		done["c"][0]["c"][0]["p"]["text"] = json!("1 done");
+		done["c"].as_array_mut().unwrap().push(json!({
+			"id": "done.doing", "k": "text", "p": {"role": "omp.tray.doing", "text": "TrayOld"}
+		}));
+		let mut p = fleet(vec![card("a", "running"), done]);
+		tray_width(&mut p, 640.0);
+		let (done, line) = (p.el("done").unwrap(), p.el("done.doing").unwrap());
+		let bar = main_bar(&p);
+		assert!(p.app.ui.rect(done).raw().w >= tray::MIN_CARD, "count {count}: a card");
+		assert!(p.app.ui.rect(line).raw().w > 0.0, "count {count}: the agent's name shows");
+		// A second agent folds in, and leaves again.
+		p.frame(json!([["set", "done", {"count": 2}]]));
+		p.sync();
+		p.sync();
+		let bar = p.app.ui.rect(bar).raw().w;
+		assert_eq!(p.app.ui.rect(done).raw().w, bar);
+		p.frame(json!([["set", "done", {"count": 1}]]));
+		p.sync();
+		p.sync();
+		assert!(p.app.ui.rect(done).raw().w >= tray::MIN_CARD);
+		assert!(p.app.ui.rect(line).raw().w > 0.0);
+	}
+}
+
+#[test]
+fn a_summary_with_no_other_card_keeps_the_card_that_names_its_agents() {
+	let mut done = summary();
+	done["c"].as_array_mut().unwrap().push(json!({
+		"id": "done.doing", "k": "text", "p": {"role": "omp.tray.doing", "text": "TrayOld"}
+	}));
+	let mut p = fleet(vec![card("a", "running"), done]);
+	tray_width(&mut p, 640.0);
+	let [done, name, line] = ["done", "done.name", "done.doing"].map(|id| p.el(id).unwrap());
+	let bar = main_bar(&p);
+	let bar = p.app.ui.rect(bar).raw().w;
+	assert_eq!(p.app.ui.rect(done).raw().w, bar);
+	// The only other agent folds into the summary.
+	p.frame(json!([["del", "a"], ["set", "done", {"count": 46}]]));
+	p.sync();
+	p.sync();
+	let ui = &mut p.app.ui;
+	assert_eq!(ui.rect(done).raw().w, tray::LONE);
+	assert!(ui.rect(name).raw().w > 0.0, "the summary's name shows");
+	assert!(ui.rect(line).raw().w > 0.0, "the agents' names show");
+	// The next agent makes it a bar again.
+	p.frame(json!([["add", "b", "tray", "done", card("b", "running")]]));
+	p.sync();
+	p.sync();
+	assert_eq!(p.app.ui.rect(done).raw().w, bar);
+}
+
+#[test]
+fn the_scrubbers_window_and_the_fade_follow_a_row_that_starts_or_stops_overflowing() {
+	/// Where the underline ends, as a share of the scrubber.
+	fn seen(p: &mut Pane) -> f32 {
+		let ui = &mut p.app.ui;
+		let segs = ui.query_all(".sf-tray-segs").expect("selector")[0];
+		let win = ui.query_all(".sf-tray-win").expect("selector")[0];
+		let (segs, win) = (ui.rect(segs).raw(), ui.rect(win).raw());
+		(win.right() - segs.x) / segs.w
+	}
+	let more = |p: &Pane| p.app.ui.has_class(p.el("tray").unwrap(), "more-r");
+	let row = |ids: &[&str], width: f32| {
+		let mut cards: Vec<_> = ids.iter().map(|id| card(id, "running")).collect();
+		cards.push(summary());
+		let mut p = fleet(cards);
+		tray_width(&mut p, width);
+		p
+	};
+	// An agent folds into the summary.
+	let mut p = row(&["a", "b", "c", "d"], 640.0);
+	assert!(more(&p));
+	assert!((seen(&mut p) - 0.6).abs() < 0.01, "three of the five: {}", seen(&mut p));
+	p.frame(json!([["del", "d"], ["set", "done", {"count": 46}]]));
+	p.sync();
+	assert!(!more(&p));
+	assert!((seen(&mut p) - 1.0).abs() < 0.01, "all of them: {}", seen(&mut p));
+	// The pane narrows by less than the bar's width: the bar goes out of sight.
+	tray_width(&mut p, 639.0);
+	assert!(more(&p), "the bar is past the edge");
+	assert!((seen(&mut p) - 0.75).abs() < 0.01, "the three cards: {}", seen(&mut p));
+	// The pane widens until the row fits.
+	tray_width(&mut p, 640.0);
+	assert!(!more(&p));
+	assert!((seen(&mut p) - 1.0).abs() < 0.01, "all of them: {}", seen(&mut p));
+}
+
+#[test]
+fn a_lone_card_beside_the_done_bar_keeps_its_width() {
+	let mut p = fleet(vec![card("a", "running"), summary()]);
+	tray_width(&mut p, 640.0);
+	let (a, done, row) = (p.el("a").unwrap(), p.el("done").unwrap(), strip(&p));
+	let ui = &mut p.app.ui;
+	assert_eq!(ui.rect(a).raw().w, tray::LONE);
+	assert_eq!(ui.rect(done).raw().right(), ui.rect(row).raw().right());
+}
+
+#[test]
+fn the_main_bar_is_one_plate_from_the_cards_top_to_the_trays_foot() {
+	let mut p = four();
+	room(&mut p, 400.0);
+	later(&mut p, 300.0);
+	assert_eq!(tier(&p), "tier-full");
+	let reaches = |p: &mut Pane, when: &str| {
+		let (tray_el, bar) = (p.el("tray").expect("tray drawn"), main_bar(p));
+		let ui = &mut p.app.ui;
+		let cards = ui.query_all(".sf-tray-cards").expect("selector")[0];
+		let (bar, cards, foot) = (ui.rect(bar).raw(), ui.rect(cards).raw(), ui.rect(tray_el).raw());
+		assert!(
+			(bar.y - cards.y).abs() < 0.5,
+			"{when}: the bar starts with the cards: {bar:?} {cards:?}"
+		);
+		assert!(
+			(bar.y + bar.h - (foot.y + foot.h)).abs() < 0.5,
+			"{when}: the bar runs to the tray's foot: {bar:?} {foot:?}"
+		);
+	};
+	reaches(&mut p, "on the main session");
+	view(&mut p, "c", &[]);
+	later(&mut p, tray::REST_MS * 2.0);
+	bump(&mut p, 1);
+	key(&mut p, Key::Home);
+	assert!(p.app.ui.has_class(main_bar(&p), "sel"), "Home puts the keyboard on the MAIN bar");
+	later(&mut p, 300.0);
+	reaches(&mut p, "viewing a subagent, the keyboard on the bar");
 }
 
 #[test]
@@ -2064,6 +2704,72 @@ fn a_press_the_row_scrolls_under_clicks_nothing() {
 	assert_eq!(events(&mut p), [] as [Value; 0]);
 }
 
+/// Turns the wheel by `dy` px at `at`.
+fn wheel(p: &mut Pane, at: Vec2, dy: f32, precise: bool) {
+	p.app.ui.handle_input(InputEvent::Wheel {
+		x: at.x,
+		y: at.y,
+		dx: 0.0,
+		dy,
+		precise,
+		phase: ScrollPhase::None,
+		momentum: ScrollPhase::None,
+		mods: Modifiers::default(),
+	});
+}
+
+#[test]
+fn a_mouse_notch_moves_the_row_one_card_whatever_its_px() {
+	let ids: Vec<String> = (0..12).map(|i| format!("w{i}")).collect();
+	let cards: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "running")).collect();
+	// A notch's px on macOS, on Linux and on Windows (three lines).
+	for notch in [40.0, 53.0, 100.0] {
+		let mut p = pane(&cards);
+		let s = strip(&p);
+		let at = p.app.ui.rect(s).raw().center();
+		let mut x = |id: &str| {
+			let el = p.el(id).expect("card drawn");
+			p.app.ui.rect(el).raw().x
+		};
+		let card = x("w1") - x("w0");
+		p.move_to(at);
+		// A partial trackpad step the other way must not cancel the first notch.
+		wheel(&mut p, at, -tray::WHEEL_STEP / 2.0, true);
+		for (turns, want) in [(&[1.0][..], 1.0), (&[1.0, 1.0], 3.0), (&[-1.0], 2.0)] {
+			for turn in turns {
+				wheel(&mut p, at, turn * notch, false);
+			}
+			for _ in 0..60 {
+				p.pass(16.0);
+			}
+			let shown = p.app.ui.node(s).scroll.x / card;
+			assert!((shown - want).abs() < 0.05, "{notch} px, {turns:?}: at card {shown}, not {want}");
+		}
+		// A trackpad's travel adds up to a card.
+		for _ in 0..4 {
+			wheel(&mut p, at, tray::WHEEL_STEP / 4.0, true);
+		}
+		for _ in 0..60 {
+			p.pass(16.0);
+		}
+		let shown = p.app.ui.node(s).scroll.x / card;
+		assert!((shown - 3.0).abs() < 0.05, "a trackpad's {} px: at card {shown}", tray::WHEEL_STEP);
+	}
+}
+
+#[test]
+fn on_one_line_a_mouse_notch_rolls_one_card() {
+	let mut p = pane(&[("a", "running"), ("b", "running"), ("c", "running"), ("d", "running")]);
+	room(&mut p, tray::ROW_H);
+	assert_eq!(tier(&p), "tier-row");
+	let at = p.app.ui.rect(p.el("a").expect("card drawn")).raw().center();
+	for (turn, want) in [(0.0, "a"), (1.0, "b"), (-0.0, "b"), (1.0, "c"), (-1.0, "b")] {
+		wheel(&mut p, at, turn * 100.0, false);
+		p.sync();
+		assert_eq!(selected(&p).as_deref(), Some(want));
+	}
+}
+
 #[test]
 fn on_one_line_the_tray_is_an_urgency_bar() {
 	let x = retry_log("x");
@@ -2155,4 +2861,319 @@ fn kill_takes_a_second_press_in_time() {
 	p.view.menu_chosen("tray", None, "tray.kill=c");
 	p.sync();
 	assert_eq!(events(&mut p), [] as [Value; 0], "a late second press is a first one again");
+}
+
+/// Shows the closer look at card `r` with every button omp gives one.
+fn look(p: &mut Pane, r: &str) {
+	let button = |key: &str, act: String| {
+		json!({"id": format!("look.{key}"), "k": "button",
+			"p": {"text": key, "size": "sm", "actions": {"click": act}}})
+	};
+	p.frame(json!([
+		["set", "tray", {"peek": r}],
+		["add", "look", "tray", null, {"id": "look", "k": "col", "p": {"role": "omp.tray.peek", "ref": r}, "c": [
+			{"id": "look.head", "k": "row", "p": {"role": "omp.tray.peek.head"}, "c": [
+				{"id": "look.name", "k": "text", "p": {"role": "omp.tray.name", "text": r}},
+				button("open", format!("tray.open={r}")),
+				button("stop", format!("tray.stop={r}")),
+				button("dismiss", format!("tray.dismiss={r}")),
+				button("kill", format!("tray.kill={r}")),
+				button("close", "tray.peek=".to_owned()),
+			]},
+		]}],
+	]));
+	p.sync();
+	assert!(panel_open(p));
+	// The panel has slid open.
+	later(p, 1000.0);
+}
+
+/// [`four`] with room for the closer look, open at card `a`.
+fn looking() -> Pane {
+	let mut p = four();
+	room(&mut p, 400.0);
+	look(&mut p, "a");
+	events(&mut p);
+	p
+}
+
+/// `act` with `value` on the look's button `key`, as sent.
+fn look_act(key: &str, act: &str, value: &str) -> Value {
+	json!({"ev": "action", "id": format!("look.{key}"), "act": act, "value": value, "sf": "s1"})
+}
+
+/// What a screen reader is told at once.
+fn alerts(p: &Pane) -> Vec<String> {
+	p.app
+		.ui
+		.accessibility_tree(None)
+		.nodes
+		.iter()
+		.filter(|(_, n)| n.role() == Role::Alert)
+		.filter_map(|(_, n)| n.label().map(str::to_owned))
+		.collect()
+}
+
+/// Presses Kill in the look, which only asks again, on the button itself.
+fn arm_look(p: &mut Pane) {
+	assert_eq!(click(p, "look.kill"), [] as [Value; 0], "the first press only asks again");
+	let kill = p.el("look.kill").expect("Kill drawn");
+	let again = p.app.ui.query_all(".sf-tray-again").expect("selector");
+	assert_eq!(again.len(), 1);
+	assert_eq!(p.app.ui.parent(again[0]), Some(kill));
+	assert!(p.app.ui.rect(again[0]).raw().w > 0.0, "seen where it was pressed");
+	assert!(kill_guard(p).is_none(), "said once");
+	assert_eq!(alerts(p), ["Kill? Press again"]);
+	assert!(
+		p.app
+			.ui
+			.has_class(p.el("tray").expect("tray drawn"), "asks-kill")
+	);
+}
+
+/// Whether nothing asks for a second press any more.
+fn disarmed(p: &Pane) -> bool {
+	p.app
+		.ui
+		.query_all(".sf-tray-again")
+		.expect("selector")
+		.is_empty()
+		&& alerts(p).is_empty()
+		&& !p
+			.app
+			.ui
+			.has_class(p.el("tray").expect("tray drawn"), "asks-kill")
+}
+
+#[test]
+fn kill_in_the_closer_look_takes_a_second_press_in_time() {
+	let mut p = looking();
+	arm_look(&mut p);
+	assert_eq!(click(&mut p, "look.kill"), [look_act("kill", "tray.kill", "a")]);
+	assert!(disarmed(&p));
+	arm_look(&mut p);
+	later(&mut p, tray::KILL_MS);
+	assert!(disarmed(&p));
+	arm_look(&mut p);
+}
+
+#[test]
+fn the_looks_kill_asks_again_inside_the_panel_on_every_tier() {
+	for (px, name) in [(400.0, "tier-full"), (80.0, "tier-row"), (20.0, "tier-dots")] {
+		let mut p = looking();
+		room(&mut p, px);
+		assert_eq!(tier(&p), name);
+		assert!(panel_open(&p), "{name}");
+		later(&mut p, 1000.0);
+		arm_look(&mut p);
+		let ui = &mut p.app.ui;
+		let panel = ui
+			.rect(ui.query_all(".sf-tray-peek").expect("selector")[0])
+			.raw();
+		let again = ui
+			.rect(ui.query_all(".sf-tray-again").expect("selector")[0])
+			.raw();
+		assert!(
+			again.x >= panel.x
+				&& again.y >= panel.y
+				&& again.x + again.w <= panel.x + panel.w
+				&& again.y + again.h <= panel.y + panel.h,
+			"{name}: {again:?} in {panel:?}"
+		);
+		assert_eq!(click(&mut p, "look.kill"), [look_act("kill", "tray.kill", "a")], "{name}");
+	}
+}
+
+#[test]
+fn a_long_name_gives_way_while_the_looks_kill_asks() {
+	let mut p = looking();
+	p.frame(json!([["set", "look.name", {"text": "ReviewTheWholeDiff".repeat(12)}]]));
+	p.sync();
+	let width = |p: &mut Pane, id: &str| {
+		let el = p.el(id).expect("drawn");
+		p.app.ui.rect(el).raw().w
+	};
+	let (name, button) = (width(&mut p, "look.name"), width(&mut p, "look.kill"));
+	arm_look(&mut p);
+	assert!(width(&mut p, "look.kill") > button, "the longer words show whole");
+	assert!(width(&mut p, "look.name") < name, "the name gives way");
+	later(&mut p, tray::KILL_MS);
+	assert!(disarmed(&p));
+	assert_eq!(width(&mut p, "look.name"), name);
+}
+
+/// Presses ⏎ at the focused element without releasing it.
+fn enter_down(p: &mut Pane) {
+	p.app.ui.handle_input(InputEvent::KeyDown {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		repeat:   false,
+		physical: Default::default(),
+	});
+	p.sync();
+}
+
+#[test]
+fn an_enter_released_outside_the_look_leaves_the_next_one_a_press() {
+	// The look goes while the key that sent Kill is still down.
+	let mut p = looking();
+	p.app.ui.focus(p.el("look.kill").expect("Kill drawn"));
+	assert_eq!(key(&mut p, Key::Enter), [] as [Value; 0]);
+	enter_down(&mut p);
+	assert_eq!(events(&mut p), [look_act("kill", "tray.kill", "a")]);
+	p.frame(json!([["del", "look"], ["set", "tray", {"peek": null}]]));
+	p.sync();
+	p.app.ui.handle_input(InputEvent::KeyUp {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		physical: Default::default(),
+	});
+	look(&mut p, "c");
+	events(&mut p);
+	p.app.ui.focus(p.el("look.kill").expect("Kill drawn"));
+	assert_eq!(key(&mut p, Key::Enter), [] as [Value; 0]);
+	assert_eq!(alerts(&p), ["Kill? Press again"], "one press asks");
+	assert_eq!(key(&mut p, Key::Enter), [look_act("kill", "tray.kill", "c")]);
+
+	// Another window gets the release.
+	enter_down(&mut p);
+	assert_eq!(alerts(&p), ["Kill? Press again"]);
+	p.app.ui.handle_input(InputEvent::WindowFocus(false));
+	p.app.ui.handle_input(InputEvent::WindowFocus(true));
+	assert_eq!(key(&mut p, Key::Enter), [look_act("kill", "tray.kill", "c")]);
+}
+
+#[test]
+fn a_held_enter_on_the_looks_kill_is_one_press() {
+	let mut p = looking();
+	let kill = p.el("look.kill").expect("Kill drawn");
+	p.app.ui.focus(kill);
+	for repeat in [false, true, true] {
+		p.app.ui.handle_input(InputEvent::KeyDown {
+			key: Key::Enter,
+			mods: Modifiers::default(),
+			repeat,
+			physical: Default::default(),
+		});
+	}
+	// However many repeats came before the view caught up, and after.
+	p.sync();
+	assert_eq!(events(&mut p), [] as [Value; 0]);
+	p.app.ui.handle_input(InputEvent::KeyDown {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		repeat:   true,
+		physical: Default::default(),
+	});
+	p.sync();
+	assert_eq!(events(&mut p), [] as [Value; 0]);
+	assert_eq!(alerts(&p), ["Kill? Press again"]);
+	p.app.ui.handle_input(InputEvent::KeyUp {
+		key:      Key::Enter,
+		mods:     Modifiers::default(),
+		physical: Default::default(),
+	});
+	assert_eq!(key(&mut p, Key::Enter), [look_act("kill", "tray.kill", "a")]);
+}
+
+#[test]
+fn closing_or_turning_the_look_ends_kills_wait() {
+	// Asked to close, before the program answers.
+	let mut p = looking();
+	arm_look(&mut p);
+	assert!(p.view.close_look(p.now));
+	p.sync();
+	assert_eq!(events(&mut p), [act("tray.peek", "")]);
+	arm_look(&mut p);
+	// Closed by the program, then opened again.
+	p.frame(json!([["del", "look"], ["set", "tray", {"peek": null}]]));
+	p.sync();
+	assert!(disarmed(&p));
+	look(&mut p, "a");
+	arm_look(&mut p);
+	// Turned to another agent, its button the same node.
+	p.frame(json!([
+		["set", "tray", {"peek": "c"}],
+		["set", "look", {"ref": "c"}],
+		["set", "look.kill", {"actions": {"click": "tray.kill=c"}}],
+	]));
+	p.sync();
+	assert!(disarmed(&p));
+	arm_look(&mut p);
+	assert_eq!(click(&mut p, "look.kill"), [look_act("kill", "tray.kill", "c")]);
+	// The agent settled: its Kill is gone.
+	arm_look(&mut p);
+	p.frame(json!([["del", "look.kill"]]));
+	p.sync();
+	assert!(disarmed(&p));
+}
+
+#[test]
+fn the_looks_kill_waits_only_while_the_same_action_is_available() {
+	let mut p = looking();
+	arm_look(&mut p);
+	p.frame(json!([["set", "look.kill", {"disabled": true}]]));
+	p.sync();
+	assert!(disarmed(&p));
+	p.frame(json!([["set", "look.kill", {"disabled": false}]]));
+	p.sync();
+	arm_look(&mut p);
+	p.frame(json!([["set", "look.kill", {
+		"text": "Dismiss", "actions": {"click": "tray.dismiss=a"}
+	}]]));
+	p.sync();
+	assert!(disarmed(&p));
+	assert_eq!(click(&mut p, "look.kill"), [look_act("kill", "tray.dismiss", "a")]);
+
+	let mut p = looking();
+	arm_look(&mut p);
+	p.frame(json!([["move", "look.kill", "main", null]]));
+	p.sync();
+	assert!(disarmed(&p));
+}
+
+#[test]
+fn viewing_another_agent_ends_the_looks_kill() {
+	let mut p = looking();
+	arm_look(&mut p);
+	view(&mut p, "c", &[]);
+	assert!(disarmed(&p));
+	events(&mut p);
+	arm_look(&mut p);
+}
+
+#[test]
+fn the_looks_other_buttons_take_one_press_and_end_kills_wait() {
+	for (key, name, value) in [
+		("open", "tray.open", "a"),
+		("stop", "tray.stop", "a"),
+		("dismiss", "tray.dismiss", "a"),
+		("close", "tray.peek", ""),
+	] {
+		let mut p = looking();
+		arm_look(&mut p);
+		assert_eq!(click(&mut p, &format!("look.{key}")), [look_act(key, name, value)]);
+		assert!(disarmed(&p), "{key}");
+		arm_look(&mut p);
+	}
+}
+
+#[test]
+fn only_the_trays_own_look_guards_a_nested_kill() {
+	let mut p = looking();
+	arm_look(&mut p);
+	// The same action in the transcript, even under the look's role.
+	p.frame(json!([["add", "x", "main", null, {"id": "x", "k": "col", "p": {"role": "omp.tray.peek", "ref": "a"}, "c": [
+		{"id": "x.kill", "k": "button", "p": {"text": "Kill", "actions": {"click": "tray.kill=a"}}},
+	]}]]));
+	p.sync();
+	let sent = json!({"ev": "action", "id": "x.kill", "act": "tray.kill", "value": "a", "sf": "s1"});
+	assert_eq!(click(&mut p, "x.kill"), [sent]);
+	// The card's own Kill still asks over the card.
+	p.view.menu_chosen("tray", None, "tray.kill=c");
+	p.sync();
+	assert_eq!(events(&mut p), [] as [Value; 0]);
+	let guard = kill_guard(&p).expect("guard drawn");
+	assert_eq!(p.app.ui.parent(guard), p.el("c"));
+	assert_eq!(alerts(&p), ["Kill? Press again"]);
 }

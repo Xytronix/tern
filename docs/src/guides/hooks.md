@@ -121,7 +121,7 @@ end)
 | --- | --- |
 | `program` | The program, already resolved: the login shell (for example `/bin/zsh`) unless the pane was asked to run something else |
 | `args` | Its arguments, including the login flag the daemon adds |
-| `cwd` | The directory the pane will start in |
+| `cwd` | The working directory, or `nil` if an earlier filter omitted it |
 | `env` | The variables Tern sets for the pane, by name |
 
 `env` holds only what Tern adds on top of the environment the pane
@@ -136,11 +136,15 @@ values with `tern.getenv`.
 How a returned table is applied:
 
 - `program` and `args`, when missing, keep their previous values.
-- `cwd`, when missing or not a directory, is ignored: the pane starts where
-  it would have. The daemon expands a leading `~`.
-- `env` is taken as the complete set: keys you removed are not set, new
-  keys are added. Return the spec you received, modified, rather than a new
-  table with only your changes.
+- Omitting `cwd` gives the next handler `nil`. If the final `cwd` is absent
+  or not a directory, the pane keeps its original directory. The daemon
+  expands a leading `~`.
+- `env` replaces the entire set of extra variables. Omitting it clears them.
+
+For a partial table, annotate the return as `SpawnResult?`. For example,
+`return { program = "fish" }` keeps the arguments but clears the directory
+override and all extra variables. To change just the program, set
+`spec.program = "fish"` and return `spec`.
 
 The daemon waits for the filter, so it is synchronous and short:
 
@@ -169,7 +173,8 @@ The filter also runs when a window runs its panes without a daemon. There
 When the session daemon starts again after it ended (a crash, an update, a
 reboot), a pane that was running omp or a `tern acp` chat comes back running
 it again on the same session: `omp --restore FILE` typed at the shell's
-first prompt, or the agent pane's own command relaunched with the flag.
+first prompt, or the agent pane's own command, without the prompt it gave
+omp, relaunched with the flag.
 Reopen closed tab brings back its panes' chats the same way with
 `--resume`, and a chat's `/fork` opens its pane with `--fork`. Tern only knows
 `omp` and the agent command, not a wrapper you started the chat in, so

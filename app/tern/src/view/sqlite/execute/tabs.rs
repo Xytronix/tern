@@ -42,6 +42,7 @@ use crate::{
 	settings::sqlite::SqliteSettings,
 	view::{
 		Tern,
+		ask::Question,
 		file::{self, DocHandle, SaveState},
 		keymap,
 		pathask::{self, PathAsk, PathKind},
@@ -69,7 +70,7 @@ struct Saving {
 	/// The file written.
 	path:   PathBuf,
 	/// The text written.
-	text:   String,
+	text:   Rope,
 }
 
 /// One SQL tab.
@@ -88,6 +89,8 @@ pub struct Tab {
 	host: NodeId,
 	/// Edited since it was opened, saved or loaded.
 	pub modified: bool,
+	/// The version of [`Tab::doc`] whose loss a close accepted.
+	pub(super) let_go: Option<u64>,
 	/// What its last run returned.
 	pub results: Rc<RefCell<results::Results>>,
 	/// Changes on every result replacement, including equal-shaped `RETURNING`
@@ -97,6 +100,9 @@ pub struct Tab {
 	pub message: results::Message,
 	/// The block document on its file.
 	handle: Option<DocHandle>,
+	/// The document's text the tab last took or wrote: any other is not what
+	/// its user saw ([`discard`]).
+	read: Option<Rope>,
 	/// The document's `disk_seq` last seen.
 	disk_seq: u64,
 	/// Waits for the document's text (edits are refused meanwhile).
@@ -209,7 +215,7 @@ fn make(app: &mut Tern, id: u64, title: String, text: &str, cursor: usize) -> Op
 				let tx = tx.clone();
 				crate::view::defer(ui_doc, move |app| edited(app, id, key, &tx));
 			},
-			CodeAction::SelectionChanged => {
+			CodeAction::SelectionChanged | CodeAction::SelectionSynced => {
 				crate::view::defer(ui_doc, move |app| caret_moved(app, id, key));
 			},
 			CodeAction::Refused => {
@@ -241,10 +247,12 @@ fn make(app: &mut Tern, id: u64, title: String, text: &str, cursor: usize) -> Op
 		code,
 		host,
 		modified: false,
+		let_go: None,
 		results: Rc::default(),
 		result_version: 0,
 		message: results::Message::default(),
 		handle: None,
+		read: None,
 		disk_seq: 0,
 		loading: None,
 		saving: None,
@@ -729,7 +737,7 @@ pub fn ask_close(app: &mut Tern, id: u64, key: Option<u32>) {
 		super::ask(
 			app,
 			id,
-			MessageBox {
+			Question::safe(MessageBox {
 				kind: MessageKind::Warning,
 				title: Some(tr!("sqlite.execute_tabs.unsaved_sql").into_owned()),
 				message,
@@ -749,7 +757,7 @@ pub fn ask_close(app: &mut Tern, id: u64, key: Option<u32>) {
 				default: 0,
 				cancel: Some(2),
 				checkbox: None,
-			},
+			}),
 			Asked::CloseUnsaved(key),
 		);
 		return;
@@ -769,8 +777,23 @@ pub fn answer_unsaved(app: &mut Tern, id: u64, key: u32, button: usize) {
 			}
 			save(app, id, Some(key), false);
 		},
-		1 => close(app, id, key),
+		1 => {
+			discard(app, id, key);
+			close(app, id, key);
+		},
 		_ => {},
+	}
+}
+
+/// The user lets go of tab `key`'s text: the unsaved changes its file had when
+/// the tab took them go too. Others stay (kept over a restart while the tab
+/// went on with its own text): its user was not asked about those.
+pub(super) fn discard(app: &mut Tern, id: u64, key: u32) {
+	let Some((h, read)) = find(app, id, key).and_then(|t| t.handle.zip(t.read.as_ref())) else {
+		return;
+	};
+	if file::unsaved_text(app, h).is_some_and(|text| text == *read) {
+		file::discard_document(app, h);
 	}
 }
 
@@ -1020,7 +1043,7 @@ pub fn save(app: &mut Tern, id: u64, key: Option<u32>, as_new: bool) {
 pub fn save_to(app: &mut Tern, id: u64, key: u32, path: PathBuf) -> bool {
 	let Some((text, own, pending)) = find(app, id, key).filter(|t| t.loading.is_none()).map(|t| {
 		let own = t.handle.filter(|_| t.file.as_ref() == Some(&path));
-		(t.doc.borrow().text.to_string(), own, t.saving.as_ref().map(|s| s.handle))
+		(t.doc.borrow().text.snapshot(), own, t.saving.as_ref().map(|s| s.handle))
 	}) else {
 		return false;
 	};
@@ -1028,9 +1051,14 @@ pub fn save_to(app: &mut Tern, id: u64, key: u32, path: PathBuf) -> bool {
 		file::open_document(app, id, &FileRef { host: host_of(id), path: path.clone() }, true)
 	});
 	tracing::debug!(block = id, path = %path.display(), "SQL file saving");
-	file::replace_document(app, h, &text);
+	file::replace_document(app, h, &text.to_string());
 	file::save_document(app, h, None, None, false);
+	// A document that refuses changes keeps its text.
+	let wrote = own.is_some() && file::unsaved_text(app, h).is_some_and(|now| now == text);
 	if let Some(tab) = find_mut(app, id, key) {
+		if wrote {
+			tab.read = Some(text.snapshot());
+		}
 		tab.saving = Some(Saving { handle: h, path, text });
 	}
 	if let Some(old) = pending.filter(|old| *old != h) {
@@ -1066,6 +1094,10 @@ fn saved(app: &mut Tern, id: u64, key: u32, state: SaveState) {
 			if on_this_machine(host_of(id)) {
 				super::super::note_dir(app, &s.path);
 			}
+			if find(app, id, key).is_some_and(|t| t.handle != Some(s.handle)) {
+				// What the tab took from the old file is in the new one.
+				discard(app, id, key);
+			}
 			let seq = file::document(app, s.handle).map_or_default(|d| d.disk_seq);
 			let (close_now, old) = app
 				.stage
@@ -1081,7 +1113,8 @@ fn saved(app: &mut Tern, id: u64, key: u32, state: SaveState) {
 						tab.title = file_title(&s.path);
 						tab.file = Some(s.path.clone());
 						// Typing while it saved keeps the tab modified.
-						tab.modified = tab.doc.borrow().text != s.text.as_str();
+						tab.modified = tab.doc.borrow().text != s.text;
+						tab.read = Some(s.text);
 						tab.unwatched = false;
 						tab.disk_seq = seq;
 						tab.handle.replace(s.handle).filter(|h| *h != s.handle)
@@ -1858,7 +1891,7 @@ fn poll_load(app: &mut Tern, id: u64, key: u32) -> bool {
 			|| tr!("sqlite.execute_tabs.it_isn_t_text").into_owned(),
 			ToString::to_string,
 		)),
-		(Load::Ready, Some(text)) => Ok(text.to_string()),
+		(Load::Ready, Some(text)) => Ok(text),
 	};
 	if let Some(tab) = find_mut(app, id, key) {
 		tab.loading = None;
@@ -1872,9 +1905,10 @@ fn poll_load(app: &mut Tern, id: u64, key: u32) -> bool {
 				Loading::Project(at) => at,
 				Loading::Open | Loading::Reload => 0,
 			};
-			replace_text(app, id, key, &text, caret);
+			replace_text(app, id, key, &text.to_string(), caret);
 			if let Some(tab) = find_mut(app, id, key) {
 				tab.modified = false;
+				tab.read = Some(text.snapshot());
 			}
 		},
 		Err(e) => {
@@ -2014,6 +2048,59 @@ pub fn reload_answer(app: &mut Tern, id: u64, key: u32, button: usize) {
 #[cfg(test)]
 mod tests {
 	use super::duplicate_title;
+
+	/// Quitting asks again about an SQL file edited after Don't Save, while
+	/// Quit Tern's own question was open.
+	#[test]
+	fn an_sql_file_edited_after_dont_save_is_asked_about_again() {
+		use stencil_window::system::DialogResult;
+
+		use crate::{
+			session::{
+				Session,
+				file::Where,
+				sqlite::{Start, Target},
+			},
+			settings::{ConfirmClose, Settings},
+			view::{Tern, commands::Command},
+		};
+
+		let dir = tempfile::tempdir().unwrap();
+		let settings = Settings { confirm_close: ConfirmClose::Always, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		let id = app
+			.session
+			.new_sqlite(Target::Memory, Start::Open, Where::Beside);
+		app.render();
+		let key = super::make(&mut app, id, String::from("a"), "", 0).unwrap();
+		let x = &mut app
+			.stage
+			.registered_mut::<crate::view::sqlite::SqliteView>(id)
+			.unwrap()
+			.execute;
+		x.current = x.index(key).unwrap();
+		let at = x.current;
+		x.tabs[at].file = Some(dir.path().join("a.sql"));
+		let answer = |app: &mut Tern, button| {
+			let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+				panic!("one question is open");
+			};
+			let result = DialogResult::Message { button, checked: false };
+			stencil_window::system::answer_dialog(app, question, result);
+		};
+
+		super::insert_text(&mut app, id, "SELECT 1;");
+		Command::Quit.run(&mut app);
+		// Don't Save, then the question whether to quit.
+		answer(&mut app, 1);
+		super::insert_text(&mut app, id, "SELECT 2;");
+		answer(&mut app, 0);
+		assert!(!app.quit, "the second statement would be lost");
+		answer(&mut app, 1);
+		assert!(app.quit);
+	}
 
 	#[test]
 	fn same_shape_sql_results_repaint_after_replacement_and_tab_switch() {

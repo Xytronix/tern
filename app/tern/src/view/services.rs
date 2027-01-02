@@ -10,9 +10,8 @@ use std::{
 	},
 };
 
-use parking_lot::Mutex;
 use stencil_hash::HashMap;
-use stencil_thread::Wake;
+use stencil_thread::{PriorityMutex, Wake};
 use stencil_ui::{Document, NodeId};
 
 use super::{Tern, defer, defer_tracked};
@@ -106,9 +105,11 @@ struct Routes {
 }
 
 /// Shared by the window, the session and its clients. Replacing the window
-/// wake does not orphan callbacks already handed to workers.
+/// wake does not orphan callbacks already handed to workers. The UI thread
+/// and every producer take the lock, so a waiter lends the holder its
+/// priority.
 #[derive(Clone, Default)]
-pub(crate) struct CapabilityBus(Arc<Mutex<Routes>>);
+pub(crate) struct CapabilityBus(Arc<PriorityMutex<Routes>>);
 
 fn enqueue(listeners: &mut Vec<Subscriber>) -> bool {
 	let mut sent = false;
@@ -479,7 +480,8 @@ pub(super) fn session(app: &mut Tern) {
 			crate::plugins::cx::cap::publish,
 		);
 	}
-	// Tool waits depend on PTY, browser and file results as well as agent news.
+	// Tool waits depend on PTY, browser, file and process results as well as
+	// agent news.
 	let carly = super::carly::root(app);
 	after_views(
 		app,
@@ -492,6 +494,7 @@ pub(super) fn session(app: &mut Tern) {
 			Plugins,
 			Caps,
 			Runs,
+			Capability::Procs,
 			#[cfg(native)]
 			Capability::Predictions,
 			#[cfg(native)]
@@ -556,8 +559,11 @@ fn window_requests(app: &mut Tern) {
 	}
 	let auto_updates = app.session.out.take_auto_updates();
 	#[cfg(desktop)]
-	for host in auto_updates {
-		super::hosts::update::auto(app, host);
+	{
+		super::hosts::update::reconcile(app);
+		for host in auto_updates {
+			super::hosts::update::auto(app, host);
+		}
 	}
 	#[cfg(not(desktop))]
 	let _ = auto_updates;

@@ -40,24 +40,25 @@ use std::{
 #[cfg(target_os = "linux")]
 use stencil_input::Held;
 
-#[cfg(target_os = "linux")]
 use super::{
-	engine::{Buttons, Dmabuf, Format, Frame, Plane, Shm, TouchPhase, WheelStep},
-	glib::Destroy,
-	now,
-};
-use super::{
+	Routes,
 	engine::{Caps, Input, Sink, store_dir, store_dirs},
 	glib::{self, Glib},
 	webkit::{self, Report, View},
 	wpe_platform::{self, Platform},
 };
 #[cfg(target_os = "linux")]
-use crate::{PointerButton, linux::web::egl};
+use super::{
+	engine::{Buttons, Dmabuf, Format, Frame, Plane, Shm, TouchPhase, WheelStep},
+	glib::Destroy,
+	now,
+};
 use crate::{
-	WebInspector, WebProxy, WebStore,
+	ClipboardData, WebInspector, WebProxy, WebStore,
 	dl::{Library, api},
 };
+#[cfg(target_os = "linux")]
+use crate::{PointerButton, linux::web::egl};
 
 #[cfg(target_os = "linux")]
 api! {
@@ -169,56 +170,6 @@ api! {
 	/// only).
 	struct WpePreconnect {
 		fn webkit_network_session_preconnect(*mut c_void, *const c_char);
-	}
-}
-
-#[cfg(not(windows))]
-api! {
-	/// Optional on older system WPE builds.
-	struct Features {
-		fn webkit_settings_get_all_features() -> *mut c_void;
-		fn webkit_feature_list_get_length(*mut c_void) -> usize;
-		fn webkit_feature_list_get(*mut c_void, usize) -> *mut c_void;
-		fn webkit_feature_get_identifier(*mut c_void) -> *const c_char;
-		fn webkit_feature_ref(*mut c_void) -> *mut c_void;
-		fn webkit_feature_unref(*mut c_void);
-		fn webkit_feature_list_unref(*mut c_void);
-		fn webkit_settings_set_feature_enabled(*mut c_void, *mut c_void, c_int);
-	}
-}
-
-/// ABKit discards audio by default. Look up the embedder preference once
-/// per engine, retaining just the feature after releasing the list.
-#[cfg(not(windows))]
-struct AudioOutput {
-	api:     Features,
-	feature: *mut c_void,
-}
-
-#[cfg(not(windows))]
-impl AudioOutput {
-	fn load(lib: Library) -> Option<Self> {
-		let api = Features::load(lib).ok()?;
-		// SAFETY: the list owns its entries and their identifier strings.
-		// The selected entry gets its own reference before the list goes.
-		unsafe {
-			let list = (api.webkit_settings_get_all_features)();
-			let feature = (0..(api.webkit_feature_list_get_length)(list)).find_map(|i| {
-				let entry = (api.webkit_feature_list_get)(list, i);
-				let name = CStr::from_ptr((api.webkit_feature_get_identifier)(entry));
-				(name == c"AudioOutput").then(|| (api.webkit_feature_ref)(entry))
-			});
-			(api.webkit_feature_list_unref)(list);
-			Some(Self { api, feature: feature? })
-		}
-	}
-}
-
-#[cfg(not(windows))]
-impl Drop for AudioOutput {
-	fn drop(&mut self) {
-		// SAFETY: this is the reference taken by `load`.
-		unsafe { (self.api.webkit_feature_unref)(self.feature) };
 	}
 }
 
@@ -432,12 +383,14 @@ pub struct Engine {
 	/// Network sessions of the persistent stores, by directory
 	/// ([`store_dir`]; kept for the process's life).
 	sessions:   RefCell<HashMap<String, usize>>,
+	/// The proxies those sessions load through.
+	routes:     Routes,
 	/// Its network proxy settings, when it has them.
 	proxy:      Option<(webkit::ProxyApi, WpeProxy)>,
 	/// Its connecting ahead of a page, when it has it ([`Self::warm`]).
 	preconnect: Option<WpePreconnect>,
 	#[cfg(not(windows))]
-	audio:      Option<AudioOutput>,
+	audio:      Option<webkit::FeatureSet>,
 }
 
 /// WPE WebKit's library, as the loader knows it.
@@ -481,7 +434,7 @@ fn installed(file: &str) -> Option<PathBuf> {
 /// The engine's host process's executable: `ABHost` (`ABHost.exe`) in the
 /// user's engine directory ([`installed`]). `None` when there is none: an
 /// app that was not told which engine to use then keeps the system's.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn host() -> Option<PathBuf> {
 	const HOST: &str = if cfg!(windows) {
 		"ABHost.exe"
@@ -565,6 +518,17 @@ fn open() -> Result<Opened, String> {
 	))
 }
 
+/// Loads the library [`open`] would and reads it from the disk, on any
+/// thread and ahead of [`Engine::load`]; returns whether there is one.
+#[cfg(target_os = "linux")]
+pub fn preload() -> bool {
+	let own = installed(LIBRARY).map(|dir| dir.join(LIBRARY).to_string_lossy().into_owned());
+	own.as_deref()
+		.into_iter()
+		.chain([LIBRARY])
+		.any(|name| Library::preload(&glib::c_string(name)))
+}
+
 /// What WPE WebKit's pages draw into and take input through.
 #[cfg_attr(target_os = "linux", expect(clippy::large_enum_variant, reason = "one per process"))]
 enum Backend {
@@ -641,10 +605,11 @@ impl Engine {
 			new,
 			backend,
 			sessions: RefCell::default(),
+			routes: Routes::default(),
 			proxy,
 			preconnect,
 			#[cfg(not(windows))]
-			audio: AudioOutput::load(lib),
+			audio: webkit::FeatureSet::load(lib, &[c"AudioOutput"]),
 		})
 	}
 
@@ -749,6 +714,34 @@ impl Engine {
 		}
 	}
 
+	/// Installs the host callback receiving local WPE Platform clipboard writes
+	/// (no-op on legacy `WPEBackend-fdo`, which keeps its own pasteboard).
+	#[cfg_attr(
+		not(target_os = "linux"),
+		allow(
+			dead_code,
+			reason = "only Linux installs a host clipboard sink on the in-process engine"
+		)
+	)]
+	pub fn set_clipboard_write(&self, write: impl Fn(&ClipboardData) + 'static) {
+		match &self.backend {
+			#[cfg(target_os = "linux")]
+			Backend::Fdo { .. } => {
+				let _ = write;
+			},
+			Backend::Platform(_) => Platform::set_clipboard_write(write),
+		}
+	}
+
+	/// Whether local clipboard writes are bridged directly through WPE Platform.
+	pub fn bridges_clipboard_writes(&self) -> bool {
+		match &self.backend {
+			#[cfg(target_os = "linux")]
+			Backend::Fdo { .. } => false,
+			Backend::Platform(_) => Platform::has_clipboard_write(),
+		}
+	}
+
 	/// The network session of the persistent store kept in `dir`
 	/// ([`store_dir`]; made once), keeping its cookies with its data
 	/// ([`webkit::keep_cookies`]) and saving its downloads
@@ -777,17 +770,17 @@ impl Engine {
 		session
 	}
 
-	/// Sends network `session`'s connections through `proxy`.
-	fn route(&self, session: *mut c_void, proxy: WebProxy<'_>) {
+	/// Sends network `session`'s connections through `proxy`, or the
+	/// system's way without one.
+	fn route(&self, session: *mut c_void, proxy: Option<WebProxy<'_>>) {
 		let Some((settings, set)) = &self.proxy else {
 			tracing::warn!("this WPE WebKit cannot proxy a page; it loads directly");
 			return;
 		};
-		webkit::with_proxy(settings, proxy, |raw| {
-			// SAFETY: a live session and settings, which it copies.
-			unsafe {
-				(set.webkit_network_session_set_proxy_settings)(session, webkit::PROXY_CUSTOM, raw);
-			}
+		webkit::with_proxy(settings, proxy, |mode, raw| {
+			// SAFETY: a live session and settings (null for the system's way),
+			// which it copies.
+			unsafe { (set.webkit_network_session_set_proxy_settings)(session, mode, raw) };
 		});
 	}
 
@@ -924,7 +917,11 @@ impl Engine {
 				session
 			},
 		};
-		if let Some(proxy) = proxy {
+		let rerouted = match &dir {
+			Some(dir) => self.routes.change(dir, proxy),
+			None => proxy.is_some(),
+		};
+		if rerouted {
 			self.route(session, proxy);
 		}
 		// SAFETY: the web view type with its construct properties, the list
@@ -954,7 +951,7 @@ impl Engine {
 			(self.webkit.webkit_settings_set_enable_developer_extras)(settings, extras);
 			#[cfg(not(windows))]
 			if let Some(audio) = &self.audio {
-				(audio.api.webkit_settings_set_feature_enabled)(settings, audio.feature, 1);
+				audio.set_enabled(settings, true);
 			}
 		}
 		Ok(raw)

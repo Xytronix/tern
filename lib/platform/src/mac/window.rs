@@ -21,17 +21,18 @@ use objc2::{
 #[cfg(feature = "tray")]
 use objc2_app_kit::NSMenu;
 use objc2_app_kit::{
-	NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-	NSBackingStoreType, NSButton, NSColor, NSFloatingWindowLevel, NSPanel, NSResponder, NSScreen,
-	NSStatusWindowLevel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-	NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-	NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTabbingMode,
-	NSWindowTitleVisibility,
+	NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+	NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor,
+	NSFloatingWindowLevel, NSPanel, NSResponder, NSScreen, NSStatusWindowLevel, NSView,
+	NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+	NSWindow, NSWindowButton, NSWindowCollectionBehavior, NSWindowDelegate, NSWindowOcclusionState,
+	NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility,
 };
 use objc2_core_graphics::CGDisplayIsBuiltin;
 use objc2_foundation::{
-	MainThreadMarker, NSArray, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSPoint,
-	NSRect, NSSize, NSString, NSURL, NSUserDefaults, ns_string,
+	MainThreadMarker, NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSNotification,
+	NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL, NSUserDefaults,
+	ns_string,
 };
 
 use super::{
@@ -56,6 +57,111 @@ thread_local! {
 	/// closes. Never dropped: the process exits with its windows.
 	static OPEN_WINDOWS: ManuallyDrop<RefCell<Vec<OpenWindow>>> =
 		const { ManuallyDrop::new(RefCell::new(Vec::new())) };
+
+	/// Where ending the app stands.
+	static ENDING: Cell<Ending> = const { Cell::new(Ending::No) };
+}
+
+/// Where ending the app stands between AppKit, which asks through
+/// `applicationShouldTerminate:`, and the app, which agrees with
+/// [`Host::quit`] or declines with [`Host::cancel_quit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+	/// Nobody waits for an answer.
+	No,
+	/// `applicationShouldTerminate:` is asking the windows right now.
+	Asking,
+	/// AppKit waits for `replyToApplicationShouldTerminate:`.
+	Held,
+	/// The app agreed, or no window minds.
+	Agreed,
+}
+
+/// What `applicationShouldTerminate:` replies after it asked the windows,
+/// and where ending the app stands from then on. `ending`: as the windows
+/// left it; `taken`: one of them took the question; `holds`: the logout,
+/// restart or shutdown behind it waits for a later answer. Any other quit
+/// is declined for now: the app ends itself once it agrees.
+const fn reply(ending: Ending, taken: bool, holds: bool) -> (Ending, NSApplicationTerminateReply) {
+	match ending {
+		Ending::Asking if taken && holds => {
+			(Ending::Held, NSApplicationTerminateReply::TerminateLater)
+		},
+		Ending::Asking if taken => (Ending::No, NSApplicationTerminateReply::TerminateCancel),
+		Ending::Asking | Ending::Agreed => {
+			(Ending::Agreed, NSApplicationTerminateReply::TerminateNow)
+		},
+		// Declined while it was asked.
+		Ending::No | Ending::Held => (ending, NSApplicationTerminateReply::TerminateCancel),
+	}
+}
+
+/// Whether quit reason `code` ends the session: `kAELogOut`,
+/// `kAEReallyLogOut`, `kAEShowRestartDialog`, `kAERestart`,
+/// `kAEShowShutdownDialog` and `kAEShutDown`, not `kAEQuitAll`.
+const fn ends_session(code: u32) -> bool {
+	matches!(&code.to_be_bytes(), b"logo" | b"rlgo" | b"rrst" | b"rest" | b"rsdn" | b"shut")
+}
+
+/// Whether a logout, restart or shutdown asks the app to quit: its quit
+/// Apple event says why, in an attribute or a parameter; the Dock's and a
+/// script's do not.
+fn session_ends() -> bool {
+	/// `kAEQuitReason`.
+	const REASON: u32 = u32::from_be_bytes(*b"why?");
+	NSAppleEventManager::sharedAppleEventManager()
+		.currentAppleEvent()
+		.is_some_and(|event| {
+			// SAFETY: both methods take an `AEKeyword`, a `u32`, and return an
+			// autoreleased descriptor or nil.
+			let reasons: [Option<Retained<NSAppleEventDescriptor>>; 2] = unsafe {
+				[
+					msg_send![&*event, attributeDescriptorForKeyword: REASON],
+					msg_send![&*event, paramDescriptorForKeyword: REASON],
+				]
+			};
+			reasons.iter().flatten().any(|reason| {
+				// SAFETY: both methods take nothing and return an `OSType`, a
+				// `u32`: 0 for a descriptor of another type.
+				let codes: [u32; 2] = unsafe {
+					[msg_send![&**reason, enumCodeValue], msg_send![&**reason, typeCodeValue]]
+				};
+				codes.into_iter().any(ends_session)
+			})
+		})
+}
+
+/// Asks the windows whether the app may end, the front one first, until
+/// one takes the question ([`Event::QuitRequested`]).
+fn should_terminate(mtm: MainThreadMarker) -> NSApplicationTerminateReply {
+	match ENDING.get() {
+		Ending::Agreed => return NSApplicationTerminateReply::TerminateNow,
+		// The question is open already.
+		Ending::Asking | Ending::Held => return NSApplicationTerminateReply::TerminateCancel,
+		Ending::No => {},
+	}
+	let mut views = open_views();
+	// The app is inside a callback of this window: it can't be asked, nor be
+	// taken not to mind.
+	if let Some(busy) = views.iter().find(|view| view.is_busy()) {
+		busy.terminate_later();
+		return NSApplicationTerminateReply::TerminateCancel;
+	}
+	let front = front_view(mtm);
+	views.sort_by_key(|view| {
+		front
+			.as_deref()
+			.is_none_or(|front| !std::ptr::eq(front, &**view))
+	});
+	ENDING.set(Ending::Asking);
+	let taken = views.iter().any(|view| view.dispatch(Event::QuitRequested));
+	// AppKit waits in a loop of its own: under a native command, those the
+	// answer needs would never run.
+	let holds = session_ends() && !crate::window_commands::is_held();
+	let (ending, reply) = reply(ENDING.get(), taken, holds);
+	ENDING.set(ending);
+	tracing::info!(?ending, "asked to quit");
+	reply
 }
 
 /// Every open window's view whose app is attached, in opening order: the
@@ -174,6 +280,14 @@ pub fn run(options: WindowOptions, app: Box<dyn App>) -> ! {
 	let delegate = AppDelegate::new(mtm, options, app);
 	ns_app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 	crate::launch_mark("platform");
+	if let Some(opens) = super::associations::take_collected() {
+		// The handoff's collector, not this delegate, received the launch.
+		delegate.open_first();
+		for urls in opens {
+			app_events::open_urls(mtm, &urls);
+		}
+		app_events::flush(mtm);
+	}
 	ns_app.run();
 	drop(delegate);
 	crate::finish_exit_work();
@@ -206,11 +320,7 @@ define_class!(
 		// frame instead of preceding it.
 		#[unsafe(method(applicationWillFinishLaunching:))]
 		fn will_finish_launching(&self, _notification: &NSNotification) {
-			crate::launch_mark("launching");
-			let Some((options, app)) = self.ivars().pending.take() else {
-				return;
-			};
-			open_window(self.mtm(), &options, app);
+			self.open_first();
 		}
 
 		// The launch's open requests (queued meanwhile) reach the window.
@@ -234,6 +344,13 @@ define_class!(
 			!is_accessory(sender)
 		}
 
+		// Every way to quit but the app's own: the app menu's Quit, the
+		// Dock's, a script's, logging out, restarting and shutting down.
+		#[unsafe(method(applicationShouldTerminate:))]
+		fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+			should_terminate(self.mtm())
+		}
+
 		// `terminate:` exits the process once this returns: the last chance
 		// for what the app queued to finish on its way out.
 		#[unsafe(method(applicationWillTerminate:))]
@@ -250,6 +367,14 @@ define_class!(
 );
 
 impl AppDelegate {
+	/// Open exactly once, even if a handoff finished launching before `run`.
+	fn open_first(&self) {
+		if let Some((options, app)) = self.ivars().pending.take() {
+			crate::launch_mark("launching");
+			open_window(self.mtm(), &options, app);
+		}
+	}
+
 	/// Creates the delegate holding what `applicationWillFinishLaunching:`
 	/// needs to open the window.
 	fn new(mtm: MainThreadMarker, options: WindowOptions, app: Box<dyn App>) -> Retained<Self> {
@@ -287,6 +412,8 @@ define_class!(
 		#[unsafe(method(windowDidChangeScreen:))]
 		fn window_did_change_screen(&self, _notification: &NSNotification) {
 			self.ivars().screen_changed();
+			#[cfg(feature = "webview")]
+			super::wpe::retry_display_link(self.mtm());
 		}
 
 		#[unsafe(method(windowDidChangeOcclusionState:))]
@@ -302,8 +429,12 @@ define_class!(
 				.window()
 				.is_some_and(|window| window.occlusionState().contains(NSWindowOcclusionState::Visible))
 			{
-				view.rebuild_display_link();
+				view.rebuild_clock();
+				#[cfg(feature = "webview")]
+				super::wpe::retry_display_link(self.mtm());
 				view.request_frame();
+			} else {
+				view.dispatch(Event::OutOfSight);
 			}
 		}
 
@@ -335,22 +466,39 @@ define_class!(
 
 		#[unsafe(method(windowWillEnterFullScreen:))]
 		fn window_will_enter_full_screen(&self, _notification: &NSNotification) {
+			self.ivars().set_fullscreen_moves(true);
 			self.ivars().set_fullscreen(true);
 		}
 
 		#[unsafe(method(windowDidEnterFullScreen:))]
 		fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
 			self.ivars().layout_traffic_lights();
+			self.ivars().set_fullscreen_moves(false);
+		}
+
+		/// macOS refuses full screen behind the lock screen.
+		#[unsafe(method(windowDidFailToEnterFullScreen:))]
+		fn window_did_fail_to_enter_full_screen(&self, _window: &NSWindow) {
+			self.ivars().set_fullscreen(false);
+			self.ivars().set_fullscreen_moves(false);
 		}
 
 		#[unsafe(method(windowWillExitFullScreen:))]
 		fn window_will_exit_full_screen(&self, _notification: &NSNotification) {
+			self.ivars().set_fullscreen_moves(true);
 			self.ivars().set_fullscreen(false);
 		}
 
 		#[unsafe(method(windowDidExitFullScreen:))]
 		fn window_did_exit_full_screen(&self, _notification: &NSNotification) {
 			self.ivars().layout_traffic_lights();
+			self.ivars().set_fullscreen_moves(false);
+		}
+
+		#[unsafe(method(windowDidFailToExitFullScreen:))]
+		fn window_did_fail_to_exit_full_screen(&self, _window: &NSWindow) {
+			self.ivars().set_fullscreen(true);
+			self.ivars().set_fullscreen_moves(false);
 		}
 
 		/// Every zoom (`zoom:`, `performZoom:`, the zoom button): the frame
@@ -500,7 +648,8 @@ fn is_accessory(app: &NSApplication) -> bool {
 /// `delegate`, detaching the delegate first. An accessory terminates once
 /// its last window is gone: AppKit does not end it
 /// (`applicationShouldTerminateAfterLastWindowClosed:`), and with no window
-/// it has no status item and nothing to quit it from.
+/// it has no status item and nothing to quit it from. So does an app whose
+/// answer a logout waits for: no window is left to give one.
 fn forget_window(delegate: usize) {
 	let closed = OPEN_WINDOWS.with(|open| {
 		let mut open = open.borrow_mut();
@@ -512,7 +661,9 @@ fn forget_window(delegate: usize) {
 	if let Some((closed, last)) = closed {
 		closed.window.setDelegate(None);
 		let mtm = closed.window.mtm();
-		if last && is_accessory(&NSApplication::sharedApplication(mtm)) {
+		if last
+			&& (is_accessory(&NSApplication::sharedApplication(mtm)) || ENDING.get() == Ending::Held)
+		{
 			terminate(mtm);
 		}
 	}
@@ -527,7 +678,25 @@ pub(super) fn terminate(mtm: MainThreadMarker) {
 	for window in app.windows().iter() {
 		window.setPreventsApplicationTerminationWhenModal(false);
 	}
-	app.terminate(None);
+	match ENDING.replace(Ending::Agreed) {
+		// `applicationShouldTerminate:` replies so once the windows return.
+		Ending::Asking => {},
+		Ending::Held => app.replyToApplicationShouldTerminate(true),
+		Ending::No | Ending::Agreed => app.terminate(None),
+	}
+}
+
+/// The app stays: a logout, restart or shutdown waiting for its answer is
+/// told so, which stops it.
+pub(super) fn cancel_quit(mtm: MainThreadMarker) {
+	match ENDING.get() {
+		Ending::Asking => ENDING.set(Ending::No),
+		Ending::Held => {
+			ENDING.set(Ending::No);
+			NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(false);
+		},
+		Ending::No | Ending::Agreed => {},
+	}
 }
 
 /// Creates and configures a window, registers it, attaches the app and
@@ -571,7 +740,12 @@ pub fn open_window(mtm: MainThreadMarker, options: &WindowOptions, app: Box<dyn 
 	let material = options.material.filter(|_| !bare);
 	if options.translucent() {
 		window.setOpaque(false);
-		window.setBackgroundColor(Some(&NSColor::clearColor()));
+		let fill = if material.is_some() {
+			material_fill()
+		} else {
+			NSColor::clearColor()
+		};
+		window.setBackgroundColor(Some(&fill));
 	} else {
 		window.setBackgroundColor(Some(&ns_color(options.background)));
 	}
@@ -688,6 +862,13 @@ fn vibrancy(
 	(container, effect)
 }
 
+/// A nonzero fill lets AppKit supply the window's rounded outline. With
+/// clearColor even a small update over a live material can make the window
+/// server composite the entire window. The material itself stays active.
+pub(super) fn material_fill() -> Retained<NSColor> {
+	NSColor::colorWithWhite_alpha(1.0, 0.001)
+}
+
 /// `color` (straight-alpha sRGB) as an `NSColor`.
 pub(super) fn ns_color(color: stencil_color::Rgba) -> Retained<NSColor> {
 	let [r, g, b, a] = color.0.map(f64::from);
@@ -729,6 +910,18 @@ pub fn rect_to_screen(mtm: MainThreadMarker, rect: DRect) -> NSRect {
 		NSPoint::new(rect.x, primary_screen_height(mtm) - rect.y - rect.h),
 		NSSize::new(rect.w, rect.h),
 	)
+}
+
+/// `frame` moved into `area`, and shrunk where it is larger (both in AppKit
+/// screen coordinates).
+pub fn within(frame: NSRect, area: NSRect) -> NSRect {
+	let fit = |at: f64, len: f64, start: f64, room: f64| {
+		let len = len.min(room);
+		(at.clamp(start, start + room - len), len)
+	};
+	let (x, w) = fit(frame.origin.x, frame.size.width, area.origin.x, area.size.width);
+	let (y, h) = fit(frame.origin.y, frame.size.height, area.origin.y, area.size.height);
+	NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
 /// Close, minimize and zoom buttons.
@@ -840,5 +1033,54 @@ pub fn titlebar_double_click(window: &NSWindow) {
 			window.miniaturize(None);
 		},
 		None => window.zoom(None),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A full-screen window whose Space moved to another display, or whose
+	/// frame outgrew it, leaves full screen wholly on that display.
+	#[test]
+	fn a_frame_from_another_display_lands_inside_this_one() {
+		let rect =
+			|x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+		let area = rect(1130.0, 1329.0, 2560.0, 1410.0);
+		let inside = rect(1500.0, 1400.0, 900.0, 600.0);
+		assert_eq!(within(inside, area), inside);
+		assert_eq!(
+			within(rect(100.0, 200.0, 900.0, 600.0), area),
+			rect(1130.0, 1329.0, 900.0, 600.0)
+		);
+		let laptop = rect(0.0, 0.0, 2056.0, 1290.0);
+		assert_eq!(within(rect(1130.0, 1329.0, 2560.0, 1440.0), laptop), laptop);
+	}
+
+	/// A logout, restart or shutdown is held for the answer; quitting every
+	/// app, or a quit that gives no reason, is not.
+	#[test]
+	fn only_the_end_of_the_session_is_held() {
+		let ends = |code: &[u8; 4]| ends_session(u32::from_be_bytes(*code));
+		for code in [b"logo", b"rlgo", b"rrst", b"rest", b"rsdn", b"shut"] {
+			assert!(ends(code), "{code:?}");
+		}
+		assert!(!ends(b"quia"));
+		assert!(!ends_session(0));
+	}
+
+	/// AppKit ends the app only where no window took the question or the app
+	/// agreed; a taken question stops a plain quit for now and holds a logout.
+	#[test]
+	fn a_question_a_window_took_never_ends_the_app() {
+		type Reply = NSApplicationTerminateReply;
+		let taken = |holds| reply(Ending::Asking, true, holds);
+		assert_eq!(taken(false), (Ending::No, Reply::TerminateCancel));
+		assert_eq!(taken(true), (Ending::Held, Reply::TerminateLater));
+		for holds in [false, true] {
+			assert_eq!(reply(Ending::No, true, holds), (Ending::No, Reply::TerminateCancel));
+			assert_eq!(reply(Ending::Agreed, true, holds), (Ending::Agreed, Reply::TerminateNow));
+			assert_eq!(reply(Ending::Asking, false, holds), (Ending::Agreed, Reply::TerminateNow));
+		}
 	}
 }

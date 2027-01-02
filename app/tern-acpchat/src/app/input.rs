@@ -10,7 +10,7 @@ use tern_sdk::{Input, Key, wire};
 use super::{
 	App, INPUT_ID, Ui, params,
 	requests::{Pending, Request, Sheet, Shown, Waiting},
-	session::place_of,
+	session::{By, Effort, place_of},
 };
 use crate::{
 	Exit, ForkRequest, agy,
@@ -238,8 +238,7 @@ impl App {
 			return;
 		}
 		if self.draft.composer.key(key) == KeyResult::Submit {
-			let text = self.draft.composer.take();
-			self.submit(ui, &text, Delivery::Interrupt);
+			self.submit_draft(ui, Delivery::Interrupt);
 		}
 	}
 
@@ -256,6 +255,9 @@ impl App {
 				};
 				if self.prompts.turn.is_none() && !draft && self.requests.in_flight(opening) {
 					self.abandon(opening);
+					return;
+				}
+				if self.prompts.turn.is_none() && !draft && self.stop_asides() {
 					return;
 				}
 				match escape(self.prompts.turn.is_some(), draft, armed) {
@@ -276,10 +278,7 @@ impl App {
 			},
 			Shortcut::CycleMode => self.cycle_mode(),
 			Shortcut::Unqueue => self.unqueue(),
-			Shortcut::FollowUp => {
-				let text = self.draft.composer.take();
-				self.submit(ui, &text, Delivery::FollowUp);
-			},
+			Shortcut::FollowUp => self.submit_draft(ui, Delivery::FollowUp),
 			Shortcut::Quit => self.leave.exit = Some(Exit::Quit(0)),
 			Shortcut::SearchHistory => {
 				let picker = picker::Picker::prompts(self.draft.composer.history());
@@ -306,6 +305,8 @@ impl App {
 			self.draft.composer.set("", None);
 		} else if self.prompts.turn.is_some() {
 			self.cancel_turn(ui);
+		} else if self.stop_asides() {
+			// Stopped; the next press arms the exit.
 		} else if self.leave.armed.is_some_and(|at| at.elapsed() < EXIT_ARM) {
 			self.leave.exit = Some(Exit::Quit(0));
 		} else {
@@ -342,6 +343,7 @@ impl App {
 			},
 			Msg::Transcript(view::Action::Edit(index)) => self.rewind(index),
 			Msg::Transcript(view::Action::Card(action)) => self.card(action),
+			Msg::Transcript(view::Action::Aside(note, action)) => self.aside_action(ui, note, action),
 			Msg::Dock(action) => self.dock(ui, action),
 			Msg::Overlay(key, action) if key == completion::KEY => {
 				self
@@ -357,13 +359,15 @@ impl App {
 		}
 	}
 
-	/// A transcript card's button.
-	fn card(&mut self, action: CardAction) {
+	/// A transcript card's button. Cards keep theirs, so one that starts the
+	/// agent does nothing while it runs or installs.
+	pub(super) fn card(&mut self, action: CardAction) {
 		match action {
+			CardAction::RetryInstall | CardAction::Restart
+				if self.agent.client.is_some() || self.agent.install.is_some() => {},
 			CardAction::RetryInstall => self.install_or_spawn(),
+			CardAction::Restart => self.restart(),
 			CardAction::Passthrough => self.leave.exit = Some(Exit::Passthrough),
-			CardAction::Restart if self.agent.client.is_none() => self.restart(),
-			CardAction::Restart => {},
 			CardAction::SignIn => self.open_auth(),
 		}
 	}
@@ -423,14 +427,12 @@ impl App {
 			dock::Action::Undo => self.draft.composer.undo(),
 			dock::Action::Send(text) => {
 				if text == self.draft.composer.text {
-					self.draft.composer.take();
+					self.submit_draft(ui, Delivery::Interrupt);
+				} else {
+					self.submit(ui, &text, Delivery::Interrupt);
 				}
-				self.submit(ui, &text, Delivery::Interrupt);
 			},
-			dock::Action::Submit => {
-				let text = self.draft.composer.take();
-				self.submit(ui, &text, Delivery::Interrupt);
-			},
+			dock::Action::Submit => self.submit_draft(ui, Delivery::Interrupt),
 			dock::Action::Stop => self.cancel_turn(ui),
 			dock::Action::Model => self.open_model(),
 			dock::Action::Effort => self.cycle_effort(),
@@ -533,7 +535,7 @@ impl App {
 					vec![CardAction::SignIn],
 				);
 			},
-			Effect::SetConfig { id, value } => self.set_config(id, value),
+			Effect::SetConfig { id, value } => self.set_config(id, value, By::User),
 			Effect::SetMode(mode) => self.set_mode(mode),
 			Effect::Load { id, cwd, add_dirs } => {
 				if self.prompts.turn.is_some() {
@@ -582,7 +584,10 @@ impl App {
 					client.respond(id, Ok(result));
 				}
 			},
-			Effect::SwitchModel { model, effort } => self.switch_model(model, effort),
+			Effect::SwitchModel { model, effort } => {
+				let effort = effort.map(|level| Effort { level, by: By::User });
+				self.switch_model(model, effort, By::User);
+			},
 		}
 	}
 
