@@ -418,8 +418,8 @@ mod win_pinch;
 #[allow(dead_code, reason = "only its tests run off Windows")]
 #[path = "win/accessory.rs"]
 mod win_accessory;
-// The Windows host's list of displays, tested everywhere.
-#[cfg(all(test, not(windows)))]
+// The Windows host's list of displays, tested on every native host.
+#[cfg(all(test, not(any(windows, target_arch = "wasm32"))))]
 #[allow(dead_code, reason = "only its tests run off Windows")]
 #[path = "win/displays.rs"]
 mod win_displays;

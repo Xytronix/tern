@@ -56,6 +56,8 @@ impl Displays {
 	) {
 		{
 			let mut state = self.read.lock();
+			// An answer not taken yet is older than this change.
+			state.found = None;
 			if mem::replace(&mut state.running, true) {
 				state.stale = true;
 				return;
