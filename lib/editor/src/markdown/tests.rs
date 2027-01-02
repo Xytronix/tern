@@ -413,6 +413,37 @@ fn the_mode_toggle_anchor_round_trips_to_the_pixel() {
 }
 
 #[test]
+fn a_jump_ends_where_its_line_centers_between_two_pixels() {
+	let text = corpus(8 << 10);
+	let at = text.find("Paragraph 46 ").expect("a paragraph");
+	let mut app = app(&text);
+	let root = app.md().root();
+	app.ui
+		.set_style(app.host, "position:absolute;inset:0;display:flex;flex-direction:column");
+	let mut now = 16.0;
+	let mut caret = |app: &mut App| {
+		frame(app, now);
+		now += 16.0;
+		app.caret().expect("a caret")
+	};
+	// A pixel of height moves the center by half of one: at one of these two,
+	// the line centers over a quarter pixel away from any whole one.
+	for h in [800.0, 801.0] {
+		app.ui.set_viewport(1280.0, h, 1.0);
+		goto(&mut app, at);
+		caret(&mut app);
+		let line = caret(&mut app);
+		let off = line.y + line.h / 2.0 - h / 2.0;
+		assert!(off.abs() <= 0.5, "{h} px tall: {off} px off the center");
+		// A scroll after the jump is the user's.
+		let top = app.ui.node(root).scroll.y;
+		app.ui.set_scroll(root, 0.0, top - 200.0);
+		let moved = caret(&mut app).y - line.y;
+		assert_eq!(moved, 200.0, "{h} px tall: the jump takes the scroll back");
+	}
+}
+
+#[test]
 fn scrolling_away_and_back_finds_the_same_text() {
 	let text = corpus(40 << 10);
 	let mut app = app(&text);
@@ -541,6 +572,51 @@ fn raw_html_is_text_the_caret_goes_into() {
 	let doc = app.md().editor.state().doc.clone();
 	assert_eq!(doc.child(1).kind(), NodeType::HtmlBlock);
 	assert_eq!(doc.child(1).text_content(), "<setXtings>");
+}
+
+/// Numbered and bulleted items read down one text column, and numbers of
+/// several digits widen their list instead of leaving its box, also when
+/// typing brings the second digit.
+#[test]
+fn numbered_and_bulleted_lists_share_a_text_column() {
+	let left = |app: &mut App, node| app.ui.rect(node).raw().x;
+	let texts = |app: &mut App| -> Vec<f32> {
+		let items = app.ui.query_all(".mde .li-t").expect("selector");
+		items.into_iter().map(|t| left(app, t)).collect()
+	};
+	let marker = |app: &mut App, item: usize| {
+		let li = app.ui.query_all(".mde ol > li").expect("selector")[item];
+		let marker = app.ui.children(li)[0];
+		left(app, marker)
+	};
+	let list = |app: &mut App| {
+		let ol = app.ui.query_all(".mde ol").expect("selector")[0];
+		left(app, ol)
+	};
+
+	let mut short = app("1. one\n2. two\n\n- one\n- two\n");
+	let columns = texts(&mut short);
+	assert_eq!(columns.len(), 4);
+	assert!(columns.iter().all(|&x| x == columns[0]), "{columns:?}");
+	assert!(marker(&mut short, 0) >= list(&mut short), "a single digit stays in the list");
+
+	for (text, last) in
+		[("9. nine\n10. ten\n", 1), ("99. a\n100. b\n", 1), ("9999. a\n10000. b\n", 1)]
+	{
+		let mut wide = app(text);
+		assert!(marker(&mut wide, last) >= list(&mut wide), "{text:?} leaves its list");
+	}
+
+	let text = "8. eight\n9. nine\n";
+	let mut grown = app(text);
+	let narrow = texts(&mut grown)[0];
+	goto(&mut grown, text.trim_end().len());
+	grown.key(Key::Enter);
+	grown.type_text("ten");
+	frame(&mut grown, 16.0);
+	assert_eq!(grown.text(), "8. eight\n9. nine\n10. ten\n");
+	assert!(texts(&mut grown)[0] > narrow, "the new digit widens the list");
+	assert!(marker(&mut grown, 2) >= list(&mut grown), "10 stays in the list");
 }
 
 #[test]
@@ -868,6 +944,138 @@ mod find {
 		assert_eq!(counted(&mut app), 0);
 	}
 
+	/// Clicks `node`.
+	fn click(app: &mut App, node: NodeId) {
+		let r = app.ui.rect(node).raw();
+		app.click(r.x + r.w / 2.0, r.y + r.h / 2.0);
+		let now = app.ui.now;
+		frame(app, now);
+	}
+
+	/// Opens the bar on `query` and its replace row on `with` through the
+	/// chevron.
+	fn replacing(app: &mut App, query: &str, with: &str) {
+		find(app, query);
+		let bar = app.md().find.nodes();
+		let more = app.ui.query_all(".find-more").expect("selector")[0];
+		click(app, more);
+		assert!(app.ui.rect(bar.replace_row).raw().h > 0.0, "the chevron shows the replace row");
+		assert_eq!(app.ui.focused(), Some(bar.replace), "ready to type the replacement");
+		app.type_text(with);
+	}
+
+	/// Presses ⌥⌘⏎ (Replace All).
+	fn replace_all(app: &mut App) {
+		let mods = Modifiers { primary: true, alt: true, ..Modifiers::default() };
+		app.send(InputEvent::KeyDown {
+			key: Key::Enter,
+			mods,
+			repeat: false,
+			physical: Default::default(),
+		});
+	}
+
+	#[test]
+	fn replace_changes_the_match_and_steps_to_the_next() {
+		let mut app = app(SRC);
+		let rope = app.doc.borrow().text.clone();
+		app.set_told(Some(rope));
+		replacing(&mut app, "bold", "very bold");
+		app.key(Key::Enter);
+		let first = SRC.replacen("**bold**", "**very bold**", 1);
+		assert_eq!(app.text(), first, "the replacement is bold too");
+		let link = first.find("[bold]").expect("link") + 1;
+		assert_eq!(selected(&mut app), (link, link + 4), "never the `bold` just written");
+		app.key(Key::Enter);
+		let second = first.replacen("[bold]", "[very bold]", 1);
+		assert_eq!(app.text(), second, "the link keeps its target");
+		assert_eq!(app.told_text(), second, "the host was told of each edit");
+	}
+
+	#[test]
+	fn replace_all_is_one_undo_step_and_keeps_the_rest_of_the_file() {
+		let mut app = app(SRC);
+		let rope = app.doc.borrow().text.clone();
+		app.set_told(Some(rope));
+		replacing(&mut app, "bold", "*b*");
+		replace_all(&mut app);
+		let want = "Some **\\*b\\*** words.\n\nA [link](https://bold.example) to \
+		            [\\*b\\*](x.md).\n\n```\n*b*\n```\n";
+		assert_eq!(app.text(), want, "escaped where it would read as syntax, never in code");
+		assert_eq!(app.told_text(), want);
+		assert_eq!(app.edited(), 1);
+		super::super::input::history_step(&mut app.ui, app.md.root(), false);
+		assert_eq!(app.text(), SRC);
+	}
+
+	#[test]
+	fn replace_in_selection_leaves_the_rest() {
+		let text = "one one\n\none one\n";
+		let mut app = app(text);
+		app.with(|md, ui, doc| {
+			md.select(ui, 0, 7);
+			md.open_find(ui, doc, true);
+			md.find.set_query(ui, "one");
+			md.find.flip(ui, stencil_code::find::FindOption::Within);
+			md.find_changed(ui, doc);
+		});
+		let field = app.md().find.nodes().replace;
+		app.ui.focus(field);
+		app.type_text("three");
+		app.key(Key::Enter);
+		assert_eq!(app.text(), "three one\n\none one\n");
+		app.key(Key::Enter);
+		assert_eq!(app.text(), "three three\n\none one\n", "the selection grew with the edit");
+		app.key(Key::Enter);
+		assert_eq!(app.text(), "three three\n\none one\n", "no match is left in it");
+	}
+
+	#[test]
+	fn a_regex_match_holding_an_image_stays() {
+		let mut app = app("a ![x](x.png) b\n\na - b\n");
+		replacing(&mut app, "a.*b", "$0!");
+		app.with(|md, ui, doc| {
+			md.find.flip(ui, stencil_code::find::FindOption::Regex);
+			md.find_changed(ui, doc);
+		});
+		replace_all(&mut app);
+		assert_eq!(app.text(), "a ![x](x.png) b\n\na - b!\n");
+	}
+
+	#[test]
+	fn a_read_only_document_offers_no_replace() {
+		let mut app = app(SRC);
+		app.with(|md, ui, _| md.set_editable(ui, false));
+		find(&mut app, "bold");
+		let more = app.ui.query_all(".find-more").expect("selector")[0];
+		assert_eq!(app.ui.rect(more).raw().w, 0.0, "no chevron");
+		replace_all(&mut app);
+		assert_eq!(app.text(), SRC);
+	}
+
+	#[test]
+	fn turning_off_editing_keeps_find_but_hides_the_open_replace_row() {
+		let mut app = app(SRC);
+		replacing(&mut app, "bold", "new");
+		let bar = app.md().find.nodes();
+		let more = app.ui.query_all(".find-more").expect("selector")[0];
+		app.with(|md, ui, _| md.set_editable(ui, false));
+		frame(&mut app, 50.0);
+		assert_eq!(app.ui.focused(), Some(bar.query));
+		assert_eq!(app.ui.rect(bar.replace_row).raw().h, 0.0);
+		assert_eq!(app.ui.rect(more).raw().w, 0.0);
+		replace_all(&mut app);
+		assert_eq!(app.text(), SRC);
+		app.key(Key::Enter);
+		assert_eq!(selected(&mut app), drawn()[1]);
+
+		app.with(|md, ui, _| md.set_editable(ui, true));
+		frame(&mut app, 100.0);
+		click(&mut app, more);
+		app.key(Key::Enter);
+		assert_eq!(app.text(), SRC.replacen("[bold]", "[new]", 1));
+	}
+
 	#[test]
 	fn a_match_stays_selected_in_source_mode() {
 		let mut app = app(SRC);
@@ -876,6 +1084,29 @@ mod find {
 		cmd(&mut app, Key::Char('g'), false);
 		let sel = app.md().selection();
 		assert_eq!((sel.anchor.min(sel.head), sel.anchor.max(sel.head)), m[1]);
+	}
+
+	/// Selecting a match leaves the selection the bar was opened on tinted,
+	/// which edits above it move along.
+	#[test]
+	fn the_selection_searched_stays_tinted_behind_the_match() {
+		const SRC: &str = "bold first\n\nbold **one**\n\nbold two\n\nbold last\n";
+		let mut app = app(SRC);
+		let at = |s: &str| SRC.find(s).expect(s);
+		let (from, to) = (at("bold **one"), at("two") + 3);
+		app.with(|md, ui, _| md.select(ui, from, to));
+		find(&mut app, "bold");
+		assert_eq!(selected(&mut app), (from, from + 4));
+		// Offsets in the drawn text: `bold first`, then the two lines.
+		assert_eq!(app.md().find.scope(), Some(11..28));
+		assert_eq!(app.md().overlay.borrow().scope.len(), 2, "a rect per line");
+		{
+			let mut doc = app.doc.borrow_mut();
+			let len = doc.text.len();
+			doc.apply_remote(&stencil_textbuf::ChangeSet::insert(len, 0, "new "));
+		}
+		frame(&mut app, 100.0);
+		assert_eq!(app.md().find.scope(), Some(15..32));
 	}
 
 	#[test]
@@ -935,8 +1166,22 @@ fn a_link_to_another_files_heading_names_it() {
 		super::input::target_of("guide.md#setup-guide"),
 		path("guide.md", None, Some("setup-guide"))
 	);
-	assert_eq!(super::input::target_of("guide.md#L3"), path("guide.md", Some(3), None));
+	assert_eq!(super::input::target_of("guide.md#3-setup"), path("guide.md", None, Some("3-setup")));
+	assert_eq!(super::input::target_of("guide.md#L3"), path("guide.md", Some(3.into()), None));
 	assert_eq!(super::input::target_of("guide.md"), path("guide.md", None, None));
+}
+
+/// The lines a link names are selected as they render, from the first.
+#[test]
+fn a_range_of_source_lines_is_selected_as_it_renders() {
+	let text = "# One\n\nFirst para.\n\nSecond *para*.\n\nThird.\n";
+	let mut app = app(text);
+	frame(&mut app, 16.0);
+	let at = |s: &str| text.find(s).expect("in the text");
+	app.with(|md, ui, doc| md.goto_range(ui, doc, at("First")..at("\n\nThird")));
+	let sel = app.md().selection();
+	assert_eq!((sel.head, sel.anchor), (at("First"), at("\n\nThird")));
+	assert_eq!(app.md().editor.copy_text().as_deref(), Some("First para.\n\nSecond para."));
 }
 
 /// GitHub's `<details><summary>…</summary>`, Markdown, `</details>` draws

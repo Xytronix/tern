@@ -19,7 +19,7 @@
 //! Once asked (the palette's Install omp, `view::managed`), Tern installs omp,
 //! the oh-my-pi coding agent's command line
 //! (one executable), into a folder of its own, keeps it on the newest stable
-//! build from build.stencil.so ([`update::build_url`]), puts it first on
+//! build from build.stencil.so ([`service::build_url`]), puts it first on
 //! `PATH` in the panes it starts ([`pane_path`]) and makes it the `omp` the
 //! user's own shells run where it can ([`global`]), however omp was installed
 //! before (Homebrew, mise, npm or bun, Nix, its installer, or not at all).
@@ -32,7 +32,9 @@
 //!   update` to Tern.
 //! - `versions/<version>` (`<version>.exe` on Windows): each build as
 //!   downloaded and checked, never changed after; the newest [`KEEP`] and any
-//!   still running stay ([`prune`]).
+//!   still running stay ([`prune`]). ovnfs, which reads no `manager.json`, is
+//!   `versions/<version>/ovnfs` on macOS and Linux, so its processes go by its
+//!   name ([`Command::own_folder`]).
 //! - `bin/omp`: a link to `../versions/<version>`, a new one renamed over the
 //!   old; on Windows `bin\omp.exe`, a copy, the old one renamed aside first (a
 //!   running executable can't be replaced) and deleted once nothing runs it.
@@ -120,7 +122,7 @@ use stencil_encoding::hex;
 use stencil_os::user::Env;
 use stencil_thread::Wake;
 
-use crate::{account, signed, update};
+use crate::{account, service, signed, update};
 
 /// A product Tern installs and keeps up to date from the build service:
 /// [`OMP`], [`OVNFS`] or [`ABKIT`].
@@ -172,6 +174,12 @@ pub struct Command {
 	installer:    bool,
 	/// A window offers it once per machine ([`claim_offer`]).
 	offered:      bool,
+	/// Each version is a folder holding the executable under its own name
+	/// ([`Tool::exe`]) rather than an executable named by the version: macOS
+	/// names a process after its executable's real path. Not for a tool that
+	/// looks for `manager.json` two folders up ([`Tool::manager_json`]), nor
+	/// on Windows, which runs the copy in `bin`.
+	own_folder:   bool,
 }
 
 /// A [`Kind::Engine`]'s particulars.
@@ -220,6 +228,7 @@ pub static OMP: Tool = Tool {
 		version_in:   crate::omp::version_in,
 		installer:    true,
 		offered:      true,
+		own_folder:   false,
 	}),
 };
 
@@ -238,6 +247,7 @@ pub static OVNFS: Tool = Tool {
 		version_in:   ovnfs_version_in,
 		installer:    false,
 		offered:      false,
+		own_folder:   cfg!(unix),
 	}),
 };
 
@@ -367,14 +377,14 @@ impl Root {
 	}
 
 	/// Installs omp `version` exactly from the build service
-	/// ([`update::build_url`]) for this machine's target, beside the build
+	/// ([`service::build_url`]) for this machine's target, beside the build
 	/// `bin/omp` runs (which stays), or as `bin/omp` when Tern runs none
 	/// here yet; its executable (an engine's folder).
 	///
 	/// # Errors
 	/// No such build for this target, or the download or install failed.
 	pub fn install_pinned(&self, version: &str) -> Result<PathBuf, String> {
-		pin(self, &update::build_url(), update::target(), version, &running_from())
+		pin(self, &service::build_url(), service::target(), version, &running_from())
 	}
 
 	/// `versions`.
@@ -382,7 +392,8 @@ impl Root {
 		self.dir.join("versions")
 	}
 
-	/// `version` in `versions`: a command's executable, an engine's folder.
+	/// `version` in `versions`: a command's executable or the folder it is in
+	/// ([`Command::own_folder`]), an engine's folder.
 	fn entry(&self, version: &str) -> PathBuf {
 		let name = if cfg!(windows) && matches!(self.tool.kind, Kind::Command(_)) {
 			format!("{version}.exe")
@@ -392,12 +403,25 @@ impl Root {
 		self.versions().join(name)
 	}
 
+	/// What the current link leads to for `version`: a command's executable,
+	/// an engine's folder. A version Tern 1.0.7 or older installed as a bare
+	/// file is run as it is: a daemon may be running from it.
+	fn target(&self, version: &str) -> PathBuf {
+		let entry = self.entry(version);
+		match &self.tool.kind {
+			Kind::Command(command) if command.own_folder && !entry.is_file() => {
+				entry.join(self.tool.exe)
+			},
+			_ => entry,
+		}
+	}
+
 	/// Whether `version` is complete in `versions`: a command's executable
 	/// is there, an engine's folder holds its host (a folder appears by one
 	/// rename, complete).
 	fn has(&self, version: &str) -> bool {
 		match self.tool.kind {
-			Kind::Command(_) => self.entry(version).is_file(),
+			Kind::Command(_) => self.target(version).is_file(),
 			Kind::Engine(_) => self.entry(version).join(self.tool.exe).is_file(),
 		}
 	}
@@ -558,10 +582,17 @@ impl State {
 			&& (self.waiting.is_some() || now.abs_diff(self.checked) >= update::CHECK_EVERY.as_secs())
 	}
 
-	/// How long a window waits after a check before the next one: a patch's
-	/// [`update::PATCH_RETRY`] while one is pending, else [`RETRY`].
-	const fn retry(&self) -> Duration {
-		if self.waiting.is_some() {
+	/// How long a window waits at `now` (Unix seconds) after a check before
+	/// the next one: a patch's [`update::PATCH_RETRY`] while one is pending,
+	/// else [`RETRY`]. A wait older than [`update::PATCH_WAIT`] stays saved
+	/// when the whole download that ended it failed: that is a failed check
+	/// like any other.
+	fn retry(&self, now: u64) -> Duration {
+		if self
+			.waiting
+			.as_ref()
+			.is_some_and(|wait| now.saturating_sub(wait.since) < update::PATCH_WAIT.as_secs())
+		{
 			update::PATCH_RETRY
 		} else {
 			RETRY
@@ -913,7 +944,7 @@ fn vouch(tool: &Tool, base: &str, offer: &Offer, asked: Asked<'_>) -> Result<Off
 			Asked::Exact(version) => version,
 		},
 		stable:  asked == Asked::Latest,
-		target:  update::target(),
+		target:  service::target(),
 		name:    &offer.name,
 	};
 	if offer.version != wanted.version {
@@ -983,7 +1014,7 @@ fn published(
 /// that is older. A version that can't be asked about, or no clear answer,
 /// says no: the installed build stays.
 fn yanked(tool: &Tool, base: &str, version: &str) -> bool {
-	plain(version) && matches!(published(tool, base, update::target(), version), Ok(None))
+	plain(version) && matches!(published(tool, base, service::target(), version), Ok(None))
 }
 
 /// `GET url` with `query` (each value percent-encoded: a version's `+`
@@ -995,7 +1026,7 @@ fn ask(
 	url: &str,
 	query: &[(&str, &str)],
 ) -> Result<Option<Offer>, String> {
-	let mut response = account::build_http_agent(url, Some(API_TIMEOUT))
+	let mut response = service::build_http_agent(url, Some(API_TIMEOUT))
 		.get(url)
 		.query_pairs(query.iter().copied())
 		.header("Accept", stencil_filetype::mime::APPLICATION_JSON)
@@ -1282,7 +1313,7 @@ fn fetch_file(
 ) -> Result<Option<Via>, String> {
 	let fail = |what: &Path, e: io::Error| format!("{}: {e}", what.display());
 	let versions = root.versions();
-	let file = root.entry(&offer.version);
+	let file = root.target(&offer.version);
 	let there = fs::metadata(&file).is_ok_and(|meta| meta.len() == offer.size)
 		&& sha256_file(&file).is_ok_and(|sha| sha == offer.sha256);
 	let mut via = None;
@@ -1325,6 +1356,7 @@ fn fetch_file(
 		#[cfg(not(unix))]
 		let ready: io::Result<()> = Ok(());
 		ready
+			.and_then(|()| file.parent().map_or(Ok(()), fs::create_dir_all))
 			.and_then(|()| fs::rename(&staged, &file))
 			.map_err(|e| {
 				let _ = fs::remove_file(&staged);
@@ -1393,7 +1425,7 @@ fn pin(
 			.map_err(lock_error)?;
 	}
 	tracing::info!(tool, version, managed = current.is_none(), "pinned version installed");
-	Ok(root.entry(&offer.version))
+	Ok(root.target(&offer.version))
 }
 
 /// Makes `offer`'s executable at `staged` from `old` (an executable, only
@@ -1446,8 +1478,8 @@ fn switch(root: &Root, version: &str, running: &dyn Fn(&Path) -> bool) -> io::Re
 	}
 }
 
-/// Points `bin/omp` at `versions/<version>`: a new relative link renamed
-/// over the old one, so it never misses.
+/// Points `bin/omp` at `version`'s executable ([`Root::target`]): a new
+/// relative link renamed over the old one, so it never misses.
 ///
 /// # Errors
 /// The link can't be made or renamed into place.
@@ -1457,11 +1489,9 @@ fn switch_command(root: &Root, version: &str) -> io::Result<()> {
 	fs::create_dir_all(&bin)?;
 	let staged = bin.join(format!(".{}.link-{}", root.tool.exe, std::process::id()));
 	let _ = fs::remove_file(&staged);
-	stencil_os::fs::symlink(
-		Path::new("..").join("versions").join(version),
-		&staged,
-		stencil_os::fs::LinkTo::File,
-	)?;
+	let target = root.target(version);
+	let within = target.strip_prefix(root.dir()).map_err(io::Error::other)?;
+	stencil_os::fs::symlink(Path::new("..").join(within), &staged, stencil_os::fs::LinkTo::File)?;
 	fs::rename(&staged, root.current()).inspect_err(|_| {
 		let _ = fs::remove_file(&staged);
 	})
@@ -1482,7 +1512,7 @@ fn switch_command(root: &Root, version: &str) -> io::Result<()> {
 	let exe_name = root.tool.exe;
 	let staged = bin.join(format!(".{exe_name}.new-{}", std::process::id()));
 	let _ = fs::remove_file(&staged);
-	fs::copy(root.entry(version), &staged)?;
+	fs::copy(root.target(version), &staged)?;
 	let stamp = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.map_or_default(|d| d.as_nanos());
@@ -1569,20 +1599,18 @@ fn remove_entry(path: &Path) -> io::Result<()> {
 	}
 }
 
-/// Removes `version` at `path` from `versions`: a command's file, or an
-/// engine's folder renamed aside first, so it goes whole or not at all (on
-/// Windows the rename fails while a process runs from it).
+/// Removes `version` at `path` from `versions`: a file, or a folder renamed
+/// aside first, so it goes whole or not at all (on Windows the rename fails
+/// while a process runs from it).
 fn remove_version(root: &Root, version: &str, path: &Path) -> io::Result<()> {
-	match root.tool.kind {
-		Kind::Command(_) => fs::remove_file(path),
-		Kind::Engine(_) => {
-			let gone = root
-				.versions()
-				.join(format!(".{version}.gone-{}", std::process::id()));
-			fs::rename(path, &gone)?;
-			fs::remove_dir_all(&gone)
-		},
+	if !fs::symlink_metadata(path)?.is_dir() {
+		return fs::remove_file(path);
 	}
+	let gone = root
+		.versions()
+		.join(format!(".{version}.gone-{}", std::process::id()));
+	fs::rename(path, &gone)?;
+	fs::remove_dir_all(&gone)
 }
 
 /// Whether a process runs from a path: the file, or a file in the folder
@@ -1868,7 +1896,7 @@ impl Manager {
 		let (tx, events) = flume::unbounded();
 		stencil_thread::Builder::new(format!("tern-{}", tool.name), stencil_thread::Qos::User)
 			.spawn(move || {
-				run(Root::locate(tool), &update::build_url(), SYSTEM, auto, &rx, &tx, &wake);
+				run(Root::locate(tool), &service::build_url(), SYSTEM, auto, &rx, &tx, &wake);
 			})?;
 		Ok(Self { jobs, events, asked: AtomicBool::new(false) })
 	}
@@ -1999,7 +2027,7 @@ fn run(
 			None => None,
 		};
 		if let Some(outcome) = outcome {
-			next_try = Instant::now() + root.load().retry();
+			next_try = Instant::now() + root.load().retry(account::now());
 			failed = outcome.err();
 			if let Some(why) = &failed {
 				tracing::warn!(tool = root.tool.name, reason = %why, "tool manager failed");
@@ -2108,7 +2136,7 @@ fn check(
 	let donor = if installed.is_none() {
 		other
 			.as_ref()
-			.and_then(|other| donor(root.tool, base, update::target(), other, outside.version))
+			.and_then(|other| donor(root.tool, base, service::target(), other, outside.version))
 	} else {
 		None
 	};
@@ -2121,7 +2149,7 @@ fn check(
 			.or_else(|| donor.as_ref().map(|d| d.version.as_str())),
 		Kind::Engine(_) => None,
 	};
-	let offer = latest(root.tool, base, update::target(), from)?;
+	let offer = latest(root.tool, base, service::target(), from)?;
 	// What holds an engine's link path that Tern leaves (a local build, a
 	// link it didn't make): nothing is installed while it does.
 	let held = match root.tool.kind {
@@ -2162,7 +2190,7 @@ fn check(
 	}
 	let start = match (&installed, &donor) {
 		(Some(current), _) => {
-			Some(Base { file: root.entry(&current.version), sha256: &current.sha256, theirs: None })
+			Some(Base { file: root.target(&current.version), sha256: &current.sha256, theirs: None })
 		},
 		(None, Some(donor)) => Some(Base {
 			file:   donor.file.clone(),

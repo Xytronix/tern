@@ -10,7 +10,10 @@
 //!
 //! On Linux web processes run in WebKit's bubblewrap sandbox where `bwrap`
 //! runs, else without it ([`settle_sandbox`]); ABKit tries `bwrap` itself
-//! (its builds before the sandbox have none).
+//! (its builds before the sandbox have none). Trying it waits for a child
+//! process, and an engine's libraries are over 100 MB to read: seconds on a
+//! busy machine or a cold disk. So a worker does both before the first page
+//! loads an engine ([`ready`]).
 //!
 //! On macOS a page may instead be a block of an `ABHost` process
 //! ([`super::agent`], `STENCIL_WEBKIT=agent`): the same [`Page`] to its
@@ -19,6 +22,8 @@
 //! On Linux `STENCIL_WEBKIT=wpe` or `=gtk` picks one engine (no fallback),
 //! for comparing them and for systems where one misbehaves.
 
+#[cfg(target_os = "linux")]
+use std::sync::{LazyLock, Once};
 use std::{
 	ffi::{CStr, c_int, c_void},
 	path::PathBuf,
@@ -26,6 +31,8 @@ use std::{
 };
 
 use stencil_input::Held;
+#[cfg(target_os = "linux")]
+use stencil_thread::{Qos, blocking};
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 use super::agent;
@@ -190,9 +197,20 @@ pub enum WheelStep {
 	/// A precise step of a gesture (fingers on a trackpad, or their momentum).
 	Gesture,
 	/// The gesture ended (fingers lifted or momentum ran out); no travel.
+	/// WPE WebKit gets two, to suppress its own fling ([`second_end`]): only
+	/// for a system that sends momentum itself, as macOS does.
 	End,
 	/// A scroll outside any gesture (a mouse wheel notch).
 	Notch,
+}
+
+/// The modifiers of the second end a gesture closes with.
+///
+/// WPE WebKit flings a page on at a gesture's end, on top of the system's
+/// momentum. A second end right behind it stops that fling and has no travel
+/// left to start one. A modifier apart, the engine does not merge the two.
+pub const fn second_end(held: Held) -> Held {
+	Held { alt: !held.alt, ..held }
 }
 
 /// Input for a page, positions in device px of its frames.
@@ -384,15 +402,79 @@ static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 const NO_SANDBOX: &str = "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS";
 
+/// Whether WebKit's bubblewrap sandbox runs here ([`sandbox_runs`]), tried
+/// once per process.
+#[cfg(target_os = "linux")]
+static SANDBOX: LazyLock<bool> = LazyLock::new(sandbox_runs);
+
+/// What the first page would otherwise wait for on the main thread
+/// ([`prepare`]), done once per process.
+#[cfg(target_os = "linux")]
+static PREPARED: LazyLock<()> = LazyLock::new(prepare);
+
+/// Whether a page can be made without waiting for bubblewrap's trial run or
+/// for the disk the engine is on.
+///
+/// The first call has a worker see to both ([`prepare`]), which calls `wake`
+/// when done.
+#[cfg(target_os = "linux")]
+pub fn ready(wake: impl FnOnce() + Send + 'static) -> bool {
+	static STARTED: Once = Once::new();
+	done(&PREPARED, &STARTED, wake)
+}
+
+/// Tries bubblewrap ([`sandbox_runs`]) and reads the engine
+/// [`Engine::load`] will pick from the disk. [`settle_sandbox`] then has its
+/// answer, and ABKit, which makes the same run on the main thread with its
+/// first page whatever is known here, finds `bwrap` loaded from disk.
+#[cfg(target_os = "linux")]
+fn prepare() {
+	if sandboxed() {
+		LazyLock::force(&SANDBOX);
+	}
+	let started = std::time::Instant::now();
+	let choice = std::env::var("STENCIL_WEBKIT").unwrap_or_default();
+	let found = match choice.as_str() {
+		// The host process loads the engine, not this one.
+		"agent" if wpe::host().is_some() => return,
+		"wpe" => wpe::preload(),
+		"gtk" => gtk::preload(),
+		_ => wpe::preload() || gtk::preload(),
+	};
+	tracing::debug!(found, elapsed = ?started.elapsed(), "web engine read from disk");
+}
+
+/// Whether `work` is done. The first call (`started`) runs it on a thread of
+/// its own, which calls `wake` once it is done; only when the OS refuses that
+/// thread does the caller wait for it.
+#[cfg(target_os = "linux")]
+fn done<T: Send + Sync>(
+	work: &'static LazyLock<T>,
+	started: &Once,
+	wake: impl FnOnce() + Send + 'static,
+) -> bool {
+	started.call_once(|| {
+		let run = move || {
+			LazyLock::force(work);
+			wake();
+		};
+		if let Err(error) = blocking::run_long("web-engine", Qos::User, run) {
+			tracing::warn!(%error, "no thread to prepare the web engine on");
+			LazyLock::force(work);
+		}
+	});
+	LazyLock::get(work).is_some()
+}
+
 /// Turns WebKit's bubblewrap sandbox off ([`NO_SANDBOX`]) where it cannot
 /// run ([`sandbox_runs`]), once, before the system's WPE WebKit or
-/// WebKitGTK opens (ABKit tries `bwrap` itself, so it is not tried here
-/// for ABKit). A value the user set stays.
+/// WebKitGTK starts (ABKit decides by its own trial). A value the user set
+/// stays.
 #[cfg(target_os = "linux")]
 pub fn settle_sandbox() {
-	static SETTLED: std::sync::Once = std::sync::Once::new();
+	static SETTLED: Once = Once::new();
 	SETTLED.call_once(|| {
-		if std::env::var_os(NO_SANDBOX).is_none() && !sandbox_runs() {
+		if std::env::var_os(NO_SANDBOX).is_none() && !*SANDBOX {
 			tracing::warn!("bubblewrap cannot run here; web pages run without WebKit's sandbox");
 			// SAFETY: once, on the main thread (which loads the engine),
 			// before a sandboxing engine starts; the app's threads read the
@@ -413,7 +495,7 @@ const NO_GL_SINK: &str = "WEBKIT_GST_DISABLE_GL_SINK";
 /// stays.
 #[cfg(target_os = "linux")]
 fn settle_video_sink() {
-	static SETTLED: std::sync::Once = std::sync::Once::new();
+	static SETTLED: Once = Once::new();
 	SETTLED.call_once(|| {
 		if std::env::var_os(NO_GL_SINK).is_none()
 			&& std::path::Path::new("/proc/driver/nvidia/version").exists()
@@ -749,11 +831,13 @@ const REALM: char = '\u{1f}';
 
 /// The name of the store pages of `store` loading through `proxy` keep
 /// their data in, beside `store`'s own (an engine sets a proxy on a whole
-/// store); `None` for a private one, which is its page's own anyway.
+/// store); `None` where that is `store` itself: a proxy of no realm, and a
+/// private store, which is its page's own anyway.
 pub fn proxied_name(store: WebStore<'_>, proxy: WebProxy<'_>) -> Option<String> {
+	let realm = proxy.realm?;
 	match store {
-		WebStore::Default => Some(format!("{REALM}{}", proxy.realm)),
-		WebStore::Named(name) => Some(format!("{name}{REALM}{}", proxy.realm)),
+		WebStore::Default => Some(format!("{REALM}{realm}")),
+		WebStore::Named(name) => Some(format!("{name}{REALM}{realm}")),
 		WebStore::Private => None,
 	}
 }
@@ -1086,6 +1170,44 @@ impl Page {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Preparing that takes long (a cold disk, a busy machine) never holds up
+	/// the thread asking, and wakes it when it ends.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn slow_preparing_never_blocks_its_caller() {
+		type Gate = (flume::Sender<()>, flume::Receiver<()>);
+		static GATE: LazyLock<Gate> = LazyLock::new(|| flume::bounded(1));
+		static WORK: LazyLock<()> = LazyLock::new(|| {
+			let ended = GATE.1.recv_timeout(std::time::Duration::from_secs(10));
+			ended.expect("the thread asking waits for the work");
+		});
+		let started = Once::new();
+		let (woke, woken) = flume::bounded(1);
+		assert!(!done(&WORK, &started, move || woke.send(()).unwrap()));
+		assert!(!done(&WORK, &started, || panic!("a second run")), "still under way");
+		GATE.0.send(()).unwrap();
+		woken.recv().unwrap();
+		assert!(done(&WORK, &started, || panic!("a second run")));
+	}
+
+	#[test]
+	fn only_a_proxy_into_another_network_moves_a_page_s_data() {
+		let out = WebProxy {
+			realm:    None,
+			protocol: crate::WebProxyProtocol::Http,
+			host:     "127.0.0.1",
+			port:     7890,
+			user:     "",
+			password: "",
+		};
+		let into = WebProxy { realm: Some("me@devbox"), ..out };
+		let work = WebStore::Named("work");
+		assert_eq!(proxied_name(WebStore::Default, out), None, "the store keeps its cookies");
+		assert_eq!(proxied_name(work, out), None);
+		let [shared, named] = [WebStore::Default, work].map(|store| proxied_name(store, into));
+		assert!(shared.is_some() && named.is_some() && shared != named);
+	}
 
 	#[test]
 	fn distinct_store_names_never_share_a_directory_and_plain_ones_keep_theirs() {

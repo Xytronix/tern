@@ -15,13 +15,12 @@
 //! sessions with their tab counts, plus a row creating one named after the
 //! query, so ↵ switches or creates, then the hosts to switch to. Its footer
 //! teaches the switcher's chord (the keymap's, `⌃⌘K` by default) for those
-//! who came by the button. A session row, here and in All, shows rename
-//! and close buttons while selected or hovered; on the selected one F2
-//! renames ([`RENAME`]) and ⇧⌘⌫ closes it ([`CLOSE`]), through
-//! [`super::guard`] as Close session does. The rename field opens over the
-//! list, which stays open. A remote host's row, here and in the host
-//! switcher (⌃⌘H), has a Disconnect button the same way, and ⇧⌘⌫ on the
-//! selected one disconnects ([`host_buttons`]).
+//! who came by the button. A session row, here and in All, shows rename,
+//! start folder and close buttons while selected or hovered. F2 renames,
+//! F3 edits the start folder and ⇧⌘⌫ closes through [`super::guard`].
+//! Both editors open over the list, which stays open. A remote host's row,
+//! here and in the host switcher (⌃⌘H), has a Disconnect button the same way,
+//! and ⇧⌘⌫ on the selected one disconnects ([`host_buttons`]).
 //!
 //! The Panes scope (⌃⌥⌘K, Find pane in all sessions…) lists every
 //! session's panes under their session's name, sessions in switcher order;
@@ -52,7 +51,8 @@
 //! focused pane's directory that exists there) lists "Open …" and "Open …
 //! in a split" first. The Files scope (⌘P, ⌘O) fuzzy-finds files under the
 //! focused pane's directory (a bounded, gitignore-aware background walk on
-//! the pane's host, [`crate::browse`]), recently opened files on top;
+//! the pane's host, [`crate::browse`]), with recently opened files from that
+//! directory on top. Explicit paths can still open files outside it;
 //! `path:line[:col]` opens at that line. ↵ opens it in the default place,
 //! ⌘↵ in a split, ⌥↵ in a tab of its own ([`super::file::open`]).
 //!
@@ -83,39 +83,96 @@ use stencil_kit::{
 	Empty, Kbd, Kbds, PaletteAfter, PaletteHandle, PaletteRow, PaletteSource, TabsHandle,
 	browser::address,
 };
-use stencil_textbuf::fuzzy::{fuzzy, long_match};
-use stencil_ui::{Document, Event, Key, NodeId, Shortcut, Tag, ui};
+use stencil_textbuf::fuzzy::{Fit, Match, fuzzy, long_match};
+use stencil_ui::{Document, Event, EventKind, Key, NodeId, PressFocus, Shortcut, Tag, ui};
 use tern_icons::Icon;
 
 use super::{
 	Tern,
 	commands::Command,
 	file::{FileRef, Open, Where},
+	jump::Place,
 	reactive::{self, Change, Phase, Reaction},
 	search::{Landed, Light},
 	services::Capability,
 };
-use crate::{
-	session::display_path,
-	settings::{LinkTarget, ThemePref},
-};
+use crate::{session::display_path, settings::ThemePref};
 
+/// What a row found by its whole id scores: above any fuzzy match.
+const ID_SCORE: f64 = 1e6;
 /// Most rows the Files scope lists.
 const FILE_ROWS: usize = 80;
 
 /// Most rows (matching lines) the Search scope lists.
 const SEARCH_ROWS: usize = 200;
 
-/// What a command found by a keyword gives up against the same match in a
-/// label: a word-start hit's bonus (`stencil_textbuf::fuzzy`), so an exact
-/// keyword still beats a scattered label match.
-const KEYWORD_COST: f64 = 4.0;
+/// What a better [`Fit`] adds to a row's score: more than any [`Field`].
+pub(super) const FIT: f64 = 1e6;
+
+/// What a more telling [`Field`] adds: more than any [`Match::score`].
+const FIELD: f64 = 1e4;
+
+/// Where a row matched, the least telling first.
+#[derive(Clone, Copy)]
+pub(super) enum Field {
+	/// A word that finds it but isn't shown.
+	Keyword,
+	/// The line beside its label, or a file's path.
+	Detail,
+	/// A pane's directory.
+	Place,
+	/// A pane's tab.
+	Tab,
+	/// Its label.
+	Label,
+}
+
+/// Scores match `m` in a row's `text`: by how much of the text it takes,
+/// then by the field, then by [`Match::score`].
+pub(super) fn rate(m: &Match, text: &str, field: Field) -> f64 {
+	if m.hits.is_empty() {
+		return m.score;
+	}
+	let fit = match field {
+		// A row isn't called by these: "theme" lists Change theme… before
+		// Toggle appearance, "config" tsconfig.json before config/a.rs.
+		Field::Keyword | Field::Detail => m.fit(text).min(Fit::Run),
+		// Nor by its folder, which many panes share: "theme" lists Change
+		// theme… before a pane in ~/code/theme.
+		Field::Place => m.fit(text).min(Fit::Word),
+		_ => m.fit(text),
+	};
+	FIT * f64::from(fit as u8) + FIELD * f64::from(field as u8) + m.score
+}
+
+/// Scores `query` in a row by its label or the best of `others` (its
+/// details and keywords), with the label's matched characters.
+pub(super) fn rate_row<'a>(
+	query: &str,
+	label: &str,
+	others: impl IntoIterator<Item = (&'a str, Field)>,
+) -> Option<(f64, Vec<usize>)> {
+	let on_label = fuzzy(query, label);
+	let mut best = on_label.as_ref().map(|m| rate(m, label, Field::Label));
+	// Nothing in the others beats a run in the label.
+	if !query.is_empty() && best.is_none_or(|score| score < FIT) {
+		best = others
+			.into_iter()
+			.filter_map(|(text, field)| Some(rate(&fuzzy(query, text)?, text, field)))
+			.chain(best)
+			.reduce(f64::max);
+	}
+	Some((best?, on_label.map_or_default(|m| m.hits)))
+}
 
 /// The selected session row's rename key.
 const RENAME: &str = "f2";
 
-/// The selected session row's close key and a remote host row's disconnect
-/// key (PCs: Ctrl+Shift+Backspace); no text field edits with it, where ⌘⌫
+/// The selected session row's start-folder key (not a global binding).
+const EDIT_START_FOLDER: &str = "f3";
+
+/// Closes a session, disconnects a host, or forgets a recent file
+/// (PCs: Ctrl+Shift+Backspace); no text field edits with it, where ⌘⌫
 /// deletes the query to its start.
 const CLOSE: &str = "cmd+shift+backspace";
 
@@ -320,6 +377,8 @@ enum Action {
 	CreateSpace,
 	/// Focus pane `id` (switching to its tab).
 	Pane(u64),
+	/// Show tab `id`, whose id the query is.
+	Tab(u64),
 	/// Reopen closed tab `id` ([`crate::session::Session::reopen_closed_tab`]).
 	Reopen(u64),
 	/// Run the Hosts scope's pick on host `id`.
@@ -408,8 +467,8 @@ pub struct Palette {
 	back:              Option<Scope>,
 	/// The scope tablist and its tabs, parallel to [`Scope::TABS`].
 	scope_tabs:        TabsHandle,
-	/// The Files scope's walk: its root, and the listing while it runs.
-	walk:              Option<(PathBuf, crate::browse::Listing)>,
+	/// The Files scope's walk.
+	walk:              Option<FileWalk>,
 	/// Files the walk found so far (relative to its root).
 	entries:           Vec<crate::browse::Entry>,
 	/// The Search scope's search.
@@ -486,7 +545,7 @@ pub(in crate::view) fn install(app: &mut Tern) {
 }
 
 /// A file row's target: file, line, column.
-type FileTarget = (FileRef, Option<u32>, Option<u32>);
+type FileTarget = (FileRef, Option<stencil_code::LineRange>, Option<u32>);
 
 /// What a listed search row's label marks.
 struct HitMarks {
@@ -555,8 +614,39 @@ struct WorkspaceSymbolsState {
 	error:   Option<String>,
 }
 
-/// Shared group labels, row counts, and their optional scopes.
-type Groups = Rc<RefCell<Vec<(String, usize, Option<Scope>)>>>;
+/// Shared group labels and their trailing controls.
+type Groups = Rc<RefCell<Vec<(String, GroupTail)>>>;
+
+/// What comes after a group heading's label.
+enum GroupTail {
+	/// The number of additional Git results and the scope that lists them.
+	More(usize, Option<Scope>),
+	/// Clear the Files scope's history for the current directory.
+	ClearRecent,
+}
+
+/// Matched character indices in a row's two text fields.
+#[derive(Default)]
+struct Highlights {
+	label:  Vec<usize>,
+	detail: Vec<usize>,
+}
+
+/// A candidate with the match and order used by the list.
+type Ranked = (Item, Highlights, f64, usize);
+
+/// A directory walk and the absolute root reported by a remote host.
+struct FileWalk {
+	asked:    FileRef,
+	resolved: Option<PathBuf>,
+	listing:  crate::browse::Listing,
+}
+
+impl FileWalk {
+	fn root(&self) -> &Path {
+		self.resolved.as_deref().unwrap_or(&self.asked.path)
+	}
+}
 
 /// The listed rows' projections, by source row ([`RowView`]).
 type Rows = Rc<RefCell<Vec<RowView>>>;
@@ -591,13 +681,15 @@ enum Dress {
 	Pane { deck: super::deck::Deck, alert: bool },
 	/// A git row's author avatar and trailing hint.
 	Git(super::git::palette::Dress),
-	/// Session `id`'s waiting, failed and working pane counts, and its
-	/// rename and close buttons.
-	Space { id: u64, marks: [usize; 3] },
+	/// Session `id`'s color label, waiting, failed and working pane counts,
+	/// and its rename and close buttons.
+	Space { id: u64, color: Option<crate::session::TabColor>, marks: [usize; 3] },
 	/// Host `id`'s row, with a Disconnect button when it `disconnects`.
 	Host { id: crate::session::hosts::HostId, disconnects: bool },
 	/// A search hit's syntax tokens over its label (none yet: plain).
 	Code(Vec<(Token, Range<usize>)>),
+	/// A file's directory highlights and its history entry, if any.
+	File { detail_marks: Vec<usize>, recent: Option<FileRef> },
 }
 
 /// What the palette's row and heading controls ask of the app: emitted from
@@ -610,10 +702,16 @@ enum PaletteAct {
 	Scope(Scope),
 	/// Rename session `id` in its row.
 	Rename(u64, NodeId),
+	/// Edit session `id`'s start folder under its row.
+	EditStartFolder(u64, NodeId),
 	/// Close session `id`.
 	CloseSpace(u64),
 	/// Disconnect remote host `id`.
 	Disconnect(crate::session::hosts::HostId),
+	/// Forget one file from Recent.
+	ForgetRecent(FileRef),
+	/// Clear Recent in the listed directory.
+	ClearRecent,
 	/// Put an author's avatar in a git row's icon tile.
 	Avatar { tile: NodeId, name: String, email: String },
 }
@@ -776,6 +874,11 @@ fn sync_key_state(app: &mut Tern) {
 /// Computes and stores rows for `query` before [`PaletteHandle::relist`] /
 /// [`PaletteHandle::open`] / [`PaletteHandle::set_query`].
 fn prepare_source(app: &mut Tern, query: &str) {
+	if app.palette.scope == Scope::Hosts {
+		super::hosts::sync_saved(app);
+	} else if app.palette.scope == Scope::Files {
+		start_walk(app);
+	}
 	let hits = ranked(app, query.trim());
 	// Running with nothing to list says why, rather than that a query missed.
 	if app.palette.scope == Scope::Running {
@@ -787,7 +890,7 @@ fn prepare_source(app: &mut Tern, query: &str) {
 			)
 		}));
 	}
-	let groups = app
+	let mut groups: Vec<_> = app
 		.palette
 		.git
 		.borrow()
@@ -801,10 +904,13 @@ fn prepare_source(app: &mut Tern, query: &str) {
 			let scope = matches!(group, Group::Branches | Group::Commits)
 				.then_some(Scope::Git)
 				.filter(|scope| *scope != app.palette.scope);
-			Some((display_group(git_group_key(*group)).into_owned(), *count, scope))
+			Some((display_group(git_group_key(*group)).into_owned(), GroupTail::More(*count, scope)))
 		})
 		.collect();
-	// A heading is keyed by its name. Its overflow count can change without
+	if app.palette.scope == Scope::Files && hits.iter().any(|(item, ..)| item.group == "Recent") {
+		groups.push((display_group("Recent").into_owned(), GroupTail::ClearRecent));
+	}
+	// A heading is keyed by its name. Its controls can change without
 	// that identity changing, so patch live slots as well as future mounts.
 	let had_groups = !app.palette.groups.borrow().is_empty();
 	app.palette.groups.replace(groups);
@@ -828,7 +934,11 @@ fn prepare_source(app: &mut Tern, query: &str) {
 					alert: pane.signals.alert.is_some(),
 				}),
 			Action::Git(n) => Dress::Git(super::git::palette::dress(app, n)),
-			Action::Space(id) => Dress::Space { id, marks: space_marks(app, id) },
+			Action::Space(id) => Dress::Space {
+				id,
+				color: app.session.space_of(id).and_then(|s| s.color),
+				marks: space_marks(app, id),
+			},
 			Action::Host(id) => Dress::Host { id, disconnects: disconnects(app, id) },
 			Action::Hit(n) => Dress::Code(
 				app.palette
@@ -837,6 +947,11 @@ fn prepare_source(app: &mut Tern, query: &str) {
 					.get(n)
 					.map_or_default(|h| h.tokens.clone()),
 			),
+			Action::OpenFile(n, _) if app.palette.scope == Scope::Files => Dress::File {
+				detail_marks: marks.detail,
+				recent:       (item.group == "Recent")
+					.then(|| app.palette.targets.borrow()[n].0.clone()),
+			},
 			_ => Dress::Plain,
 		};
 		let group = shown_group(app.palette.scope, action, item.group);
@@ -872,7 +987,7 @@ fn prepare_source(app: &mut Tern, query: &str) {
 			keys: item.keys.into_iter().map(Cow::into_owned).collect(),
 			danger: item.danger,
 			score,
-			marks,
+			marks: marks.label,
 		});
 	}
 	app.palette.rows.replace(views);
@@ -1004,6 +1119,15 @@ pub fn mount(app: &mut Tern) {
 	handle_slot.set(Some(handle));
 	ui.add_class(handle.root, "tn-pal");
 	ui.add_class(handle.card, "tn-cmdk");
+	// Pressing a result or scope must not clear the pane's selection before
+	// the command runs. The search field still handles its own presses. Not
+	// `data-preserve-focus`: the touch keyboard's capture handler
+	// (`softkeys`) skips those presses, and the keyboard would stay up.
+	ui.on_event(handle.card, EventKind::PointerDown, |doc, _| {
+		if doc.input().press_focus() == PressFocus::Normal {
+			doc.preserve_press_focus();
+		}
+	});
 	let list = handle.list(ui).expect("palette list").root;
 	ui.add_class(list, "tn-pl-list");
 	ui.on_action::<PaletteAct>(handle.root, |doc, request| {
@@ -1042,8 +1166,17 @@ fn act(app: &mut Tern, act: PaletteAct) {
 		PaletteAct::Scope(scope) => set_scope(app, scope),
 		PaletteAct::Rename(id, row) if app.ui.contains(row) => rename_space(app, id, row),
 		PaletteAct::Rename(..) => {},
+		PaletteAct::EditStartFolder(id, row) => edit_space_start_folder(app, id, row),
 		PaletteAct::CloseSpace(id) => close_space(app, id),
 		PaletteAct::Disconnect(id) => super::hosts::disconnect(app, id),
+		PaletteAct::ForgetRecent(file) => {
+			app.files.forget_recent(&file);
+			render(app);
+		},
+		PaletteAct::ClearRecent => {
+			clear_recent(app);
+			render(app);
+		},
 		PaletteAct::Avatar { tile, name, email } => {
 			if app.ui.contains(tile) {
 				super::git::palette::avatar(app, tile, &name, &email);
@@ -1145,9 +1278,6 @@ pub fn set_scope(app: &mut Tern, scope: Scope) {
 /// Makes `scope` the one listed, its tab, placeholder and hint, without
 /// listing it.
 fn take_scope(app: &mut Tern, scope: Scope) {
-	if scope == Scope::Files && app.palette.scope != Scope::Files {
-		start_walk(app);
-	}
 	app.palette.scope = scope;
 	app.palette.back = None;
 	// The Sessions scope lists the hosts to switch to, whatever host pick
@@ -1669,10 +1799,14 @@ fn items(app: &Tern, query: &str) -> Vec<Item> {
 			out.extend(host_items(app));
 			return out;
 		},
-		Scope::Panes => return every_pane_item(app, false),
+		Scope::Panes => {
+			let mut out = every_pane_item(app, false);
+			id_items(app, query, &mut out);
+			return out;
+		},
 		Scope::Running => return every_pane_item(app, true),
 		Scope::Hosts => return host_items(app),
-		Scope::Files => return file_items(app, query),
+		Scope::Files => return Vec::new(), // Ranked directly against relative paths.
 		Scope::Search => return search_items(app),
 		Scope::Symbols => return document_symbol_items(app),
 		Scope::WorkspaceSymbols => return workspace_symbol_items(app),
@@ -1689,7 +1823,7 @@ fn items(app: &Tern, query: &str) -> Vec<Item> {
 			(UrlIn::Split, Icon::Globe, stencil_i18n::tr!("core.palette.in_a_split")),
 			(UrlIn::Browser, Icon::Open, stencil_i18n::tr!("core.palette.in_the_default_browser")),
 		];
-		if app.session.settings.link_target == LinkTarget::Browser {
+		if !app.session.settings.link_target.in_tern(&url) {
 			rows.rotate_right(1);
 		}
 		for (place, glyph, label) in rows {
@@ -1709,6 +1843,7 @@ fn items(app: &Tern, query: &str) -> Vec<Item> {
 		}
 	}
 	pane_items(app, s.space, &s.numbered_tabs(), &Cow::Borrowed("Panes"), false, &mut out);
+	id_items(app, query, &mut out);
 	out.extend(space_items(app, query, false));
 	// The tabs closed lately, newest first: ↵ brings one back where it was.
 	for closed in s.closed_tabs() {
@@ -1787,6 +1922,55 @@ fn pane_items(
 	}
 }
 
+/// Adds the panes and tabs whose id `query` is, in every session and parked
+/// ones included, that `out` doesn't list yet ([`Place::named`]).
+fn id_items(app: &Tern, query: &str, out: &mut Vec<Item>) {
+	let s = &app.session;
+	for place in Place::named(s, query) {
+		let action = Action::from(place);
+		if out.iter().any(|item| item.action == action) {
+			continue;
+		}
+		let space = place.space(s).and_then(|id| s.space_of(id));
+		let session = space.map_or_default(|space| space_label(s, space));
+		// The Panes scope's groups are the sessions.
+		let (group, sub) = if app.palette.scope == Scope::Panes {
+			(Cow::Owned(session), String::new())
+		} else {
+			(Cow::Borrowed("Panes"), session)
+		};
+		out.push(Item {
+			action,
+			group,
+			icon: match place {
+				Place::Pane(_) => Icon::Terminal.any(),
+				Place::Tab(_) => Icon::TabsH.any(),
+			},
+			label: place.title(s),
+			sub,
+			keys: Vec::new(),
+			danger: false,
+		});
+	}
+}
+
+impl From<Place> for Action {
+	fn from(place: Place) -> Self {
+		match place {
+			Place::Pane(id) => Self::Pane(id),
+			Place::Tab(id) => Self::Tab(id),
+		}
+	}
+}
+
+/// Session `space`'s name, with its host's for a remote one.
+fn space_label(s: &crate::session::Session, space: &crate::session::Space) -> String {
+	match s.remote_host_of(space.id) {
+		Some(host) => format!("{} · {}", space.name, host.name),
+		None => space.name.clone(),
+	}
+}
+
 /// Whether pane `p` is running: a command or an agent works there
 /// ([`crate::session::Pane::busy`]), or its program waits on you.
 fn running(p: &crate::session::Pane) -> bool {
@@ -1803,11 +1987,8 @@ fn every_pane_item(app: &Tern, only_running: bool) -> Vec<Item> {
 	let numbered = s.numbered_tabs();
 	let mut out = Vec::new();
 	for space in spaces {
-		let group = match s.remote_host_of(space.id) {
-			Some(host) => format!("{} · {}", space.name, host.name),
-			None => space.name.clone(),
-		};
-		pane_items(app, space.id, &numbered, &Cow::Owned(group), only_running, &mut out);
+		let group = Cow::Owned(space_label(s, space));
+		pane_items(app, space.id, &numbered, &group, only_running, &mut out);
 	}
 	out
 }
@@ -2037,6 +2218,12 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 			Command::Tabs(tabs) if tabs == s.settings.tabs => {
 				stencil_i18n::tr!("core.palette.current").into_owned()
 			},
+			Command::GroupTabs(by) if by == s.settings.tab_grouping => {
+				stencil_i18n::tr!("core.palette.current").into_owned()
+			},
+			Command::SortTabs(by) if by == s.settings.tab_sorting => {
+				stencil_i18n::tr!("core.palette.current").into_owned()
+			},
 			Command::InterfaceStyle => format!(
 				"{} · {} · {}",
 				s.settings.layout.localized_label(),
@@ -2098,37 +2285,25 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 	out
 }
 
-/// "New <title> block" for every block type the current host's Ready
-/// plugins offer in the palette, remembered for the choice.
+/// "New <title> block" for every block type the current host's plugins offer
+/// ([`crate::session::Session::block_offers`]), remembered for the choice.
 fn block_items(app: &Tern) -> Vec<Item> {
-	let s = &app.session;
 	let mut kinds = Vec::new();
 	let mut out = Vec::new();
-	if let Some(host) = s.host(s.current_host()) {
-		let ready = host
-			.plugins
-			.catalog
-			.plugins
-			.iter()
-			.filter(|e| e.status == tern_plugins::catalog::Status::Ready);
-		for (entry, block) in ready.flat_map(|e| e.blocks.iter().map(move |b| (e, b))) {
-			if !block.palette {
-				continue;
-			}
-			out.push(Item {
-				action: Action::PluginBlock(kinds.len()),
-				group:  "Plugins".into(),
-				icon:   tern_surface::icons::resolve(&block.icon).unwrap_or_else(|| Icon::Puzzle.any()),
-				label:  stencil_i18n::tr!(
-					"core.palette.new_value1_block",
-					value1 = stencil_i18n::Arg::display(&(block.localized_title()))
-				),
-				sub:    entry.localized_name().to_owned(),
-				keys:   Vec::new(),
-				danger: false,
-			});
-			kinds.push(format!("{}.{}", entry.id, block.id));
-		}
+	for offer in app.session.block_offers() {
+		out.push(Item {
+			action: Action::PluginBlock(kinds.len()),
+			group:  "Plugins".into(),
+			icon:   offer.icon,
+			label:  stencil_i18n::tr!(
+				"core.palette.new_value1_block",
+				value1 = stencil_i18n::Arg::display(&offer.title)
+			),
+			sub:    offer.plugin.to_owned(),
+			keys:   Vec::new(),
+			danger: false,
+		});
+		kinds.push(offer.kind);
 	}
 	app.palette.plugin_blocks.replace(kinds);
 	out
@@ -2208,8 +2383,14 @@ fn relist(app: &mut Tern) {
 }
 
 /// Produces pre-ranked rows, including query-dependent file and git results.
-fn ranked(app: &Tern, query: &str) -> Vec<(Item, Vec<usize>, f64, usize)> {
-	let mut hits: Vec<(Item, Vec<usize>, f64, usize)> = items(app, query)
+fn ranked(app: &Tern, query: &str) -> Vec<Ranked> {
+	if app.palette.scope == Scope::Files {
+		return ranked_files(app, query);
+	}
+	let by_id: Vec<Action> = Place::named(&app.session, query)
+		.map(Action::from)
+		.collect();
+	let mut hits: Vec<Ranked> = items(app, query)
 		.into_iter()
 		.enumerate()
 		.filter_map(|(i, item)| {
@@ -2218,19 +2399,13 @@ fn ranked(app: &Tern, query: &str) -> Vec<(Item, Vec<usize>, f64, usize)> {
 			if matches!(item.action, Action::CreateSpace | Action::OpenUrl(_)) {
 				return Some((item, Vec::new(), 0.0, i));
 			}
-			// File rows were matched on their paths already (the label is
-			// the file name, the query may name directories and a line).
-			if let Action::OpenFile(n, _) = item.action {
-				let path = app
-					.palette
-					.targets
-					.borrow()
-					.get(n)
-					.map_or_default(|t| t.0.path.to_string_lossy().into_owned());
-				let score = file_score(query, &path);
-				let marks = fuzzy(query.split(':').next().unwrap_or(query), &item.label)
-					.map_or_default(|m| m.hits);
-				return Some((item, marks, score, i));
+			// The query is this pane's or tab's id: the exact match leads.
+			if by_id.contains(&item.action) {
+				return Some((item, Vec::new(), ID_SCORE, i));
+			}
+			// An explicit path's Open rows stand for the query itself.
+			if matches!(item.action, Action::OpenFile(..)) {
+				return Some((item, Vec::new(), 0.0, i));
 			}
 			// Search rows keep their order (file by file, line by line) and
 			// mark the search's matches.
@@ -2265,40 +2440,43 @@ fn ranked(app: &Tern, query: &str) -> Vec<(Item, Vec<usize>, f64, usize)> {
 				return Some((item, marks, score, i));
 			}
 			// Pane titles run long (an agent's task, a command line): a
-			// scattered subsequence of one is noise.
-			if let Action::Pane(_) = item.action {
-				let m = long_match(query, &item.label)?;
-				return Some((item, m.hits, m.score, i));
+			// scattered subsequence of one is noise. Its tab's name and the
+			// place its row shows count too, each on its own, unmarked.
+			if let Action::Pane(id) = item.action {
+				let s = &app.session;
+				let name = s.tab_of(id).and_then(|i| s.tabs[i].name.as_deref());
+				let place = s
+					.pane(id)
+					.filter(|_| !s.is_pip(id))
+					.map(|p| s.place(p).label);
+				let title = long_match(query, &item.label);
+				let score = [(name, Field::Tab), (place.as_deref(), Field::Place)]
+					.into_iter()
+					.filter_map(|(text, field)| Some(rate(&long_match(query, text?)?, text?, field)))
+					.chain(title.as_ref().map(|m| rate(m, &item.label, Field::Label)))
+					.reduce(f64::max)?;
+				return Some((item, title.map_or_default(|m| m.hits), score, i));
 			}
-			if let Some(m) = fuzzy(query, &item.label) {
-				return Some((item, m.hits, m.score, i));
-			}
-			// A command found by one of its keywords ("docs"), unmarked, after
-			// the commands whose labels hold the query as well ("theme": Change
-			// theme… before Toggle appearance).
-			let Action::Run(command) = item.action else {
-				return None;
+			// A command is found by its keywords ("docs") too, unmarked.
+			let (score, marks) = if let Action::Run(command) = item.action {
+				let english = command.english_label();
+				let aliases = command.aliases();
+				let words = std::iter::once(&*english).chain(aliases.iter().map(String::as_str));
+				rate_row(query, &item.label, words.map(|word| (word, Field::Keyword)))?
+			} else {
+				rate_row(query, &item.label, [])?
 			};
-			let english = command.english_label();
-			let aliases = command.aliases();
-			let score = std::iter::once(&*english)
-				.chain(aliases.iter().map(String::as_str))
-				.filter_map(|word| fuzzy(query, word).map(|m| m.score))
-				.reduce(f64::max)?;
-			Some((item, Vec::new(), score - KEYWORD_COST, i))
+			Some((item, marks, score, i))
+		})
+		.map(|(item, label, score, order)| {
+			(item, Highlights { label, detail: Vec::new() }, score, order)
 		})
 		.collect();
-	// Recent files and the rows standing for the query itself lead; the
-	// rest go best group first, these breaking ties (and ordering them
-	// without a query). The Panes scope's groups are session names, which
-	// keep the switcher's order instead.
+	// Rows standing for the query itself lead. The rest go best group first,
+	// with these ranks breaking ties or ordering an empty query. The Panes
+	// scope's groups are session names and keep the switcher's order instead.
 	let named = !matches!(app.palette.scope, Scope::Panes | Scope::Running);
-	let pinned = |g: &str| match g {
-		_ if !named => 2,
-		"Recent" => 0,
-		"Open" => 1,
-		_ => 2,
-	};
+	let pinned = |g: &str| !(named && g == "Open");
 	let group_rank = |g: &str| match g {
 		_ if !named => 4,
 		"Panes" => 0,
@@ -2362,20 +2540,34 @@ fn ranked(app: &Tern, query: &str) -> Vec<(Item, Vec<usize>, f64, usize)> {
 /// palette's own, ranked as the palette ranks them.
 pub struct Found {
 	/// What choosing it does.
-	action:    Action,
+	action:                  Action,
 	/// The group it lists under.
-	pub group: String,
+	pub group:               String,
 	/// Its icon.
-	pub icon:  stencil_icons::AnyIcon,
+	pub icon:                stencil_icons::AnyIcon,
 	/// Its label.
-	pub label: String,
+	pub label:               String,
 	/// The dim detail after it.
-	pub sub:   String,
+	pub sub:                 String,
 	/// The label's matched characters.
-	pub marks: Vec<usize>,
+	pub marks:               Vec<usize>,
+	/// The detail's matched characters.
+	pub(super) detail_marks: Vec<usize>,
+	/// Whether this file is listed under Recent.
+	pub(super) recent:       bool,
 }
 
 impl Found {
+	/// The history entry this row can forget.
+	pub(super) fn recent_file(&self, app: &Tern) -> Option<FileRef> {
+		let Action::OpenFile(n, _) = self.action else {
+			return None;
+		};
+		self
+			.recent
+			.then(|| app.palette.targets.borrow()[n].0.clone())
+	}
+
 	/// The palette's stable identity for this result, before phone-specific
 	/// renaming.
 	pub(super) fn key(&self, app: &Tern) -> u64 {
@@ -2390,9 +2582,12 @@ impl Found {
 		}
 	}
 
-	/// Whether it goes to a pane or a session.
+	/// Whether it goes to a pane, a tab or a session.
 	pub const fn is_place(&self) -> bool {
-		matches!(self.action, Action::Pane(_) | Action::Space(_) | Action::CreateSpace)
+		matches!(
+			self.action,
+			Action::Pane(_) | Action::Tab(_) | Action::Space(_) | Action::CreateSpace
+		)
 	}
 
 	/// Whether it is a git row (the focused repository's).
@@ -2415,19 +2610,21 @@ pub fn prepare(app: &mut Tern) {
 /// palette's rows, ranked as it ranks them (the Files scope walks the
 /// focused pane's directory, its finds arriving as [`files_found`] grows).
 pub fn find(app: &mut Tern, scope: Scope, query: &str) -> Vec<Found> {
-	if scope == Scope::Files && (app.palette.scope != Scope::Files || app.palette.walk.is_none()) {
+	if scope == Scope::Files {
 		start_walk(app);
 	}
 	app.palette.scope = scope;
 	ranked(app, query.trim())
 		.into_iter()
 		.map(|(item, marks, ..)| Found {
-			action: item.action,
-			group: shown_group(scope, item.action, item.group),
-			icon: item.icon,
-			label: item.label,
-			sub: item.sub,
-			marks,
+			action:       item.action,
+			recent:       scope == Scope::Files && item.group == "Recent",
+			group:        shown_group(scope, item.action, item.group),
+			icon:         item.icon,
+			label:        item.label,
+			sub:          item.sub,
+			marks:        marks.label,
+			detail_marks: marks.detail,
 		})
 		.collect()
 }
@@ -2460,25 +2657,23 @@ fn render(app: &mut Tern) {
 	}
 }
 
-/// The list supplies the heading's text; Git supplies a trailing count and
-/// a link into the corresponding scope when there is one.
-fn group_heading(
-	doc: &mut Document,
-	head: NodeId,
-	group: &str,
-	groups: &[(String, usize, Option<Scope>)],
-) {
+/// Draws the trailing control for a group heading, if it has one.
+fn group_heading(doc: &mut Document, head: NodeId, group: &str, groups: &[(String, GroupTail)]) {
 	let extra = groups
 		.iter()
-		.find(|(name, ..)| name == group)
-		.map(|(_, count, scope)| {
-			(stencil_i18n::tr!("core.palette.count_more", count = *count), *scope)
-		});
+		.find(|(name, _)| name == group)
+		.map(|(_, tail)| tail);
+	let more = match extra {
+		Some(&GroupTail::More(count, scope)) => {
+			Some((stencil_i18n::tr!("core.palette.count_more", count = count), scope))
+		},
+		_ => None,
+	};
 	let label = doc.children(head)[0];
 	ui!(patch doc, head =>
 		<div class="ck-group" class:tn-pl-head={extra.is_some()}>
 			{label}
-			if let Some((more, scope)) = extra {
+			if let Some((more, scope)) = more {
 				if let Some(scope) = scope {
 					<button class="tn-pl-more link"
 						title={stencil_i18n::tr!("core.palette.show_all_value1", value1 = stencil_i18n::Arg::display(&group.to_lowercase()))}
@@ -2491,6 +2686,15 @@ fn group_heading(
 				} else {
 					<span class="tn-pl-more">{more}</span>
 				}
+			} else if matches!(extra, Some(GroupTail::ClearRecent)) {
+				<button class="tn-pl-more link tn-pl-clear-recent" type="button"
+					on:pointerdown={|_, ev| ev.keep_focus()}
+					on:click={move |doc, ev| {
+						ev.stop();
+						doc.emit(ev.current, PaletteAct::ClearRecent);
+					}}>
+					{stencil_i18n::tr!("core.palette.clear_recent")}
+				</button>
 			}
 		</div>
 	);
@@ -2518,6 +2722,15 @@ fn dress(doc: &mut Document, root: NodeId, view: &RowView) {
 	}
 	match &view.dress {
 		Dress::Plain | Dress::Code(_) => {},
+		Dress::File { detail_marks, recent } => {
+			if let Some(sub) = sub.filter(|_| !detail_marks.is_empty()) {
+				doc.set_text(sub, "");
+				stencil_kit::mark_hits(doc, sub, &view.detail, detail_marks);
+			}
+			if let Some(file) = recent {
+				recent_button(doc, root, file.clone());
+			}
+		},
 		Dress::Pane { deck, alert } => {
 			let Some(ic) = doc.children(root).first().copied() else {
 				return;
@@ -2547,8 +2760,16 @@ fn dress(doc: &mut Document, root: NodeId, view: &RowView) {
 				ui!(retain doc, root => <span class="ck-hint">{hint.as_str()}</span>);
 			}
 		},
-		Dress::Space { id, marks } => {
+		Dress::Space { id, color, marks } => {
+			super::tabbar::color(doc, root, *color);
 			if let Some(label_node) = label_node {
+				if color.is_some() {
+					let dot = doc.create(Tag::Span);
+					doc.add_class(dot, "tn-tc");
+					doc.set_attr(dot, "aria-hidden", "true");
+					let first = doc.children(label_node).first().copied();
+					doc.insert_before(label_node, dot, first);
+				}
 				space_state(doc, label_node, *marks);
 			}
 			space_buttons(doc, root, *id, &view.label);
@@ -2625,10 +2846,12 @@ fn space_marks(app: &Tern, id: u64) -> [usize; 3] {
 	use super::deck::Mark;
 	let s = &app.session;
 	let mut counts = [0usize; 3];
-	let tabs = s
-		.space_tabs(id)
-		.into_iter()
-		.flat_map(|i| s.tabs[i].blocks());
+	let tabs = s.space_tabs(id).into_iter().flat_map(|i| {
+		s.tabs[i]
+			.blocks()
+			.into_iter()
+			.chain(s.tabs[i].terminal_glimpse)
+	});
 	let parked = s.park_of(id).into_iter().flat_map(|park| park.cards());
 	for mark in tabs
 		.chain(parked)
@@ -2680,6 +2903,7 @@ fn space_buttons(doc: &mut Document, root: NodeId, id: u64, name: &str) {
 		"core.palette.rename_session_value1",
 		value1 = stencil_i18n::Arg::display(&(super::keymap::chord_label(RENAME)))
 	);
+	let start_folder = Command::SetSessionStartFolder.label();
 	let close = format!("{}  {}", Command::CloseSession.label(), super::keymap::chord_label(CLOSE));
 	ui!(retain doc, root =>
 		<span class="tn-pl-acts" on:pointerdown={|_, ev| ev.keep_focus()}>
@@ -2689,6 +2913,12 @@ fn space_buttons(doc: &mut Document, root: NodeId, id: u64, name: &str) {
 					ev.stop();
 					doc.emit(ev.current, PaletteAct::Rename(id, root));
 				}}><i:pen/></button>
+			<button class="icon-btn cmdk-start-folder" title={start_folder.as_ref()}
+				aria-label={start_folder.as_ref()}
+				on:click={move |doc, ev| {
+					ev.stop();
+					doc.emit(ev.current, PaletteAct::EditStartFolder(id, root));
+				}}><i:folder-open/></button>
 			<button class="icon-btn danger" title={close}
 				aria-label={stencil_i18n::tr!("core.palette.close_name", name = name)}
 				on:click={move |doc, ev| {
@@ -2727,6 +2957,23 @@ fn host_buttons(doc: &mut Document, root: NodeId, id: crate::session::hosts::Hos
 	);
 }
 
+/// Removes a Recent row without opening it or leaving the query.
+fn recent_button(doc: &mut Document, root: NodeId, file: FileRef) {
+	let chord = super::keymap::chord_label(CLOSE);
+	let title = stencil_i18n::tr!("core.palette.remove_from_recent_key", chord = chord.as_str());
+	let name = file.name().to_owned();
+	ui!(retain doc, root =>
+		<span class="tn-pl-acts tn-pl-recent" on:pointerdown={|_, ev| ev.keep_focus()}>
+			<button class="icon-btn tn-pl-forget-recent" type="button" title={title}
+				aria-label={stencil_i18n::tr!("core.palette.remove_from_recent", name = name.as_str())}
+				on:click={move |doc, ev| {
+					ev.stop();
+					doc.emit(ev.current, PaletteAct::ForgetRecent(file.clone()));
+				}}><i:x/></button>
+		</span>
+	);
+}
+
 /// Opens the rename field for session `id` under its row `row`, the palette
 /// staying open under it; ↵ or Esc there gives the keyboard back to the query
 /// field, focused first for that.
@@ -2736,19 +2983,28 @@ fn rename_space(app: &mut Tern, id: u64, row: NodeId) {
 	super::menus::rename_session(app, id, row);
 }
 
+/// Keep the palette open and return focus to its query when the editor closes.
+fn edit_space_start_folder(app: &mut Tern, id: u64, row: NodeId) {
+	if is_open(app) && app.ui.is_attached(row) {
+		let input = app.palette.controller().input;
+		app.ui.focus(input);
+		super::menus::edit_session_start_folder(app, id, row);
+	}
+}
+
 /// Closes session `id` as Close session does ([`super::guard::close`]: a
 /// locked one refuses, Confirm before closing may ask); the list follows.
 fn close_space(app: &mut Tern, id: u64) {
 	super::guard::close(app, super::guard::Target::Space(id));
 }
 
-/// Runs the selected row's keys: a session's [`RENAME`] and [`CLOSE`], and
-/// [`CLOSE`] on a remote host's row in the host switcher, which disconnects
-/// it. Whether `ev` was one of them.
+/// Runs the selected row's keys: editing or closing a session, or
+/// disconnecting a remote host. Returns whether the row handled the key.
 fn row_key(doc: &mut Document, ev: &Event, handle: PaletteHandle, state: &PaletteKeyState) -> bool {
 	let rename = presses(ev, RENAME);
+	let edit_start_folder = presses(ev, EDIT_START_FOLDER);
 	let close = presses(ev, CLOSE);
-	if !rename && !close {
+	if !rename && !edit_start_folder && !close {
 		return false;
 	}
 	let Some(list) = handle.list(doc) else {
@@ -2766,6 +3022,8 @@ fn row_key(doc: &mut Document, ev: &Event, handle: PaletteHandle, state: &Palett
 			crate::view::defer(doc, move |app| {
 				if rename {
 					rename_space(app, id, row);
+				} else if edit_start_folder {
+					edit_space_start_folder(app, id, row);
 				} else {
 					close_space(app, id);
 				}
@@ -2776,12 +3034,15 @@ fn row_key(doc: &mut Document, ev: &Event, handle: PaletteHandle, state: &Palett
 			crate::view::defer(doc, move |app| super::hosts::disconnect(app, id));
 			true
 		},
+		Some(Dress::File { recent: Some(file), .. }) if close => {
+			doc.emit(handle.root, PaletteAct::ForgetRecent(file.clone()));
+			true
+		},
 		_ => false,
 	}
 }
 
-/// Whether `ev` presses `spelled`, a chord as keybinds spell it ([`RENAME`],
-/// [`CLOSE`]).
+/// Whether `ev` presses `spelled`, a chord as keybinds spell it.
 fn presses(ev: &Event, spelled: &str) -> bool {
 	let chord: Shortcut = spelled.parse().expect("palette chords parse");
 	ev.key_press()
@@ -2804,7 +3065,7 @@ fn choose_action(app: &mut Tern, action: Action, how: Option<Where>) {
 	}
 	if let Action::DocSymbol(line, col) = action {
 		if let Some(id) = app.session.focus_id() {
-			super::file::goto(app, id, line, col);
+			super::file::goto(app, id, (line + 1).into(), Some(col + 1));
 		}
 		super::stage::focus_grid(app);
 		return;
@@ -2845,10 +3106,8 @@ fn choose_action(app: &mut Tern, action: Action, how: Option<Where>) {
 			app.session.new_space(Some(query));
 			app.render();
 		},
-		Action::Pane(id) => {
-			app.session.focus(id);
-			app.render();
-		},
+		Action::Pane(id) => Place::Pane(id).go(app),
+		Action::Tab(id) => Place::Tab(id).go(app),
 		Action::Reopen(id) => {
 			app.session.reopen_closed_tab(Some(id));
 			app.render();
@@ -2926,145 +3185,265 @@ fn choose_action(app: &mut Tern, action: Action, how: Option<Where>) {
 	}
 }
 
-/// Starts the Files scope's walk under the focused pane's directory (on
-/// its host), unless one of that directory runs or finished already.
+/// The host and directory the focused pane is working in.
+fn files_root(app: &Tern) -> Option<FileRef> {
+	let pane = app.session.focused()?;
+	// A note has no directory of its own, only the one it was opened from.
+	if let Some(block) = pane.file().filter(|block| !block.is_note()) {
+		return Some(FileRef { host: block.file.host, path: block.file.dir() });
+	}
+	let host = super::git::pane_host(app, pane).ok()?;
+	(!pane.dir.path.is_empty()).then(|| FileRef { host, path: pane.dir.path.clone() })
+}
+
+/// Starts the Files walk when its host or directory changed.
 fn start_walk(app: &mut Tern) {
-	let Some(pane) = app.session.focused() else {
-		return;
-	};
-	let root = pane.file().map_or_else(
-		|| pane.dir.path.clone(),
-		|b| crate::gitinfo::root_of(&b.file.path).unwrap_or_else(|| b.file.dir()),
-	);
-	if app.palette.walk.as_ref().is_some_and(|(r, _)| *r == root) {
+	let root = files_root(app);
+	if app.palette.walk.as_ref().map(|walk| &walk.asked) == root.as_ref() {
 		return;
 	}
-	let source = app.session.source_of(pane.id);
-	let listing = source.walk(&root, false, app.service_wake(Capability::Palette));
 	app.palette.entries.clear();
-	app.palette.walk = Some((root, listing));
+	app.palette.walk = root.and_then(|asked| {
+		let source = if crate::session::hosts::on_this_machine(asked.host) {
+			crate::browse::Source::Local
+		} else {
+			crate::browse::Source::Remote(app.session.files_client(asked.host)?)
+		};
+		let listing = source.walk(&asked.path, false, app.service_wake(Capability::Palette));
+		Some(FileWalk { asked, resolved: None, listing })
+	});
 }
 
 /// Takes what the Files scope's walk found since; re-lists when it grew.
 pub fn poll(app: &mut Tern) {
-	let Some((_, listing)) = app.palette.walk.as_mut() else {
+	let Some(walk) = app.palette.walk.as_mut() else {
 		return;
 	};
-	let (entries, _) = listing.drain();
-	if entries.is_empty() {
+	let (entries, _) = walk.listing.drain();
+	let root_changed = walk.resolved.is_none() && {
+		walk.resolved = walk.listing.root();
+		walk.resolved.is_some()
+	};
+	if entries.is_empty() && !root_changed {
 		return;
 	}
 	app.palette
 		.entries
 		.extend(entries.into_iter().filter(|e| !e.dir));
-	if is_open(app) && app.palette.scope == Scope::Files {
-		refresh(app);
+	if app.palette.scope == Scope::Files {
+		if is_open(app) {
+			refresh(app);
+		}
+		if root_changed {
+			super::phone_search::relist(app);
+		}
 	}
 }
 
-/// How well `query` (`path[:line[:col]]`) matches a file path: the file
-/// name counts most, then the path.
-fn file_score(query: &str, path: &str) -> f64 {
-	let (q, ..) = stencil_editor::file::split_position(query);
-	if q.is_empty() {
-		return 0.0;
+/// Clears the current host and directory's history, even entries filtered out
+/// by the query.
+pub(super) fn clear_recent(app: &mut Tern) {
+	if let Some(walk) = &app.palette.walk {
+		let root = FileRef { host: walk.asked.host, path: walk.root().to_path_buf() };
+		app.files.clear_recent(&root);
 	}
-	let name = path.rsplit('/').next().unwrap_or(path);
-	let on_name = fuzzy(q, name).map_or_default(|m| m.score * 2.0);
-	let on_path = fuzzy(q, path).map_or_default(|m| m.score);
-	on_name.max(on_path)
 }
 
-/// The Files scope's rows: recently opened files first, then the walk's
-/// best matches for the query (its `:line[:col]` kept for the open).
-fn file_items(app: &Tern, query: &str) -> Vec<Item> {
+/// The match that ranks a file: the filename counts more than the path.
+#[derive(Default)]
+struct FileMatch {
+	score: f64,
+	hits:  Vec<usize>,
+	field: Option<Field>,
+}
+
+fn file_match(query: &str, name: &str, path: &str) -> Option<FileMatch> {
+	if query.is_empty() {
+		return Some(FileMatch::default());
+	}
+	let found = |text, field| {
+		let m = fuzzy(query, text).filter(|m| m.score > 0.0)?;
+		Some(FileMatch { score: rate(&m, text, field), hits: m.hits, field: Some(field) })
+	};
+	let leaf = found(name, Field::Label);
+	if name == path || leaf.as_ref().is_some_and(|m| m.score >= FIT) {
+		return leaf;
+	}
+	let full = found(path, Field::Detail);
+	match (leaf, full) {
+		(Some(leaf), Some(full)) if full.score > leaf.score => Some(full),
+		(Some(leaf), _) => Some(leaf),
+		(None, full) => full,
+	}
+}
+
+impl FileMatch {
+	/// Projects the winning match onto the filename and directory text.
+	fn marks(self, detail: &str) -> Highlights {
+		let mut hits = self.hits;
+		if !matches!(self.field, Some(Field::Detail)) {
+			return Highlights { label: hits, detail: Vec::new() };
+		}
+		let n = detail.chars().count();
+		let mut label = hits.split_off(hits.partition_point(|&i| i < n));
+		for i in &mut label {
+			*i -= n;
+		}
+		Highlights { label, detail: hits }
+	}
+}
+
+/// The Files scope's rows: scoped recents, then the walk's best matches.
+/// An explicit path is an open request, not a fuzzy search.
+fn ranked_files(app: &Tern, query: &str) -> Vec<Ranked> {
 	let (q, line, col) = stencil_editor::file::split_position(query);
-	let Some((root, _)) = &app.palette.walk else {
+	if explicit_path(q) {
+		return path_items(app, query)
+			.into_iter()
+			.enumerate()
+			.map(|(i, item)| (item, Highlights::default(), 0.0, i))
+			.collect();
+	}
+	let Some(walk) = &app.palette.walk else {
+		set_targets(app, Vec::new());
 		return Vec::new();
 	};
-	let host = app
-		.session
-		.focus_id()
-		.map_or(crate::session::hosts::LOCAL, crate::session::hosts::host_of);
-	let mut rows: Vec<(&'static str, FileRef, String)> = Vec::new();
+	let root = walk.root();
+	let host = walk.asked.host;
+	let mut rows = Vec::new();
+	let mut targets = Vec::new();
+	let add = |rows: &mut Vec<Ranked>,
+	           targets: &mut Vec<FileTarget>,
+	           group,
+	           file: FileRef,
+	           rel: &str,
+	           matched: FileMatch| {
+		let (prefix, name) = rel.split_at(rel.rfind('/').map_or(0, |i| i + 1));
+		let score = matched.score;
+		let n = targets.len();
+		let item = Item {
+			action: Action::OpenFile(n, false),
+			group:  Cow::Borrowed(group),
+			icon:   file.icon().any(),
+			label:  name.to_owned(),
+			sub:    prefix.to_owned(),
+			keys:   Vec::new(),
+			danger: false,
+		};
+		targets.push((file, line, col));
+		rows.push((item, matched.marks(prefix), score, n));
+	};
 	for file in app.files.recent().iter().filter(|f| f.host == host) {
-		let rel = file
-			.path
-			.strip_prefix(root)
-			.map_or_else(|_| display_path(&file.path), |r| r.to_string_lossy().into_owned());
-		if q.is_empty() || file_score(q, &rel) > 0.0 {
-			rows.push(("Recent", file.clone(), rel));
+		let Some(rel) = crate::pathlink::below(&file.path, root).filter(|path| !path.is_empty())
+		else {
+			continue;
+		};
+		let rel = rel.to_string_lossy();
+		let rel = if rel.contains('\\')
+			&& file
+				.path
+				.to_str()
+				.and_then(crate::pathlink::windows_absolute)
+				.is_some()
+		{
+			Cow::Owned(rel.replace('\\', "/"))
+		} else {
+			rel
+		};
+		let name = rel.rsplit('/').next().unwrap_or(&rel);
+		if let Some(matched) = file_match(q, name, &rel) {
+			add(&mut rows, &mut targets, "Recent", file.clone(), &rel, matched);
 		}
 	}
-	let mut ranked: Vec<(f64, usize)> = app
-		.palette
-		.entries
-		.iter()
-		.enumerate()
-		.filter_map(|(i, e)| {
-			let score = if q.is_empty() {
-				0.0
-			} else {
-				file_score(q, &e.rel)
-			};
-			(q.is_empty() || score > 0.0).then_some((score, i))
-		})
-		.collect();
-	ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-	for &(_, i) in ranked.iter().take(FILE_ROWS) {
-		let entry = &app.palette.entries[i];
-		let file = FileRef { host, path: root.join(&entry.rel) };
-		if !rows.iter().any(|(_, f, _)| *f == file) {
-			rows.push(("Files", file, entry.rel.clone()));
+	let recents = targets.len();
+	let mut append = |entry: &crate::browse::Entry, matched| {
+		let path = entry.under(root);
+		if !targets[..recents]
+			.iter()
+			.any(|(file, ..)| crate::pathlink::below(&file.path, &path).is_some_and(Path::is_empty))
+		{
+			add(&mut rows, &mut targets, "Files", FileRef { host, path }, &entry.rel, matched);
 		}
+	};
+	if q.is_empty() {
+		for entry in app.palette.entries.iter().take(FILE_ROWS) {
+			append(entry, FileMatch::default());
+		}
+	} else {
+		let mut ranked: Vec<_> = app
+			.palette
+			.entries
+			.iter()
+			.enumerate()
+			.filter_map(|(i, e)| Some((file_match(q, e.name(), &e.rel)?, i)))
+			.collect();
+		let order = |a: &(FileMatch, usize), b: &(FileMatch, usize)| {
+			b.0.score.total_cmp(&a.0.score).then(a.1.cmp(&b.1))
+		};
+		if ranked.len() > FILE_ROWS {
+			ranked.select_nth_unstable_by(FILE_ROWS, order);
+			ranked.truncate(FILE_ROWS);
+		}
+		ranked.sort_unstable_by(order);
+		for (matched, i) in ranked {
+			append(&app.palette.entries[i], matched);
+		}
+		rows[..recents].sort_by(|a, b| b.2.total_cmp(&a.2));
 	}
-	let mut targets = Vec::with_capacity(rows.len());
-	let out = rows
-		.into_iter()
-		.enumerate()
-		.map(|(n, (group, file, rel))| {
-			let item = Item {
-				action: Action::OpenFile(n, false),
-				group:  group.into(),
-				icon:   stencil_code::Kind::guess(&file.path).icon().any(),
-				label:  file.name().to_owned(),
-				sub:    rel
-					.rsplit_once('/')
-					.map_or_default(|(d, _)| format!("{d}/")),
-				keys:   Vec::new(),
-				danger: false,
-			};
-			targets.push((file, line, col));
-			item
-		})
-		.collect();
 	set_targets(app, targets);
-	out
+	rows
+}
+
+/// Whether the query asks to open a path rather than search for a name.
+fn explicit_path(path: &str) -> bool {
+	rooted_path(path) || path.starts_with('\\') || path.starts_with("./") || path.starts_with("../")
+}
+
+/// Whether a path can be resolved without the shell's working directory.
+fn rooted_path(path: &str) -> bool {
+	path.starts_with('/')
+		|| path.starts_with("~/")
+		|| crate::pathlink::windows_absolute(path).is_some()
 }
 
 /// "Open …" rows for a query naming a file: `/…`, `~/…`, `./…`, or a path
 /// that exists relative to the focused pane's directory (this machine).
 fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	let (path, line, col) = stencil_editor::file::split_position(query);
-	let explicit = path.starts_with('/')
-		|| path.starts_with("~/")
-		|| path.starts_with("./")
-		|| path.starts_with("../");
+	let explicit = explicit_path(path);
 	if path.is_empty() || (!explicit && !path.contains('.') && !path.contains('/')) {
 		set_targets(app, Vec::new());
 		return Vec::new();
 	}
-	let Some(pane) = app.session.focused() else {
+	let root = files_root(app).or_else(|| {
+		// A shell may be on an unattached SSH hop. Rooted paths still work
+		// on the pane's own host, but its cwd must not be used there.
+		let id = app.session.focus_id().filter(|_| rooted_path(path))?;
+		Some(FileRef { host: crate::session::hosts::host_of(id), path: PathBuf::new() })
+	});
+	let Some(FileRef { host, path: root }) = root else {
+		set_targets(app, Vec::new());
 		return Vec::new();
 	};
-	let host = crate::session::hosts::host_of(pane.id);
-	let home = crate::session::home_dir();
-	let full = match path.strip_prefix("~/") {
-		Some(rest) => home.join(rest),
-		None if Path::new(path).is_absolute() => PathBuf::from(path),
-		None => pane.dir.path.join(path),
+	let local = crate::session::hosts::on_this_machine(host);
+	let home = if local {
+		crate::session::home_dir()
+	} else {
+		PathBuf::from("~")
 	};
-	let exists = if crate::session::hosts::on_this_machine(host) {
+	let path = stencil_termview::pathlink::unescape_path(path);
+	let mut full = PathBuf::new();
+	if local
+		&& Path::new(&*path)
+			.components()
+			.any(|c| c == std::path::Component::ParentDir)
+	{
+		// A symlink before `..` is followed before folding.
+		full = super::file::resolve_at(host, Path::new(&*path), || root);
+	} else {
+		crate::pathlink::resolve_in(&mut full, host, &path, &root, &home);
+	}
+	let exists = if local {
 		std::fs::metadata(&full).is_ok_and(|m| m.is_file())
 	} else {
 		explicit
@@ -3075,6 +3454,7 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	}
 	let file = FileRef { host, path: full };
 	let name = file.name().to_owned();
+	let icon = file.icon().any();
 	let at = line.map_or_default(|l| format!(":{l}"));
 	set_targets(app, vec![(file, line, col)]);
 	let split_key: Shortcut = "cmd+enter".parse().expect("palette chords parse");
@@ -3098,7 +3478,7 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	.map(|(split, label)| Item {
 		action: Action::OpenFile(0, split),
 		group: "Open".into(),
-		icon: Icon::File.any(),
+		icon,
 		label,
 		sub: if exists {
 			String::new()
@@ -3255,7 +3635,7 @@ fn search_items(app: &Tern) -> Vec<Item> {
 			let lines = &file.lines[..file.lines.len().min(room)];
 			let light = light.get_or_init(|| Light::start(&file.path, lines, &app.palette.landed));
 			let path = stencil_files::proto::join(root, file.path.as_bytes());
-			let icon = stencil_code::Kind::guess(&path).icon().any();
+			let icon = stencil_icons::Icon::for_path(&path).any();
 			for line in lines {
 				marks.push(HitMarks {
 					matches: line
@@ -3286,7 +3666,7 @@ fn search_items(app: &Tern) -> Vec<Item> {
 				});
 				targets.push((
 					FileRef { host: *host, path: path.clone() },
-					Some(line.number),
+					Some(line.number.into()),
 					Some(line.column),
 				));
 			}
@@ -3456,7 +3836,7 @@ fn workspace_symbol_items(app: &Tern) -> Vec<Item> {
 		let root = Path::new(root);
 		for sym in &ws.symbols {
 			let path = stencil_files::proto::join(root, sym.path.as_bytes());
-			let icon = stencil_code::Kind::guess(&path).icon().any();
+			let icon = stencil_icons::Icon::for_path(&path).any();
 			let kind_label = sym.symbol.kind.label();
 			let sub = match &sym.symbol.container {
 				Some(container) => {
@@ -3475,7 +3855,7 @@ fn workspace_symbol_items(app: &Tern) -> Vec<Item> {
 			});
 			targets.push((
 				FileRef { host: *host, path },
-				Some(sym.symbol.line + 1),
+				Some((sym.symbol.line + 1).into()),
 				Some(sym.symbol.column + 1),
 			));
 		}
@@ -3529,7 +3909,7 @@ pub(super) fn workspace_symbols_failed(
 
 /// Remembers the file rows' targets (the palette re-lists from scratch on
 /// each render, so the last list's targets are the ones its rows name).
-fn set_targets(app: &Tern, targets: Vec<(FileRef, Option<u32>, Option<u32>)>) {
+fn set_targets(app: &Tern, targets: Vec<FileTarget>) {
 	app.palette.targets.replace(targets);
 }
 
@@ -3715,6 +4095,35 @@ mod tests {
 		assert_eq!(app.session.focus_id(), Some(there), "focused the pane");
 	}
 
+	/// A whole id finds its pane or tab once, whatever session it is in and
+	/// whether or not a tab holds it; part of one finds nothing.
+	#[test]
+	fn an_id_finds_its_pane_or_tab_in_every_session() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		app.session.continue_ids_at((44_165 << 32) | 1);
+		let home = app.session.space;
+		app.session.new_space(Some("deploys".to_owned()));
+		let there = app.session.focus_id().expect("the new session's pane");
+		let tab = app.session.tab().expect("its tab").id;
+		app.session.split(crate::layout::Axis::Row);
+		let parked = app.session.focus_id().expect("the split's pane");
+		assert!(app.session.park_pane(parked));
+		app.session.switch_space(home);
+		super::open(&mut app);
+		for scope in [Scope::All, Scope::Panes] {
+			for (id, action) in
+				[(there, Action::Pane(there)), (tab, Action::Tab(tab)), (parked, Action::Pane(parked))]
+			{
+				let id = id.to_string();
+				let rows = super::find(&mut app, scope, &id);
+				let rows: Vec<_> = rows.iter().map(|f| f.action).collect();
+				assert_eq!(rows, [action], "{scope:?}: {id}");
+				let part = super::find(&mut app, scope, &id[..id.len() - 1]);
+				assert!(part.iter().all(|f| !f.is_place()), "{scope:?}: part of {id}");
+			}
+		}
+	}
+
 	/// ↵ on a session without tabs switches there and stays, though closing
 	/// the palette gave focus back to the terminal it opened over; Escape
 	/// leaves that terminal its focus.
@@ -3755,6 +4164,262 @@ mod tests {
 		assert_eq!(app.session.space, empty, "the chosen session stays shown");
 		assert!(app.session.space_tabs(empty).is_empty(), "and empty");
 		assert_eq!(app.ui.focused(), None, "no pane out of sight has the keys");
+	}
+
+	/// Titles the focused pane and puts it in `dir`.
+	fn set(app: &mut Tern, title: &str, dir: &str) -> Action {
+		let id = app.session.focus_id().expect("a pane");
+		let pane = app.session.pane_mut(id).expect("the pane");
+		pane.title = title.to_owned();
+		pane.dir.path = dir.into();
+		Action::Pane(id)
+	}
+
+	/// A row the query names whole leads one where it starts a word, which
+	/// leads one that holds it anywhere else. Within each, a label leads the
+	/// other fields.
+	#[test]
+	fn rows_go_by_whole_word_and_part_before_field() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let home = app.session.space;
+		let part_title = set(&mut app, "redeploys api", "/srv");
+		// Not the only tab, whose name its session would share.
+		app.session.new_tab();
+		let part_tab = set(&mut app, "run checks", "/srv");
+		app.session.rename_tab(Some("redeploys"));
+		let mut tab = |title, dir| {
+			app.session.new_tab();
+			set(&mut app, title, dir)
+		};
+		tab("run checks", "/srv/theme");
+		let place = tab("run checks", "/srv/deploys");
+		let word_title = tab("deploys watcher", "/srv");
+		let whole_tab = tab("run checks", "/srv");
+		app.session.rename_tab(Some("deploys"));
+		let session = Action::Space(app.session.new_space(Some("Deploys".to_owned())));
+		app.session.switch_space(home);
+		super::open(&mut app);
+
+		let found: Vec<Action> = super::find(&mut app, Scope::All, "deploys")
+			.into_iter()
+			.map(|f| f.action)
+			.filter(|a| matches!(a, Action::Pane(_) | Action::Space(_)))
+			.collect();
+		assert_eq!(found, [session, whole_tab, word_title, place, part_title, part_tab]);
+
+		// A pane's folder isn't its name, however whole, nor a keyword a
+		// command's.
+		let first = super::find(&mut app, Scope::All, "theme")
+			.first()
+			.and_then(|f| f.command());
+		assert_eq!(first, Some(Command::Theme));
+		let theme = super::find(&mut app, Scope::Commands, "theme");
+		let at = |command| {
+			theme
+				.iter()
+				.position(|f| f.command() == Some(command))
+				.expect("the command")
+		};
+		assert!(at(Command::Theme) < at(Command::ToggleAppearance));
+	}
+
+	#[test]
+	fn a_files_whole_name_leads_a_longer_one_and_a_directory() {
+		let score = |q, path: &str| {
+			super::file_match(q, path.rsplit('/').next().unwrap(), path)
+				.unwrap()
+				.score
+		};
+		assert!(score("palette.rs", "app/view/palette.rs") > score("palette.rs", "palette.rs.bak"));
+		assert!(score("palette.rs", "palette.rs.bak") > score("palette.rs", "palette.rs/notes"));
+		assert!(score("config", "tsconfig.json") > score("config", "config/a.rs"));
+	}
+
+	#[test]
+	fn files_find_and_mark_the_relative_path_and_keep_the_requested_position() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut app = Tern::new(Session::new(Settings::default(), dir.path().to_path_buf(), true));
+		super::start_walk(&mut app);
+		app.palette.entries = ["é/src/view.rs", "é/sv/log.txt", "é/s/view.rs"]
+			.into_iter()
+			.map(|rel| crate::browse::Entry { rel: rel.to_owned(), dir: false })
+			.collect();
+		let found = super::find(&mut app, Scope::Files, "sv:12:3");
+		let row = |sub: &str| found.iter().find(|row| row.sub == sub).unwrap();
+		assert_eq!(row("é/src/").detail_marks, [2]);
+		assert_eq!(row("é/src/").marks, [0]);
+		assert_eq!(row("é/sv/").detail_marks, [2, 3]);
+		assert!(row("é/sv/").marks.is_empty());
+		let Action::OpenFile(n, _) = row("é/src/").action else {
+			panic!("no file target")
+		};
+		{
+			let (file, line, col) = &app.palette.targets.borrow()[n];
+			assert_eq!(file.path, dir.path().join("é/src/view.rs"));
+			assert_eq!((*line, *col), (Some(12.into()), Some(3)));
+		}
+		let explicit = super::find(&mut app, Scope::Files, "../other.txt:12");
+		assert_eq!(explicit.len(), 2);
+		assert!(
+			explicit
+				.iter()
+				.all(|row| !row.recent && row.group == "Open")
+		);
+		assert_eq!(
+			app.palette.targets.borrow()[0].0.path,
+			dir.path().parent().unwrap().join("other.txt")
+		);
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn files_open_rooted_paths_without_a_reachable_shell_directory() {
+		let dir = tempfile::tempdir().unwrap();
+		let cwd = dir.path().join("work");
+		std::fs::create_dir(&cwd).unwrap();
+		let mut app = Tern::new(Session::new(Settings::default(), cwd.clone(), true));
+		let plain = dir.path().join("plain.txt");
+		let spaced = dir.path().join("a space.txt");
+		for path in [&plain, &spaced, &cwd.join("relative.txt")] {
+			std::fs::write(path, "existing file").unwrap();
+		}
+		let id = app.session.focus_id().unwrap();
+		app.session.pane_mut(id).unwrap().dir.host = Some("unattached.invalid".into());
+
+		for scope in [Scope::Files, Scope::All] {
+			for (query, expected) in [
+				(format!("{}:2:4", plain.display()), &plain),
+				(format!("{}:2:4", spaced.display()), &spaced),
+				(format!("{}:2:4", spaced.to_string_lossy().replace(' ', r"\ ")), &spaced),
+			] {
+				let rows = super::find(&mut app, scope, &query);
+				let open = rows
+					.iter()
+					.find(|row| matches!(row.action, Action::OpenFile(_, false)))
+					.unwrap();
+				assert!(open.sub.is_empty(), "{query} should open an existing file");
+				let (file, line, col) = &app.palette.targets.borrow()[0];
+				assert_eq!(file.path, *expected);
+				assert_eq!((*line, *col), (Some(2.into()), Some(4)));
+			}
+			let relative = super::find(&mut app, scope, "./relative.txt");
+			assert!(
+				!relative
+					.iter()
+					.any(|row| matches!(row.action, Action::OpenFile(..)))
+			);
+		}
+	}
+
+	#[test]
+	fn recent_files_are_scoped_bounded_and_can_be_forgotten_without_leaving_files() {
+		use super::FileRef;
+
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path().join("work");
+		std::fs::create_dir(&root).unwrap();
+		let file = FileRef::local(root.join("task11.txt"));
+		std::fs::write(&file.path, "").unwrap();
+		let mut app = Tern::new(Session::new(Settings::default(), root.clone(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let outside = FileRef::local(dir.path().join("work-other/task.txt"));
+		for n in 0..12 {
+			app.files
+				.note_recent(&FileRef::local(root.join(format!("task{n}.txt"))));
+		}
+		let found = super::find(&mut app, Scope::Files, "task");
+		assert_eq!(found.len(), 10);
+		assert_eq!(found[0].label, "task11.txt");
+		assert!(!found.iter().any(|row| row.label == "task1.txt"));
+		app.files.note_recent(&outside);
+		let foreign = FileRef { host: 13, path: root.join("from-other-host.txt") };
+		app.files.note_recent(&foreign);
+		assert!(
+			super::find(&mut app, Scope::Files, "")
+				.iter()
+				.all(|row| row.label != "task.txt" && row.label != "from-other-host.txt")
+		);
+
+		super::open_scope(&mut app, Scope::Files);
+		let start = std::time::Instant::now();
+		while app.palette.entries.is_empty() {
+			assert!(start.elapsed().as_secs() < 20, "the walk never listed the file");
+			std::thread::sleep(std::time::Duration::from_millis(1));
+			super::poll(&mut app);
+		}
+		super::set_query(&mut app, "task11");
+		stencil_window::update(&mut app, 500.0);
+		let remove = app.ui.query_all(".tn-pl-forget-recent").unwrap()[0];
+		app.ui.click(remove);
+		app.drain_deferred();
+		assert!(super::is_open(&app));
+		let found = super::find(&mut app, Scope::Files, "task11");
+		assert_eq!(found.len(), 1);
+		assert!(!found[0].recent, "the file is still searchable");
+		assert!(file.path.is_file());
+		super::set_query(&mut app, "task10");
+		stencil_window::update(&mut app, 1_000.0);
+		let clear = app.ui.query_all(".tn-pl-clear-recent").unwrap()[0];
+		app.ui.click(clear);
+		app.drain_deferred();
+		assert!(
+			super::find(&mut app, Scope::Files, "")
+				.iter()
+				.all(|row| !row.recent)
+		);
+		assert_eq!(app.files.recent(), [foreign, outside]);
+	}
+
+	/// A keyword finds a row, but no row by it leads one whose label holds
+	/// the query, or its words' initials.
+	#[test]
+	fn a_label_leads_a_keyword() {
+		let score = |query, label, keyword| {
+			super::rate_row(query, label, [(keyword, super::Field::Keyword)]).map(|(score, _)| score)
+		};
+		assert!(score("view", "Review changes", "") > score("view", "Install ABKit", "web view"));
+		assert!(score("sw", "some-work", "switch") > score("sw", "main", "switch"));
+		assert!(score("docs", "Help", "docs") > score("docs", "Undo close session", ""));
+	}
+
+	/// A pane is found by its tab's name and the place its row shows too,
+	/// but not by a query running across both.
+	#[test]
+	fn panes_are_found_by_their_tabs_name_and_place() {
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let placed = set(&mut app, "fix flaky test", "/srv/atlas");
+		app.session.rename_tab(Some("deploys"));
+		app.session.new_tab();
+		let titled = set(&mut app, "watch atlas deploys", "/srv/ingest");
+		super::open(&mut app);
+
+		for scope in [Scope::All, Scope::Panes] {
+			let mut panes = |query| -> Vec<(Action, bool)> {
+				super::find(&mut app, scope, query)
+					.into_iter()
+					.filter(|f| matches!(f.action, Action::Pane(_)))
+					.map(|f| (f.action, f.marks.is_empty()))
+					.collect()
+			};
+			assert_eq!(panes("deploys"), [(placed, true), (titled, false)], "the tab's name");
+			assert_eq!(panes("atlas"), [(titled, false), (placed, true)], "its directory");
+			assert_eq!(panes("ingest"), [(titled, true)]);
+			assert_eq!(panes("srv").len(), 2, "the folders above, which the rows show");
+			assert_eq!(panes("deploysatlas"), []);
+		}
+
+		// Floating, its row says what it floats over instead.
+		app.session.split(crate::layout::Axis::Row);
+		let floating = set(&mut app, "build log", "/srv/harbor");
+		let found = |app: &mut Tern| {
+			super::find(app, Scope::Panes, "harbor")
+				.iter()
+				.any(|f| f.action == floating)
+		};
+		assert!(found(&mut app));
+		let id = app.session.focus_id().expect("the split pane");
+		assert!(app.session.float(id, None, None));
+		assert!(!found(&mut app), "a place its row doesn't show");
 	}
 
 	/// The Running scope lists the panes of every session where a command

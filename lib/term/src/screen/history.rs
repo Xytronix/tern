@@ -113,9 +113,11 @@ impl Screen {
 	}
 
 	/// Collects any finished background scrollback pack jobs without blocking,
-	/// freeing uncollected `Done` buffers once streaming pauses. Jobs still
-	/// running wake `wake` when they are over, to be collected by another call.
+	/// freeing uncollected `Done` buffers and the rows kept for the next
+	/// synchronized update once streaming pauses. Jobs still running wake
+	/// `wake` when they are over, to be collected by another call.
 	pub(crate) fn poll_history(&mut self, #[cfg(native)] wake: &Wake) {
+		self.vt.frozen_pool = Vec::new();
 		self.scroll.history.poll_ready(
 			#[cfg(native)]
 			wake,
@@ -191,9 +193,14 @@ impl Screen {
 	/// screen's text (link detection) can join the rows.
 	#[must_use]
 	pub fn wrapped(&self, row: u16) -> bool {
-		self
-			.visible_line(usize::from(row))
-			.is_some_and(|line| line.wrapped)
+		self.wrapped_at_range(self.range_row(usize::from(row)))
+	}
+
+	/// Whether range row `row` continues on the next row, including in
+	/// scrollback.
+	#[must_use]
+	pub fn wrapped_at_range(&self, row: i64) -> bool {
+		(row >= 0 || !self.alt_screen()) && self.line_at_range(row).is_some_and(|line| line.wrapped)
 	}
 
 	/// The viewport-relative line, including the rows below it while

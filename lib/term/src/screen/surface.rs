@@ -27,9 +27,12 @@
 //! too, but it goes on its own buffer that a mirroring terminal still
 //! forwards ([`Screen::take_surface_input`]).
 
+#[cfg(native)]
+use std::path::PathBuf;
 use std::{
 	borrow::Cow,
 	sync::{Arc, atomic::Ordering},
+	vec,
 };
 
 use memchr::memmem;
@@ -37,16 +40,20 @@ use serde_json::{Map, Value, json};
 use stencil_encoding::base64::{Engine as _, STANDARD};
 
 use super::Screen;
+#[cfg(native)]
+use super::lens::LensRead;
+#[cfg(any(native, test))]
+use crate::surface::{Document, doc::PreparedOp, wire::Message};
 use crate::{
 	cell::Line,
 	events::Event,
 	surface::{
-		Buffer, DecodedChunk, Document, FrozenSurfaceHeader, Hello, Kind, LiveQuery, MAX_BLOB,
-		MAX_SHEETS, NamedMedia, Program, ProgramFeatures, ProgramSheet, RelayedBlob, Surface,
-		SurfaceBlind, SurfaceEnv, SurfaceFont, SurfaceId, SurfaceMode, SurfaceState, Surfaces,
-		blob_cache, decor_blobs,
-		doc::{FrameNamed, PreparedOp},
-		wire::{self, APC_LIMIT, Joined, Message, MessageRef},
+		Buffer, DecodedChunk, FrozenSurfaceHeader, Hello, Kind, LiveQuery, MAX_BLOB, MAX_SHEETS,
+		NamedMedia, Program, ProgramFeatures, ProgramSheet, RelayedBlob, Surface, SurfaceBlind,
+		SurfaceEnv, SurfaceFont, SurfaceId, SurfaceMode, SurfaceState, Surfaces, blob_cache,
+		doc::FrameNamed,
+		drawn_blobs,
+		wire::{self, APC_LIMIT, Joined, MessageRef},
 	},
 };
 
@@ -149,7 +156,7 @@ impl Screen {
 		std::mem::take(&mut self.tsp.relayed_blobs)
 	}
 
-	/// Takes the blob ids `image` nodes named since the last call that
+	/// Takes the blob ids nodes named since the last call that
 	/// neither the store nor [`crate::Config::blob_cache`] held, each once,
 	/// so a mirror asks its host for them ([`crate::Link::want_blobs`]).
 	pub fn take_missing_blobs(&mut self) -> Vec<String> {
@@ -168,7 +175,7 @@ impl Screen {
 			});
 		}
 		let (mime, bytes) = blob_cache::load(self.config.blob_cache.as_deref()?, id)?;
-		Some(RelayedBlob { id: id.to_owned(), mime, bytes: bytes.into() })
+		Some(RelayedBlob { id: id.to_owned(), mime, bytes })
 	}
 
 	/// The blobs this screen's surfaces name that the store or
@@ -187,39 +194,116 @@ impl Screen {
 			.collect()
 	}
 
-	/// Looks up the blobs `ids` (named by `image` nodes) the store lacks in
-	/// the blob cache: one sent to another of the machine's screens, or
-	/// before a restart. A restore stores what it finds as it is (mirrors
-	/// get the snapshot and look for themselves); otherwise it is taken in
-	/// like a `b` message, so mirrors get it before the frame naming it.
-	/// Ids found nowhere wait for [`Screen::take_missing_blobs`], once; a
-	/// name that is no sha256 never matches a blob and is passed over.
-	fn seek_blobs<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
-		for id in ids {
-			if !blob_cache::is_id(id)
-				|| self.tsp.surfaces.blobs.contains_key(id)
-				|| self.tsp.surfaces.sought.contains(id)
-			{
+	/// Looks up blobs `ids`, which nodes name, or notes them for
+	/// [`Self::take_unread_blobs`] when that would read the disk on the
+	/// thread of a mirror's owner ([`crate::Config::defer_blobs`]).
+	fn seek_blobs(&mut self, ids: Vec<String>) {
+		#[cfg(native)]
+		let on_worker = self.tsp.defer_surface_work;
+		#[cfg(wasm)]
+		let on_worker = false;
+		if self.config.defer_blobs && self.config.blob_cache.is_some() && !on_worker {
+			self.tsp.unread_blobs.extend(ids);
+		} else {
+			self.resolve_blobs(BlobLookup::referenced(ids));
+		}
+	}
+
+	/// Whether blobs wait for [`Self::take_unread_blobs`].
+	pub(crate) const fn has_unread_blobs(&self) -> bool {
+		!self.tsp.unread_blobs.is_empty()
+	}
+
+	/// Takes the ids of the blobs nodes named that are still to be looked up
+	/// ([`crate::Config::defer_blobs`]), for [`Self::read_blobs`].
+	pub(crate) fn take_unread_blobs(&mut self) -> Vec<String> {
+		std::mem::take(&mut self.tsp.unread_blobs)
+	}
+
+	/// Looks up blobs `ids` that [`Self::take_unread_blobs`] gave. The owner
+	/// may have drawn their nodes without them, so those found redraw.
+	pub(crate) fn read_blobs(&mut self, ids: Vec<String>) {
+		if self.outlined {
+			return;
+		}
+		let stored = self.tsp.surfaces.blobs_in;
+		self.resolve_blobs(BlobLookup::referenced(ids));
+		if self.tsp.surfaces.blobs_in != stored {
+			self.open_surfaces_changed();
+		}
+	}
+
+	/// Resolves blobs in stream order. Only one cache read is in flight, so
+	/// even a query naming many large blobs obeys the screen's blob budget.
+	fn resolve_blobs(&mut self, mut lookup: BlobLookup) {
+		while let Some(id) = lookup.ids.next() {
+			match &mut lookup.purpose {
+				BlobPurpose::Query { have, .. } if self.tsp.surfaces.touch_blob(&id) => {
+					have.push(id);
+					continue;
+				},
+				BlobPurpose::Referenced
+					if self.tsp.surfaces.blobs.contains_key(&id)
+						|| self.tsp.surfaces.sought.contains(&id) =>
+				{
+					continue;
+				},
+				_ => {},
+			}
+			if !blob_cache::is_id(&id) {
 				continue;
+			}
+			#[cfg(native)]
+			if self.tsp.defer_surface_work
+				&& let Some(dir) = &self.config.blob_cache
+			{
+				self.tsp.deferred_surface =
+					Some(DeferredSurface::Blob(BlobRead { dir: dir.clone(), id, lookup }));
+				return;
 			}
 			let cached = self
 				.config
 				.blob_cache
 				.as_deref()
-				.and_then(|dir| blob_cache::load(dir, id));
-			match cached {
-				Some((mime, bytes)) if self.tsp.surfaces_restoring => {
-					self
-						.tsp
-						.surfaces
-						.store_blob(id.to_owned(), mime, bytes.into());
-				},
-				Some((mime, bytes)) => self.take_in_blob(id.to_owned(), mime, bytes.into()),
-				None => {
-					self.tsp.surfaces.sought.insert(id.to_owned());
-					self.tsp.missing_blobs.push(id.to_owned());
-				},
+				.and_then(|dir| blob_cache::load(dir, &id));
+			self.resolve_blob(&mut lookup.purpose, id, cached);
+		}
+		if let BlobPurpose::Query { have, loaded } = lookup.purpose {
+			if loaded {
+				self.open_surfaces_changed();
 			}
+			self.surface_reply("r", &json!({"r": "blobs", "have": have}));
+		}
+	}
+
+	/// Stores a cache hit as a relayed blob, except during snapshot replay.
+	/// Only a missing document reference asks the mirror's host for the blob.
+	fn resolve_blob(&mut self, purpose: &mut BlobPurpose, id: String, cached: Option<CachedBlob>) {
+		if let BlobPurpose::Query { have, loaded } = purpose {
+			if cached.is_some() {
+				have.push(id.clone());
+				*loaded = true;
+			} else if self.tsp.surfaces.blobs.contains_key(&id) {
+				// The owner could have supplied it while the cache was read.
+				have.push(id);
+				return;
+			}
+		}
+		match cached {
+			Some((mime, bytes))
+				if matches!(purpose, BlobPurpose::Referenced) && self.tsp.surfaces_restoring =>
+			{
+				self.tsp.surfaces.store_blob(id, mime, bytes);
+			},
+			Some((mime, bytes)) => self.take_in_blob(id, mime, bytes),
+			None
+				if matches!(purpose, BlobPurpose::Referenced)
+					&& !self.tsp.surfaces.blobs.contains_key(&id)
+					&& self.tsp.surfaces.sought.insert(id.clone()) =>
+			{
+				self.tsp.missing_blobs.push(id);
+			},
+			None => {},
 		}
 	}
 
@@ -690,13 +774,7 @@ impl Screen {
 		let blobs: Vec<String> = surface
 			.doc
 			.nodes()
-			.flat_map(|node| {
-				node
-					.prop("blob")
-					.and_then(Value::as_str)
-					.into_iter()
-					.chain(decor_blobs(node.prop("decor")))
-			})
+			.flat_map(|node| drawn_blobs(node.kind(), node.props()))
 			.map(str::to_owned)
 			.collect();
 		if let Some(slot) = self.tsp.surfaces.get_mut(key) {
@@ -704,7 +782,7 @@ impl Screen {
 		} else {
 			self.tsp.surfaces.insert(surface);
 		}
-		self.seek_blobs(blobs.iter().map(String::as_str));
+		self.seek_blobs(blobs);
 		self.events.extend(media.into_iter().map(Event::MediaNamed));
 		self.surface_changed(key);
 		key
@@ -761,7 +839,7 @@ impl Screen {
 		}
 		let media = named_media(surface, key, &named.media);
 		self.touch();
-		self.seek_blobs(named.blobs.iter().map(String::as_str));
+		self.seek_blobs(named.blobs);
 		self.events.extend(media.into_iter().map(Event::MediaNamed));
 		self.surface_changed(key);
 		true
@@ -809,6 +887,25 @@ impl Screen {
 		set
 	}
 
+	/// Sets the text of field `node_id` of a surface a lost program left
+	/// ([`Screen::program_lost`]) to the draft the user had typed there, its
+	/// caret at `cursor` (UTF-16).
+	pub fn keep_lost_draft(&mut self, key: SurfaceId, node_id: &str, text: &str, cursor: usize) {
+		if !self.tsp.surfaces.lost() {
+			return;
+		}
+		let Some(surface) = self.tsp.surfaces.get_mut(key) else {
+			return;
+		};
+		let draft =
+			serde_json::json!({"text": text, "cursor": cursor, "anchor": null, "decor": null});
+		surface
+			.doc
+			.apply_frame(&[serde_json::json!(["set", node_id, draft])], 0);
+		self.touch();
+		self.surface_changed(key);
+	}
+
 	/// The pane's program exited: every open surface closes as if with
 	/// `keep:true` (full-screen ones are discarded, inline and flow ones
 	/// kept), so the dead pane still
@@ -829,6 +926,60 @@ impl Screen {
 		for key in open {
 			self.close_surface(key, true);
 		}
+	}
+
+	/// Closes every surface the program had up, hibernated ones too, keeping
+	/// all it showed ([`Screen::program_lost`]), and stops their clocks
+	/// ([`Surfaces::lost`]). Their paging ends: chunks not loaded can't come
+	/// any more, and the loaded ones must stay. Returns the full-screen ones,
+	/// now inline and without an anchor yet; an empty one is removed.
+	pub(super) fn keep_surfaces(&mut self) -> Vec<SurfaceId> {
+		self.tsp.surfaces.forget_program();
+		self.tsp.surfaces.lost = true;
+		self.tsp.acks.clear();
+		let up: Vec<SurfaceId> = self
+			.tsp
+			.surfaces
+			.list
+			.iter()
+			.filter(|s| !s.closed)
+			.map(Surface::key)
+			.collect();
+		let mut pages = Vec::new();
+		for key in up {
+			let Some(surface) = self.tsp.surfaces.get_mut(key) else {
+				continue;
+			};
+			surface.doc.keep_lost();
+			surface.hibernated = false;
+			surface.closed = true;
+			surface.paged = None;
+			if surface.mode == SurfaceMode::Screen {
+				if surface
+					.doc
+					.get("main")
+					.is_none_or(|main| main.children().is_empty())
+				{
+					self.remove_surface(key);
+					continue;
+				}
+				surface.mode = SurfaceMode::Inline;
+				surface.buffer = Buffer::Main;
+				surface.stands_in = false;
+				pages.push(key);
+			}
+			self.surface_changed(key);
+		}
+		pages
+	}
+
+	/// Anchors `key` on a row of its own below the main screen's text.
+	pub(super) fn anchor_below(&mut self, key: SurfaceId) {
+		let used = self.end_text();
+		(self.vt.top, self.vt.bottom) = (0, self.rows - 1);
+		(self.cursor.row, self.cursor.col, self.cursor.wrap_pending) =
+			(used.saturating_sub(1), 0, false);
+		self.anchor_inline(key);
 	}
 
 	/// The shell printed a prompt (OSC 133;A), so the program is gone and the
@@ -916,25 +1067,66 @@ impl Screen {
 		std::mem::take(&mut self.tsp.input)
 	}
 
-	/// Whether [`Self::feed_yielding`] stashed a large frame for off-lock
-	/// preparation.
-	pub(crate) const fn has_deferred_frame(&self) -> bool {
-		self.tsp.deferred_frame.is_some()
+	/// Defers surface work that would stall a screen lease.
+	#[cfg(native)]
+	pub(crate) fn defer_surface_work<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+		self.tsp.defer_surface_work = true;
+		let result = run(self);
+		self.tsp.defer_surface_work = false;
+		result
 	}
 
-	/// Takes the large frame stashed by [`Self::feed_yielding`], if any.
-	pub(crate) const fn take_deferred_frame(&mut self) -> Option<Message> {
-		self.tsp.deferred_frame.take()
+	/// Whether parsing stopped for work that needs to run off the screen lock.
+	#[cfg(native)]
+	pub(crate) const fn has_deferred_surface(&self) -> bool {
+		self.tsp.deferred_surface.is_some()
 	}
 
-	/// Monotonic generation bumped on RIS (`surfaces_reset`) and as the screen
-	/// becomes an outline ([`Self::outline_surfaces`]).
+	/// Transfers pending surface work to the parser worker.
+	#[cfg(native)]
+	pub(crate) const fn take_deferred_surface(&mut self) -> Option<DeferredSurface> {
+		self.tsp.deferred_surface.take()
+	}
+
+	/// Generation used to discard deferred work after a reset or outline.
+	#[cfg(native)]
 	pub(crate) const fn surface_generation(&self) -> u64 {
 		self.tsp.generation
 	}
 
+	/// Applies the off-lock result, then defers any follow-up cache read.
+	/// Gives back what a reset or outline since `generation` made stale, to
+	/// drop off the lock; a lens read is never stale, as it may hold the end
+	/// of the command.
+	#[cfg(native)]
+	pub(crate) fn apply_prepared_surface(
+		&mut self,
+		prepared: PreparedSurface,
+		generation: u64,
+	) -> Option<PreparedSurface> {
+		if generation != self.tsp.generation && !matches!(prepared, PreparedSurface::Lens(_)) {
+			return Some(prepared);
+		}
+		self.defer_surface_work(|screen| match prepared {
+			PreparedSurface::Frame(frame) => screen.apply_prepared_frame(frame),
+			PreparedSurface::Blob(mut result) => {
+				let redraw =
+					result.cached.is_some() && matches!(result.lookup.purpose, BlobPurpose::Referenced);
+				screen.resolve_blob(&mut result.lookup.purpose, result.id, result.cached);
+				if redraw {
+					// The owner may already have drawn the frame without its blob.
+					screen.open_surfaces_changed();
+				}
+				screen.resolve_blobs(result.lookup);
+			},
+			PreparedSurface::Lens(read) => screen.apply_lens_read(read),
+		});
+		None
+	}
+
 	/// Applies a frame parsed and pre-built off the screen lock by
 	/// [`PreparedSurfaceFrame::prepare`].
+	#[cfg(any(native, test))]
 	pub(crate) fn apply_prepared_frame(&mut self, prepared: PreparedSurfaceFrame) {
 		let _span = tracing::trace_span!("surface_apply_prepared").entered();
 		self.touch();
@@ -978,21 +1170,23 @@ impl Screen {
 		}
 		match joined {
 			Some(Joined::Owned(message)) => {
-				if self.tsp.defer_large_frame
+				#[cfg(native)]
+				if self.tsp.defer_surface_work
 					&& message.verb == "f"
 					&& message.body.len() >= DEFER_FRAME_BYTES
 				{
-					self.tsp.deferred_frame = Some(message);
+					self.tsp.deferred_surface = Some(DeferredSurface::Frame(message));
 					return;
 				}
 				self.surface_message(&message.as_ref());
 			},
 			Some(Joined::Borrowed(message)) => {
-				if self.tsp.defer_large_frame
+				#[cfg(native)]
+				if self.tsp.defer_surface_work
 					&& message.verb == "f"
 					&& message.body.len() >= DEFER_FRAME_BYTES
 				{
-					self.tsp.deferred_frame = Some(message.to_owned());
+					self.tsp.deferred_surface = Some(DeferredSurface::Frame(message.to_owned()));
 					return;
 				}
 				self.surface_message(&message);
@@ -1123,43 +1317,19 @@ impl Screen {
 				self.live_query(query);
 			},
 			Some("blobs") => {
-				let ids: Vec<String> =
-					body
-						.get("ids")
-						.and_then(Value::as_array)
-						.map_or_default(|ids| {
-							ids.iter()
-								.filter_map(Value::as_str)
-								.map(str::to_owned)
-								.collect()
-						});
-				// An id not in memory may be in the blob cache: sent before
-				// (to another screen too), or written there by a program on
-				// this machine (`TERN_BLOB_DIR`).
-				let mut loaded = false;
-				let have: Vec<String> = ids
-					.into_iter()
-					.filter(|id| {
-						if self.tsp.surfaces.touch_blob(id) {
-							return true;
-						}
-						let Some((mime, bytes)) = self
-							.config
-							.blob_cache
-							.as_deref()
-							.and_then(|dir| blob_cache::load(dir, id))
-						else {
-							return false;
-						};
-						self.take_in_blob(id.clone(), mime, bytes.into());
-						loaded = true;
-						true
-					})
-					.collect();
-				if loaded {
-					self.open_surfaces_changed();
-				}
-				self.surface_reply("r", &json!({"r": "blobs", "have": have}));
+				let ids: Vec<_> = body
+					.get("ids")
+					.and_then(Value::as_array)
+					.map_or_default(|ids| {
+						ids.iter()
+							.filter_map(Value::as_str)
+							.map(str::to_owned)
+							.collect()
+					});
+				self.resolve_blobs(BlobLookup {
+					ids:     ids.into_iter(),
+					purpose: BlobPurpose::Query { have: Vec::new(), loaded: false },
+				});
 			},
 			_ => {},
 		}
@@ -1422,6 +1592,7 @@ impl Screen {
 		self.finish_surface_ops(key, sf, seq, errors, named);
 	}
 
+	#[cfg(any(native, test))]
 	fn apply_prepared_surface_ops(&mut self, sf: &str, seq: u64, ops: Option<Vec<PreparedOp>>) {
 		let Some(key) = self.resolve_frame_surface(sf) else {
 			if let Some(ops) = ops {
@@ -1457,7 +1628,7 @@ impl Screen {
 		} else {
 			named_media(surface, key, &named.media)
 		};
-		self.seek_blobs(named.blobs.iter().map(String::as_str));
+		self.seek_blobs(named.blobs);
 		self.events.extend(media.into_iter().map(Event::MediaNamed));
 		for (op, msg) in errors {
 			self.surface_reply("e", &json!({"ev": "error", "sf": sf, "s": seq, "op": op, "msg": msg}));
@@ -1941,8 +2112,12 @@ impl Screen {
 	/// nothing is reported.
 	pub(super) fn surfaces_reset(&mut self) {
 		self.shell.lens = None;
-		self.tsp.generation = self.tsp.generation.wrapping_add(1);
-		self.tsp.deferred_frame = None;
+		self.shell.finished_lens = None;
+		#[cfg(native)]
+		{
+			self.tsp.generation = self.tsp.generation.wrapping_add(1);
+			self.tsp.deferred_surface = None;
+		}
 		for key in self.tsp.surfaces.reset() {
 			self.events.push(Event::SurfaceChanged(key));
 		}
@@ -1961,10 +2136,13 @@ impl Screen {
 	/// each program session and screen surface as it was opened, its document
 	/// empty. Lens blocks and flow output are only their documents. A frame
 	/// put off for a worker, or on it, is of the screen this was: the
-	/// generation tells the worker's from a later one.
+	/// generation tells work for the old screen from work for the new one.
 	pub(super) fn outline_surfaces(&mut self) {
-		self.tsp.generation = self.tsp.generation.wrapping_add(1);
-		self.tsp.deferred_frame = None;
+		#[cfg(native)]
+		{
+			self.tsp.generation = self.tsp.generation.wrapping_add(1);
+			self.tsp.deferred_surface = None;
+		}
 		self.tsp.surfaces.chunks.outline();
 		let gone: Vec<SurfaceId> = self
 			.tsp
@@ -1981,6 +2159,7 @@ impl Screen {
 		self.tsp.acks.clear();
 		self.tsp.relayed_blobs = Vec::new();
 		self.tsp.missing_blobs = Vec::new();
+		self.tsp.unread_blobs = Vec::new();
 	}
 
 	/// Evicts under the retention budget: closed surfaces whole (lens blocks
@@ -2289,7 +2468,7 @@ impl Screen {
 	pub(super) fn restore_surfaces(&mut self, next: u32, bytes: &[u8], resume: bool) {
 		self.tsp.surfaces.alt = self.alt_screen();
 		// Snapshots carry documents, not blobs: the replayed frames look
-		// their images' blobs up in the blob cache (`seek_blobs`).
+		// their images' blobs up in the blob cache (`Self::seek_blobs`).
 		self.tsp.surfaces_restoring = true;
 		self.feed(bytes);
 		self.tsp.surfaces_restoring = false;
@@ -2447,7 +2626,7 @@ impl Screen {
 }
 
 /// Whether `line` holds nothing: no text, anchor or prompt bar.
-fn holds_nothing(line: &Line) -> bool {
+pub(super) fn holds_nothing(line: &Line) -> bool {
 	line.surface.is_none() && has_no_text_or_bar(line)
 }
 
@@ -2480,11 +2659,84 @@ pub(super) struct Anchored {
 	pub(super) size:          (usize, usize),
 }
 
+type CachedBlob = (String, Arc<[u8]>);
+
+enum BlobPurpose {
+	Referenced,
+	Query { have: Vec<String>, loaded: bool },
+}
+
+struct BlobLookup {
+	purpose: BlobPurpose,
+	ids:     vec::IntoIter<String>,
+}
+
+impl BlobLookup {
+	fn referenced(ids: Vec<String>) -> Self {
+		Self { purpose: BlobPurpose::Referenced, ids: ids.into_iter() }
+	}
+}
+
+/// One cache read and the remaining references or query it belongs to.
+#[cfg(native)]
+pub(crate) struct BlobRead {
+	dir:    PathBuf,
+	id:     String,
+	lookup: BlobLookup,
+}
+
+/// A cache read result ready to deliver under the screen lock.
+#[cfg(native)]
+pub(crate) struct ReadBlob {
+	id:     String,
+	cached: Option<CachedBlob>,
+	lookup: BlobLookup,
+}
+
+/// Surface work that must not keep the screen locked.
+#[cfg(native)]
+pub(crate) enum DeferredSurface {
+	/// Decode and pre-build a large TSP frame.
+	Frame(Message),
+	/// Read and validate a cached blob.
+	Blob(BlobRead),
+	/// Have a command lens read a long output.
+	Lens(LensRead),
+}
+
+#[cfg(native)]
+impl DeferredSurface {
+	/// Completes the deferred operation without accessing the screen.
+	pub(crate) fn prepare(self) -> PreparedSurface {
+		match self {
+			Self::Frame(frame) => PreparedSurface::Frame(PreparedSurfaceFrame::prepare(frame)),
+			Self::Blob(BlobRead { dir, id, lookup }) => {
+				let cached = blob_cache::load(&dir, &id);
+				PreparedSurface::Blob(ReadBlob { id, cached, lookup })
+			},
+			Self::Lens(read) => PreparedSurface::Lens(read.prepare()),
+		}
+	}
+}
+
+/// A deferred operation ready to apply to the screen.
+#[cfg(native)]
+pub(crate) enum PreparedSurface {
+	/// Decoded frame with pre-built subtrees.
+	Frame(PreparedSurfaceFrame),
+	/// Cache hit or miss.
+	Blob(ReadBlob),
+	/// Capture whose lens read its output.
+	Lens(LensRead),
+}
+
 /// Minimum JSON body size (bytes) of a TSP `f` message that the background
 /// parser defers for off-lock JSON decode and subtree pre-building.
+#[cfg(native)]
 const DEFER_FRAME_BYTES: usize = 4096;
 
 /// A TSP `f` (frame) message parsed from JSON and pre-built off-lock.
+#[cfg(any(native, test))]
 pub(crate) enum PreparedSurfaceFrame {
 	/// JSON decoding failed (`malformed f body: …`).
 	Malformed { bytes: usize, error: String },
@@ -2494,6 +2746,7 @@ pub(crate) enum PreparedSurfaceFrame {
 	Frame { sf: String, seq: u64, ops: Option<Vec<PreparedOp>> },
 }
 
+#[cfg(any(native, test))]
 impl PreparedSurfaceFrame {
 	/// Parses JSON and pre-builds `add` subtrees without touching `Screen`.
 	pub(crate) fn prepare(message: Message) -> Self {
@@ -2522,6 +2775,7 @@ impl PreparedSurfaceFrame {
 
 /// Drops unused pre-built ops off the screen lock when their target surface
 /// vanished before apply.
+#[cfg(any(native, test))]
 fn discard_prepared_ops(ops: Vec<PreparedOp>) {
 	#[cfg(native)]
 	if !ops.is_empty() {
@@ -2547,20 +2801,14 @@ fn queue_ack(acks: &mut Vec<(SurfaceId, u64)>, s: &Surface, seq: u64) {
 /// Collects blobs and media node ids from a wire subtree (used when loading
 /// or splicing frozen/paged transcript chunks outside `apply_frame`).
 fn collect_wire_named(node: &Value, out: &mut FrameNamed) {
-	let kind = node.get("k").and_then(Value::as_str);
-	let props = node.get("p");
-	if kind == Some(Kind::Image.as_str())
-		&& let Some(blob) = props.and_then(|p| p.get("blob")).and_then(Value::as_str)
-	{
-		out.blobs.push(blob.to_owned());
-	}
-	if (kind == Some(Kind::Editor.as_str()) || kind == Some(Kind::Input.as_str()))
-		&& let Some(props) = props
+	let kind = node.get("k").and_then(Value::as_str).and_then(Kind::parse);
+	if let Some(kind) = kind
+		&& let Some(props) = node.get("p").and_then(Value::as_object)
 	{
 		out.blobs
-			.extend(decor_blobs(props.get("decor")).map(str::to_owned));
+			.extend(drawn_blobs(kind, props).map(str::to_owned));
 	}
-	if kind == Some(Kind::Media.as_str())
+	if kind == Some(Kind::Media)
 		&& let Some(id) = node.get("id").and_then(Value::as_str)
 	{
 		out.media.push(Arc::from(id));

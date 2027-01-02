@@ -330,13 +330,22 @@ impl App {
 		self.agent.quota = super::Quota::default();
 		self.agent.client = Some(client);
 		self.agent.spec = Some(spec);
-		let request = acp::InitializeRequest::new(ProtocolVersion::V1)
-			.client_capabilities(client_caps(self.launch.host_tools))
-			.client_info(
-				acp::Implementation::new("tern", self.launch.tern_version.clone())
-					.title("Tern".to_owned()),
-			);
-		self.request(acp::AGENT_METHOD_NAMES.initialize, &request, Pending::Initialize);
+		let mut request = params(
+			&acp::InitializeRequest::new(ProtocolVersion::V1)
+				.client_capabilities(client_caps(self.launch.host_tools))
+				.client_info(
+					acp::Implementation::new("tern", self.launch.tern_version.clone())
+						.title("Tern".to_owned()),
+				),
+		);
+		// Asks for `cursor_update`s ([`ext::Cursor`]). The schema crate has no
+		// field for it yet.
+		request["clientCapabilities"]["session"]["cursors"] = json!({});
+		self.send(Request {
+			what:   Pending::Initialize,
+			method: acp::AGENT_METHOD_NAMES.initialize,
+			params: request,
+		});
 	}
 
 	/// The `_meta` every session request carries: for Claude, the messages
@@ -381,7 +390,8 @@ impl App {
 		self.requests.issue(client, request);
 	}
 
-	/// Respawns the agent and reopens the session it had.
+	/// Respawns the agent, installing its adapter again when that is gone, and
+	/// reopens the session it had.
 	pub(super) fn restart(&mut self) {
 		self.launch.start = self
 			.session
@@ -389,6 +399,13 @@ impl App {
 			.take()
 			.map_or(Start::New, |id| Start::Resume(id.0.to_string()));
 		self.agent.init = None;
+		// An installed adapter of another version still restarts: another chat
+		// may have updated it since this one started.
+		if self.install_target().is_some()
+			&& install::installed(&self.launch.agent.id, &self.launch.dirs).is_none()
+		{
+			return self.install_or_spawn();
+		}
 		self.spawn();
 	}
 

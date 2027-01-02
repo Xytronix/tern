@@ -134,7 +134,7 @@
 mod clip;
 mod markdown;
 
-use std::{borrow::Cow, cmp::Ordering, ops::Range, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::OnceCell, cmp::Ordering, ops::Range, rc::Rc, sync::Arc};
 
 use serde_json::{Value, json};
 use stencil_hash::HashMap;
@@ -148,8 +148,8 @@ use stencil_textbuf::{
 	trigger::{self, Start},
 };
 use stencil_ui::{
-	Document, EditCommand, Event, EventKind, FieldLine, HostText, InlineStyle, NodeId, NodeKind,
-	PointerButton, ScrollbarPolicy, SvgElement, Tag, TextPos,
+	Atom, Document, EditCommand, Event, EventKind, FieldLine, HostText, InlineStyle, NodeId,
+	NodeKind, PointerButton, ScrollbarPolicy, SvgElement, Tag, TextPos,
 	css::{Length, Property as P, Transform},
 	gfx,
 	input::{Preedit, selection_range},
@@ -177,26 +177,28 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decor {
 	/// Start (UTF-16 offset, inclusive).
-	pub from:      usize,
+	pub from:         usize,
 	/// End (UTF-16 offset, exclusive).
-	pub to:        usize,
+	pub to:           usize,
 	/// Span style tokens.
-	pub s:         String,
+	pub s:            String,
 	/// Span effect (`shimmer`, `pulse`) or empty.
-	pub fx:        String,
+	pub fx:           String,
+	/// Icon drawn over the decoration's first Unicode scalar when available.
+	pub leading_icon: Option<Arc<str>>,
 	/// The image blob the range stands for: a native copy copies it
 	/// ([`Copied`]).
-	pub blob:      Option<String>,
+	pub blob:         Option<String>,
 	/// Explicit indivisibility; absent means the old phone heuristic may apply.
-	pub atom:      Option<bool>,
+	pub atom:         Option<bool>,
 	/// Structured `RichText` payload, copied without interpreting it.
-	pub rich_atom: Option<Value>,
+	pub rich_atom:    Option<Value>,
 	/// Plain-text clipboard fallback for the range.
-	pub plain:     Option<String>,
-	/// What a click on the range opens: a skill chip's `SKILL.md`.
-	pub href:      Option<String>,
+	pub plain:        Option<String>,
+	/// What a click on the range opens ([`atom_href`]).
+	pub href:         Option<String>,
 	/// Whether a click opens this pasted-text atom for editing.
-	pub paste:     bool,
+	pub paste:        bool,
 }
 
 impl Decor {
@@ -207,11 +209,7 @@ impl Decor {
 		let atom = p.bool("atom");
 		let rich_atom = p.get("richAtom").filter(|atom| atom.is_object());
 		let plain = p.str("plain");
-		let href = rich_atom
-			.filter(|atom| atom.get("type").and_then(Value::as_str) == Some("skill"))
-			.and_then(|atom| atom.get("path")?.as_str())
-			.filter(|path| !path.is_empty())
-			.map(str::to_owned);
+		let href = rich_atom.and_then(atom_href).map(str::to_owned);
 		let paste = plain.is_some()
 			&& rich_atom.is_some_and(|atom| atom.get("type").and_then(Value::as_str) == Some("paste"));
 		if from >= to
@@ -225,6 +223,10 @@ impl Decor {
 			to,
 			s: p.str("s").unwrap_or_default().to_owned(),
 			fx: p.str("fx").unwrap_or_default().to_owned(),
+			leading_icon: p
+				.str("leadingIcon")
+				.filter(|s| !s.is_empty())
+				.map(Arc::from),
 			blob: p.str("blob").map(str::to_owned),
 			atom,
 			rich_atom: rich_atom.cloned(),
@@ -244,6 +246,9 @@ impl Decor {
 		}
 		if !self.fx.is_empty() {
 			map.insert("fx".into(), Value::String(self.fx.clone()));
+		}
+		if let Some(icon) = &self.leading_icon {
+			map.insert("leadingIcon".into(), Value::from(icon.as_ref()));
 		}
 		if let Some(blob) = &self.blob {
 			map.insert("blob".into(), Value::String(blob.clone()));
@@ -322,13 +327,15 @@ pub enum Piece {
 	/// A run of text with one look.
 	Text {
 		/// Byte range in the text.
-		range:    Range<usize>,
+		range:        Range<usize>,
 		/// Style tokens of the decorations covering it (space-separated).
-		s:        String,
+		s:            String,
 		/// Effect of the last decoration covering it that has one.
-		fx:       String,
+		fx:           String,
+		/// Icon at the start of this run, never repeated after a split.
+		leading_icon: Option<Arc<str>>,
 		/// Inside the selection.
-		selected: bool,
+		selected:     bool,
 	},
 	/// The caret (exactly once).
 	Caret,
@@ -374,18 +381,35 @@ pub fn pieces(text: &str, cursor: usize, anchor: Option<usize>, decor: &[Decor])
 	}
 	cuts.sort_unstable();
 	cuts.dedup();
+	let mut starts: Vec<usize> = (0..spans.len()).collect();
+	starts.sort_by_key(|&i| spans[i].0.start);
+	let mut starts = starts.into_iter().peekable();
+	// The decorations over the run at hand, in `decor` order.
+	let mut covering: Vec<usize> = Vec::new();
 	let mut out = Vec::new();
 	for &[a, b] in cuts.array_windows() {
 		if a == caret {
 			out.push(Piece::Caret);
 		}
-		let covering = spans
-			.iter()
-			.filter(|(r, _)| r.start <= a && r.end >= b)
-			.map(|(_, d)| *d);
+		// Whether a chat's link starts or ends here.
+		let mut link_edge = false;
+		covering.retain(|&i| {
+			let (r, d) = &spans[i];
+			let covers = r.end > a;
+			link_edge |= !covers && d.href.is_some();
+			covers
+		});
+		while let Some(i) = starts.next_if(|&i| spans[i].0.start == a) {
+			link_edge |= spans[i].1.href.is_some();
+			covering.insert(covering.partition_point(|&other| other < i), i);
+		}
 		let mut s = String::new();
 		let mut fx = String::new();
-		for d in covering {
+		let mut leading_icon = None;
+		for (r, d) in covering.iter().map(|&i| &spans[i]) {
+			if r.start == a && d.leading_icon.is_some() {
+				leading_icon.clone_from(&d.leading_icon);
+			}
 			if !d.s.is_empty() {
 				if !s.is_empty() {
 					s.push(' ');
@@ -397,15 +421,18 @@ pub fn pieces(text: &str, cursor: usize, anchor: Option<usize>, decor: &[Decor])
 			}
 		}
 		let selected = sel.as_ref().is_some_and(|r| r.start <= a && r.end >= b);
-		if let Some(Piece::Text { range, s: ps, fx: pfx, selected: psel }) = out.last_mut()
+		if leading_icon.is_none()
+			&& let Some(Piece::Text { range, s: ps, fx: pfx, selected: psel, .. }) = out.last_mut()
 			&& *ps == s
 			&& *pfx == fx
 			&& *psel == selected
+			// Equally styled neighbours can still open different chats.
+			&& !link_edge
 		{
 			range.end = b;
 			continue;
 		}
-		out.push(Piece::Text { range: a..b, s, fx, selected });
+		out.push(Piece::Text { range: a..b, s, fx, leading_icon, selected });
 	}
 	if caret == text.len() {
 		out.push(Piece::Caret);
@@ -541,9 +568,16 @@ struct Ed {
 	/// The program's ghost (a suffix it suggests at its caret) as last
 	/// sent; none for a secret.
 	ghost:      String,
+	/// A key accepting the ghost went to the program, which has changed
+	/// neither it nor the text since ([`take_suggestion`]).
+	accepted:   bool,
 	/// The text and caret expected once the program reads the input sent
 	/// to it ([`editing::Predict`]).
 	predict:    Predict,
+	/// A whole-field edit sent over a wake checkpoint. Unlike ordinary
+	/// typing this can replace any text and leave the caret anywhere.
+	/// `Some(true)` is a predicted submission, not a recoverable edit.
+	replay_end: Option<bool>,
 	/// What the user edited while the program's link was lost
 	/// ([`go_offline`]), drawn in place of the program's text until the
 	/// program shows it ([`resend`]).
@@ -581,6 +615,9 @@ struct Ed {
 	/// Where the caret is drawn: its offset from the text flow's padding
 	/// box (layout px, [`place_caret`]).
 	at:         Vec2,
+	/// The translation written on the caret for it: [`Self::at`] in the
+	/// flow's CSS px, which change with its zoom too.
+	shift:      Vec2,
 	/// Where the caret was last scrolled into view ([`scroll_to`]).
 	revealed:   Option<Revealed>,
 	/// The IME composition drawn at the caret ([`compose`]).
@@ -720,6 +757,10 @@ struct Run {
 	/// Its length in bytes.
 	len:   usize,
 }
+/// An editor's [`runs`], read once for all the ops of one [`accepts`] pass:
+/// a long draft has thousands.
+#[derive(Default)]
+pub struct TextRuns(OnceCell<Option<Vec<Run>>>);
 
 /// A misspelled word drawn in an editor (a `typo` decoration) and its
 /// replacement guesses, for a context menu ([`crate::View::misspelling_at`]).
@@ -956,10 +997,39 @@ impl Ed {
 		self.predict.clear();
 	}
 
-	fn expire_prediction(&mut self, now: f64) {
-		if self.predict.expired(now) {
+	/// Input of unknown effect went to the program
+	/// ([`editing::Predict::hold`]).
+	fn hold(&mut self) {
+		let (Some(d), false) = (&self.drawn, self.masked()) else {
+			return;
+		};
+		let reported = self.reported;
+		self
+			.predict
+			.hold(|| Echo { text: d.text.clone(), cursor: reported });
+	}
+
+	/// Input that leaves nothing to expect went to the program
+	/// ([`editing::Predict::forwarded`]).
+	fn forwarded(&mut self) {
+		let (Some(d), false) = (&self.drawn, self.masked()) else {
 			self.clear_prediction();
+			return;
+		};
+		if self.predict.has_splices() {
+			self.sel = None;
 		}
+		let reported = self.reported;
+		self
+			.predict
+			.forwarded(|| Echo { text: d.text.clone(), cursor: reported });
+	}
+
+	fn expire_prediction(&mut self, now: f64) {
+		if self.predict.expired(now) && self.predict.has_splices() {
+			self.sel = None;
+		}
+		self.predict.expire(now);
 	}
 
 	/// Maps a caret in the text the program will hold back to its drawing.
@@ -1253,13 +1323,37 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	}
 	let ui = &mut *cx.ui;
 	let p = Props(node.props());
-	// Edited while the program's link was lost: the draft draws in place of
-	// the program's text until the program shows it ([`resend`]).
-	let unsent = m
-		.get::<Ed>()
-		.and_then(|ed| ed.unsent.as_ref())
-		.map(|u| u.draft.clone());
-	let text = unsent
+	let ed = m.state::<Ed>();
+	// A wake replay draws in place of the checkpoint, but only while the
+	// program still reports that checkpoint. Match later typing against
+	// the real echo once it arrives, not against this local drawing.
+	let replay = if ed.replay_end.is_some() && focused && prompt {
+		let text = node.text();
+		let len = len16(text);
+		let cursor = utf16_boundary(text, p.count("cursor").unwrap_or(len).min(len));
+		ed.predict.first_over(text, cursor, ui.now)
+	} else {
+		None
+	};
+	if replay.is_none() {
+		ed.replay_end = None;
+	}
+	let unsent = ed.unsent.is_some();
+	let queued = cx
+		.st
+		.editing
+		.queued
+		.as_deref()
+		.filter(|(id, _)| id == node.id())
+		.map(|(_, e)| e);
+	let draft = ed
+		.unsent
+		.as_ref()
+		.map(|u| &u.draft)
+		.or(queued)
+		.or(replay)
+		.cloned();
+	let text = draft
 		.as_ref()
 		.map_or_else(|| node.text(), |d| d.text.as_str());
 	let readonly = p.flag("readonly");
@@ -1295,7 +1389,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	};
 	ui.toggle_class(el, "focused", focused);
 	ui.toggle_class(el, "readonly", readonly);
-	ui.toggle_class(el, "unsent", unsent.is_some());
+	ui.toggle_class(el, "unsent", unsent);
 	ui.set_attr(el, "role", "textbox");
 	ui.set_attr(el, "aria-multiline", if multi { "true" } else { "false" });
 	if readonly {
@@ -1320,13 +1414,13 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	} else {
 		ui.set_attr(el, "aria-placeholder", placeholder_text);
 	}
-	let cursor = unsent
+	let cursor = draft
 		.as_ref()
 		.map_or_else(|| p.count("cursor").unwrap_or(usize::MAX), |d| d.cursor);
-	let anchor = p.count("anchor").filter(|_| unsent.is_none());
+	let anchor = p.count("anchor").filter(|_| draft.is_none());
 	let len = len16(text);
 	// The program's decorations mark its own text, not a draft's.
-	let decor: Vec<_> = if unsent.is_some() {
+	let decor: Vec<_> = if draft.is_some() {
 		Vec::new()
 	} else {
 		p.arr("decor")
@@ -1383,7 +1477,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	// program focuses: input sent to this one went elsewhere.
 	if ed.masked() || !focused {
 		ed.clear_prediction();
-	} else {
+	} else if ed.replay_end.is_none() {
 		ed.predict.reconcile(text, cursor, ui.now);
 	}
 	if edited {
@@ -1411,10 +1505,12 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	ed.anchor = anchor.map(|_| shown_sel.anchor);
 	ed.modal = mode.is_some() || readonly;
 	ed.prompt = prompt;
-	ed.ghost.clear();
-	if !secret {
-		ed.ghost.push_str(p.str("ghost").unwrap_or_default());
+	let ghost = p.str("ghost").filter(|_| !secret).unwrap_or_default();
+	if edited || ed.ghost != ghost {
+		ed.accepted = false;
 	}
+	ed.ghost.clear();
+	ed.ghost.push_str(ghost);
 	// Atom boundaries can change without changing the styled runs.
 	let atom = |d: &Decor| (d.atom == Some(true)).then_some((d.from, d.to));
 	if ed.geom.is_some()
@@ -1592,6 +1688,25 @@ pub fn is_blank(ui: &Document, m: &Mounted) -> bool {
 	})
 }
 
+/// Takes the suggestion editor `m` draws in an empty field, for a key that
+/// accepts it: true once, until the program changes its text or ghost.
+///
+/// Never over text (the program's, typed ahead of it or composed), nor in a
+/// field edited modally or not at all.
+pub fn take_suggestion(m: &mut Mounted) -> bool {
+	if m.get::<Ed>().is_none() {
+		return false;
+	}
+	let ed = m.state::<Ed>();
+	let shown = !ed.modal
+		&& !ed.accepted
+		&& ed.drawn.as_ref().is_some_and(|d| {
+			d.text.is_empty() && d.ahead.is_empty() && d.preedit.is_none() && !d.ghost.is_empty()
+		});
+	ed.accepted |= shown;
+	shown
+}
+
 /// Whether editor `m` keeps `op` from its program ([`Ahead`]): text typed
 /// while its `typeahead` prop is set (no line breaks or other control
 /// characters, which go as a paste), and ⌫ while it holds kept text.
@@ -1693,6 +1808,15 @@ fn queue_prefix(text: &str, decor: &[Decor]) -> Option<Range<usize>> {
 	(marked && (text.starts_with("->") || text.starts_with("=>"))).then_some(0..2)
 }
 
+/// Whether `node` is an editor for a prompt written in Markdown: its composer
+/// takes one ([`stencil_term::surface::part::in_markdown_composer`]) and its
+/// draft is not code of its own (`lang`).
+pub fn takes_markdown_prompt(doc: &TermDoc, node: &Node) -> bool {
+	node.kind() == Kind::Editor
+		&& Props(node.props()).str("lang").is_none_or(str::is_empty)
+		&& stencil_term::surface::part::in_markdown_composer(doc, node)
+}
+
 /// Whether this editor requests Markdown drawing, directly or on its container.
 fn in_composer(doc: &TermDoc, node: &Node) -> bool {
 	let mut at = Some(node);
@@ -1711,8 +1835,9 @@ fn in_composer(doc: &TermDoc, node: &Node) -> bool {
 /// Whether native editing applies `op` to editor `m` now.
 ///
 /// Uses the same motion and selection rules as [`edit`], `local` as there.
-pub fn accepts(ui: &Document, m: &Mounted, op: Op<'_>, local: bool) -> bool {
-	edit_plan(ui, m, op, local).is_some()
+/// `text_runs` is shared by the ops asked about while nothing changes.
+pub fn accepts(ui: &Document, m: &Mounted, op: Op<'_>, local: bool, text_runs: &TextRuns) -> bool {
+	edit_plan(ui, m, op, local, text_runs).is_some()
 }
 
 /// Plan against the program's expected text and caret. Input dispatch needs
@@ -1722,16 +1847,24 @@ fn edit_plan(
 	m: &Mounted,
 	op: Op<'_>,
 	local: bool,
+	text_runs: &TextRuns,
 ) -> Option<(Plan, Option<Sel>, Option<f32>)> {
 	let ed = m.get::<Ed>().filter(|ed| !ed.modal)?;
 	let d = ed.drawn.as_ref()?;
 	let flow = ed.text?;
+	// The program breaks the line where its caret is; one planned here on a
+	// caret about to move would land elsewhere.
+	if !local && op == Op::Command(EditCommand::InsertNewline) && ed.predict.unconfirmed(ui.now) {
+		return None;
+	}
 	let (text, cursor) = ed.state(ui.now)?;
 	let current = !ui.styles().dirty && !ui.layout().dirty && d.text == text;
 	let mut goal = ed.goal;
 	let mut drawn_at = |at, m| {
-		let runs = current.then(|| runs(ui, flow, d)).flatten();
-		drawn(ui, flow, runs.as_deref(), text, at, m, &mut goal)
+		let runs = current
+			.then(|| text_runs.0.get_or_init(|| runs(ui, flow, d)).as_deref())
+			.flatten();
+		drawn(ui, flow, runs, text, at, m, &mut goal)
 	};
 	let sel = ed.sel_for(text, op, cursor, ui.now, &mut drawn_at);
 	let plan = ed.plan(text, cursor, sel, op, ui.now, drawn_at, local)?;
@@ -1754,7 +1887,7 @@ pub fn edit(
 	op: Op<'_>,
 	local: bool,
 ) -> Option<Edited> {
-	let (plan, sel, goal) = edit_plan(ui, m, op, local)?;
+	let (plan, sel, goal) = edit_plan(ui, m, op, local, &TextRuns::default())?;
 	let el = m.el;
 	let now = ui.now;
 	let ed = m.state::<Ed>();
@@ -1827,6 +1960,11 @@ pub fn go_offline(m: &mut Mounted, now: f64) -> bool {
 	if ed.masked() || ed.predict.expired(now) {
 		return false;
 	}
+	// A submission clearing the prompt isn't an edit to resend over a
+	// draft the program still holds. Later typing is a real edit.
+	if ed.replay_end == Some(true) && !ed.predict.has_splices() {
+		return false;
+	}
 	let Some(draft) = ed.predict.newest().cloned() else {
 		return false;
 	};
@@ -1859,6 +1997,29 @@ pub fn unsent(m: &Mounted) -> bool {
 pub fn holds_input(m: &Mounted) -> bool {
 	m.get::<Ed>()
 		.is_some_and(|ed| ed.unsent.is_some() || !ed.ahead.kept.is_empty())
+}
+
+/// Takes the input editor `m` holds ([`holds_input`]) as the text and caret
+/// (UTF-16) it draws with it; `None` without any and for a secret field's,
+/// which is dropped.
+pub fn take_draft(m: &mut Mounted) -> Option<(String, usize)> {
+	if !holds_input(m) {
+		return None;
+	}
+	let ed = m.state::<Ed>();
+	let ahead = std::mem::take(&mut ed.ahead);
+	let (Echo { mut text, cursor }, typed) = if let Some(Unsent { draft, .. }) = ed.unsent.take() {
+		// What went out already is part of the draft.
+		(draft, ahead.kept)
+	} else {
+		let text = ed.drawn.as_ref().map_or_default(|d| d.text.clone());
+		(Echo { text, cursor: ed.cursor }, ahead.shown())
+	};
+	if ed.secret.is_some() {
+		return None;
+	}
+	text.insert_str(utf16_to_byte(&text, cursor), &typed);
+	Some((text, cursor + typed.encode_utf16().count()))
 }
 
 /// The `edit` event bringing editor `m`'s program (node `id`, its text
@@ -1897,6 +2058,29 @@ pub fn resend(m: &mut Mounted, id: &str, program: &str, now: f64) -> Option<Valu
 	Some(edit_event(id, program, (0, len), &unsent.draft.text, cursor))
 }
 
+/// Keep the replay in the normal echo queue, but draw it as a replacement
+/// (not a splice over the old caret, nor an offline draft to resend).
+pub fn replayed(m: &mut Mounted, draft: Option<String>, cursor: usize, typed: &[String]) {
+	let ed = m.state::<Ed>();
+	ed.clear_prediction();
+	ed.replay_end = Some(draft.is_none());
+	let text = draft.unwrap_or_default();
+	let cursor = byte_to_utf16(&text, cursor.min(text.len()));
+	ed.expect(Echo { text, cursor }, None);
+	for text in typed {
+		let Some(base) = ed.predict.newest() else {
+			break;
+		};
+		ed.expect_edit(base.typed(text), base.cursor, base.cursor, len16(text));
+	}
+}
+
+/// Submission or expiry retired the replay outside the render pass.
+pub fn replay_finished(m: &Mounted) -> bool {
+	m.get::<Ed>()
+		.is_some_and(|ed| ed.replay_end.is_some() && ed.predict.newest().is_none())
+}
+
 /// The host wrote `sent` to editor `m`'s program at its caret; whether the
 /// drawing changed.
 ///
@@ -1904,7 +2088,8 @@ pub fn resend(m: &mut Mounted, id: &str, program: &str, now: f64) -> Option<Valu
 /// ([`editing::Predict`]), and the typing expected draws at the caret at
 /// once ([`Ed::expected_typing`]). A key of unknown effect leaves it drawn
 /// until the program answers ([`editing::Predict::hold`]); one that sends
-/// the text drops it.
+/// the text drops it. Until then the text and caret are
+/// [`editing::Predict::unconfirmed`].
 pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 	if m.get::<Ed>().is_none() {
 		return false;
@@ -1926,8 +2111,8 @@ pub fn sent(ui: &mut Document, m: &mut Mounted, sent: Sent<'_>) -> bool {
 				ed.expect_edit(next, from, at.cursor, 0);
 			}
 		},
-		Sent::Other => ed.predict.hold(),
-		Sent::Text(_) | Sent::Submit => ed.clear_prediction(),
+		Sent::Other => ed.hold(),
+		Sent::Text(_) | Sent::Submit => ed.forwarded(),
 	}
 	redraw_ahead(ui, m)
 }
@@ -2079,7 +2264,7 @@ pub fn host_text(ui: &Document, m: &mut Mounted) -> Option<HostText> {
 		},
 		_ => Vec::new(),
 	};
-	Some(HostText { text, live, selection, frame, caret, lines })
+	Some(HostText { element: m.el, text, live, selection, frame, caret, lines })
 }
 
 fn live_completion(before: &str, preceding: Option<char>) -> bool {
@@ -2363,14 +2548,19 @@ fn editable<'m>(ui: &Document, m: &'m Mounted) -> Option<(&'m str, usize)> {
 	ed.state(ui.now)
 }
 
-/// The `edit` event putting `with` in editor `m` (node `id`) in place of all
-/// its text, the caret at `cursor` (UTF-16 into `with`), and expects the
-/// program to show it. `None` where [`content`] is.
+/// The `edit` event putting `with` in editor `m` (node `id`) in place of its
+/// text, the caret at `cursor` (UTF-16 into `with`), and expects the program
+/// to show it. `None` where [`content`] is.
+///
+/// The last `kept` bytes of `with` are text the editor ends in already: the
+/// edit stops ahead of them, so the program keeps the pasted texts and
+/// pictures it has there.
 pub fn rewrite(
 	ui: &mut Document,
 	m: &mut Mounted,
 	id: &str,
 	with: &str,
+	kept: usize,
 	cursor: usize,
 ) -> Option<Value> {
 	let el = m.el;
@@ -2381,9 +2571,13 @@ pub fn rewrite(
 	ed.expire_prediction(now);
 	ed.sel = None;
 	ed.goal = None;
-	let len = len16(&text);
-	let event = edit_event(id, &text, (0, len), with, cursor);
-	ed.expect_edit(Echo { text: with.to_owned(), cursor }, 0, len, len16(with));
+	let (head, tail) = with.split_at(with.len() - kept);
+	let (head, to) = match text.strip_suffix(tail) {
+		Some(replaced) => (head, len16(replaced)),
+		None => (with, len16(&text)),
+	};
+	let event = edit_event(id, &text, (0, to), head, cursor);
+	ed.expect_edit(Echo { text: with.to_owned(), cursor }, 0, to, len16(head));
 	ed.reselect(ui, el);
 	Some(event)
 }
@@ -2649,8 +2843,8 @@ fn pointer_up(st: &mut State, ui: &mut Document, ev: &Event, id: &str) {
 	}) {
 		return;
 	}
-	// A press on a link run (a skill chip) is its click's: placing the caret
-	// would redraw the runs and detach the pressed span, and the document
+	// A press on a link run (a skill or chat chip) is its click's: placing the
+	// caret would redraw the runs and detach the pressed span, and the document
 	// sends no click for a detached target ([`view::State::link_click`]
 	// opens it).
 	if st.link_click(ui, ev).is_some() {
@@ -2778,6 +2972,8 @@ fn runs(ui: &Document, flow: NodeId, d: &Drawn) -> Option<Vec<Run>> {
 		"sf-ed-virt",
 		"sf-ed-math",
 	];
+	let apart = APART.map(Atom::new);
+	let caret = Atom::new("sf-caret");
 	let mut out = Vec::new();
 	let mut at = 0;
 	let mut stack: Vec<NodeId> = ui.children(flow).iter().rev().copied().collect();
@@ -2794,13 +2990,13 @@ fn runs(ui: &Document, flow: NodeId, d: &Drawn) -> Option<Vec<Run>> {
 			NodeKind::Element(_) => {
 				// The caret separates the visible runs on either side of the
 				// replaced selection.
-				if d.preedit.is_some() && ui.has_class(n, "sf-caret") {
+				if d.preedit.is_some() && node.has_class(caret) {
 					for piece in &d.pieces {
 						if let Piece::Text { selected: true, range, .. } = piece {
 							at += range.len();
 						}
 					}
-				} else if !APART.iter().any(|c| ui.has_class(n, c)) {
+				} else if !apart.iter().any(|&class| node.has_class(class)) {
 					stack.extend(ui.children(n).iter().rev());
 				}
 			},
@@ -3337,11 +3533,10 @@ fn hook_scroll(cx: &mut Cx<'_>, id: &str, m: &Mounted) {
 		if ev.target != scroll {
 			return;
 		}
-		let zoom = st.zoom;
 		if let Some(m) = st.nodes.get(&key)
 			&& let Some(ed) = m.get::<Ed>()
 		{
-			place_thumb(ui, m.el, ed, zoom);
+			place_thumb(ui, m.el, ed);
 		}
 	});
 }
@@ -3350,8 +3545,8 @@ fn hook_scroll(cx: &mut Cx<'_>, id: &str, m: &Mounted) {
 /// (`.sf-ed-thumb.on`) while its capped text overflows, where the overlay
 /// scrollbar's thumb runs (the document's [`ScrollbarPolicy`]): a long text
 /// shows it holds more before anyone scrolls it, and the overlay's own thumb
-/// draws over it while that shows. `zoom` is the region's.
-fn place_thumb(ui: &mut Document, el: NodeId, ed: &Ed, zoom: f32) {
+/// draws over it while that shows.
+fn place_thumb(ui: &mut Document, el: NodeId, ed: &Ed) {
 	let (Some(scroll), Some(thumb)) = (ed.scroll, ed.thumb) else {
 		return;
 	};
@@ -3367,7 +3562,7 @@ fn place_thumb(ui: &mut Document, el: NodeId, ed: &Ed, zoom: f32) {
 	let size = (len * view.h / total).max(24.0).min(len);
 	let along = (ui.node(scroll).scroll[1] / (total - view.h)).clamp(0.0, 1.0);
 	let at = ui.offset_in(scroll, el);
-	let z = zoom.max(0.01);
+	let z = zoom(ui, el).max(0.01);
 	ui.style(thumb)
 		.set(P::Left, (at.x + view.w - inset - width) / z)
 		.set(P::Top, (at.y + inset + along * (len - size)) / z)
@@ -3450,10 +3645,16 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 					line += d.text[range.clone()].matches('\n').count();
 				}
 			},
-			Piece::Text { range, s, fx, selected } => {
+			Piece::Text { range, s, fx, leading_icon, selected } => {
+				let style = RunStyle {
+					s,
+					fx,
+					leading_icon: leading_icon.as_deref().map(|name| (range.start, name)),
+					selected: *selected,
+				};
 				// Preserve contiguous text runs when there are no line decorations.
 				if !lined {
-					draw_run(ui, flow, d, range.clone(), s, fx, *selected);
+					draw_run(ui, flow, d, range.clone(), style);
 					continue;
 				}
 				let mut at = range.start;
@@ -3465,7 +3666,7 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 					let nl = d.text[at..range.end].find('\n').map(|i| at + i);
 					let end = nl.unwrap_or(range.end);
 					if end > at {
-						draw_run(ui, flow, d, at..end, s, fx, *selected);
+						draw_run(ui, flow, d, at..end, style);
 					}
 					if nl.is_some() {
 						draw_virt(ui, flow, d, line);
@@ -3501,51 +3702,45 @@ fn draw(ui: &mut Document, flow: NodeId, caret: NodeId, d: &Drawn) {
 	}
 }
 
+/// The icon stays at its source byte even as lines, elision, Markdown and
+/// syntax highlighting split the run into smaller parts.
+#[derive(Clone, Copy)]
+struct RunStyle<'a> {
+	s:            &'a str,
+	fx:           &'a str,
+	leading_icon: Option<(usize, &'a str)>,
+	selected:     bool,
+}
+
 /// Draws one run `range` of the text ([`draw_text`]), the part of it a
 /// picker's search bar shows ([`elide`]) inside a `span.sf-ed-elided`: in
 /// the text, so every offset holds, and laid out nowhere.
-fn draw_run(
-	ui: &mut Document,
-	flow: NodeId,
-	d: &Drawn,
-	range: Range<usize>,
-	s: &str,
-	fx: &str,
-	selected: bool,
-) {
+fn draw_run(ui: &mut Document, flow: NodeId, d: &Drawn, range: Range<usize>, style: RunStyle<'_>) {
 	let Some(elided) = d
 		.elided
 		.as_ref()
 		.map(|e| e.start.max(range.start)..e.end.min(range.end))
 		.filter(|e| e.start < e.end)
 	else {
-		draw_text(ui, flow, d, range, s, fx, selected);
+		draw_text(ui, flow, d, range, style);
 		return;
 	};
 	if range.start < elided.start {
-		draw_text(ui, flow, d, range.start..elided.start, s, fx, selected);
+		draw_text(ui, flow, d, range.start..elided.start, style);
 	}
 	let away = ui.create(Tag::Span);
 	ui.add_class(away, "sf-ed-elided");
 	ui.append(flow, away);
-	draw_text(ui, away, d, elided.clone(), s, fx, selected);
+	draw_text(ui, away, d, elided.clone(), style);
 	if elided.end < range.end {
-		draw_text(ui, flow, d, elided.end..range.end, s, fx, selected);
+		draw_text(ui, flow, d, elided.end..range.end, style);
 	}
 }
 
 /// Draws one run `range` of the text: Markdown looks, then highlighted
 /// token runs, inside a selection span when selected.
-fn draw_text(
-	ui: &mut Document,
-	flow: NodeId,
-	d: &Drawn,
-	range: Range<usize>,
-	s: &str,
-	fx: &str,
-	selected: bool,
-) {
-	let parent = if selected {
+fn draw_text(ui: &mut Document, flow: NodeId, d: &Drawn, range: Range<usize>, style: RunStyle<'_>) {
+	let parent = if style.selected {
 		let sel = ui.create(Tag::Span);
 		ui.add_class(sel, "sf-ed-sel");
 		ui.append(flow, sel);
@@ -3563,6 +3758,36 @@ fn draw_text(
 	} else {
 		parent
 	};
+	// A chat's label is one control even when its syntax has several runs.
+	// Keep the address out of the text renderer's generic link tooltip.
+	let link = d
+		.links
+		.iter()
+		.find(|(link, _)| link.start <= range.start && range.end <= link.end);
+	let (parent, href) =
+		if let Some((link, href)) = link.filter(|(_, href)| href.starts_with("tern://omp?")) {
+			let chip = ui.create(Tag::Span);
+			ui.add_class(chip, "sf-ed-chat");
+			ui.set_attr(chip, "data-href", href.clone());
+			if range.start == link.start {
+				ui.set_attr(chip, "role", "link");
+				ui.set_attr(chip, "aria-label", d.text[link.clone()].to_owned());
+				ui.set_attr(chip, "tabindex", "0");
+				ui.on_event(chip, EventKind::KeyDown, move |doc, ev| {
+					if ev.key == Some(stencil_ui::Key::Enter) && ev.target == chip {
+						ev.prevent();
+						ev.stop();
+						if !ev.repeat {
+							doc.click(chip);
+						}
+					}
+				});
+			}
+			ui.append(parent, chip);
+			(chip, None)
+		} else {
+			(parent, link.map(|(_, href)| href))
+		};
 	for (stretch, look) in tokenize(range, &d.md) {
 		let md_parent = match look {
 			Some(look) => {
@@ -3576,12 +3801,7 @@ fn draw_text(
 			None => parent,
 		};
 		for (part, token) in tokenize(stretch.clone(), &d.syntax) {
-			let href = d
-				.links
-				.iter()
-				.find(|(link, _)| link.start <= part.start && part.end <= link.end)
-				.map(|(_, href)| href.clone());
-			let paste_from = (href.is_none())
+			let paste_from = (link.is_none())
 				.then(|| {
 					d.pastes
 						.iter()
@@ -3589,15 +3809,6 @@ fn draw_text(
 						.map(|&(_, from)| from)
 				})
 				.flatten();
-			let span = Span {
-				t: d.text[part].to_owned(),
-				s: s.to_owned(),
-				fx: fx.to_owned(),
-				href,
-				title: None,
-				cite: Vec::new(),
-				status: None,
-			};
 			let into = match paste_from {
 				Some(from) => {
 					let paste = ui.create(Tag::Span);
@@ -3617,7 +3828,20 @@ fn draw_text(
 				},
 				None => into,
 			};
-			text::append(ui, into, std::slice::from_ref(&span));
+			// A shimmer paints the text and clears its color, so a logo in that
+			// color would leave a hole: the character stays.
+			let icon = style
+				.leading_icon
+				.filter(|(at, _)| *at == part.start && style.fx != "shimmer")
+				.and_then(|(_, name)| crate::icons::named(name));
+			let span = Span {
+				t: d.text[part].to_owned(),
+				s: style.s.to_owned(),
+				fx: style.fx.to_owned(),
+				href: href.cloned(),
+				..Span::default()
+			};
+			text::append_with_icon(ui, into, std::slice::from_ref(&span), icon);
 		}
 		for (idx, m) in d.md_math.iter().enumerate() {
 			if m.range.end > stretch.start && m.range.end <= stretch.end {
@@ -3627,8 +3851,23 @@ fn draw_text(
 	}
 }
 
+/// What a click on the chip of `atom` opens: a skill's `SKILL.md`, or the omp
+/// chat a mention links to. A mention names its chat by `link` beside a `url`
+/// only omp reads (`session://…`), or by a `tern://omp` `url` alone.
+fn atom_href(atom: &Value) -> Option<&str> {
+	let field = |name| atom.get(name).and_then(Value::as_str);
+	match field("type")? {
+		"skill" => field("path").filter(|path| !path.is_empty()),
+		"mention" => [field("link"), field("url")]
+			.into_iter()
+			.flatten()
+			.find(|url| url.starts_with("tern://omp?")),
+		_ => None,
+	}
+}
+
 /// The byte ranges of `text` that decorations with an `href` cover, and
-/// what each opens: their runs draw as links (`span.sf-link`), which a click
+/// what each opens: their runs draw as links or chat chips, which a click
 /// opens as any link on the surface does ([`crate::view::State::link_click`]).
 fn links(text: &str, decor: &[Decor]) -> Vec<(Range<usize>, String)> {
 	decor
@@ -3777,7 +4016,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 			.map(|child| cx.ui.box_size(child).w)
 			.fold(0.0_f32, f32::max);
 		if width > 0.0 {
-			let pad = cx.st.css(width);
+			let pad = width / zoom(cx.ui, flow);
 			if ed.gutter_pad != Some(pad) {
 				ed.gutter_pad = Some(pad);
 				cx.ui.style(flow).set(P::PaddingLeft, pad);
@@ -3791,7 +4030,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	if moved {
 		cx.st.refit.push(node.id().to_owned());
 	} else {
-		place_caret(cx.ui, ed, cx.st.zoom);
+		place_caret(cx.ui, ed);
 	}
 }
 
@@ -3800,7 +4039,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 pub fn settle(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	scroll_to(cx, node, m);
 	if let Some(ed) = m.get::<Ed>() {
-		place_thumb(cx.ui, m.el, ed, cx.st.zoom);
+		place_thumb(cx.ui, m.el, ed);
 	}
 }
 
@@ -3811,7 +4050,7 @@ fn scroll_to(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	let multi = node.kind() == Kind::Editor;
 	let top = Props(node.props()).count("topline").filter(|_| multi);
 	let ed = m.state::<Ed>();
-	place_gutters(cx.ui, ed, cx.st.zoom);
+	place_gutters(cx.ui, ed);
 	let (Some(scroll), Some(caret)) = (ed.scroll, ed.caret) else {
 		return;
 	};
@@ -3903,7 +4142,7 @@ fn line_pos(ui: &Document, flow: NodeId, d: &Drawn, runs: &[Run], start: usize) 
 }
 
 /// Aligns gutter entries with logical line starts, including wrapped lines.
-fn place_gutters(ui: &mut Document, ed: &Ed, zoom: f32) {
+fn place_gutters(ui: &mut Document, ed: &Ed) {
 	let (Some(flow), Some(d)) = (ed.text, ed.drawn.as_ref()) else {
 		return;
 	};
@@ -3915,6 +4154,7 @@ fn place_gutters(ui: &mut Document, ed: &Ed, zoom: f32) {
 	};
 	let origin = ui.rect_now(flow).raw();
 	let height = ui.client_size(flow).h;
+	let zoom = zoom(ui, flow);
 	let scale = if height > 0.0 { origin.h / height } else { 1.0 };
 	for i in 0..ui.children(flow).len() {
 		let gutter = ui.children(flow)[i];
@@ -3958,13 +4198,16 @@ fn line_start_byte(text: &str, line: usize) -> usize {
 	text.len()
 }
 
+/// The CSS zoom field `el` is drawn at: the region's, times that of a sheet
+/// scaled to its room (`forms_phone.rs`).
+fn zoom(ui: &Document, el: NodeId) -> f32 {
+	ui.node(el).style().computed.zoom()
+}
+
 /// Moves editor `ed`'s caret, drawn out of the text's lines at its flow's
 /// padding-box origin (`input.css`), to its place in the text
-/// ([`caret_place`]), else to the start of the flow's content. `zoom` is
-/// the region's ([`State::zoom`]).
-///
-/// [`State::zoom`]: crate::view::State::zoom
-fn place_caret(ui: &mut Document, ed: &mut Ed, zoom: f32) {
+/// ([`caret_place`]), else to the start of the flow's content.
+fn place_caret(ui: &mut Document, ed: &mut Ed) {
 	let (Some(flow), Some(caret)) = (ed.text, ed.caret) else {
 		return;
 	};
@@ -3982,11 +4225,12 @@ fn place_caret(ui: &mut Document, ed: &mut Ed, zoom: f32) {
 		Some(mid) => mid - Vec2::new(0.0, ui.box_size(caret).h * 0.5),
 		None => border + padding + Vec2::new(0.0, beam_inset(ui, flow, caret)),
 	};
-	let at = p - border;
-	if at != ed.at {
-		ed.at = at;
+	ed.at = p - border;
+	let shift = ed.at / zoom(ui, flow);
+	if shift != ed.shift {
+		ed.shift = shift;
 		ui.style(caret)
-			.set(P::Transform, Transform::translate(at.x / zoom, at.y / zoom));
+			.set(P::Transform, Transform::translate(shift.x, shift.y));
 	}
 }
 
@@ -4095,7 +4339,7 @@ mod tests {
 	use super::*;
 
 	fn text_piece(range: Range<usize>, s: &str, selected: bool) -> Piece {
-		Piece::Text { range, s: s.to_owned(), fx: String::new(), selected }
+		Piece::Text { range, s: s.to_owned(), fx: String::new(), leading_icon: None, selected }
 	}
 
 	fn decor(from: usize, to: usize, s: &str) -> Decor {

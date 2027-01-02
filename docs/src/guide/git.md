@@ -37,21 +37,28 @@ Links › Open GitHub pages in Tern turns this off.
   convert to draft, close and reopen, edit the title, labels, assignees and
   reviewers, and check the branch out in a new tab (when the block was
   opened from a checkout of the repository).
+  **Send review threads to agent** and **Ask agent about failing check** put
+  the threads, or the check's failure, in the prompt of the agent working in
+  the repository (or of a new one beside the block), quoted. Read it, then
+  send it yourself: the text is what others wrote on GitHub.
 - **Issues**: the same conversation and facts; comment, close as completed
   or not planned, reopen, edit the title.
 - **Actions**: runs by workflow, status, branch and actor; a run's jobs,
   annotations and artifacts, each job's steps and logs. Re-run all or
   failed jobs, re-run one job, or cancel a run.
 
-The toolbar goes Back and Forward (⌘[ and ⌘]), reloads (⌘R) and, in its
-corner, opens the page on GitHub in your browser. Pages that run (a run in
-progress, pending checks) refresh on their own.
+The toolbar goes Back and Forward (⌘[ and ⌘]), reloads (⌘R) and opens the
+page on GitHub in your browser (↗). The × at the right closes the block,
+not the pull request or issue. With pane headers on, the × is in the header.
+Runs in progress and pending checks refresh on their own.
 
 GitHub blocks talk to GitHub through the [GitHub CLI](https://cli.github.com)
 on the computer running the Tern window, for panes on remote hosts too.
 Install it and sign in there with `gh auth login` (a block that finds it
-signed out offers to). Phones and browser tabs open GitHub pages in the
-browser.
+signed out offers to). On Windows without it, Tern uses the `gh` of your
+default WSL distribution, and for pull request badges and **Check out** the
+one in the checkout's own distribution. Phones and browser tabs open GitHub
+pages in the browser.
 
 ## Moving around
 
@@ -60,17 +67,28 @@ In a git block or the Files pane's git tabs:
 | Key | Does |
 | --- | --- |
 | j k, or ↓ ↑ | Next and previous commit, or line in a diff |
+| ⇧↓ ⇧↑ (also ⇧J ⇧K) | The commit's first parent, or first child |
+| H, ⇧H | Go to HEAD, or to the branch's upstream |
+| ⌘Home ⌘End (Ctrl+Home Ctrl+End) | First and last commit |
 | ⌥↓ ⌥↑ (also ⌃↓ ⌃↑) | Next and previous hunk |
 | ] [ | Next and previous file |
 | Space | Peek at the selected commit or file |
 | Enter | Click the plugin's note the line cursor is on, in Review changes |
 | z, ⇧z | Show more context, or all of it |
 | w | Wrap lines, or select the working tree |
+| ⌥Z (Alt+Z) | Wrap lines |
+| ⌥H (Alt+H) | File history: the open file's commits, through renames |
 | e | Edit the file |
 | / | Filter refs |
 | r | Refresh |
+| ⌘L (Ctrl+L) | Fetch |
 | ⌘F (Ctrl+Shift+F) | Find in the diff, or search the graph |
 | ⌃- ⌃⇧- (Alt+← Alt+→) | Back and forward |
+
+The graph's column menu shows, hides and orders its columns, and **Blame** in
+a diff's header shows who last changed each line. A branch's menu can pin it
+to the graph's left edge, show it alone (**Solo**) or hide it.
+⌘/ (Ctrl+Alt+/) lists every shortcut of Tern, wherever you are.
 
 ## Staging and committing
 
@@ -82,11 +100,20 @@ In a git block or the Files pane's git tabs:
 | c | Write the commit message |
 | ⌘Z ⇧⌘Z (Ctrl+Z Ctrl+Y) | Undo and redo |
 | ⌘B (Ctrl+B) | New branch |
+| ⌘S (Ctrl+S) | Save the file edited in the block, or save and stage the open conflict |
 
 Settings › Git sets fetching, how history and diffs show, your commit
-identity, SSH and signing, git notifications, an external editor and the
-git executable. Large file storage and Sparse checkout apply to the
-repository in focus.
+identity, SSH and signing, git notifications and the git executable.
+Large file storage and Sparse checkout apply to the repository in focus.
+**Open in external editor** uses the [external editor](files.md#external-editor)
+set in Settings › Files & Editor.
+
+**Stash changes around Git operations** (Settings › Git, on by default) sets
+uncommitted changes aside before a merge, rebase, cherry-pick or revert and
+puts them back after it; a checkout or fast-forward pull does so only when they
+are in the way. When they conflict with what came in, they stay in the stash
+list. While it is on, ⌘Z also brings back discarded files, but not discarded
+lines or deleted files.
 
 **Fast-forward the default branch** (Settings › Git, off by default) keeps
 the checkouts your panes and git blocks work in current: after each
@@ -99,6 +126,24 @@ checkout; with another branch checked out only the branch moves, unless
 another worktree has it checked out. A toast says when a branch moved, and
 once when it diverged from the remote.
 
+## Rebasing and resolving conflicts
+
+**Interactive rebase** in a commit's or branch's menu opens a plan of the
+commits after it: drag them into another order and set each to Pick, Reword,
+Squash or Drop. Nothing changes until you start it. It is not offered across a
+merge commit. **Interactive cherry-pick**, with commits selected, plans copying
+them onto the current branch.
+
+When a merge, rebase, cherry-pick or revert stops at conflicts, the block
+lists the files. Open one to see both sides next to each other over the
+result: pick a side, single lines or edit the result, then ⌘S (Ctrl+S) saves
+and stages it. **Continue**, **Skip** and **Abort** finish the operation.
+Settings › Git › External tools › Merge tool names a program to resolve in
+instead.
+
+Both are for computers, not phones. On a [remote host](remote.md) they need
+the host's Tern to be as new as this one: update it in Settings › Hosts.
+
 ## Reviewing
 
 **Review changes** reads your changes file after file: the working tree's,
@@ -108,6 +153,10 @@ branch's pull request when `gh` knows one, or a recent commit. **Review**
 in a commit's menu in a git block reviews that commit (**Review selected
 commits** with several selected reviews them as one change); **Review** in
 a branch's menu reviews that branch.
+
+From a shell, `tern review --base main` opens the focused checkout's branch
+review against `main` in a background tab; `--name` names it and `--focus`
+shows it. See [Command line review](../scripts/git.md#reviewing-a-branch-from-a-shell).
 
 - **Comments**: pick lines in the gutter (click, ⇧-click or drag) and
   press c, or **Comment** in the bar over the picked lines; or hover a

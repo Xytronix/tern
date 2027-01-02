@@ -34,6 +34,10 @@ impl Grid {
 			scrolling: Scrolling { glide, .. },
 			..
 		} = self;
+		let heading = glide.as_ref().and_then(|g| match &g.aim {
+			Aim::Mark { key, id, .. } => Some((*key, id)),
+			Aim::Prompt { .. } => None,
+		});
 		let mut n = 0;
 		let mut reading = None;
 		let mut target = None;
@@ -47,10 +51,7 @@ impl Grid {
 				if content <= lead {
 					reading = Some(n);
 				}
-				if glide
-					.as_ref()
-					.is_some_and(|g| g.key == key && *g.id == *mark.id)
-				{
+				if heading == Some((key, &mark.id)) {
 					target = Some(n);
 				}
 				let y = (px(content / total) * track).clamp(1.0, (track - 1.0).max(1.0));

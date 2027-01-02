@@ -198,7 +198,9 @@ impl Session {
 			pips,
 			sheets,
 			glimpse: None,
+			terminal_glimpse: None,
 			files_width: closed.files_width,
+			return_focus: None,
 		});
 		self
 			.plugin

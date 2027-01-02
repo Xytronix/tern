@@ -171,6 +171,8 @@ struct WindowGeometry {
 	/// Whether the window is maximized (zoomed), as the structure keeps
 	/// it.
 	zoomed:      bool,
+	/// Whether the window is in full screen, as the structure keeps it.
+	full:        bool,
 	/// The size the saved structure opens the window at, until the view
 	/// applies it.
 	open_size:   Option<(u32, u32)>,
@@ -180,6 +182,9 @@ struct WindowGeometry {
 	/// Whether the saved structure opens the window maximized, until the
 	/// view applies it.
 	open_zoomed: bool,
+	/// Whether the saved structure opens the window in full screen, until
+	/// the view applies it.
+	open_full:   bool,
 	/// The smallest size the structure keeps and reopens the window at
 	/// ([`Session::set_min_window`]); `None`: [`MIN_WINDOW`].
 	min_size:    Option<(u32, u32)>,
@@ -197,18 +202,25 @@ impl WindowGeometry {
 	}
 
 	/// The saved structure opens the window at content size `size`, its
-	/// frame's top-left corner at `at`, maximized when `zoomed`, once the
-	/// view applies it ([`Self::take_open`]).
-	const fn opens_at(&mut self, size: Option<(u32, u32)>, at: Option<WindowAnchor>, zoomed: bool) {
+	/// frame's top-left corner at `at`, maximized when `zoomed` and in full
+	/// screen when `full`, once the view applies it ([`Self::take_open`]).
+	const fn opens_at(
+		&mut self,
+		size: Option<(u32, u32)>,
+		at: Option<WindowAnchor>,
+		zoomed: bool,
+		full: bool,
+	) {
 		self.open_size = size;
 		self.open_at = at;
 		self.open_zoomed = zoomed;
+		self.open_full = full;
 	}
 
 	/// Whether the view has yet to apply where the saved structure opens
 	/// the window.
 	const fn opening(&self) -> bool {
-		self.open_size.is_some() || self.open_at.is_some() || self.open_zoomed
+		self.open_size.is_some() || self.open_at.is_some() || self.open_zoomed || self.open_full
 	}
 
 	/// Remembers the window at content size `size`, its frame's top-left
@@ -242,6 +254,7 @@ impl WindowGeometry {
 		let size = self.open_size.take().filter(|&size| self.fits(size));
 		let at = self.open_at.take();
 		let zoomed = std::mem::take(&mut self.open_zoomed);
+		let full = std::mem::take(&mut self.open_full);
 		if size.is_some() {
 			self.size = size;
 		}
@@ -251,7 +264,10 @@ impl WindowGeometry {
 		if zoomed {
 			self.zoomed = true;
 		}
-		Place { size: size.map(|(w, h)| DSize::new(f64::from(w), f64::from(h))), at, zoomed }
+		if full {
+			self.full = true;
+		}
+		Place { size: size.map(|(w, h)| DSize::new(f64::from(w), f64::from(h))), at, zoomed, full }
 	}
 
 	/// The content size the structure keeps: the opening one until the
@@ -275,6 +291,12 @@ impl WindowGeometry {
 	/// Whether the structure keeps the window maximized: it opens or is so.
 	const fn kept_zoomed(&self) -> bool {
 		self.open_zoomed || self.zoomed
+	}
+
+	/// Whether the structure keeps the window in full screen: it opens or is
+	/// so.
+	const fn kept_full(&self) -> bool {
+		self.open_full || self.full
 	}
 }
 
@@ -633,6 +655,11 @@ pub struct Structure {
 	/// launch opens it at its normal bounds, then maximizes it.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) window_zoomed: bool,
+	/// The window was in full screen (local structure only): the next launch
+	/// opens it at its normal bounds, where it leaves full screen to, then
+	/// enters full screen.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub(crate) window_full:   bool,
 	/// Saved window chrome (local only); absent chrome uses settings defaults.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) chrome:        Option<crate::settings::WindowChrome>,
@@ -647,62 +674,71 @@ pub struct Structure {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedSpace {
 	/// Id.
-	pub(crate) id:         u64,
+	pub(crate) id:           u64,
 	/// Name.
-	pub(crate) name:       String,
+	pub(crate) name:         String,
+	/// Its color label (`Space::color`; older structures have none).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) color:        Option<TabColor>,
 	/// The first tab that inherits the name, absent for independent names.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) shared_tab: Option<u64>,
+	pub(crate) shared_tab:   Option<u64>,
 	/// Its website data key ([`Space::key`]; older structures have none,
 	/// and get one as a window adopts them).
 	#[serde(default, skip_serializing_if = "String::is_empty")]
-	pub(crate) key:        String,
+	pub(crate) key:          String,
+	/// The session's raw Start folder expression ([`Space::start_folder`]).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) start_folder: Option<String>,
 	/// Locked against closing ([`Space::locked`]).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub(crate) locked:     bool,
+	pub(crate) locked:       bool,
 	/// Native IDs in the lock snapshot. Absent for pre-snapshot locks.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) protected:  Option<Vec<u64>>,
+	pub(crate) protected:    Option<Vec<u64>>,
 	/// Folded in the vertical tab list ([`Space::folded`]).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub(crate) folded:     bool,
+	pub(crate) folded:       bool,
 	/// Its note (`note:<id>`; older structures have none).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) note:       Option<String>,
+	pub(crate) note:         Option<String>,
 	/// Its parked panes ([`Space::park`]; older structures have none).
 	#[serde(default, skip_serializing_if = "Park::is_empty")]
-	pub(crate) park:       Park,
+	pub(crate) park:         Park,
 }
 
 /// A saved [`Tab`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedTab {
 	/// Id.
-	pub(crate) id:     u64,
+	pub(crate) id:               u64,
 	/// Its session.
-	pub(crate) space:  u64,
+	pub(crate) space:            u64,
 	/// The name the user gave it.
-	pub(crate) name:   Option<String>,
+	pub(crate) name:             Option<String>,
 	/// Its color label.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub(crate) color:  Option<TabColor>,
+	pub(crate) color:            Option<TabColor>,
 	/// Its resource ceilings ([`Tab::limits`]; older structures have none).
 	#[serde(default, skip_serializing_if = "Limits::is_none")]
-	pub(crate) limits: Limits,
+	pub(crate) limits:           Limits,
 	/// The split tree.
-	pub(crate) root:   Node,
+	pub(crate) root:             Node,
 	/// The focused pane.
-	pub(crate) focus:  u64,
+	pub(crate) focus:            u64,
 	/// Zoomed on the focused pane.
-	pub(crate) zoomed: bool,
+	pub(crate) zoomed:           bool,
 	/// Its pictures in picture.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub(crate) pips:   Vec<crate::layout::Pip>,
+	pub(crate) pips:             Vec<crate::layout::Pip>,
 	/// What lies on its Workplane's plane ([`Tab::sheets`]; older
 	/// structures have none, and a window from before them finds those
 	/// blocks in no tab and floats them).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub(crate) sheets: Vec<crate::layout::Sheet>,
+	pub(crate) sheets:           Vec<crate::layout::Sheet>,
+	/// The tab's shell, restored hidden as a terminal Glimpse.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) terminal_glimpse: Option<u64>,
 
 	/// The Files root pinned to it (a folder on its host).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,8 +755,11 @@ pub struct SavedPane {
 	pub(crate) id:             u64,
 	/// Working directory.
 	pub(crate) cwd:            PathBuf,
-	/// An agent block's command.
+	/// The pane's launch command.
 	pub(crate) command:        Option<String>,
+	/// Older windows treat every command as an agent.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub(crate) no_agent:       bool,
 	/// A browser block's address (`None`: a terminal; older structures
 	/// have no browser blocks).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -805,6 +844,9 @@ pub struct SavedPane {
 	/// before them shows a shell there).
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) chooser:        bool,
+	/// Host-local session supplying the directory of a pending launch.
+	#[serde(default, rename = "chooser_session_folder", skip_serializing_if = "Option::is_none")]
+	pub(crate) folder_of:      Option<u64>,
 	/// A Workplane's view (`None`: not a Workplane; older structures have
 	/// none, and a window from before them shows a shell there).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,6 +924,7 @@ impl SavedPane {
 			id,
 			cwd: p.dir.path.clone(),
 			command: p.agent.command.clone(),
+			no_agent: p.agent.no_agent,
 			browser: p.page().map(|w| w.url.clone()),
 			profile: p.page().and_then(|w| match &w.profile {
 				WebProfile::Named(name) => Some(name.clone()),
@@ -905,6 +948,7 @@ impl SavedPane {
 			github: p.github().cloned(),
 			carly: p.is_carly(),
 			chooser: p.is_chooser(),
+			folder_of: p.folder_of,
 			workplane: p.workplane().copied(),
 			restored: false,
 			note: p.note.clone(),
@@ -948,12 +992,14 @@ impl SavedPane {
 		} else if self.carly {
 			Pane::carly_block(id, cwd)
 		} else if self.chooser {
-			Pane::chooser_block(id, cwd)
+			Pane { body: super::Body::Chooser, ..Pane::new(id, cwd, None) }
 		} else if let Some(workplane) = self.workplane {
 			Pane::workplane_block(id, cwd, workplane)
 		} else {
 			Pane::new(id, cwd, self.command.clone())
 		};
+		pane.agent.no_agent = self.no_agent;
+		pane.folder_of = self.folder_of;
 		pane.note.clone_from(&self.note);
 		pane.end_on_success = self.end_on_success;
 		if self.plugin.is_some() {
@@ -1197,8 +1243,9 @@ impl Session {
 		}
 	}
 
-	/// Takes a ready welcome without waiting. A Wayland window needs its
-	/// geometry before showing; programs still wait for [`Session::set_wake`].
+	/// Takes a ready welcome without waiting, so the view can restore the
+	/// window's place before showing it. Programs still wait for
+	/// [`Session::set_wake`].
 	#[cfg(native)]
 	pub(crate) fn poll_attach(&mut self) -> bool {
 		let Some(result) = self.attached.connecting.as_ref().and_then(Dial::take) else {
@@ -1701,6 +1748,7 @@ impl Session {
 					structure.window,
 					structure.window_anchor(),
 					structure.window_zoomed,
+					structure.window_full,
 				);
 				if let Some(chrome) = structure.chrome.take() {
 					self.land_window_chrome(chrome);
@@ -1895,8 +1943,10 @@ impl Session {
 		self.spaces.push(Space {
 			id,
 			name,
+			color: None,
 			shared_tab: None,
 			key: super::webdata::space_key(),
+			start_folder: None,
 			locked: false,
 			protected: Vec::new(),
 			folded: false,
@@ -2141,17 +2191,19 @@ impl Session {
 				.iter()
 				.filter(|s| on(s.id))
 				.map(|s| SavedSpace {
-					id:         native(s.id),
-					name:       s.name.clone(),
-					shared_tab: s.shared_tab.map(native),
-					key:        s.key.clone(),
-					locked:     s.locked,
-					protected:  s
+					id:           native(s.id),
+					name:         s.name.clone(),
+					color:        s.color,
+					shared_tab:   s.shared_tab.map(native),
+					key:          s.key.clone(),
+					start_folder: s.start_folder.clone(),
+					locked:       s.locked,
+					protected:    s
 						.locked
 						.then(|| s.protected.iter().copied().map(native).collect()),
-					folded:     s.folded,
-					note:       s.note.clone(),
-					park:       s.park.filter_map(|id| on(id).then_some(native(id))),
+					folded:       s.folded,
+					note:         s.note.clone(),
+					park:         s.park.filter_map(|id| on(id).then_some(native(id))),
 				})
 				.collect(),
 			space: space.map_or_default(native),
@@ -2182,6 +2234,7 @@ impl Session {
 						zoomed: t.zoomed,
 						pips,
 						sheets,
+						terminal_glimpse: t.terminal_glimpse.map(native),
 						files: self
 							.files
 							.pins
@@ -2215,6 +2268,7 @@ impl Session {
 			window_at,
 			window_frame_px,
 			window_zoomed: host == LOCAL && self.attached.geometry.kept_zoomed(),
+			window_full: host == LOCAL && self.attached.geometry.kept_full(),
 			chrome: (host == LOCAL).then(|| self.window_chrome.clone()),
 			windows: Vec::new(),
 		}
@@ -2327,6 +2381,12 @@ impl Session {
 		};
 		let tag = |id: u64| tagged(host, id);
 		let shown = self.tab().map(|t| t.id);
+		let terminal = self
+			.glimpse()
+			.filter(|g| {
+				mode == Adopt::Update && host_of(g.pane) == host && self.is_terminal_glimpse(g.pane)
+			})
+			.map(|g| g.pane);
 		let config = profile::config(self.looks.theme, self.looks.scrollback, self.host_lenses(host));
 		// This machine's daemon started its shells in the Shell setting's;
 		// a remote host's daemon picks its own.
@@ -2399,30 +2459,47 @@ impl Session {
 			.spaces
 			.into_iter()
 			.map(|x| Space {
-				id:         tag(x.id),
-				name:       x.name,
-				shared_tab: x.shared_tab.map(tag),
-				key:        if x.key.is_empty() {
+				id:           tag(x.id),
+				name:         x.name,
+				color:        x.color,
+				shared_tab:   x.shared_tab.map(tag),
+				key:          if x.key.is_empty() {
 					keys
 						.remove(&tag(x.id))
 						.unwrap_or_else(super::webdata::space_key)
 				} else {
 					x.key
 				},
-				locked:     x.locked,
-				protected:  x
+				start_folder: x.start_folder,
+				locked:       x.locked,
+				protected:    x
 					.protected
 					.unwrap_or_default()
 					.into_iter()
 					.map(tag)
 					.collect(),
-				folded:     x.folded,
-				note:       x.note,
-				park:       x.park.filter_map(|id| Some(tag(id))),
+				folded:       x.folded,
+				note:         x.note,
+				park:         x.park.filter_map(|id| Some(tag(id))),
 			})
 			.collect();
 		self.spaces.splice(at..at, spaces);
-		self.tabs.retain(|t| host_of(t.id) != host);
+		let glimpsed: Vec<u64> = self
+			.tabs
+			.iter()
+			.filter(|t| host_of(t.id) == host)
+			.filter_map(|t| t.glimpse.map(|g| g.pane))
+			.collect();
+		let mut return_focus = HashMap::new();
+		self.tabs.retain(|t| {
+			if host_of(t.id) != host {
+				return true;
+			}
+			if let Some(pane) = t.return_focus {
+				return_focus.insert(t.id, pane);
+			}
+			false
+		});
 		self.files.pins.retain(|&id, _| host_of(id) != host);
 		for t in &s.tabs {
 			if let Some(path) = &t.files {
@@ -2441,8 +2518,9 @@ impl Session {
 			for sheet in &mut sheets {
 				sheet.map_ids(tag);
 			}
+			let id = tag(t.id);
 			Tab {
-				id: tag(t.id),
+				id,
 				space: tag(t.space),
 				name: t.name,
 				color: t.color,
@@ -2453,9 +2531,15 @@ impl Session {
 				pips,
 				sheets,
 				glimpse: None,
+				terminal_glimpse: t.terminal_glimpse.map(tag),
 				files_width: t.files_width.map(crate::settings::clamp_files_width),
+				return_focus: return_focus.remove(&id),
 			}
 		}));
+		// One holding work came back as a lasting block.
+		for id in glimpsed {
+			self.leave_private(id);
+		}
 		let closed = self.drop_missing_leaves(host);
 		self.settle_parks(host);
 		self.rescue_orphans(host, s.active.map(tag));
@@ -2528,7 +2612,15 @@ impl Session {
 					.push(crate::plugins::Event::SessionEnded { session: id, name, shown: id == was });
 			}
 		}
-		self.touch();
+		if let Some(terminal) = terminal
+			&& self
+				.tab()
+				.is_some_and(|t| t.terminal_glimpse == Some(terminal))
+		{
+			self.open_glimpse(terminal);
+		} else {
+			self.touch();
+		}
 	}
 
 	/// Takes the leaves naming panes this window doesn't have (skipped as
@@ -2573,13 +2665,8 @@ impl Session {
 			if self.space_of(space).is_none() || self.tabs.iter().any(|t| t.space == space) {
 				continue;
 			}
-			let cwd = if host_of(space) == LOCAL {
-				self.local_home()
-			} else {
-				hosts::remote_home()
-			};
 			tracing::warn!(space, "session of missing panes alone given a fresh tab");
-			self.open_tab(space, cwd);
+			self.open_tab(space, None);
 		}
 	}
 
@@ -3086,6 +3173,7 @@ impl Session {
 					Update::LayoutSwapped { .. } => "layout_swapped",
 					Update::Failed { .. } => "failed",
 					Update::Resync { .. } => "resync",
+					Update::Gone { .. } => "gone",
 					Update::Link(_) => "link",
 					Update::Lost => "lost",
 					Update::BrowserCall { .. } => "browser_call",
@@ -3098,6 +3186,7 @@ impl Session {
 					Update::Plugins { .. } => "plugins",
 					Update::HostSettings { .. } => "host_settings",
 					Update::SharedHosts(_) => "shared_hosts",
+					Update::InputLost => "input_lost",
 					Update::UiFrame { .. } => "plugin_ui",
 					Update::BundledFrame { .. } => "bundled_view",
 					Update::CapAnswer { .. } => "cap_answer",
@@ -3185,7 +3274,6 @@ impl Session {
 					if terminal && let Some(run) = daemon.run() {
 						self.exits.forget(run, pane);
 					}
-					let mut what = "shell";
 					if let Some(p) = self.pane_mut(tag(pane)) {
 						// A plugin is keyed by pane id; launching its replacement
 						// already retired the old block, even if startup failed.
@@ -3196,22 +3284,14 @@ impl Session {
 							&& (p.term.is_some() || p.hibernated);
 						if !survived {
 							p.term = None;
-							p.ended = None;
-							p.error = Some(error.clone());
-						}
-						if p.plugin.is_some() {
-							what = "block";
+							// Nothing replaced the text of a program that is gone.
+							if !p.keeps_text() {
+								p.ended = None;
+							}
+							p.fail_start(error.clone());
 						}
 					}
-					self.out.toasts.push(Toast {
-						level: ToastLevel::Error,
-						text:  stencil_i18n::tr!(
-							"cli.session_attach.could_not_start_the",
-							what = stencil_i18n::Arg::display(&what),
-						),
-						sub:   error,
-						pane:  Some(tag(pane)),
-					});
+					self.tell_not_started(tag(pane), error);
 				},
 				Update::Resync { pane } => {
 					// The link came back: the daemon re-sent the screen, and
@@ -3232,6 +3312,51 @@ impl Session {
 						}
 					} else if self.pane(tag(pane)).is_some() && daemon.screen_waits(pane) {
 						self.attached.resyncs.insert(tag(pane));
+					}
+				},
+				// This computer's panes stay as they are.
+				Update::Gone { .. } if host == LOCAL => {},
+				Update::Gone { pane, restart } => {
+					let id = tag(pane);
+					let clock = self.surface_clock();
+					let gone = stencil_i18n::tr!("stage.session_link.the_session_is_gone");
+					// Also in a pane that has nothing to end: one gone before, or
+					// started again since, whose new program says later what it can.
+					if let Some(p) = self.pane_mut(id) {
+						p.can_sleep = false;
+						if restart.is_some() && p.restart_id == restart && p.cancel_restart() {
+							self.tell_not_started(id, gone.clone().into_owned());
+						}
+					}
+					let ended = daemon.take_gone(pane);
+					if ended && let Some(run) = daemon.run() {
+						self.exits.forget(run, pane);
+					}
+					if ended
+						&& let Some(p) = self.pane_mut(id)
+						&& (p.hibernated || p.term.is_some() || p.alive())
+					{
+						tracing::info!(host, id = pane, "daemon runs no such pane; ending it");
+						// Its terminal or its sleep can be the only sign of one.
+						let agent = p.is_agent();
+						p.drop_terminal(&gone, clock);
+						p.program_ended();
+						// One whose screen still waited had no terminal to end.
+						p.lose_program(gone.into_owned());
+						self.attached.histories.retain(|(of, ..)| *of != id);
+						self.attached.resyncs.remove(&id);
+						// It ran there: a new program is the user's to start.
+						self.attached.deferred.remove(&id);
+						self.resolve_wait(id, crate::inbox::Kind::StatusWait);
+						if agent {
+							self
+								.plugin
+								.events
+								.push(crate::plugins::Event::AgentFinished {
+									pane: id,
+									end:  crate::plugins::TurnEnd::Exited,
+								});
+						}
 					}
 				},
 				Update::Link(link) => {
@@ -3321,6 +3446,12 @@ impl Session {
 				Update::PluginAnswer { ticket, result } => {
 					super::keep_answer(&mut self.plugin.message_answers, host, ticket, result);
 				},
+				Update::InputLost => self.out.toasts.push(Toast {
+					level: ToastLevel::Error,
+					text:  stencil_i18n::tr!("cli.session_attach.input_lost").into_owned(),
+					sub:   String::new(),
+					pane:  None,
+				}),
 				Update::UiFrame { pane, packet } => {
 					match tern_plugins::replica::Frame::decode(&packet) {
 						Ok(frame) => {
@@ -3450,6 +3581,7 @@ impl Session {
 					p.ended = None;
 					p.hibernate_meta = Some(meta);
 					if on_screen && current {
+						daemon.keep_hibernated_mirror(pane);
 						seed(p);
 					} else if on_screen {
 						let queue = p.wake_queue().clone();
@@ -3615,7 +3747,12 @@ impl Session {
 
 	/// Ends the terminals host `host`'s daemon fed, which is gone: `error`
 	/// shows in their panes until a daemon sends their screens again
-	/// ([`Session::adopt`] takes them for panes without one).
+	/// ([`Session::adopt`] takes them for panes without one). A remote host's
+	/// stay to be read meanwhile ([`Pane::keep_text`]), but not a plugin
+	/// block's: the block goes on showing its last view. Nor does a chat's a
+	/// phone had not loaded ([`Pane::unloaded`]): its text was not here. Input
+	/// waiting for a remote pane's wake ends too: its text becomes an unsent
+	/// draft ([`Pane::keep_lost_draft`]).
 	fn drop_terminals(&mut self, host: HostId, error: &str) {
 		// Their scrollback and fresh screens went with them.
 		self
@@ -3623,33 +3760,9 @@ impl Session {
 			.histories
 			.retain(|(id, ..)| host_of(*id) != host);
 		self.attached.resyncs.retain(|id| host_of(*id) != host);
+		let clock = self.surface_clock();
 		for pane in self.panes.iter_mut().filter(|p| host_of(p.id) == host) {
-			pane.cancel_restart();
-			// The next daemon counts screens from 1 again.
-			pane.instance = 0;
-			// Its sleep went with the daemon that kept it; a reattach says
-			// again whether it sleeps.
-			if std::mem::take(&mut pane.hibernated) {
-				pane.waking = false;
-				pane.wake_error = None;
-				pane.hibernate_meta = None;
-				pane.cold_search = None;
-				pane.pending_chunks.clear();
-				if pane.term.is_none() {
-					pane.error = Some(error.to_owned());
-				}
-			}
-			if pane
-				.term
-				.as_ref()
-				.is_some_and(stencil_term::Terminal::is_remote)
-			{
-				pane.term = None;
-				pane.commands.running = None;
-				pane.error = Some(error.to_owned());
-			}
-			// The daemon watching its tmux client is gone with its mirrors.
-			pane.tmux = None;
+			pane.drop_terminal(error, clock);
 		}
 	}
 
@@ -3797,6 +3910,21 @@ impl Session {
 		}
 	}
 
+	/// Says in a toast that the program of pane `id` did not start, and why.
+	fn tell_not_started(&mut self, id: u64, why: String) {
+		let block = self.pane(id).is_some_and(|p| p.plugin.is_some());
+		let what = if block { "block" } else { "shell" };
+		self.out.toasts.push(Toast {
+			level: ToastLevel::Error,
+			text:  stencil_i18n::tr!(
+				"cli.session_attach.could_not_start_the",
+				what = stencil_i18n::Arg::display(&what),
+			),
+			sub:   why,
+			pane:  Some(id),
+		});
+	}
+
 	/// A streamed sleep update outranks the inspection already on its way.
 	fn hear_sleep_state(&mut self, host: HostId, pane: u64, can_sleep: bool, keep_awake: bool) {
 		if let Some(p) = self.attached.presence.get_mut(&host)
@@ -3811,8 +3939,9 @@ impl Session {
 	}
 
 	/// Applies host `host`'s client events, the list of clients once it
-	/// arrived, the omp sessions its panes run
-	/// ([`Pane::listed_omp_session`](crate::session::Pane::listed_omp_session))
+	/// arrived, the chat sessions its panes run
+	/// ([`Pane::listed_omp_session`](crate::session::Pane::listed_omp_session),
+	/// [`Pane::listed_acp_session`](crate::session::Pane::listed_acp_session))
 	/// and the directories its panes moved to; true when who is attached or
 	/// a pane's directory changed.
 	fn hear_host(&mut self, host: HostId) -> bool {
@@ -3840,11 +3969,11 @@ impl Session {
 		// A re-inspection after the link came back is the newer answer.
 		let relisted = answer(&mut p.relisted).map(|inspect| inspect.panes);
 		let mut dirs = relisted.or(listed).unwrap_or_default();
-		let omp: Vec<_> = dirs
+		let chats: Vec<_> = dirs
 			.iter_mut()
 			.map(|d| {
 				let sleep = (!p.sleep_changed.contains(&d.pane)).then_some((d.keep_awake, d.can_sleep));
-				(tagged(host, d.pane), d.omp_session_file.take(), sleep)
+				(tagged(host, d.pane), d.omp_session_file.take(), d.acp_session.take(), sleep)
 			})
 			.collect();
 		// A pane the feed told moved since the question was asked is where
@@ -3859,9 +3988,10 @@ impl Session {
 			.into_iter()
 			.map(|d| (tagged(host, d.pane), d.cwd, d.followed))
 			.collect();
-		for (id, file, sleep) in omp {
+		for (id, omp, acp, sleep) in chats {
 			if let Some(pane) = self.pane_mut(id) {
-				pane.agent.listed_omp_session = file;
+				pane.agent.listed_omp_session = omp;
+				pane.agent.listed_acp_session = acp;
 				if let Some((keep_awake, can_sleep)) = sleep {
 					changed |= (pane.keep_awake, pane.can_sleep) != (keep_awake, can_sleep);
 					pane.keep_awake = keep_awake;
@@ -4054,6 +4184,19 @@ impl Session {
 		self.attached.geometry.remember(size, at, zoomed)
 	}
 
+	/// Keeps whether the window is in full screen for the structure: the next
+	/// launch enters it again, from the place [`Session::set_window_place`]
+	/// kept. True when that changed; nothing is kept before the view applied
+	/// the saved structure's ([`Session::take_open_place`]).
+	pub const fn set_window_fullscreen(&mut self, on: bool) -> bool {
+		let geometry = &mut self.attached.geometry;
+		if geometry.opening() || geometry.full == on {
+			return false;
+		}
+		geometry.full = on;
+		true
+	}
+
 	/// Where the saved structure opens the window, once: its content size
 	/// (points) and its anchor, to apply before the window settles on its
 	/// own. No size when the structure kept none or one below
@@ -4062,6 +4205,7 @@ impl Session {
 	/// size and keeps its own from then on. No corner when the structure kept
 	/// none (an older build's): the window opens where the system puts it.
 	/// Zoomed when the window was maximized: the view maximizes it there.
+	/// Full screen when it was: the view enters it from there.
 	pub fn take_open_place(&mut self) -> Place {
 		self.attached.geometry.take_open()
 	}
@@ -4094,6 +4238,8 @@ pub struct Place {
 	pub at:     Option<WindowAnchor>,
 	/// It was maximized (zoomed): `size` and `at` are where it restores to.
 	pub zoomed: bool,
+	/// It was in full screen: `size` and `at` are where it leaves it to.
+	pub full:   bool,
 }
 
 /// Whether stopping its daemon loses nothing of pane `pane`, whose processes
@@ -4183,7 +4329,16 @@ fn restore_pane(
 	let found = old.iter().position(|p| p.id == id);
 	let mut pane = match found {
 		None => saved.pane(host, id),
-		Some(at) if old[at].file().is_some() && saved.file.is_none() => {
+		// It turned from a file block into the file's viewer or page (never
+		// over text typed here since), or from the page back into its source;
+		// a viewer never turns back under its block's id.
+		Some(at)
+			if match (old[at].file(), &saved.file) {
+				(Some(block), None) => !block.dirty,
+				(None, Some(_)) => old[at].page().is_some(),
+				_ => false,
+			} =>
+		{
 			old.swap_remove(at);
 			saved.pane(host, id)
 		},
@@ -4264,6 +4419,7 @@ fn restore_pane(
 		// Restored after the daemon crashed: a login shell runs
 		// there now, and ↵ after it exits restarts that.
 		pane.agent.command = None;
+		pane.agent.no_agent = false;
 	}
 	pane.note = saved.note;
 	pane.end_on_success = saved.end_on_success;
@@ -4326,6 +4482,8 @@ fn saved_label(saved: &SavedPane) -> String {
 		"Carly block"
 	} else if saved.chooser {
 		"Block chooser"
+	} else if saved.no_agent {
+		"Terminal block"
 	} else if saved.command.is_some() {
 		"Agent block"
 	} else {
@@ -4342,6 +4500,27 @@ impl Session {
 	/// Host `id`'s daemon client, for pane `id` (tagged).
 	pub(super) fn client_of(&self, id: u64) -> Option<&Client> {
 		self.host(host_of(id)).and_then(|h| h.link.client())
+	}
+
+	/// Whether pane `id`'s program waits for a password; `None` while that is
+	/// unknown: the link to its daemon dropped, which has yet to say so again.
+	#[cfg(native)]
+	pub(super) fn password_input(&self, id: u64) -> Option<bool> {
+		let Some(pane) = self.pane(id).filter(|p| p.exited.is_none()) else {
+			return Some(false);
+		};
+		let said = self.client_of(id).map(|c| c.password_input(native(id)));
+		match (&pane.term, said) {
+			(Some(term), Some(said)) if term.is_remote() => said,
+			(Some(term), _) => Some(term.password_input()),
+			// Its screen is still to come.
+			(None, Some(said)) => said.filter(|on| !on),
+			// Its program runs on where the link led.
+			(None, None) => {
+				let runs = host_of(id) != LOCAL || self.redialling(id) || self.restarting_daemon();
+				(!runs).then_some(false)
+			},
+		}
 	}
 
 	/// The live local PTY child for `pane`, not its foreground command.
@@ -4367,6 +4546,26 @@ impl Session {
 	/// A browser window has no local PTY.
 	#[cfg(wasm)]
 	pub(crate) const fn local_child_pid(&self, _pane: &Pane) -> Option<u32> {
+		None
+	}
+
+	/// The program in front of `pane`'s terminal, looked up past a shell
+	/// waiting on it: as its daemon last said, or read here for a pane this
+	/// window runs itself. `None` when it cannot be told, for a block
+	/// without a program, and once its program exited.
+	pub(crate) fn foreground_program(&self, pane: &Pane) -> Option<String> {
+		if !pane.body.is_program() || pane.plugin.is_some() || pane.exited.is_some() {
+			return None;
+		}
+		if let Some(client) = self.client_of(pane.id) {
+			return client.foreground(native(pane.id));
+		}
+		#[cfg(native)]
+		return pane
+			.term
+			.as_ref()
+			.and_then(crate::daemon::process::foreground);
+		#[cfg(wasm)]
 		None
 	}
 
@@ -4650,7 +4849,9 @@ fn install_taken_terminal(
 
 /// Sleeping pane `pane`'s (the daemon's id) terminal, from what its daemon
 /// showed of it: its frozen screen (a blank one of its size when that does
-/// not read), with its frozen surface and the chunks that came with it.
+/// not read), with its frozen surface and the chunks that came with it. This
+/// runs as the pane comes into sight, so the images it and chunks spliced in
+/// later name are read from the cache by its parser, not here.
 fn hibernated_terminal(
 	pane: u64,
 	meta: &HibernatedMeta,
@@ -4659,6 +4860,7 @@ fn hibernated_terminal(
 	surfaces: stencil_term::SurfaceEnv,
 	input: &super::WakeQueue,
 ) -> stencil_term::Terminal {
+	let config = stencil_term::Config { defer_blobs: true, ..config };
 	let mut screen = stencil_term::Screen::restore(&meta.tail_screen, config.clone())
 		.unwrap_or_else(|_| stencil_term::Screen::with_config(meta.cols, meta.rows, config));
 	screen.set_surface_env(surfaces);

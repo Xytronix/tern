@@ -6,6 +6,7 @@
 
 use std::{cmp::Reverse, collections::BTreeMap};
 
+use stencil_code::{WrapIndent, WrapMode, wrap};
 use stencil_diff::layout::{self, Kind, Layout, Region, Reveal, Row, Side, Vis};
 use stencil_git::model::{DiffDoc, DiffRow, Line, RowKind};
 
@@ -160,11 +161,10 @@ pub fn unfold(doc: &DiffDoc, layout: &Layout, regions: &[Region], reveal: &Revea
 const TAB: u32 = 4;
 
 /// Rows `text` wraps into at `cols` cells: the code view's word wrap
-/// ([`stencil_code::wrap::rows`]), so both views of a line break alike.
+/// ([`wrap::rows`]) with the default continuation indent.
 pub fn wrap_rows(text: &str, cols: usize) -> usize {
 	let cols = u32::try_from(cols.max(8)).unwrap_or(u32::MAX);
-	stencil_code::wrap::rows(text, cols, TAB, false, stencil_code::WrapMode::Whitespace, |_| {})
-		as usize
+	wrap::rows(text, cols, TAB, WrapIndent::Indent, WrapMode::Whitespace, |_| {}) as usize
 }
 
 /// The byte range of `text` its wrapped row `seg` shows at `cols` cells
@@ -175,7 +175,7 @@ pub fn segment(text: &str, cols: usize, seg: usize) -> (std::ops::Range<usize>, 
 	let mut start = None;
 	let mut end = text.len();
 	let mut i = 0;
-	stencil_code::wrap::rows(text, cols, TAB, false, stencil_code::WrapMode::Whitespace, |r| {
+	wrap::rows(text, cols, TAB, WrapIndent::Indent, WrapMode::Whitespace, |r| {
 		if i == seg {
 			start = Some((r.byte as usize, r.indent));
 		} else if i == seg + 1 {
@@ -198,37 +198,6 @@ pub fn row_text(row: &DiffRow) -> Option<&str> {
 			.or(row.old.as_ref())
 			.map(|l| l.text.as_str()),
 	}
-}
-
-/// Byte ranges of case-insensitive occurrences of `query` in `text`
-/// (non-overlapping, left to right).
-pub fn find_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
-	let mut out = Vec::new();
-	if query.is_empty() {
-		return out;
-	}
-	let mut at = 0;
-	while at < text.len() {
-		if let Some(len) = match_len(&text[at..], query) {
-			out.push((at, at + len));
-			at += len.max(1);
-		} else {
-			at += text[at..].chars().next().map_or(1, char::len_utf8);
-		}
-	}
-	out
-}
-
-/// The byte length of the prefix of `text` equal to `query` ignoring case.
-fn match_len(text: &str, query: &str) -> Option<usize> {
-	let mut t = text.char_indices();
-	for q in query.chars() {
-		let (_, c) = t.next()?;
-		if c != q && !c.to_lowercase().eq(q.to_lowercase()) {
-			return None;
-		}
-	}
-	Some(t.offset())
 }
 
 /// The text of `doc`'s lines on the old (0) and new (1) side, by line
@@ -413,7 +382,7 @@ mod tests {
 
 	/// A line numbered `no` reading `text`.
 	fn line(no: u32, text: &str) -> Line {
-		Line { no, text: text.to_owned(), mark: None, raw: None }
+		Line { no, text: text.to_owned(), mark: None, marks: Vec::new(), raw: None }
 	}
 
 	/// A doc with one hunk: context, a replacement, a pure deletion, a pure
@@ -421,15 +390,15 @@ mod tests {
 	fn doc() -> DiffDoc {
 		let row = |kind, old, new| DiffRow { kind, old, new };
 		DiffDoc {
-			request:   DiffRequest {
+			request:     DiffRequest {
 				path:       "a.rs".into(),
 				old_path:   None,
 				scope:      Scope::Unstaged,
 				whitespace: Default::default(),
 			},
-			old_label: "index".into(),
-			new_label: "worktree".into(),
-			rows:      vec![
+			old_label:   "index".into(),
+			new_label:   "worktree".into(),
+			rows:        vec![
 				row(RowKind::Hunk, None, None),
 				row(RowKind::Context, Some(line(1, "a")), Some(line(1, "a"))),
 				row(RowKind::Changed, Some(line(2, "b")), Some(line(2, "B"))),
@@ -437,7 +406,7 @@ mod tests {
 				row(RowKind::Added, None, Some(line(3, "d"))),
 				row(RowKind::Context, Some(line(4, "e")), Some(line(4, "e"))),
 			],
-			hunks:     vec![Hunk {
+			hunks:       vec![Hunk {
 				row:       0,
 				header:    "@@ -1,4 +1,4 @@".into(),
 				old_start: 1,
@@ -445,11 +414,13 @@ mod tests {
 				new_start: 1,
 				new_lines: 4,
 			}],
-			binary:    false,
-			adds:      2,
-			dels:      2,
-			patchable: true,
-			assets:    None,
+			binary:      false,
+			adds:        2,
+			dels:        2,
+			patchable:   true,
+			assets:      None,
+			mode_change: None,
+			submodule:   None,
 		}
 	}
 
@@ -705,15 +676,6 @@ mod tests {
 		let d = doc();
 		let texts: Vec<_> = d.rows.iter().map(row_text).collect();
 		assert_eq!(texts, vec![None, Some("a"), Some("B"), Some("c"), Some("d"), Some("e")]);
-	}
-
-	#[test]
-	fn find_is_case_insensitive_and_non_overlapping() {
-		assert_eq!(find_ranges("Foo foo FOO", "foo"), vec![(0, 3), (4, 7), (8, 11)]);
-		assert_eq!(find_ranges("aaaa", "aa"), vec![(0, 2), (2, 4)]);
-		assert_eq!(find_ranges("ÉtÉ été", "été"), vec![(0, 5), (6, 11)]);
-		assert!(find_ranges("abc", "").is_empty());
-		assert!(find_ranges("ab", "abc").is_empty());
 	}
 
 	#[test]

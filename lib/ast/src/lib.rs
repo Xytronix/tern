@@ -136,6 +136,28 @@ mod tests {
 	}
 
 	#[test]
+	fn shared_parse_workers() {
+		// In the app, highlighting warms this pool before a window opens.
+		stencil_thread::pool(stencil_thread::Qos::User);
+		let first_text = Rope::from("fn first() {}");
+		let mut first =
+			TreeTracker::start(Some(Lang::Rust), None, 0, first_text.snapshot(), Wake::Noop);
+		let timeout = Duration::from_secs(2);
+		assert!(first.wait_for(0, timeout), "first document did not parse");
+
+		let mut second_text = Rope::from("fn second() {}");
+		let before = second_text.snapshot();
+		let mut second = TreeTracker::start(Some(Lang::Rust), None, 0, before.snapshot(), Wake::Noop);
+		let changes = ChangeSet::replace(before.len(), 3..9, "updated");
+		changes.apply(&mut second_text);
+		second.edit(1, &before, &second_text, &changes);
+		assert!(second.wait_for(1, timeout), "editing a second document did not parse");
+
+		assert_eq!(first.outline(0, &first_text).unwrap()[0].name, "first");
+		assert_eq!(second.outline(1, &second_text).unwrap()[0].name, "updated");
+	}
+
+	#[test]
 	fn ast_folds_work_across_rust_ts_python_go_and_json() {
 		// Rust: imports, struct, impl, fn, block comment.
 		let rust_src = "\
@@ -315,6 +337,67 @@ mod engine {
 		assert_eq!(syms[0].children[1].children.len(), 1);
 		assert_eq!(syms[0].children[1].children[0].name, "execute");
 		assert_eq!(syms[0].children[1].children[0].kind, SymbolKind::Method);
+	}
+
+	#[test]
+	fn outline_keeps_wrapped_declarations_and_member_order() {
+		let exported = "export class Box {\n  constructor() {}\n  value() {}\n}";
+		let src = format!("{exported}\nexport {{ Object as Renamed }};\nfunction after() {{}}\n");
+		let tree = parse_str(Lang::JavaScript, &src).unwrap().unwrap();
+		assert!(!tree.root_node().has_error());
+		let symbols = outline(&tree, &src, Lang::JavaScript);
+		let flat: Vec<_> = flatten(&symbols)
+			.into_iter()
+			.map(|(depth, symbol)| (depth, symbol.kind, symbol.name.as_str(), symbol.start_line))
+			.collect();
+		assert_eq!(flat, [
+			(0, SymbolKind::Class, "Box", 0),
+			(1, SymbolKind::Constructor, "constructor", 1),
+			(1, SymbolKind::Method, "value", 2),
+			(0, SymbolKind::Function, "after", 5),
+		]);
+		assert_eq!(&src[symbols[0].full_range.clone()], exported);
+		assert_eq!(&src[symbols[0].selection_range.clone()], "Box");
+	}
+
+	#[test]
+	fn deeply_nested_rust_outline_keeps_inner_and_top_level_symbols() {
+		stencil_thread::Builder::new("deep-outline", stencil_thread::Qos::Utility)
+			.stack_size(256 * 1024)
+			.spawn(|| {
+				const DEPTH: usize = 20_000;
+				let src = format!(
+					"{}fn inner() {{}}\n{}fn after() {{}}\n",
+					"mod m {\n".repeat(DEPTH),
+					"}\n".repeat(DEPTH)
+				);
+				let tree = parse_str(Lang::Rust, &src).unwrap().unwrap();
+				assert!(!tree.root_node().has_error());
+				let symbols = outline(&tree, &src, Lang::Rust);
+				let copy = symbols.clone();
+				for roots in [symbols, copy] {
+					assert_eq!(roots.len(), 2);
+					assert_eq!(roots[1].name, "after");
+					let flat = flatten(&roots);
+					assert_eq!(flat.len(), DEPTH + 2);
+					for (expected, &(depth, symbol)) in flat[..DEPTH].iter().enumerate() {
+						assert_eq!(depth, expected);
+						assert_eq!(symbol.kind, SymbolKind::Module);
+						assert_eq!(symbol.name, "m");
+					}
+					let (depth, inner) = flat[DEPTH];
+					assert_eq!((depth, inner.name.as_str(), inner.start_line), (DEPTH, "inner", DEPTH));
+					let (depth, after) = flat[DEPTH + 1];
+					assert_eq!(
+						(depth, after.name.as_str(), after.start_line),
+						(0, "after", DEPTH * 2 + 1)
+					);
+					drop(roots);
+				}
+			})
+			.unwrap()
+			.join()
+			.unwrap();
 	}
 
 	#[test]

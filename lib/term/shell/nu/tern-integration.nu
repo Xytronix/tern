@@ -12,7 +12,8 @@
 #   OSC 133;A          the prompt is starting
 #   OSC 133;B          the prompt has been printed
 #   OSC 133;C          a command is starting; its output follows, with the
-#                      command line
+#                      command line, and what it runs when the command is
+#                      written `^name`
 #   OSC 133;D;<status> a command finished with <status>
 #   OSC 7              the working directory, as a file:// URL; a drive path is
 #                      file://host/C:/dir
@@ -242,14 +243,15 @@ do --env {
 	}
 
 	# With `TERN_LENSES=1`, the variables that keep command line `line` from
-	# paging or redrawing its progress, as name/value records, so Tern can
-	# show its output natively. Lines with pipes, lists or redirections get
-	# none.
-	let hints = {|line|
+	# paging or redrawing its progress, as name/value records with the lens
+	# that reads the output, so Tern can show it natively. Lines with pipes,
+	# lists or redirections get none, nor do commands whose lens is off
+	# (`TERN_LENSES_OFF`).
+	let hints = {|line, words|
 		if ($env.TERN_LENSES? | default "") != "1" or ($line =~ '[|;&<>]') {
 			return []
 		}
-		mut w = ($line | split row " " | where $it != "")
+		mut w = if $words == null { $line | split row " " | where $it != "" } else { $words }
 		let wrappers = [sudo env time command nice nohup]
 		while ($w | is-not-empty) and (($w.0 in $wrappers) or ($w.0 =~ '^[A-Za-z_][A-Za-z0-9_]*=')) {
 			let first = $w.0
@@ -261,7 +263,7 @@ do --env {
 		if ($w | is-empty) { return [] }
 		let prog = ($w.0 | split row "/" | last)
 		$w = ($w | skip 1)
-		match $prog {
+		let found = match $prog {
 			"git" => {
 				while ($w | is-not-empty) and ($w.0 starts-with "-") {
 					# `git -p log` asks for the pager: leave it be.
@@ -279,9 +281,13 @@ do --env {
 						let external = (try { ^git config --get diff.external | complete | get stdout } catch { "" })
 						if ($external | str trim | is-not-empty) { return [] }
 					}
-					[{name: GIT_PAGER, value: cat}]
-				} else if $verb in [log show branch tag stash reflog blame shortlog grep ls-files ls-tree] {
-					[{name: GIT_PAGER, value: cat}]
+					[{lens: git.diff, name: GIT_PAGER, value: cat}]
+				} else if $verb in [log show branch tag stash reflog blame shortlog] {
+					[{lens: $"git.($verb)", name: GIT_PAGER, value: cat}]
+				} else if $verb == "grep" {
+					[{lens: search.grep, name: GIT_PAGER, value: cat}]
+				} else if $verb in [ls-files ls-tree] {
+					[{lens: git.files, name: GIT_PAGER, value: cat}]
 				} else {
 					[]
 				}
@@ -297,26 +303,41 @@ do --env {
 					$w = ($w | skip 1)
 				}
 				let verb = ($w | get 0? | default "")
-				if $verb in [st status log diff] { [{name: JJ_PAGER, value: cat}] } else { [] }
+				if $verb in [st status] {
+					[{lens: jj.status, name: JJ_PAGER, value: cat}]
+				} else if $verb in [log diff] {
+					[{lens: $"jj.($verb)", name: JJ_PAGER, value: cat}]
+				} else {
+					[]
+				}
 			}
 			"docker" => {
 				let first = ($w | get 0? | default "")
 				let second = ($w | get 1? | default "")
 				if $first == "build" or ($first in [compose buildx] and $second == "build") {
-					[{name: BUILDKIT_PROGRESS, value: plain}]
+					[{lens: docker.build, name: BUILDKIT_PROGRESS, value: plain}]
 				} else {
 					[]
 				}
 			}
-			"gh" => [{name: GH_PAGER, value: cat}]
-			"man" => [{name: MANPAGER, value: cat}]
-			"systemctl" | "journalctl" => [{name: SYSTEMD_PAGER, value: cat}]
-			"aws" => [{name: AWS_PAGER, value: ""}]
-			"bat" => [{name: BAT_PAGING, value: never}]
-			"psql" => [{name: PSQL_PAGER, value: cat}]
-			"ls" => [{name: CLICOLOR, value: "1"}]
+			"gh" => {
+				let lens = match ($w | first 2 | str join " ") {
+					"pr list" | "issue list" | "run list" | "repo list" | "release list" => "gh.list"
+					"pr view" | "issue view" | "run view" | "pr checks" => "gh.view"
+					_ => ""
+				}
+				[{lens: $lens, name: GH_PAGER, value: cat}]
+			}
+			"man" => [{lens: docs.man, name: MANPAGER, value: cat}]
+			"systemctl" | "journalctl" => [{lens: docs.systemd, name: SYSTEMD_PAGER, value: cat}]
+			"aws" => [{lens: cloud.json, name: AWS_PAGER, value: ""}]
+			"bat" => [{lens: view.file, name: BAT_PAGING, value: never}]
+			"psql" => [{lens: view.sql, name: PSQL_PAGER, value: cat}]
+			"ls" => [{lens: files.ls, name: CLICOLOR, value: "1"}]
 			_ => []
 		}
+		let off = ($env.TERN_LENSES_OFF? | default "" | split row " " | where $it != "")
+		$found | where $it.lens not-in $off
 	}
 
 	# Puts back what the pager hints replaced.
@@ -425,7 +446,7 @@ do --env {
 						if $marks {
 							do $emit $"\e]133;C;cmdline_url=($line | url encode --all)\a"
 						}
-						do $set_title $line
+						# Keep the restored title until the resumed program sets its own.
 						if $cursor { do $emit "\e[2 q" }
 						try { ^($prog) ...($rest) }
 						let code = ($env.LAST_EXIT_CODE? | default 0)
@@ -454,6 +475,47 @@ do --env {
 	# around it as around a command line: it is not one.
 	let ask_command = "do $env.__tern.ask"
 
+	# The line and literal words of a command forced external by `^`. The
+	# flattened AST exposes input-relative byte spans and, for `NAME=value
+	# ^cmd`, the tokens inside the implicit `with-env` closure.
+	let external = {|line|
+		if not ($line | str contains "^") or $line !~ '^\s*(\^|[A-Za-z_][A-Za-z0-9_]*=)' or ($line =~ '[[:cntrl:]]') {
+			return null
+		}
+		let parts = (try { ast --flatten $line } catch { [] })
+		let command = ($parts | skip while {|part| $part.shape in [shape_string shape_record] })
+		let words = if ($command | get 0?.shape?) == "shape_closure" and ($command | get 0?.content?) == "^" {
+			$command | skip 1
+		} else if ($line | str trim --left | str starts-with "^") {
+			$command
+		} else {
+			return null
+		}
+		let head = ($words | get 0?)
+		if $head.shape? != "shape_external" { return null }
+
+		let at = $head.span.start - 1
+		let bytes = ($line | encode utf-8)
+		if $at < 0 or ($bytes | bytes at $at..$at) != 0x[5e] { return null }
+		let run = (($bytes | bytes at ..<$at | decode utf-8) + ($bytes | bytes at ($at + 1).. | decode utf-8))
+		let argv = if ($words | skip 1 | all {|part| $part.shape == "shape_externalarg" }) {
+			$words | each {|part|
+				let word = $part.content
+				if ($word | str starts-with "'") or ($word | str starts-with '"') {
+					try { $word | from nuon } catch { $word }
+				} else {
+					$word
+				}
+			}
+		} else {
+			[]
+		}
+		{line: $run, words: $argv}
+	}
+
+	# `text` as one shell word, for `cmdline=`.
+	let quoted = {|text| "'" + ($text | str replace -a "'" "'\\''") + "'" }
+
 	# Last of the hooks before a command line runs, right before its output.
 	let execute = {||
 		let line = (commandline)
@@ -464,11 +526,17 @@ do --env {
 		if ($line =~ '^#[^\n]*\n') { return }
 		$env.__tern.ran = true
 		$env.__tern.last = $line
+		let external = (do $external $line)
 		if $marks {
-			do $emit $"\e]133;C;cmdline_url=($line | url encode --all)\a"
+			let lines = if $external != null {
+				$"cmdline=(do $quoted $line);cmdline_expanded=(do $quoted $external.line)"
+			} else {
+				$"cmdline_url=($line | url encode --all)"
+			}
+			do $emit $"\e]133;C;($lines)\a"
 		}
 		mut hinted = []
-		for hint in (do $hints $line) {
+		for hint in (do $hints $line $external.words?) {
 			let set = $hint.name in $env
 			let value = if $set { $env | get $hint.name } else { null }
 			$hinted = ($hinted | append {name: $hint.name, set: $set, value: $value})

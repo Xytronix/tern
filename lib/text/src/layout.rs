@@ -20,7 +20,7 @@ use std::{
 
 use smallvec::SmallVec;
 use stencil_math::{Rect, Vec2};
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::Level;
 
 use crate::{
 	bidi::{self, Direction, Reset},
@@ -1075,6 +1075,8 @@ struct Prepared {
 	white_space:  WhiteSpace,
 	/// Only text and spaces, with no tabs, inline objects or forced breaks.
 	plain:        bool,
+	/// Whether the text holds a character that forces a line break.
+	forced:       bool,
 	/// First text item (paragraph strut and ellipsis style).
 	first_text:   Option<usize>,
 	/// Paragraph embedding level when the text has bidi content.
@@ -1114,6 +1116,12 @@ impl Shaped {
 		self.widths
 	}
 
+	/// Whether the content has no bidi levels and forces no line break: laid
+	/// out unwrapped it is at most one left-to-right line.
+	pub const fn is_single_ltr_line(&self) -> bool {
+		self.prepared.level.is_none() && !self.prepared.forced
+	}
+
 	/// Takes the sizes of the atomic boxes and floats in `items`, the items
 	/// this was shaped from but for those sizes: what shaping `items` again
 	/// gives, without shaping their text (a box's size feeds only its own
@@ -1137,6 +1145,43 @@ impl Shaped {
 		}
 		self.widths = prepared.intrinsic(self.anywhere);
 	}
+}
+
+/// The `font-weight` of bold text.
+pub const BOLD: f32 = 700.0;
+
+/// `text` in `style` cut into items where bytes `bold` of it (in order,
+/// apart, on char boundaries) turn [`BOLD`], and the byte each item starts
+/// at: laid out, [`Paragraph::join_spans`] makes them one text again.
+pub fn bold_items(
+	text: String,
+	style: TextStyle,
+	bold: &[Range<usize>],
+) -> (Vec<InlineItem>, Vec<usize>) {
+	if bold.is_empty() {
+		return (vec![InlineItem::Text { text, style, span: 0 }], vec![0]);
+	}
+	let heavy = TextStyle { weight: style.weight.max(BOLD), ..style.clone() };
+	let (mut items, mut starts) = (Vec::new(), Vec::new());
+	let mut push = |range: Range<usize>, style: &TextStyle| {
+		if !range.is_empty() {
+			let span = items.len() as u32;
+			items.push(InlineItem::Text {
+				text: text[range.clone()].to_owned(),
+				style: style.clone(),
+				span,
+			});
+			starts.push(range.start);
+		}
+	};
+	let mut at = 0;
+	for range in bold {
+		push(at..range.start, &style);
+		push(range.clone(), &heavy);
+		at = range.end;
+	}
+	push(at..text.len(), &style);
+	(items, starts)
 }
 
 /// Shapes `items` for [`layout_shaped`], which must get the same `items`
@@ -1522,6 +1567,7 @@ impl Prepared {
 					source,
 					para.white_space,
 					style.transform,
+					style.hidden,
 					&mut text,
 					&mut map,
 					&mut prev_space,
@@ -1800,6 +1846,7 @@ impl Prepared {
 			items: infos,
 			white_space: para.white_space,
 			plain: non_text == 0 && !has_tabs && !forced,
+			forced,
 			first_text,
 			level: level.map(|base| base.number()),
 			writing_mode: para.writing_mode,
@@ -3876,15 +3923,9 @@ fn with_controls(
 /// over the processed `text`, and marks white space for rule L1.
 fn assign_levels(clusters: &mut [Cluster], starts: &[u32], text: &str, base: Level) {
 	let _span = tracing::trace_span!("bidi_levels", bytes = text.len()).entered();
-	let info = BidiInfo::new(text, Some(base));
-	for (cluster, &[start, end]) in clusters.iter_mut().zip(starts.array_windows()) {
-		let at = start as usize;
-		if end > start && at < info.levels.len() {
-			cluster.level = info.levels[at].number();
-			cluster.white = bidi::is_white(info.original_classes[at]);
-		} else {
-			cluster.level = base.number();
-		}
+	for (cluster, (level, white)) in clusters.iter_mut().zip(bidi::resolve(text, starts, base)) {
+		cluster.level = level;
+		cluster.white = white;
 	}
 }
 
@@ -4045,10 +4086,27 @@ impl Paragraph {
 	/// password field lays out a mask per character of its value and
 	/// measures the value).
 	pub fn map_offsets(&mut self, span: u32, map: impl Fn(usize) -> usize) {
-		let map32 = |at: u32| map(at as usize) as u32;
-		for stop in self.stops.iter_mut().filter(|stop| stop.span == span) {
-			stop.start = map32(stop.start);
-			stop.end = map32(stop.end);
+		self.remap(|of, at| if of == span { (of, map(at)) } else { (of, at) });
+	}
+
+	/// Makes the paragraph's spans one, span 0: they are the pieces
+	/// [`bold_items`] cut one text into, span `i` from its byte `starts[i]`
+	/// on, and the paragraph then answers in the offsets of that text.
+	pub fn join_spans(&mut self, starts: &[usize]) {
+		if starts.len() > 1 {
+			self.remap(|span, at| (0, starts[span as usize] + at));
+		}
+	}
+
+	/// Takes every source position (span, byte offset) of the text through
+	/// `map`, which must keep their order and each span's bytes in one span.
+	fn remap(&mut self, map: impl Fn(u32, usize) -> (u32, usize)) {
+		let map32 = |span: u32, at: u32| map(span, at as usize).1 as u32;
+		for stop in &mut self.stops {
+			let span = stop.span;
+			stop.start = map32(span, stop.start);
+			stop.end = map32(span, stop.end);
+			stop.span = map(span, 0).0;
 		}
 		// A layout's runs share one buffer: taken from all of them, it changes
 		// in place. Runs given glyphs of their own keep those.
@@ -4060,20 +4118,17 @@ impl Paragraph {
 			}
 		}
 		let flat: &mut [PlacedGlyph] = shared.as_mut().map_or(&mut [], Arc::make_mut);
-		for run in self
-			.lines
-			.iter_mut()
-			.flat_map(|line| &mut line.runs)
-			.filter(|run| run.span == span)
-		{
-			run.text_range = map(run.text_range.start)..map(run.text_range.end);
+		for run in self.lines.iter_mut().flat_map(|line| &mut line.runs) {
+			let span = run.span;
+			run.text_range = map(span, run.text_range.start).1..map(span, run.text_range.end).1;
+			run.span = map(span, 0).0;
 			let range = run.glyphs.range();
 			let glyphs = match &mut run.glyphs.buffer {
 				Some(own) => &mut Arc::make_mut(own)[range],
 				None => &mut flat[range],
 			};
 			for glyph in glyphs {
-				glyph.cluster = map32(glyph.cluster);
+				glyph.cluster = map32(span, glyph.cluster);
 			}
 		}
 		if let Some(shared) = &shared {
@@ -4230,7 +4285,7 @@ impl Paragraph {
 	/// (in spaces a line dropped at its soft wrap, or collapsed ones, even a
 	/// whole span of them) sits after the content before it in source order,
 	/// else at the first line's start; `None` only without stops.
-	fn locate(&self, span: u32, offset: usize) -> Option<(usize, f32)> {
+	pub fn locate(&self, span: u32, offset: usize) -> Option<(usize, f32)> {
 		if self.bidi {
 			return self.locate_bidi(span, offset);
 		}
@@ -4550,6 +4605,9 @@ impl Paragraph {
 				if stop.newline
 					|| stop.x1 <= stop.x0
 					|| (stop.span, stop.start) < low
+					// Where one character draws as several, all but the last
+					// are empty at its start.
+					|| (stop.span, stop.start) >= high
 					|| (stop.span, stop.end) > high
 				{
 					continue;
@@ -4587,4 +4645,41 @@ fn hit_bidi(stops: &[Stop], x: f32) -> (u32, usize) {
 		last = stop;
 	}
 	(last.span, last.right_offset() as usize)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{InlineItem, ParagraphStyle, WhiteSpace, shape};
+	use crate::{
+		bidi::Direction,
+		fonts::{Family, FontSystem, TextStyle},
+	};
+
+	#[test]
+	fn single_ltr_line_excludes_forced_breaks_and_bidi() {
+		let mut fonts = FontSystem::new();
+		let face = std::path::Path::new("tests/fixtures/GeistVariable.ttf");
+		fonts
+			.add_face("Geist", face, (100.0, 900.0), false)
+			.unwrap();
+		let style = TextStyle {
+			families: vec![Family::Named("Geist".to_owned())],
+			size: 15.0,
+			..TextStyle::default()
+		};
+		let mut single = |text: &str, para: &ParagraphStyle| {
+			let item = InlineItem::Text { text: text.to_owned(), style: style.clone(), span: 0 };
+			shape(&mut fonts, &[item], para).is_single_ltr_line()
+		};
+		let plain = ParagraphStyle::default();
+		assert!(single("hello world 123", &plain));
+		assert!(!single("hello שלום", &plain));
+
+		let pre = ParagraphStyle { white_space: WhiteSpace::Pre, ..plain.clone() };
+		assert!(single("single line", &pre));
+		assert!(!single("line 1\nline 2", &pre));
+
+		let rtl = ParagraphStyle { direction: Direction::Rtl, ..plain };
+		assert!(!single("hello", &rtl));
+	}
 }

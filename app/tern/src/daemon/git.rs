@@ -10,11 +10,15 @@
 //! [`super::wire::GIT_HOST_LEVEL`] on, the host also creates repositories
 //! ([`GitRequest::Create`]) and fetches authors' avatars
 //! ([`GitRequest::Avatar`]); from [`super::wire::GITHUB_REPO_LEVEL`] on, it
-//! names a checkout's github.com repository ([`GitRequest::GitHub`]).
+//! names a checkout's github.com repository ([`GitRequest::GitHub`]); from
+//! [`super::wire::GIT_REMOTES_LEVEL`] on, the remotes of many
+//! ([`GitRequest::Remotes`]).
 
 use serde::{Deserialize, Serialize};
 use stencil_git::{
-	GitConfig,
+	Encoding, GitConfig,
+	model::RefVisibility,
+	ops::{Op, StashVerb},
 	worker::{Event, Job},
 };
 
@@ -37,14 +41,18 @@ pub enum GitRequest {
 	/// session's engine is replaced) and run `Job::Open` as `ticket`.
 	Open {
 		/// The worktree root on the host.
-		root:   String,
+		root:       String,
 		/// Call settings.
-		config: GitConfig,
+		config:     GitConfig,
 		/// The ticket of its `Job::Open`.
-		ticket: u64,
+		ticket:     u64,
 		/// Commits its snapshots read until a `Job::Snapshot` says
 		/// otherwise (a reopened engine keeps the history paged in).
-		limit:  usize,
+		limit:      usize,
+		/// The refs the graph shows and the branch it pins (daemons below
+		/// [`super::wire::GIT_DESKTOP_LEVEL`] ignore it).
+		#[serde(default, skip_serializing_if = "RefVisibility::is_default")]
+		visibility: RefVisibility,
 	},
 	/// Run `job` as `ticket`.
 	Job {
@@ -77,6 +85,48 @@ pub enum GitRequest {
 		/// The directory, as the host spells it.
 		dir: String,
 	},
+	/// Name the repositories these directories, as the host spells them, are
+	/// checkouts of (answered by [`GitReply::Remotes`])
+	/// [`super::wire::GIT_REMOTES_LEVEL`].
+	Remotes(Vec<String>),
+}
+
+impl GitRequest {
+	/// `self` as daemons below [`super::wire::GIT_DESKTOP_LEVEL`] read it, when
+	/// they would drop it as it is: they know two text encodings, and a stash
+	/// by its place in the list.
+	pub fn for_early(&self) -> Option<Self> {
+		let mut request = match self {
+			Self::Find { config, .. }
+			| Self::Open { config, .. }
+			| Self::Create { config, .. }
+			| Self::Job { job: Job::Configure(config), .. }
+				if !matches!(config.encoding, Encoding::Utf8 | Encoding::Latin1) =>
+			{
+				self.clone()
+			},
+			Self::Job { ticket, job: Job::Op(Op::StashEntry { verb, index, .. }) } => {
+				let op = match verb {
+					StashVerb::Pop => Op::StashPop(*index),
+					StashVerb::Apply => Op::StashApply(*index),
+					StashVerb::Drop => Op::StashDrop(*index),
+				};
+				return Some(Self::Job { ticket: *ticket, job: Job::Op(op) });
+			},
+			_ => return None,
+		};
+		if let Self::Find { config, .. }
+		| Self::Open { config, .. }
+		| Self::Create { config, .. }
+		| Self::Job { job: Job::Configure(config), .. } = &mut request
+		{
+			config.encoding = match config.encoding {
+				Encoding::Windows1252 => Encoding::Latin1,
+				_ => Encoding::Utf8,
+			};
+		}
+		Some(request)
+	}
 }
 
 /// A repository to create on the host ([`GitRequest::Create`]).
@@ -89,12 +139,16 @@ pub enum Create {
 		/// The initial branch (git's default when empty).
 		branch: String,
 	},
-	/// `git clone url dest`.
+	/// `git clone [--depth <n>] url dest`.
 	Clone {
 		/// What to clone.
-		url:  String,
+		url:   String,
 		/// Where to, as the host spells it.
-		dest: String,
+		dest:  String,
+		/// How many commits of history to fetch (all when `None`), from
+		/// [`super::wire::GIT_DESKTOP_LEVEL`] on.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		depth: Option<u32>,
 	},
 }
 
@@ -105,8 +159,8 @@ impl From<stencil_git::repos::Create> for Create {
 			stencil_git::repos::Create::Init { dir, branch } => {
 				Self::Init { dir: path_string(&dir), branch }
 			},
-			stencil_git::repos::Create::Clone { url, dest } => {
-				Self::Clone { url, dest: path_string(&dest) }
+			stencil_git::repos::Create::Clone { url, dest, depth } => {
+				Self::Clone { url, dest: path_string(&dest), depth }
 			},
 		}
 	}
@@ -116,7 +170,7 @@ impl From<Create> for stencil_git::repos::Create {
 	fn from(how: Create) -> Self {
 		match how {
 			Create::Init { dir, branch } => Self::Init { dir: dir.into(), branch },
-			Create::Clone { url, dest } => Self::Clone { url, dest: dest.into() },
+			Create::Clone { url, dest, depth } => Self::Clone { url, dest: dest.into(), depth },
 		}
 	}
 }
@@ -154,6 +208,9 @@ pub enum GitReply {
 	/// The checkout's github.com repository (`None`: no checkout there, or
 	/// none of its remotes is on github.com), or why the host did not look.
 	GitHub(Result<Option<Repo>, String>),
+	/// Each directory's [`stencil_git::forge::remote_at`], as asked: never
+	/// an address, which may hold a token. Short when the host did not look.
+	Remotes(Vec<Option<String>>),
 }
 
 #[cfg(test)]
@@ -167,10 +224,22 @@ mod tests {
 		let requests = [
 			GitRequest::Find { dir: String::from("/srv/x"), config: GitConfig::default() },
 			GitRequest::Open {
-				root:   String::from("/srv/x"),
-				config: GitConfig::default(),
-				ticket: 1,
-				limit:  800,
+				root:       String::from("/srv/x"),
+				config:     GitConfig::default(),
+				ticket:     1,
+				limit:      800,
+				visibility: RefVisibility::default(),
+			},
+			GitRequest::Open {
+				root:       String::from("/srv/y"),
+				config:     GitConfig::default(),
+				ticket:     2,
+				limit:      500,
+				visibility: RefVisibility {
+					exclude_tags: true,
+					pinned_branch: Some(String::from("refs/heads/main")),
+					..RefVisibility::default()
+				},
 			},
 			GitRequest::Job { ticket: 2, job: Job::Refresh },
 			GitRequest::Close,
@@ -180,8 +249,9 @@ mod tests {
 			},
 			GitRequest::Create {
 				how:    Create::Clone {
-					url:  String::from("https://example.com/r.git"),
-					dest: String::from("/srv/r"),
+					url:   String::from("https://example.com/r.git"),
+					dest:  String::from("/srv/r"),
+					depth: None,
 				},
 				config: GitConfig::default(),
 			},
@@ -190,6 +260,7 @@ mod tests {
 				github: Some((String::from("o"), String::from("r"))),
 			},
 			GitRequest::GitHub { dir: String::from("/srv/x") },
+			GitRequest::Remotes(vec![String::from("/srv/x"), String::from("~/y")]),
 		];
 		for request in requests {
 			let json = serde_json::to_string(&request).expect("encode");
@@ -215,6 +286,7 @@ mod tests {
 			GitReply::GitHub(Ok(Some(Repo::new("o", "r")))),
 			GitReply::GitHub(Ok(None)),
 			GitReply::GitHub(Err(String::from("busy"))),
+			GitReply::Remotes(vec![Some(String::from("github.com/o/r")), None]),
 		];
 		for reply in replies {
 			let json = serde_json::to_string(&reply).expect("encode");

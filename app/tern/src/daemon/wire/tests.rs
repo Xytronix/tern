@@ -126,6 +126,7 @@ fn every_message_round_trips_through_a_frame() {
 				limits: Limits { cpus: NonZeroU16::new(3), memory_mib: NonZeroU32::new(4096) },
 			}),
 			reopens:   None,
+			folder_of: None,
 		}),
 		Request::Spawn(Spawn {
 			pane:      8,
@@ -147,6 +148,7 @@ fn every_message_round_trips_through_a_frame() {
 				limits: Limits { cpus: None, memory_mib: NonZeroU32::new(512) },
 			}),
 			reopens:   None,
+			folder_of: None,
 		}),
 		Request::Spawn(Spawn {
 			pane:      9,
@@ -161,6 +163,7 @@ fn every_message_round_trips_through_a_frame() {
 			plugin:    Some(PluginLaunch::default()),
 			limits:    None,
 			reopens:   None,
+			folder_of: None,
 		}),
 		Request::Input { pane: 7, bytes: Bytes::from_static(b"ls\r\x1b[A") },
 		Request::Resize { pane: 7, cols: 120, rows: 40, width: 960, height: 640 },
@@ -335,6 +338,16 @@ fn every_message_round_trips_through_a_frame() {
 		Request::PluginReload { id: 5, plugin: String::new() },
 		Request::PluginReload { id: 6, plugin: String::from("hello") },
 		Request::PluginLocale(stencil_i18n::Locale::AR_XB),
+		Request::PluginUiInput {
+			pane:     7,
+			input:    tern_plugins::replica::UiInput::new(
+				3,
+				false,
+				tern_plugins::replica::UiEvent::named("field", "input", "abc"),
+			),
+			writer:   u64::MAX,
+			sequence: 2,
+		},
 		Request::BlockEvent { pane: 7, block: u32::MAX, event: String::from("{\"click\":\"ü\"}") },
 		Request::Open { id: 6, request: String::from("{\"target\":\"https://x\"}") },
 		Request::OpenAnswer { call: 2, reply: String::from("{\"opened\":true}") },
@@ -468,6 +481,7 @@ fn every_message_round_trips_through_a_frame() {
 		assert_eq!(Request::decode(Bytes::from(payload)), Ok(message));
 	}
 	let replies = vec![
+		Reply::PluginUiAck { sequence: 2, accepted: true },
 		Reply::Welcome {
 			ids:      1 << 32,
 			layout:   Some(String::from("{}")),
@@ -764,6 +778,8 @@ fn every_message_round_trips_through_a_frame() {
 		Reply::KeepOpen { pane: 2, on: true },
 		Reply::PasswordInput { pane: 2, on: true },
 		Reply::PasswordInput { pane: 2, on: false },
+		Reply::Foreground { pane: 2, program: Some(String::from("nvim")) },
+		Reply::Foreground { pane: 2, program: None },
 		Reply::Tmux { pane: 2, view: None },
 		Reply::Tmux {
 			pane: 2,
@@ -810,6 +826,7 @@ fn every_message_round_trips_through_a_frame() {
 					title:            String::from("vim ü"),
 					followed:         true,
 					omp_session_file: Some(String::from("/tmp/s ü.jsonl")),
+					acp_session:      Some(String::from("claude:abc")),
 					quiet_ms:         1_500,
 					working:          true,
 					hibernated:       true,
@@ -954,6 +971,7 @@ fn every_message_round_trips_through_a_frame() {
 			| Reply::Failed { pane, .. }
 			| Reply::KeepOpen { pane, .. }
 			| Reply::PasswordInput { pane, .. }
+			| Reply::Foreground { pane, .. }
 			| Reply::Tmux { pane, .. }
 			| Reply::LensView { pane, .. }
 			| Reply::Synced { pane, .. } => Some(Route::Pane(*pane)),
@@ -998,7 +1016,11 @@ fn files_tree_messages_round_trip_with_their_session_and_are_not_pane_scoped() {
 			opts: Opts { hidden: false, search_ignored: true, metadata: true },
 		},
 		fs::Request::List { dir: b"src/a b".to_vec(), prio: Prio::Prefetch },
-		fs::Request::Filter { generation: 7, query: String::from("mod rs") },
+		fs::Request::Filter {
+			generation: 7,
+			query:      String::from("mod rs"),
+			exclude:    vec!["target/".into(), "*.log".into()],
+		},
 		fs::Request::Op {
 			id:     3,
 			change: Change::Run(Op::Rename {
@@ -1032,6 +1054,19 @@ fn files_tree_messages_round_trip_with_their_session_and_are_not_pane_scoped() {
 			dir:     b"src".to_vec(),
 			added:   listing,
 			removed: vec![(b"old".to_vec(), true)],
+		},
+		fs::Event::Matches {
+			generation:         7,
+			items:              vec![fs::Match {
+				path:  b"src/mod.rs".to_vec(),
+				dir:   false,
+				score: 17,
+			}],
+			total:              1,
+			indexed:            10,
+			done:               true,
+			ms:                 0.25,
+			exclusions_applied: true,
 		},
 		fs::Event::OpDone {
 			id:      3,
@@ -1265,6 +1300,21 @@ fn screen_messages_round_trip_with_sound_on_a_separate_stream() {
 }
 
 #[test]
+fn plugin_input_rejects_oversized_values_without_sending_a_malformed_event() {
+	use tern_plugins::replica::{MAX_PACKET, UiEvent, UiInput};
+	let mut event = UiEvent::named("field", "input", "");
+	event.value = "x".repeat(MAX_PACKET / 2 + 1);
+	let request = Request::PluginUiInput {
+		pane:     1,
+		input:    UiInput::new(2, true, event),
+		writer:   0,
+		sequence: 0,
+	};
+	assert_eq!(request.frame().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+	assert_eq!(Request::decode(request.encode().into()), Err(DecodeError::Unknown));
+}
+
+#[test]
 fn unknown_kinds_and_values_are_a_newer_peers_and_garbage_is_malformed() {
 	let none = pb::Request { kind: None };
 	assert_eq!(Request::decode(none.encode_to_vec().into()), Err(DecodeError::Unknown));
@@ -1448,6 +1498,22 @@ fn themes_round_trip_and_a_spawn_without_one_takes_the_daemons() {
 }
 
 #[test]
+fn spawn_session_folder_is_optional_on_the_wire() {
+	// Field 13 carries the host-local Session ID. Old frames omit it.
+	for (bytes, cwd, folder) in [
+		(&b"\x12\x08\x08\x01\x12\x04/tmp"[..], "/tmp", None),
+		(&b"\x12\x07\x08\x01\x12\x01~\x68\x2a"[..], "~", Some(42)),
+	] {
+		let Ok(Request::Spawn(spawn)) = Request::decode(Bytes::from_static(bytes)) else {
+			panic!("expected a Spawn frame");
+		};
+		assert_eq!(spawn.cwd, cwd);
+		assert_eq!(spawn.folder_of, folder);
+		assert_eq!(Request::Spawn(spawn).encode().as_slice(), bytes);
+	}
+}
+
+#[test]
 fn prompt_messages_round_trip_and_ride_their_panes_stream() {
 	let layout = Layout { left: vec![String::from("dir"), String::from("vcs")], right: vec![] };
 	let mut config = PromptConfig { style: PromptStyle::Rainbow, ..PromptConfig::default() };
@@ -1598,6 +1664,16 @@ fn state() -> State {
 			pane(2, false, Some(PromptStyle::Imported)),
 			pane(3, false, Some(PromptStyle::Starship)),
 		],
+		showing:    [(
+			Actor {
+				principal: String::from("SHA256:k phone"),
+				method:    Method::SshKey,
+				user:      String::from("me"),
+			},
+			Showing { space: 2, active: Some(22), recent: vec![(1, 11), (2, 22)] },
+		)]
+		.into_iter()
+		.collect(),
 	}
 }
 
@@ -1778,6 +1854,7 @@ fn a_state_file_a_build_before_the_log_wrote_reads() {
 		theme:      Theme::default(),
 		surfaces:   None,
 		panes:      Vec::new(),
+		showing:    HashMap::default(),
 	};
 	assert_eq!(State::decode(&tds8(&bare)), Ok(bare));
 	assert_eq!(State::decode(b"TDS6\0\0\0\0"), Err(DecodeError::Malformed));
@@ -1977,8 +2054,10 @@ impl V7 {
 #[test]
 fn a_state_file_of_the_previous_encoding_still_reads() {
 	// That encoding predates plugin panes, ACP chats, tab limits,
-	// `--restore` and the commands shells ran or that were cut off.
+	// `--restore`, the commands shells ran or that were cut off, and what
+	// phones showed.
 	let mut state = state();
+	state.showing.clear();
 	for pane in &mut state.panes {
 		pane.plugin = None;
 		pane.acp_session = None;

@@ -7,13 +7,15 @@ use stencil_acp::{
 };
 use tern_sdk::ui::Node;
 
-use super::{Effect, End, ForkPoint, Limits, Rewind, Transcript};
+use super::{Carry, Cut, Effect, End, Fork, ForkPoint, Limits, Rewind, Transcript};
 use crate::{
 	model::{Block, CompactionStatus, Entry, Tone, ToolStatus, TurnStatus, User},
 	msg::Msg,
 	view::{Context, Main, transcript::tool_node},
 };
 
+mod past;
+mod rewind;
 mod subagents;
 
 impl Transcript {
@@ -294,10 +296,10 @@ fn a_rewind_without_a_native_cut_carries_only_prior_dialogue_once() {
 	t.end_turn(done(), 3_100);
 	t.start_session(2);
 	assert_eq!(t.items().len(), 2);
-	let context = t.rewind_context(usize::MAX).unwrap();
-	assert!(crate::model::assistant_only(&context));
-	let acp::ContentBlock::Text(history) = context else {
-		panic!("text context")
+	let context = brought(&t, usize::MAX);
+	assert!(crate::model::assistant_only(&context[0]));
+	let [acp::ContentBlock::Text(history)] = &context[..] else {
+		panic!("one text: {context:?}")
 	};
 	assert!(history.text.contains("first") && history.text.contains("reply"));
 	for excluded in ["private", "replace", "later", "left out"] {
@@ -305,7 +307,7 @@ fn a_rewind_without_a_native_cut_carries_only_prior_dialogue_once() {
 	}
 	t.submit("edited", 0, 4_000);
 	t.end_turn(done(), 4_100);
-	assert!(t.rewind_context(usize::MAX).is_none());
+	assert!(brought(&t, usize::MAX).is_empty());
 	assert_eq!(t.user_text(2), Some("edited"));
 }
 
@@ -337,11 +339,26 @@ fn a_rewind_of_a_long_chat_carries_its_newest_messages() {
 	assert!(all.contains("question 0.") && !all.contains("left out") && !all.contains("truncated"));
 }
 
+/// What the next prompt brings of the kept conversation in `room` bytes of
+/// text, to an agent that takes every kind of content.
+fn brought(t: &Transcript, room: usize) -> Vec<acp::ContentBlock> {
+	let caps = acp::PromptCapabilities::new()
+		.image(true)
+		.audio(true)
+		.embedded_context(true);
+	t.rewind_context(&Carry {
+		room,
+		caps: &caps,
+		images: ext::ImageLimits::default(),
+		terminal: &|_: &str| None,
+	})
+}
+
 /// The conversation so far as a new session gets it in `room` bytes.
 fn carried(t: &mut Transcript, room: usize) -> String {
 	let entries = t.items().len();
 	t.start_session(entries);
-	match t.rewind_context(room) {
+	match brought(t, room).into_iter().next() {
 		Some(acp::ContentBlock::Text(history)) => history.text,
 		other => panic!("no text context: {other:?}"),
 	}
@@ -1270,8 +1287,8 @@ fn rewinding_an_early_steer_keeps_the_prompt_before_it() {
 	apply(&mut t, said("Two."), 2_100);
 	t.end_turn(done(), 2_200);
 	assert_eq!((t.user_text(2), t.user_text(3)), (Some("second"), Some("third")));
-	assert!(matches!(t.rewind_point(2, true), Some(Rewind::At(_))));
-	assert_eq!(t.rewind_point(3, true), Some(Rewind::WithContext(3)));
+	assert!(matches!(t.rewind_point(2, true, Some(Cut::Turn)), Some(Rewind::At(_))));
+	assert_eq!(t.rewind_point(3, true, Some(Cut::Turn)), Some(Rewind::WithContext(3)));
 }
 #[test]
 fn a_steer_keeps_its_images() {
@@ -1453,6 +1470,44 @@ fn a_finished_turns_footer_copies_and_tells_rate_cache_and_first_output() {
 	let copy = with_role(footer[0], "omp.turn.copy");
 	assert_eq!(copy[0].props()["actions"]["click"], "copy-answer");
 	assert_eq!(t.reply_text(t.items()[1].id).as_deref(), Some("Done."));
+}
+
+#[test]
+fn the_context_window_ends_where_claude_auto_compacts() {
+	let mut t = Transcript::new();
+	let mut window = |meta: Value| {
+		let mut u = json!({"sessionUpdate": "usage_update", "used": 120_000, "size": 1_000_000});
+		if !meta.is_null() {
+			u["_meta"] = meta;
+		}
+		let u = serde_json::from_value(u).expect("valid update");
+		t.apply(u, 1_000, &mut |_, _| None);
+		t.session.usage.as_ref().expect("the usage").size
+	};
+	let auto = |auto: Value| json!({"claudeCode": {"autoCompact": auto}});
+	assert_eq!(window(auto(json!({"enabled": true, "threshold": 400_000}))), 400_000);
+	assert_eq!(
+		window(auto(json!({"enabled": true, "threshold": 2_000_000}))),
+		1_000_000,
+		"never raised"
+	);
+	for full in [
+		Value::Null,
+		json!({"_claude/model": "claude-opus-5-6"}),
+		json!({"claudeCode": null}),
+		auto(json!({"enabled": false, "threshold": 400_000})),
+		auto(json!({"threshold": 400_000})),
+		auto(json!({"enabled": "true", "threshold": 400_000})),
+		auto(json!({"enabled": true})),
+		auto(json!({"enabled": true, "threshold": 0})),
+		auto(json!({"enabled": true, "threshold": -1})),
+		auto(json!({"enabled": true, "threshold": "400000"})),
+		auto(json!(400_000)),
+	] {
+		// A window an earlier update lowered doesn't stick either.
+		window(auto(json!({"enabled": true, "threshold": 400_000})));
+		assert_eq!(window(full.clone()), 1_000_000, "{full}");
+	}
 }
 
 #[test]

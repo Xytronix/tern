@@ -44,11 +44,12 @@ session in a new tab (`omp --resume`).
 ### Other agents (ACP)
 
 With Settings › Agents › ACP chats › Open agent commands as ACP chats on,
-typing `claude`, `codex`, `copilot`, `agy` (Antigravity) or `vibe` (Mistral
-Vibe, through the `vibe-acp` it installs) in a new Tern shell opens that
-agent in Tern's chat over ACP, even through an alias, a wrapper function,
-`env`, `command` or a full path (`vibe`'s runs as typed); `tern plain claude` or
-`TERN_TSP=0 claude` runs its own interface. The chat
+typing `claude`, `codex`, `copilot`, `agy` (Antigravity), `vibe` (Mistral
+Vibe, through the `vibe-acp` it installs), `opencode` or `pi` (Pi, through the
+`pi-acp` adapter Tern installs) in a new Tern shell
+opens that agent in Tern's chat over ACP, even through an alias, a wrapper
+function, `env`, `command` or a full path (`vibe`'s, `opencode`'s and `pi`'s run
+as typed); `tern plain claude` or `TERN_TSP=0 claude` runs its own interface. The chat
 takes the agent's interactive flags as typed: the session to open (`-c`,
 `--resume` with an id, a name to search for, or
 nothing for the session list, `codex resume`), a first prompt, the model,
@@ -59,7 +60,35 @@ itself (`claude --append-system-prompt` or `--allowedTools`, `codex -c`,
 commands, such as `claude -p` or `codex exec`, run the agent's own
 interface. Settings › Agents › Custom agents adds any command that
 speaks ACP over stdio, and Settings › Agents › MCP servers gives agents in
-Tern's chat more tools.
+Tern's chat more tools. Pi is an exception: `pi-acp` does not connect MCP
+servers to Pi, so Settings › Agents › MCP servers adds no tools to a Pi chat.
+
+To report a problem with Tern, or suggest something, from the chat where it
+came up, turn on Settings › Agents › MCP servers › Let agents draft feedback
+to Tern (the question a first `claude` or `codex` asks offers it too) and ask
+the agent in a new chat. What it writes opens as a draft in Tern's report
+dialog: edit it, add a screenshot or Tern's log if you like, and send or
+cancel it. The agent can't send it, and the draft holds only what the agent
+wrote, not the chat or the terminal's output; Tern adds its version and your
+system's details. It works in chats on remote hosts too, once Tern is updated
+there and here, but not from a window on a phone. An agent running its own
+interface, or omp, doesn't get the tool.
+
+When Tern reopens a Copilot or Antigravity chat after a restart, the agent
+gets the flags it was started with again, such as `--sandbox`. MCP servers
+given as JSON to Copilot's `--additional-mcp-config` are not saved, as they
+can hold credentials, and neither are the permissions given alongside them
+(`--allow-tool`, `--yolo`): Copilot asks again. Put the servers in a file
+(`--additional-mcp-config @mcp.json`) to keep both. A chat whose flags can't
+be saved, because they are too long or Tern runs as root or administrator,
+doesn't go back to its session by itself: resume it yourself.
+
+A new chat starts on the model and thinking level you last picked with that
+agent in Tern. A model or effort flag goes first, for that chat only. Until
+you pick a model, or once the agent no longer offers it, the agent's own
+default applies (for Antigravity, the model saved by `agy`). Tern never
+changes the agent's settings, and reopening a chat doesn't apply your last
+pick to it.
 
 After one of these agents was updated, the next new chat with it opens with
 a **What's New** card: the release notes since the version you last used,
@@ -73,6 +102,11 @@ updates; then nothing is downloaded unless you type `/changelog`. Claude
 Code's card also stays away while `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
 is set.
 
+OpenCode reopens a session only in the folder it belongs to. A chat restored
+in another folder follows its session to that one. Moving an open chat to
+another folder starts a new session there and names the folder that has the
+old one.
+
 In **Claude Code**, **Codex** and local **Antigravity** chats, each subagent
 gets a card above the composer. Click one to follow its tool calls and
 replies, or type `/agents` to pick from the list. The transcript is
@@ -81,6 +115,14 @@ or Esc to return to your draft without stopping the parent. Finished cards
 fold into dots. Claude Code and Codex stream the work over ACP; for
 Antigravity, Tern reads the child transcripts, and the pictures the children
 looked at, saved on the machine running the chat.
+
+In **Antigravity** chats, type `/btw` and a question to ask it on the side,
+even while a turn runs. A copy of the session answers in a note where you
+asked, with the chat's model and settings; the chat itself never sees the
+question or the answer. Tool calls that would need your approval are denied.
+Each question starts from the chat as it is, not from earlier side questions.
+When Antigravity can't copy the session (an old version, or a chat that ran
+subagents), Tern says so and sends nothing to the chat.
 
 ### Usage widgets
 
@@ -135,6 +177,16 @@ notifications; see [Remote Hosts and Phones](remote.md#phones-and-tablets).
 **Sound while Tern is in front** there (off by default) plays a sound
 instead while you are in Tern, for the same agents, unless you are already
 in their pane.
+
+**Password needed** there (on by default) has a command that stops to ask
+for a password, such as an install that reaches `sudo`, call for you the way
+a waiting agent does: a card at the top right, a mark on its tab and, while
+you are elsewhere, a system notification. It does so once the prompt has
+rested for two seconds without you in its pane. Tern goes by the terminal
+hiding what is typed, which it never reads, and by a prompt that ends in a
+colon. Muted tabs stay quiet. A prompt inside an SSH or tmux session goes
+unnoticed, and so does any in a pane that runs on Windows. A phone hears of
+one while Tern is open there; it is not pushed to a closed app.
 
 On macOS, turn on Settings › Agents › Notifications › Dock badge to count
 panes with unread requests for input, finished turns or failed turns across
@@ -245,6 +297,10 @@ Select text in a file block and choose **Send selection to agent** ⌥⌘L
 (Ctrl+Alt+Shift+L). The selection goes into an agent's prompt with its path
 and line numbers. In a git diff, selected or gutter-picked lines go as a
 `diff` of just those lines; see [Git](git.md#sending-code-to-an-agent).
+
+To review a PDF or a rendered Markdown document an agent made, comment on it
+and send the comments together; see
+[Commenting on documents](files.md#commenting-on-documents).
 
 ## Carly
 
