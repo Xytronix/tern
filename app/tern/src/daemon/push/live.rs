@@ -242,6 +242,8 @@ pub(in crate::daemon) struct Surface {
 	stand:         Stand,
 	/// The state last posted.
 	posted:        Option<Shown>,
+	/// `posted` carried a call that alerts.
+	alerted:       bool,
 	/// When `posted` was sent (for telemetry coalescing).
 	posted_at:     Option<Instant>,
 	/// Deferred flush deadline for coalesced telemetry-only updates.
@@ -293,6 +295,7 @@ impl Surface {
 		Self {
 			stand:         if runs { Stand::Running } else { Stand::Idle },
 			posted:        None,
+			alerted:       false,
 			posted_at:     None,
 			telemetry_due: None,
 			idle:          None,
@@ -400,6 +403,7 @@ impl Surface {
 	fn update(&mut self, shown: &Shown, call: Call, now: Instant) -> Post {
 		self.stand = Stand::Running;
 		self.posted = Some(shown.clone());
+		self.alerted = matches!(call, Call::Pending { .. } | Call::Alert);
 		self.posted_at = Some(now);
 		self.telemetry_due = None;
 		Post { event: Event::Update, shown: shown.clone(), call, dismiss_s: 0 }
@@ -566,8 +570,13 @@ impl Surface {
 					&& !self.unstartable
 					&& let Some(posted) = &self.posted =>
 			{
-				if posted.phase == Phase::Finished {
-					// A start would alert for it.
+				let over = match posted.phase {
+					Phase::Finished => true,
+					Phase::Failed => posted.working == 0 && !self.alerted,
+					Phase::Working | Phase::Waiting => false,
+				};
+				if over {
+					// A start would alert for a turn nobody is told of.
 					self.stand = Stand::Off;
 					Step::FallBack
 				} else if self.here {

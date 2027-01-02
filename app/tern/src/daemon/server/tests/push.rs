@@ -1134,6 +1134,39 @@ fn a_turn_that_finished_alerts_no_phone_that_asks_for_none() {
 }
 
 #[test]
+fn a_turn_that_failed_starts_a_surface_only_on_a_phone_that_asks_for_it() {
+	let mut wrong = Vec::new();
+	for (turns, expected) in [
+		(TurnAlerts::Off, &["silent", "silent"][..]),
+		(TurnAlerts::Failures, &["silent", "alert", "alert"]),
+	] {
+		let (url, posts, go) = held_gateway(vec![409; 2]);
+		let given = PushGrant { turns, activity: true, ..grant(&url) };
+		let (wakeup, mut daemon, _given, _phone) = asking(given);
+		daemon.note(Note::Gone(2));
+		let now = Instant::now();
+		written(&mut daemon, 7, WORKING);
+		daemon.push_due(now);
+		let mut told = vec![heard_as(&next_post(&posts)).to_owned()];
+		// It fails before the gateway says that the phone runs no surface.
+		written(&mut daemon, 7, FAILED);
+		daemon.push_due(now);
+		drop(go);
+		for _ in 0..2 {
+			outcome(&mut daemon, &wakeup);
+		}
+		told.push(heard_as(&next_post(&posts)).to_owned());
+		if let Ok(post) = posts.recv_timeout(Duration::from_millis(200)) {
+			told.push(heard_as(&post).to_owned());
+		}
+		if told != expected {
+			wrong.push((turns, told));
+		}
+	}
+	assert_eq!(wrong, []);
+}
+
+#[test]
 fn a_failure_before_a_finished_turn_is_told_by_no_state_that_says_finished() {
 	let mut wrong = Vec::new();
 	// What the gateway answers a state posted with the failure alone, if one
