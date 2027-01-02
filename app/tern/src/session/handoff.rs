@@ -14,11 +14,8 @@
 //! which sync their screens and scrollback as for any pane they run, while
 //! the giving key's windows hear no more of them.
 
-use super::{Alert, Pane, Session, Tab, TabColor, hosts, pip};
-use crate::{
-	layout::{Node, Pip},
-	limits::Limits,
-};
+use super::{Alert, Pane, Session, Tab, hosts, pip};
+use crate::layout::Node;
 
 /// Program panes on their way from one of this process's windows to
 /// another ([`Session::release_pane`] or [`Session::release_tab`] →
@@ -34,28 +31,7 @@ pub struct Handoff {
 	panes: Vec<Pane>,
 	/// The tab they made up, when a whole tab moves; `None`: one pane,
 	/// which gets a tab of its own.
-	tab:   Option<Shape>,
-}
-
-/// A tab moving whole ([`Session::release_tab`]): what it keeps besides
-/// its panes.
-struct Shape {
-	/// Its id, which stays (ids are the daemon's, unique across windows).
-	id:     u64,
-	/// The name the user gave it.
-	name:   Option<String>,
-	/// Its color label.
-	color:  Option<TabColor>,
-	/// Its resource ceilings.
-	limits: Limits,
-	/// Its split tree.
-	root:   Node,
-	/// Its focused pane.
-	focus:  u64,
-	/// The focused pane fills it.
-	zoomed: bool,
-	/// Its pictures in picture.
-	pips:   Vec<Pip>,
+	tab:   Option<Tab>,
 }
 
 impl Session {
@@ -88,7 +64,11 @@ impl Session {
 		};
 		let blocks = t.blocks();
 		t.glimpse.is_none()
-			&& blocks.iter().all(|&id| self.can_hand_off(id))
+			&& blocks
+				.iter()
+				.copied()
+				.chain(t.terminal_glimpse)
+				.all(|id| self.can_hand_off(id))
 			&& !self
 				.nav
 				.covers
@@ -98,11 +78,11 @@ impl Session {
 
 	/// Takes pane `pane` (tagged id) out of this window without ending its
 	/// program and publishes the structure without it. If it was its tab's
-	/// only block the tab goes; if that leaves the window without a tab, a
-	/// fresh shell tab takes its place (the window never closes for it).
-	/// `None`, changing nothing, for a pane that can't move
-	/// ([`Session::can_hand_off`]): an unknown id, another host's pane, a
-	/// block that runs no program here (file, browser, git, … blocks), a
+	/// only block the tab goes, unless its hidden shell takes it over; if that
+	/// leaves the window without a tab, a fresh shell tab takes its place (the
+	/// window never closes for it). `None`, changing nothing, for a pane that
+	/// can't move ([`Session::can_hand_off`]): an unknown id, another host's
+	/// pane, a block that runs no program here (file, browser, git, … blocks), a
 	/// program that exited or could not start, a window without a daemon
 	/// that hands panes off.
 	///
@@ -121,9 +101,13 @@ impl Session {
 				Some(at) => {
 					let tab = &self.tabs[at];
 					let lone = tab.root == Node::Leaf(pane);
-					let leaf = tab.pip(pane).is_none() && tab.glimpse.is_none_or(|g| g.pane != pane);
+					let leaf = tab.pip(pane).is_none()
+						&& tab.glimpse.is_none_or(|g| g.pane != pane)
+						&& tab.terminal_glimpse != Some(pane);
 					if lone {
-						if !self.hand_over_pips(at, pane, pip::OVER_MOVED) {
+						if !self.hand_over_pips(at, pane, pip::OVER_MOVED)
+							&& !self.promote_terminal_glimpse(at)
+						{
 							self.remove_tab(at);
 						}
 					} else {
@@ -152,24 +136,26 @@ impl Session {
 	///
 	/// The view calls it for Move tab to window…, then
 	/// [`Session::adopt_pane`] on the window it goes to, where the tab keeps
-	/// its splits, pictures in picture, focus, name, color and limits.
+	/// its layout, focus, name, color and limits.
 	pub fn release_tab(&mut self, tab: u64) -> Option<Handoff> {
 		if !self.can_hand_off_tab(tab) {
 			return None;
 		}
 		let at = self.tab_index(tab)?;
 		tracing::debug!(id = tab, "tab released to another window");
-		let Tab { id, name, color, limits, root, focus, zoomed, pips, .. } = self.remove_tab(at);
-		let shape = Shape { id, name, color, limits, root, focus, zoomed, pips };
-		let panes = shape
+		// Taken first: removing a tab ends the shell it still holds.
+		let terminal_glimpse = self.tabs[at].terminal_glimpse.take();
+		let tab = Tab { terminal_glimpse, ..self.remove_tab(at) };
+		let panes = tab
 			.root
 			.leaves()
 			.into_iter()
-			.chain(shape.pips.iter().map(|p| p.pane))
+			.chain(tab.pips.iter().map(|p| p.pane))
+			.chain(tab.terminal_glimpse)
 			.filter_map(|pane| self.let_go_pane(pane))
 			.collect();
 		self.released();
-		Some(Handoff { panes, tab: Some(shape) })
+		Some(Handoff { panes, tab: Some(tab) })
 	}
 
 	/// Pane `pane`, already out of every tab, leaves this window for
@@ -182,11 +168,12 @@ impl Session {
 			.retain(|&(block, under)| block != pane && under != pane);
 		let at = self.panes.iter().position(|p| p.id == pane)?;
 		let mut moving = self.panes.remove(at);
-		// The omp session its screen reported goes along: the next window's
+		// The chat session its screen reported goes along: the next window's
 		// screen starts without it.
 		#[cfg(desktop)]
 		{
 			moving.agent.listed_omp_session = moving.omp_session().map(str::to_owned);
+			moving.agent.listed_acp_session = moving.acp_session().map(str::to_owned);
 		}
 		// Its inbox entries stay behind, and with them what tells an agent's
 		// end from a plain command's once the command's own alert is the mark:
@@ -275,22 +262,8 @@ impl Session {
 			self.push_pane(pane);
 		}
 		let tab = match tab {
-			Some(Shape { id, name, color, limits, root, focus, zoomed, pips }) => {
-				Tab { pips, name, color, limits, root, focus, zoomed, ..Tab::alone(id, space, focus) }
-			},
-			None => Tab {
-				id: self.id_on(hosts::LOCAL),
-				space,
-				name: None,
-				color: None,
-				limits: Limits::NONE,
-				root: Node::Leaf(first),
-				focus: first,
-				zoomed: false,
-				pips: Vec::new(),
-				sheets: Vec::new(),
-				glimpse: None,
-			},
+			Some(tab) => Tab { space, ..tab },
+			None => Tab::alone(self.id_on(hosts::LOCAL), space, first),
 		};
 		let (id, focus) = (tab.id, tab.focus);
 		tracing::debug!(id, space, "tab created for panes handed over");
@@ -382,8 +355,10 @@ mod tests {
 		client.hear(Reply::Panes { epoch: 1, panes: Vec::new() });
 		from.poll();
 		from.record(marked, Alert::Finished, String::from("Ready"));
+		from.set_files_width(384);
 		let tab = from.tab().expect("the split tab").id;
 		to.adopt_pane(from.release_tab(tab).expect("the tab goes"));
+		assert_eq!(to.files_width(), 384);
 		let mark = |s: &Session| s.pane(marked).and_then(|p| p.signals.alert);
 		assert_ne!(to.focus_id(), Some(marked), "the other pane has the focus");
 		assert_eq!((mark(&to), to.inbox.len()), (Some(Alert::Finished), 0));

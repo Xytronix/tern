@@ -1,6 +1,7 @@
 //! A chat holds its reading position through splits and divider drags.
 //! At the live end, the transcript stays pinned to the dock even in the
-//! frame that rewraps it and while another pane has the keys.
+//! frame that rewraps it and while another pane has the keys. The scrollbar
+//! stays under a resting pointer in both single and split panes.
 
 use std::fs;
 
@@ -13,6 +14,71 @@ use tern::view::Tern;
 fn run(session: &mut Session<Tern>, line: &str) -> Option<Json> {
 	let (result, _) = session.control(line);
 	result.unwrap_or_else(|e| panic!("{line}: {e}"))
+}
+
+#[test]
+fn browser_pip_resizes_from_either_edge_without_the_page_stealing_the_drag() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = Session::<Tern>::new(Vec::new()).expect("a GPU and a boot");
+	let viewport = Viewport { width: 1280.0, height: 800.0, scale: 1.0 };
+	session
+		.open("browser-pip-resize", dir.path().to_path_buf(), viewport, false, "")
+		.expect("tern boots");
+	for line in ["ready", "pip new br about:blank", "wait 700"] {
+		run(&mut session, line);
+	}
+	let pane_rect = |session: &mut Session<Tern>| {
+		let ui = &session.app().ui;
+		let pane = ui.query_all(".tn-pane.pip").expect("PiP selector")[0];
+		ui.rect_now(pane).raw()
+	};
+	for (selector, dx, dy) in [
+		(".tn-pane.pip .tn-pip-grip.y", 0.0, 60.0),
+		(".tn-pane.pip .tn-pip-grip.x", -90.0, 0.0),
+		(".tn-pane.pip .tn-pip-grip.c", 70.0, 50.0),
+	] {
+		let before = pane_rect(&mut session);
+		let at = {
+			let ui = &mut session.app().ui;
+			let grip = ui.query_all(selector).expect("grip selector")[0];
+			let at = ui.rect_now(grip).raw().center();
+			if dy == 0.0 {
+				let (mut layers, mut holes) = (Vec::new(), Vec::new());
+				ui.native_layers(&mut layers, &mut holes);
+				let page = ui
+					.query_all(".tn-pane.pip .kit-web-page")
+					.expect("page selector")[0];
+				let layer = layers
+					.iter()
+					.find(|layer| layer.node == page)
+					.expect("native page");
+				assert!(layer.rect.expect("page visible").contains(at));
+				assert!(!layer.occluded(), "the page stays live");
+				assert!(
+					holes[layer.holes.clone()]
+						.iter()
+						.any(|hole| hole.rect.contains(at)),
+					"the native page must leave the width grip reachable"
+				);
+			}
+			at
+		};
+		let (x, y) = (at.x + dx, at.y + dy);
+		run(&mut session, &format!("down {} {}", at.x, at.y));
+		run(&mut session, &format!("move {x} {y}"));
+		let held = pane_rect(&mut session);
+		if dx < 0.0 {
+			assert!(held.w > before.w && held.h > before.h, "width drag grows the page");
+		} else {
+			assert!(held.h < before.h && held.w < before.w, "edge or corner drag shrinks the page");
+		}
+		run(&mut session, &format!("up {x} {y}"));
+		run(&mut session, "wait 300");
+		let released = pane_rect(&mut session);
+		assert!((released.w - held.w).abs() < 1.0 && (released.h - held.h).abs() < 1.0);
+		assert!((released.right() - before.right()).abs() < 1.0);
+		assert!((released.bottom() - before.bottom()).abs() < 1.0);
+	}
 }
 
 /// The bottom of the chat pane's transcript block.
@@ -132,6 +198,51 @@ fn older_turns_arriving_above_keep_the_reply_in_view_mounted() {
 		run(&mut session, &format!("{play} from {seq} until {}", seq + 1));
 		run(&mut session, "wait 100");
 		assert_eq!(last(&mut session), opened, "batch {seq} keeps the reply mounted");
+	}
+}
+
+#[test]
+fn a_resting_pointer_keeps_the_chat_scrollbar_hovered_at_its_outer_edge() {
+	let dir = tempfile::tempdir().expect("shots");
+	let mut session = Session::<Tern>::new(Vec::new()).expect("a GPU and a boot");
+	let viewport = Viewport { width: 1400.0, height: 900.0, scale: 2.0 };
+	session
+		.open("chat-scrollbar-hover", dir.path().to_path_buf(), viewport, false, "")
+		.expect("tern boots");
+	for line in [
+		"ready",
+		"layout tiles",
+		"reduce-motion off",
+		r#"surface-play "goldens/fixtures/omp-scrollback.jsonl" until s:1#141"#,
+		"wait 900",
+	] {
+		run(&mut session, line);
+	}
+	for layout in ["single", "split"] {
+		if layout == "split" {
+			run(&mut session, "split right");
+			run(&mut session, "wait 700");
+		}
+		let ui = &session.app().ui;
+		let bar = ui
+			.query_all(".tv-bar.has.marked")
+			.expect("marked scrollbar selector")[0];
+		let rect = ui.rect_now(bar).raw();
+		let y = rect.center().y;
+		for inset in [1.0, 3.0] {
+			run(&mut session, &format!("move {} {y}", rect.x - 8.0));
+			run(&mut session, "wait 400");
+			run(&mut session, &format!("move {} {y}", rect.right() - inset));
+			for frame in 1..=24 {
+				run(&mut session, "wait 16");
+				let stats = run(&mut session, "stats").expect("cursor stats");
+				assert!(
+					matches!(stats["cursor"].as_str(), Some("default" | "pointer")),
+					"{layout}, inset {inset}, frame {frame}: {}",
+					stats["cursor"],
+				);
+			}
+		}
 	}
 }
 

@@ -47,12 +47,13 @@ Every command can be overridden. The override is consulted at the top of the com
 | `show_running` | Show running tabs… | ⌃⌥⌘R | Ctrl+Alt+Shift+D | The palette's Panes scope with Running only on: every session's panes where a command or an agent works, or a program waits on you. Pressed again while it has focus, closes it |
 | `new_session` | New session | ⇧⌘N | Ctrl+Shift+F9 | In Files, ⇧⌘N still creates a folder |
 | `rename_session` | Rename session… | | | |
+| `set_session_start_folder` | Set session start folder… | | | Set or clear the current session’s [start folder](../guide/tabs-panes-sessions.md#session-start-folder). |
 | `lock_session` | Lock session | | | Shows as current while the session is locked |
 | `close_session` | Close session | | | Destructive |
 | `move_session_up` | Move session up | | | Among its host's sessions, wrapping; ⌥↑ on a session's name in the vertical tab list |
 | `move_session_down` | Move session down | | | Among its host's sessions, wrapping; ⌥↓ on a session's name in the vertical tab list |
-| `collapse_all_sessions` | Collapse all sessions | | | Folds every session in the vertical tab list; folds are saved with the window |
-| `expand_all_sessions` | Expand all sessions | | | Unfolds every session in the vertical tab list |
+| `collapse_all_sessions` | Collapse all sessions | | | Folds every session in the vertical tab list, or every group when it is grouped another way; sessions' folds are saved with the window |
+| `expand_all_sessions` | Expand all sessions | | | Unfolds every session or group in the vertical tab list |
 | `close_tab` | Close tab | ⌥⌘W | Ctrl+Shift+Q, Ctrl+Alt+Shift+W | Destructive |
 | `reopen_closed_tab` | Reopen closed tab | ⌥⇧⌘T | Ctrl+Alt+Shift+U | The tab closed last, back in its place; the palette lists the others under Recently closed |
 | `next_tab` | Next tab | ⇧⌘] | Ctrl+Shift+→ | Within the current session, wrapping. Recorded on ⌃Tab, it comes after `browser.next_tab` |
@@ -66,6 +67,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `show_previous_tab` | Show previous tab | ⌃⇧Tab | Ctrl+Shift+Tab | |
 | `tidy_tab_title` | Tidy tab title | | | Rename tab… offers the same name under its field |
 | `copy_pane_id` | Copy pane ID | | | The focused pane's id in its daemon (`$TERN_PANE`), for `tern capture`, `tern process` and `tern wait` on its host, a remote one included |
+| `copy_tab_id` | Copy tab ID | | | The active tab's id in its daemon, as `tern ls` lists it. The tab's right-click menu copies that tab's without opening it |
 | `copy_working_directory` | Copy working directory | | | Copies the focused pane's full path on its host. Also available in the shell pane menu and by clicking the directory in the current Native prompt |
 | `copy_session_link` | Copy link to chat | ⌥⇧⌘C | Ctrl+Alt+Shift+C | The focused omp chat's (from the palette, the tab's omp chat); the `tern://omp` link brings Tern forward on it, or resumes its session once its block closed |
 | `focus_tabs` | Focus tab list | | | |
@@ -82,6 +84,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | Id | Palette label | Apple | PC | Notes |
 | --- | --- | --- | --- | --- |
 | `new_shell_block` | New shell block | ⇧⌘T | ``Ctrl+Shift+` `` | |
+| `toggle_terminal_glimpse` | Toggle terminal Glimpse | | | Opens a shell over the current tab, initially in the focused block's directory. Run it again or click outside to hide it without stopping the shell. Close block ends it. Not available in Quick Terminal or the phone layout |
 | `new_agent_block` | New agent block | ⇧⌘A | Ctrl+Shift+A | |
 | `new_browser_block` | New browser block… | ⇧⌘B | Ctrl+Shift+B | |
 | `new_task_manager_block` | New task-manager block | | | |
@@ -158,10 +161,12 @@ Every command can be overridden. The override is consulted at the top of the com
 | `previous_prompt` | Jump to previous prompt | ⌘↑ | Ctrl+Shift+Z | |
 | `next_prompt` | Jump to next prompt | ⌘↓ | Ctrl+Shift+X | |
 | `reply_start` | Jump to start of reply | ⌘↑ | Ctrl+Shift+Z | In a chat (omp's): the start of the reply above the view; ⌘↑ / Ctrl+Shift+Z there |
+| `reply_with_selection` | Reply with Selection | | | Inserts the selected transcript text as a Markdown quote in the focused chat's docked composer without sending it. Unbound by default |
 | `edit_draft` | Edit Draft in Editor | ⌃G | Ctrl+G | In a chat (omp's): its composer's draft in a Markdown editor over the tab; Esc, ⌃G / Ctrl+G or a click outside puts it back in the composer. Pasted text opens as text; other attachment labels are pills (hover one to peek at it) and its foot holds a card per attachment (click to select or put back its label); pictures and files pasted or dropped into it are attached. Without a draft, the key goes to the program |
 | `open_scrollback` | Open scrollback in editor | | Ctrl+Shift+H | |
 | `copy_command` | Copy command | | | With Settings › Terminal › Command blocks on: the last command in view, or the one at the view's top while scrolled back |
 | `copy_command_output` | Copy output | | | The whole output of the command `copy_command` takes |
+| `copy_command_and_output` | Copy command and output | | | The line `copy_command` takes and, under it, what `copy_command_output` copies; from a right-click's menu, those of the command under it |
 | `toggle_output_fold` | Fold or unfold long output | | | With Command blocks on, the output of the command `copy_command` takes if it can fold, else the long command output nearest the view; clicking its `▸ N more lines` marker does the same |
 | `clear` | Clear screen and scrollback | ⇧⌘K | Ctrl+Shift+K | |
 | `record_pane` | Record pane | | | Records the focused terminal's output (its pane menu too; signed in to Stencil); on a recorded pane it reads Stop recording, which uploads the clip to live.omp.sh and copies its link |
@@ -211,6 +216,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `toggle_source` | Toggle Markdown source | ⌘E | Ctrl+E | |
 | `go_to_line` | Go to line… | ⌃G | Ctrl+G | |
 | `toggle_wrap` | Wrap lines | ⌥Z | Alt+Z | |
+| `toggle_git_changes` | Toggle Git changes in the editor | | | Between Full and Gutter only or Off, whichever was used last |
 | `next_change` | Next change | ⌥F5 | Alt+F5 | |
 | `previous_change` | Previous change | ⌥⇧F5 | Alt+Shift+F5 | |
 | `fold_all` | Fold all | | | Code views (the editor's ⇧⌥⌘[) |
@@ -222,6 +228,8 @@ Every command can be overridden. The override is consulted at the top of the com
 | `open_file_outside` | Open file in default app | | | |
 | `copy_file_path` | Copy file path | | | |
 | `send_selection_to_agent` | Send selection to agent | ⌥⌘L | Ctrl+Alt+Shift+L | The focused file block's selection (unsaved edits included) goes into an agent block's prompt under its path and line range, unsent; in a git diff, the selected or gutter-picked lines go as a `diff` of just those lines under the path, the change and the old and new lines. With several agent blocks a picker lists them, the one used last first. Also in the text's context menu |
+| `comment_on_selection` | Comment on selection | ⌥⌘M | Ctrl+Alt+Shift+M | The text selected in rendered Markdown or a PDF, or the box drawn on a PDF page. Without one, the PC keys run Focus branches |
+| `send_comments_to_agent` | Send comments to agent | | | Every comment on the focused document, as one message to an agent block. With several, a picker lists them, the one used last first |
 
 ### Files pane
 
@@ -290,6 +298,13 @@ Every command can be overridden. The override is consulted at the top of the com
 | `toggle_tab_orientation` | Toggle tab orientation | ⇧⌘S | Ctrl+Shift+\ | |
 | `tabs:horizontal` | Horizontal tabs | | | |
 | `tabs:vertical` | Vertical tabs | | | |
+| `group_tabs:session` | Group side tabs: Session | | | |
+| `group_tabs:remote` | Group side tabs: Git remote | | | |
+| `group_tabs:directory` | Group side tabs: Directory | | | |
+| `group_tabs:status` | Group side tabs: Status | | | |
+| `sort_tabs:manual` | Sort side tabs: Manual | | | |
+| `sort_tabs:status` | Sort side tabs: Status | | | |
+| `sort_tabs:name` | Sort side tabs: Name | | | |
 | `toggle_sidebar` | Show/hide sidebar | ⌘B | Ctrl+Alt+Shift+\ | |
 | `pane_headers:never` | Pane headers: Never | | | |
 | `pane_headers:split` | Pane headers: When split | | | |
@@ -318,7 +333,7 @@ Every command can be overridden. The override is consulted at the top of the com
 | `open_config` | Open settings.json | | Ctrl+Shift+F2 | |
 | `reload_config` | Reload settings | | Ctrl+Shift+F5 | |
 | `reload_plugins` | Reload plugins | | | |
-| `open_logs` | Open logs and app state | | | |
+| `open_logs` | Open logs and app state | | | In the iOS and Android apps, Share logs…: sends copies of the current and previous log, without the addresses of links, to the share sheet; no app state snapshot |
 | `open_app_data` | Open app data folder | | | |
 | `open_syntaxes_folder` | Open syntaxes folder | | | Not in a browser tab; makes the folder when missing ([Custom Syntax Highlighting](../guides/syntaxes.md)) |
 | `quit` | Quit Tern | ⌘Q | Alt+F4 | Destructive |
@@ -475,12 +490,12 @@ Where focus is in a browser block, its page or its address field (Alt+← and Al
 | browser.forward | Forward to the next page | ⌘] | Alt+→ |
 | browser.reload | Reload the page | ⌘R | Ctrl+R, F5 |
 | browser.find | Find on the page | | Ctrl+F |
-| browser.new_tab | A new tab, in a block with tabs | ⌘T | Ctrl+T |
+| browser.new_tab | Open a new tab in this browser block | ⌘T | Ctrl+T |
 | browser.close_tab | Close the tab shown, in a block with tabs | ⌘W | Ctrl+W |
 | browser.next_tab | Show the next tab, in a block with tabs | ⌃Tab | Ctrl+Tab |
 | browser.previous_tab | Show the previous tab, in a block with tabs | ⌃⇧Tab | Ctrl+Shift+Tab |
 
-The tab keys are Chrome's and act only once the block has tabs (its toolbar's + opens the second); in a block with one page they keep what else they do: a new Tern tab, closing the block, the previous Tern tab.
+⌘T (Ctrl+T) opens a browser tab even when the block shows just one page. Close and switch shortcuts act on browser tabs only when there are two or more.
 
 Find on a page (`find`, ⌘F; PCs Ctrl+F too) uses the browser engine's own find: it searches as you type, ↵ (⌘G) goes to the next match down the page, ⇧↵ (⇧⌘G) to the previous one, wrapping, and Esc closes the bar and clears the marks. The count shows what the engine reports: the current match and the total on Windows, the total on Linux, only "No matches" on macOS and iOS.
 

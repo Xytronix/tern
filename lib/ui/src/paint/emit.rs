@@ -2448,16 +2448,47 @@ impl<'a> Emitter<'a> {
 			self.animating = true;
 			alpha
 		};
-		let color = match n.style.computed.get(Property::ScrollbarColor) {
+		let base = match n.style.computed.get(Property::ScrollbarColor) {
 			Value::Colors(c) if !c.is_empty() => c[0],
 			_ => Rgba::new(0.0, 0.0, 0.0, 0.42),
-		}
-		.fade(alpha);
-		let paint = gfx::Paint::Solid(color);
-		let radii = gfx::Radii::all(policy.thumb * 0.5);
+		};
+		let held_axis = doc
+			.input
+			.bar_axis()
+			.filter(|&(n, _)| n == node)
+			.map(|(_, a)| a);
 		let g = snapped.geometry(doc, node);
-		for bar in scrollbar::bars(doc, node, &g).into_iter().flatten() {
-			self.scene.fill(bar.thumb, radii, &paint);
+		let bars = scrollbar::bars(doc, node, &g);
+		for (axis, bar) in bars.into_iter().enumerate() {
+			let Some(bar) = bar else {
+				continue;
+			};
+			let held = held_axis == Some(axis);
+			if held {
+				// Widens 2px inward, with no track behind it: it paints under the
+				// scroller's own mask, whose edge fades would cut a track visibly.
+				let mut thumb = bar.thumb;
+				if axis == 1 {
+					thumb.x -= 2.0;
+					thumb.w += 2.0;
+				} else {
+					thumb.y -= 2.0;
+					thumb.h += 2.0;
+				}
+				let fg = n.style.computed.color(Property::Color);
+				let stronger = base
+					.premultiply()
+					.lerp(fg.premultiply(), 0.35)
+					.unpremultiply();
+				let radii = gfx::Radii::all((policy.thumb + 2.0) * 0.5);
+				self
+					.scene
+					.fill(thumb, radii, &gfx::Paint::Solid(stronger.fade(alpha)));
+			} else {
+				let paint = gfx::Paint::Solid(base.fade(alpha));
+				let radii = gfx::Radii::all(policy.thumb * 0.5);
+				self.scene.fill(bar.thumb, radii, &paint);
+			}
 		}
 	}
 }
@@ -4762,6 +4793,43 @@ mod tests {
 		] {
 			assert_eq!([8, 24, 40, 56].map(|x| output.pixel(x, y)), expected, "row {y}");
 		}
+	}
+
+	/// An image that subtracts loses what lies below it, also between others
+	/// and over one that subtracts itself. It takes no source-out blend, the
+	/// pipeline a phone's driver compiles longest.
+	#[test]
+	fn masks_subtract_without_a_source_out_blend() {
+		let Ok(gpu) = gfx::Gpu::new() else {
+			return;
+		};
+		let mut renderer = gfx::Renderer::new(&gpu);
+		let mut doc = Document::new();
+		// Of eight columns, bottom up: 0 and 1, out of 0 to 3, out of 0 to 5,
+		// and 7.
+		let errors = doc.add_sheet(
+			"t.css",
+			"body{margin:0;background:#fff}.row{height:16px;background:#000;
+				mask-image:linear-gradient(90deg,transparent 87.5%,#000 87.5%),
+					linear-gradient(90deg,#000 75%,transparent 75%),
+					linear-gradient(90deg,#000 50%,transparent 50%),
+					linear-gradient(90deg,#000 25%,transparent 25%);
+				mask-composite:add,subtract,subtract,add}",
+		);
+		assert!(errors.is_empty(), "{errors:?}");
+		let body = doc.body();
+		div(&mut doc, body, "row");
+		doc.set_viewport(64.0, 16.0, 1.0);
+		doc.update(0.0);
+		let scene = doc.scene(&gpu, &mut renderer);
+		assert!(
+			scene
+				.layers()
+				.all(|(_, layer)| layer.blend != gfx::BlendMode::SourceOut)
+		);
+		let output = render(&mut doc, &gpu, &mut renderer);
+		let kept = [4, 12, 20, 28, 36, 44, 52, 60].map(|x| output.pixel(x, 8).0 == [0, 0, 0, 255]);
+		assert_eq!(kept, [true, true, false, false, true, true, false, true]);
 	}
 
 	#[test]

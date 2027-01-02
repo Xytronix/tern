@@ -13,7 +13,7 @@
 use std::{iter::Peekable, path::PathBuf, slice::Iter};
 
 use serde_json::{Map, Value, json};
-use tern_acpchat::Start;
+use tern_acpchat::{Forward, Start};
 
 use self::{Does::*, Takes::*};
 use crate::acp::Chat;
@@ -27,6 +27,8 @@ pub(super) fn chat(cli: &str, args: &[String]) -> Option<Chat> {
 		"copilot" => read::<Copilot>(args),
 		"agy" => read::<Agy>(args),
 		"vibe" => read::<Vibe>(args),
+		"opencode" => read::<OpenCode>(args),
+		"pi" => read::<Pi>(args),
 		_ => None,
 	}
 }
@@ -75,6 +77,9 @@ enum Does {
 	Cwd,
 	/// Goes to the agent ([`Grammar::agent`]).
 	Agent,
+	/// Goes to the agent as [`Does::Agent`] does, and lets it act without
+	/// asking, outside its sandbox or with the user's credentials.
+	Grant,
 	/// Means something particular to the CLI ([`Grammar::own`]).
 	Own,
 	/// Nothing: only the CLI's own screen shows it, or the chat does it
@@ -115,7 +120,8 @@ trait Grammar: Default {
 	/// Its flags that don't need its own interface.
 	const FLAGS: &'static [Flag];
 
-	/// A [`Does::Agent`] flag with its values, put in `chat.forward`.
+	/// A [`Does::Agent`] or [`Does::Grant`] flag with its values, put in
+	/// `chat.forward`.
 	fn agent(&mut self, _chat: &mut Chat, _flag: &'static Flag, _values: Vec<String>) -> Option<()> {
 		None
 	}
@@ -153,7 +159,7 @@ fn read<G: Grammar>(args: &[String]) -> Option<Chat> {
 			Read::Off => {},
 			Read::Flag(flag, values) => match flag.does {
 				Ignore => {},
-				Agent => grammar.agent(&mut chat, flag, values)?,
+				Agent | Grant => grammar.agent(&mut chat, flag, values)?,
 				Own => grammar.own(&mut chat, flag, values)?,
 				does => honor(&mut chat, does, values)?,
 			},
@@ -246,7 +252,7 @@ fn honor(chat: &mut Chat, does: Does, values: Vec<String>) -> Option<()> {
 		Mode => chat.mode = first,
 		AddDir => chat.add_dirs.extend(values.into_iter().map(PathBuf::from)),
 		Cwd => chat.cwd = first.map(PathBuf::from),
-		Agent | Own | Ignore => return None,
+		Agent | Grant | Own | Ignore => return None,
 	}
 	Some(())
 }
@@ -676,14 +682,24 @@ fn toml_value(text: &str) -> Value {
 /// `--model`, `--effort`, `--mode`, `--plan` or `--autopilot`, `-C`,
 /// `--add-dir`, and the flags its ACP server takes itself (permissions,
 /// tools, URLs, MCP servers, agents, instructions, sandbox).
+///
+/// A reopened chat gets its server's flags again, but for an MCP config
+/// given inline, which may hold credentials. The grants typed beside one
+/// stay behind with it: they were given for the servers it set up, whose
+/// names may mean others without it, and Copilot doesn't start on a
+/// `--mcp-github-auth` for a missing one. What restricts it always goes.
 #[derive(Default)]
 struct Copilot {
 	/// `--mode`.
-	mode:      Option<String>,
+	mode:       Option<String>,
 	/// `--plan`.
-	plan:      bool,
+	plan:       bool,
 	/// `--autopilot`.
-	autopilot: bool,
+	autopilot:  bool,
+	/// Whether an `--additional-mcp-config` came as JSON, not as `@FILE`.
+	inline_mcp: bool,
+	/// The server's flags without the grants and inline MCP configs.
+	ungranted:  Vec<String>,
 }
 
 impl Grammar for Copilot {
@@ -706,15 +722,15 @@ impl Grammar for Copilot {
 		flag(&["--plain-diff"], Nothing, Ignore),
 		flag(&["--screen-reader"], Nothing, Ignore),
 		flag(&["--stream"], One, Ignore),
-		flag(&["--yolo"], Nothing, Agent),
-		flag(&["--allow-all"], Nothing, Agent),
-		flag(&["--allow-all-tools"], Nothing, Agent),
-		flag(&["--allow-all-paths"], Nothing, Agent),
-		flag(&["--allow-all-urls"], Nothing, Agent),
-		flag(&["--allow-all-mcp-server-instructions"], Nothing, Agent),
-		flag(&["--allow-tool"], Many, Agent),
+		flag(&["--yolo"], Nothing, Grant),
+		flag(&["--allow-all"], Nothing, Grant),
+		flag(&["--allow-all-tools"], Nothing, Grant),
+		flag(&["--allow-all-paths"], Nothing, Grant),
+		flag(&["--allow-all-urls"], Nothing, Grant),
+		flag(&["--allow-all-mcp-server-instructions"], Nothing, Grant),
+		flag(&["--allow-tool"], Many, Grant),
 		flag(&["--deny-tool"], Many, Agent),
-		flag(&["--allow-url"], Many, Agent),
+		flag(&["--allow-url"], Many, Grant),
 		flag(&["--deny-url"], Many, Agent),
 		flag(&["--available-tools"], Many, Agent),
 		flag(&["--excluded-tools"], Many, Agent),
@@ -727,13 +743,13 @@ impl Grammar for Copilot {
 		flag(&["--disable-builtin-mcps"], Nothing, Agent),
 		flag(&["--disable-mcp-server"], One, Agent),
 		flag(&["--enable-mcp-server"], One, Agent),
-		flag(&["--mcp-github-auth"], One, Agent),
+		flag(&["--mcp-github-auth"], One, Grant),
 		flag(&["--no-custom-instructions"], Nothing, Agent),
 		flag(&["--no-ask-user"], Nothing, Agent),
 		flag(&["--enable-memory"], Nothing, Agent),
 		flag(&["--plugin-dir"], One, Agent),
 		flag(&["--sandbox"], Nothing, Agent),
-		flag(&["--no-sandbox"], Nothing, Agent),
+		flag(&["--no-sandbox"], Nothing, Grant),
 		flag(&["--bash-env"], Maybe, Agent),
 		flag(&["--no-bash-env"], Nothing, Agent),
 		flag(&["--disallow-temp-dir"], Nothing, Agent),
@@ -751,7 +767,19 @@ impl Grammar for Copilot {
 	const STYLE: Style = Style::Gnu;
 
 	fn agent(&mut self, chat: &mut Chat, flag: &'static Flag, values: Vec<String>) -> Option<()> {
-		server_args(Self::STYLE, flag, values, &mut chat.forward.args);
+		let inline_mcp = flag.name() == "--additional-mcp-config"
+			&& values.iter().any(|value| !value.starts_with('@'));
+		let Forward { args, resume, .. } = &mut chat.forward;
+		let at = args.len();
+		server_args(Self::STYLE, flag, values, args);
+		if inline_mcp {
+			self.inline_mcp = true;
+			return Some(());
+		}
+		resume.extend_from_slice(&args[at..]);
+		if flag.does != Grant {
+			self.ungranted.extend_from_slice(&args[at..]);
+		}
 		Some(())
 	}
 
@@ -778,6 +806,9 @@ impl Grammar for Copilot {
 			// modes.
 			_ => return None,
 		};
+		if self.inline_mcp {
+			chat.forward.resume = self.ungranted;
+		}
 		if let Some(mode) = mode {
 			chat.mode = Some(mode.to_owned());
 		}
@@ -808,7 +839,10 @@ impl Grammar for Agy {
 	const STYLE: Style = Style::Go;
 
 	fn agent(&mut self, chat: &mut Chat, flag: &'static Flag, values: Vec<String>) -> Option<()> {
-		server_args(Self::STYLE, flag, values, &mut chat.forward.args);
+		let Forward { args, resume, .. } = &mut chat.forward;
+		let at = args.len();
+		server_args(Self::STYLE, flag, values, args);
+		resume.extend_from_slice(&args[at..]);
 		Some(())
 	}
 }
@@ -869,11 +903,160 @@ impl Grammar for Vibe {
 	}
 }
 
+/// `opencode`: the session (`-c`, `-s ID`), `-p PROMPT` and a folder to
+/// open. Everything else runs the CLI: `opencode acp` takes neither `--auto`
+/// nor `--server`, and `mini`, `run` and the other subcommands are its own.
+#[derive(Default)]
+struct OpenCode;
+
+impl Grammar for OpenCode {
+	const FLAGS: &'static [Flag] = &[
+		flag(&["--continue", "-c"], Nothing, Continue),
+		flag(&["--session", "-s"], One, Own),
+		flag(&["--prompt", "-p"], One, Prompt),
+		// `opencode acp` runs a private server anyway.
+		flag(&["--standalone"], Nothing, Ignore),
+	];
+	const STYLE: Style = Style::Gnu;
+
+	fn own(&mut self, chat: &mut Chat, flag: &'static Flag, values: Vec<String>) -> Option<()> {
+		match flag.name() {
+			// OpenCode's ids aren't UUIDs, and it never searches by name.
+			"--session" => {
+				let id = values
+					.into_iter()
+					.next()
+					.filter(|id| id.starts_with("ses_"))?;
+				set_start(chat, Start::Resume(id))
+			},
+			_ => None,
+		}
+	}
+
+	fn word(&mut self, chat: &mut Chat, word: &str) -> Option<()> {
+		// A bare word may be a subcommand of any version, so only one spelled
+		// as a path is the folder.
+		let path = matches!(word, "." | "..") || word.contains(std::path::is_separator);
+		if !path || chat.cwd.is_some() {
+			return None;
+		}
+		chat.cwd = Some(PathBuf::from(word));
+		Some(())
+	}
+}
+
+/// Pi's subcommands: a positional naming one isn't a prompt.
+const PI_COMMANDS: &[&str] =
+	&["auth", "config", "help", "install", "list", "mcp", "remove", "uninstall", "update"];
+
+/// The thinking levels Pi accepts (`--thinking`, and the `:<level>` suffix of
+/// `--model`).
+const PI_THINKING: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// `pi`: the session (`-c`/`--continue`, `-r`/`--resume`, `--session <id>`),
+/// a prompt, `--model`/`--provider` and `--thinking`. Everything else runs
+/// the CLI: `--fork` (the adapter has no `session/fork`), `--session-id`,
+/// `--no-session`, `--session-dir` and `--agent-dir`, print/JSON/RPC modes,
+/// exports, listings, tool, extension and theme flags and subcommands only
+/// Pi's own interface handles.
+#[derive(Default)]
+struct Pi {
+	/// `--provider`, which needs `--model` beside it.
+	provider: Option<String>,
+	/// `--model`, once seen: a provider/id or a pattern (Pi's `--model`
+	/// also accepts fuzzy names), resolved by the chat against the model
+	/// option's values and names.
+	model:    bool,
+	/// The `:<thinking>` suffix of `--model`.
+	suffix:   Option<String>,
+	/// Whether `--thinking` was given: it outranks the model's suffix.
+	thinking: bool,
+}
+
+impl Grammar for Pi {
+	const FLAGS: &'static [Flag] = &[
+		flag(&["--continue", "-c"], Nothing, Continue),
+		flag(&["--resume", "-r"], Nothing, Resume),
+		flag(&["--session"], One, Own),
+		flag(&["--model"], One, Own),
+		flag(&["--provider"], One, Own),
+		flag(&["--thinking"], One, Own),
+	];
+	const STYLE: Style = Style::Gnu;
+
+	fn own(&mut self, chat: &mut Chat, flag: &'static Flag, values: Vec<String>) -> Option<()> {
+		let value = values.into_iter().next();
+		match flag.name() {
+			// Only a full session id names the session the adapter can
+			// reopen; a path or partial id searches and runs the CLI.
+			"--session" => set_start(chat, match value {
+				Some(id) if is_uuid(&id) => Start::Resume(id),
+				_ => return None,
+			})?,
+			"--provider" => self.provider = Some(value.filter(|value| !value.is_empty())?),
+			"--model" => {
+				let value = value.filter(|value| !value.is_empty())?;
+				self.model = true;
+				// `provider/model:high`: the suffix is a thinking level when
+				// it is one Pi knows; anything else stays part of the model.
+				let (model, suffix) = match value.rsplit_once(':') {
+					Some((model, level)) if !model.is_empty() && PI_THINKING.contains(&level) => {
+						(model.to_owned(), Some(level.to_owned()))
+					},
+					_ => (value, None),
+				};
+				chat.model = Some(model);
+				self.suffix = suffix;
+			},
+			"--thinking" => {
+				let level = value.filter(|level| PI_THINKING.contains(&level.as_str()))?;
+				self.thinking = true;
+				chat.effort = Some(level);
+			},
+			_ => return None,
+		}
+		Some(())
+	}
+
+	fn word(&mut self, chat: &mut Chat, word: &str) -> Option<()> {
+		if word.is_empty()
+			|| word.starts_with('@')
+			|| chat.prompt.is_some()
+			|| PI_COMMANDS.contains(&word)
+		{
+			return None;
+		}
+		chat.prompt = Some(word.to_owned());
+		Some(())
+	}
+
+	fn finish(self, mut chat: Chat) -> Option<Chat> {
+		if !self.model {
+			// `--provider` needs `--model`; no model is nothing to select.
+			return self.provider.is_none().then_some(chat);
+		}
+		let model = chat.model.take()?;
+		chat.model = Some(match self.provider {
+			// `--provider` restricts which provider `--model` means.
+			Some(provider) if !model.contains('/') => format!("{provider}/{model}"),
+			// A model that already names a provider beside `--provider` is
+			// ambiguous; let Pi's own parser decide.
+			Some(_) => return None,
+			None => model,
+		});
+		if let Some(suffix) = self.suffix
+			&& !self.thinking
+		{
+			chat.effort = Some(suffix);
+		}
+		Some(chat)
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use tern_acpchat::Forward;
-
 	use super::*;
+	use crate::acp::args::{Invocation, parse};
 
 	/// The chat for `cli` typed with `args`.
 	fn typed(cli: &str, args: &[&str]) -> Option<Chat> {
@@ -898,9 +1081,11 @@ mod tests {
 		dirs.iter().map(PathBuf::from).collect()
 	}
 
-	/// A chat whose agent gets `args` on its ACP server's command line.
-	fn serving(args: &[&str]) -> Chat {
-		Chat { forward: Forward { args: words(args), ..Forward::default() }, ..Chat::default() }
+	/// A chat whose agent gets `args` on its ACP server's command line, and
+	/// `resume` of them when Tern reopens it.
+	fn serving(args: &[&str], resume: &[&str]) -> Chat {
+		let forward = Forward { args: words(args), resume: words(resume), ..Forward::default() };
+		Chat { forward, ..Chat::default() }
 	}
 
 	const ID: &str = "0193d7a2-5c1e-7f00-8a6b-3c2d1e0f9a8b";
@@ -944,6 +1129,16 @@ mod tests {
 			("agy", &["-c=false", "-r", ID], Some(at(Start::Resume(ID.into())))),
 			("vibe", &["--resume"], Some(at(Start::Pick(None)))),
 			("vibe", &["--resume", ID], Some(at(Start::Resume(ID.into())))),
+			("opencode", &["-c"], Some(at(Start::Continue))),
+			("opencode", &["--session=ses_d61a8c1b"], Some(at(Start::Resume("ses_d61a8c1b".into())))),
+			("opencode", &["-c", "-s", "ses_d61a8c1b"], None),
+			("pi", &["-c"], Some(at(Start::Continue))),
+			("pi", &["--continue"], Some(at(Start::Continue))),
+			("pi", &["-r"], Some(at(Start::Pick(None)))),
+			("pi", &["--resume"], Some(at(Start::Pick(None)))),
+			("pi", &["--session", ID], Some(at(Start::Resume(ID.into())))),
+			("pi", &["--session", "abc"], None),
+			("pi", &["-c", "--session", ID], None),
 		];
 		for (cli, args, want) in cases {
 			assert_eq!(typed(cli, args), want, "{cli} {args:?}");
@@ -1068,6 +1263,66 @@ mod tests {
 				&["--approval-policy", "auto", "fix it"],
 				Some(Chat { mode: text("auto"), prompt: text("fix it"), ..Chat::default() }),
 			),
+			("opencode", &[], Some(Chat::default())),
+			(
+				"opencode",
+				&["--standalone", "../app", "-p", "fix it"],
+				Some(Chat {
+					cwd: Some(PathBuf::from("../app")),
+					prompt: text("fix it"),
+					..Chat::default()
+				}),
+			),
+			("opencode", &["."], Some(Chat { cwd: Some(PathBuf::from(".")), ..Chat::default() })),
+			("opencode", &["./a", "./b"], None),
+			("pi", &["fix it"], Some(Chat { prompt: text("fix it"), ..Chat::default() })),
+			("pi", &["one", "two"], None),
+			(
+				"pi",
+				&["--model", "openai/gpt-5.2", "--thinking", "high", "go on"],
+				Some(Chat {
+					model: text("openai/gpt-5.2"),
+					effort: text("high"),
+					prompt: text("go on"),
+					..Chat::default()
+				}),
+			),
+			(
+				"pi",
+				&["--model", "openai/gpt-5.2:high", "go on"],
+				Some(Chat {
+					model: text("openai/gpt-5.2"),
+					effort: text("high"),
+					prompt: text("go on"),
+					..Chat::default()
+				}),
+			),
+			(
+				"pi",
+				&["--model", "openai/gpt-5.2:high", "--thinking", "low", "go on"],
+				Some(Chat {
+					model: text("openai/gpt-5.2"),
+					effort: text("low"),
+					prompt: text("go on"),
+					..Chat::default()
+				}),
+			),
+			(
+				"pi",
+				&["--provider", "openai", "--model", "gpt-5.2", "hi"],
+				Some(Chat { model: text("openai/gpt-5.2"), prompt: text("hi"), ..Chat::default() }),
+			),
+			("pi", &["--model", "sonnet"], Some(Chat { model: text("sonnet"), ..Chat::default() })),
+			(
+				"pi",
+				&["--provider", "anthropic", "--model", "sonnet", "fix it"],
+				Some(Chat {
+					model: text("anthropic/sonnet"),
+					prompt: text("fix it"),
+					..Chat::default()
+				}),
+			),
+			("pi", &["--thinking", "high"], Some(Chat { effort: text("high"), ..at(Start::New) })),
 		];
 		for (cli, args, want) in cases {
 			assert_eq!(typed(cli, args), want, "{cli} {args:?}");
@@ -1075,29 +1330,130 @@ mod tests {
 	}
 
 	#[test]
+	fn a_reopened_copilot_keeps_its_restrictions_but_no_credentials() {
+		const INLINE: &str = r#"{"mcpServers":{"x":{"headers":{"Authorization":"Bearer s3cret"}}}}"#;
+		// What is typed, and the flags its server gets again.
+		let cases: &[(&[&str], &[&str])] = &[
+			(&["--continue", "-i", "only once", "--plan", "--sandbox"], &["--sandbox"]),
+			(&["--allow-tool", "shell(git:*)", "write", "--deny-tool=shell(git push)", "--yolo"], &[
+				"--allow-tool",
+				"shell(git:*)",
+				"write",
+				"--deny-tool",
+				"shell(git push)",
+				"--yolo",
+			]),
+			(&["--additional-mcp-config", "@mcp.json", "--allow-all-tools"], &[
+				"--additional-mcp-config",
+				"@mcp.json",
+				"--allow-all-tools",
+			]),
+			// Grants typed beside inline servers stay behind with them, on
+			// either side of them.
+			(
+				&[
+					"--allow-all",
+					"--deny-tool",
+					"shell(rm)",
+					"x(drop)",
+					"--additional-mcp-config",
+					INLINE,
+					"--no-sandbox",
+					"--mcp-github-auth",
+					"x=https://example.com",
+					"--allow-url",
+					"example.com",
+					"--available-tools",
+					"shell",
+				],
+				&["--deny-tool", "shell(rm)", "x(drop)", "--available-tools", "shell"],
+			),
+			(&["--yolo", &["--additional-mcp-config=", INLINE].concat()], &[]),
+		];
+		for (args, kept) in cases {
+			let mut chat = typed("copilot", args).expect("a chat");
+			assert_eq!(chat.forward.resume, words(kept), "{args:?}");
+			// Reopening one, and again, asks for the same and sends nothing.
+			for id in ["s:1", "s:2"] {
+				let mut argv = chat.forward.resume.clone();
+				argv.extend(["--resume".to_owned(), format!("copilot:{id}")]);
+				let reopened = Chat { start: Start::Resume(id.into()), ..serving(kept, kept) };
+				chat = reopened.clone();
+				assert_eq!(
+					parse(argv),
+					Ok(Invocation::Direct { agent: "copilot".into(), chat: reopened }),
+					"{args:?}"
+				);
+			}
+		}
+		// Nothing a chat doesn't report comes in this way.
+		for args in [
+			&["--sandbox", "--resume", "claude:s"][..],
+			&["--sandbox", "--resume", "copilot:"],
+			&["--sandbox", "--fork", "copilot:s"],
+			&["--sandbox", "-i", "again", "--resume", "copilot:s"],
+			&["--additional-mcp-config", INLINE, "--resume", "copilot:s"],
+			&["--unknown", "--resume", "copilot:s"],
+		] {
+			assert!(parse(words(args)).is_err(), "{args:?}");
+		}
+	}
+
+	#[test]
+	fn a_reopened_antigravity_keeps_normalized_server_flags_without_the_prompt() {
+		let mut chat = typed("agy", &[
+			"-c",
+			"-i",
+			"only once",
+			"-dangerously-skip-permissions=true",
+			"-sandbox=false",
+			"-agent",
+			"code reviewer",
+			"-log-file",
+			"-weird.log",
+		])
+		.expect("a chat");
+		let flags =
+			["--dangerously-skip-permissions", "--agent=code reviewer", "--log-file=-weird.log"];
+		assert_eq!(chat.forward.args, flags);
+		for id in ["s:1", "s:2"] {
+			let mut argv = chat.forward.resume;
+			argv.extend(["--resume".to_owned(), format!("agy:{id}")]);
+			let Invocation::Direct { agent, chat: reopened } = parse(argv).expect("reopens") else {
+				panic!("not a direct resume");
+			};
+			assert_eq!(agent, "agy");
+			assert_eq!(reopened, Chat { start: Start::Resume(id.into()), ..serving(&flags, &flags) });
+			chat = reopened;
+		}
+	}
+
+	#[test]
 	fn agents_get_the_flags_only_they_apply() {
 		let cases: Vec<(&str, &[&str], Option<Chat>)> = vec![
-			(
-				"agy",
-				&["--dangerously-skip-permissions", "-sandbox=false", "-agent", "reviewer"],
-				Some(serving(&["--dangerously-skip-permissions", "--agent=reviewer"])),
-			),
-			("agy", &["-log-file", "-weird.log"], Some(serving(&["--log-file=-weird.log"]))),
+			("agy", &["-sandbox=true"], Some(serving(&["--sandbox"], &["--sandbox"]))),
 			(
 				"copilot",
 				&["--yolo", "--allow-tool", "shell(git)", "write", "--deny-tool=shell(rm)", "-n", "x"],
-				Some(serving(&[
-					"--yolo",
-					"--allow-tool",
-					"shell(git)",
-					"write",
-					"--deny-tool",
-					"shell(rm)",
-					"--name",
-					"x",
-				])),
+				Some({
+					let args = [
+						"--yolo",
+						"--allow-tool",
+						"shell(git)",
+						"write",
+						"--deny-tool",
+						"shell(rm)",
+						"--name",
+						"x",
+					];
+					serving(&args, &args)
+				}),
 			),
-			("copilot", &["--bash-env", "--mouse", "off"], Some(serving(&["--bash-env"]))),
+			(
+				"copilot",
+				&["--bash-env", "--mouse", "off"],
+				Some(serving(&["--bash-env"], &["--bash-env"])),
+			),
 		];
 		for (cli, args, want) in cases {
 			assert_eq!(typed(cli, args), want, "{cli} {args:?}");
@@ -1216,6 +1572,34 @@ mod tests {
 			("vibe", &["--auto-approve"]),
 			("vibe", &["--yolo"]),
 			("vibe", &["--agent", "reviewer"]),
+			("opencode", &["acp"]),
+			("opencode", &["run", "fix it"]),
+			("opencode", &["some-later-subcommand"]),
+			("opencode", &["--session", "my-session"]),
+			("opencode", &["--auto"]),
+			("opencode", &["--server", "http://localhost:4096"]),
+			("opencode", &["--model", "anthropic/claude-sonnet-5-5"]),
+			("pi", &["-p", "hi"]),
+			("pi", &["--print", "hi"]),
+			("pi", &["--mode", "json", "hi"]),
+			("pi", &["--mode", "rpc"]),
+			("pi", &["--export", "a.jsonl"]),
+			("pi", &["--list-models"]),
+			("pi", &["--no-session"]),
+			("pi", &["--session-id", ID]),
+			("pi", &["--session", "abc"]),
+			("pi", &["--fork", ID]),
+			("pi", &["--fork", "abc"]),
+			("pi", &["--provider", "openai"]),
+			("pi", &["--provider", "openai", "--model", "openai/gpt-5.2"]),
+			("pi", &["--thinking", "extreme"]),
+			("pi", &["install", "x"]),
+			("pi", &["update"]),
+			("pi", &["mcp", "list"]),
+			("pi", &["@a.png", "hi"]),
+			("pi", &["one", "two"]),
+			("pi", &["--api-key", "sk-x", "--model", "openai/gpt-5.2"]),
+			("pi", &["-e", "./ext.ts"]),
 			("gemini", &["--model", "pro"]),
 		];
 		for (cli, args) in cases {

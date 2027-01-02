@@ -51,7 +51,8 @@ pub use data::{DataHandle, DataView};
 pub use diagram_file::DiagramFileView;
 pub use docx::DocxView;
 pub use file::{
-	Bar, Failure, FailureKind, FileView, Load, Position, Prefs, SaveFailed, Status, human_size,
+	Bar, Failure, FailureKind, FileView, GitChanges, Load, Position, Prefs, SaveFailed, Status,
+	human_size,
 };
 pub use font_file::FontView;
 pub use hex::{ByteSource, DiskBytes, HexHandle, HexView};
@@ -66,7 +67,7 @@ pub use media::{
 	ExternalHandle, ImageFacts, ImageHandle, ImageView, Media, MediaFacts, MediaHandle, MediaView,
 	ModelDetails, ModelFacts, ModelHandle, ModelMaterial, ModelView, Zoom,
 };
-pub use pdf::{PdfFacts, PdfHandle, PdfView, PdfZoom};
+pub use pdf::{PdfFacts, PdfHandle, PdfMark, PdfPassage, PdfSpan, PdfView, PdfZoom};
 pub use slides::{SlidesHandle, SlidesView};
 pub use sniff::{MAGIC_RULES, MagicRule, SNIFF_LEN, sniff};
 use stencil_ui::{Sheet, sheet};

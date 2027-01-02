@@ -5,8 +5,8 @@
 //! pane out of sight rings the bell, finishes a long command, exits with a
 //! failure, or its program says it waits on you, finished or failed (OSC
 //! 7501; a program that does not report its status waits on you when it
-//! sends a notification), and drops a pane's entries once the pane is seen
-//! or closed.
+//! sends a notification, and any does once it stops to ask for a password),
+//! and drops a pane's entries once the pane is seen or closed.
 //! Repeats coalesce: a pane has at most one entry per kind, moved to the
 //! top with a count, so a chatty program never floods the list. Order comes
 //! from a sequence number, never the clock, so headless runs are
@@ -188,6 +188,8 @@ pub enum Kind {
 	Waiting,
 	/// A program reports being blocked.
 	StatusWait,
+	/// A program stopped to ask for a password.
+	PasswordWait,
 	/// A program finished a piece of work.
 	Finished,
 	/// A program failed.
@@ -448,14 +450,22 @@ impl Session {
 		self.record_as(pane, Alert::Waiting, Kind::StatusWait, detail);
 	}
 
-	/// Resolves only the pane's status wait and restores the mark of what
-	/// remains.
-	pub(crate) fn resolve_status_wait(&mut self, pane: u64) {
+	/// Records that pane `pane`'s program stopped out of sight to ask for a
+	/// password.
+	#[cfg(native)]
+	pub(crate) fn record_password_wait(&mut self, pane: u64) {
+		let detail = stencil_i18n::tr!("cli.inbox.waiting_for_a_password").into_owned();
+		self.record_as(pane, Alert::Waiting, Kind::PasswordWait, Some(detail));
+	}
+
+	/// Resolves only the pane's wait of kind `kind` and restores the mark of
+	/// what remains.
+	pub(crate) fn resolve_wait(&mut self, pane: u64, kind: Kind) {
 		let Some(index) = self
 			.inbox
 			.entries
 			.iter()
-			.position(|e| e.pane == pane && e.kind == Kind::StatusWait)
+			.position(|e| e.pane == pane && e.kind == kind)
 		else {
 			return;
 		};
@@ -468,14 +478,15 @@ impl Session {
 			return;
 		}
 		let tab = self.pane_tab(pane).map(|t| t.id);
-		let Some(p) = self.pane_mut(pane) else {
-			return;
-		};
 		// Not from the entries ([`Inbox::mark`]): a pane moved in from another
 		// window brings its mark without them.
-		if alert != Alert::Bell || p.signals.alert.is_none() {
-			p.signals.alert = Some(alert);
-		}
+		let kept = self
+			.pane(pane)
+			.and_then(|p| p.signals.alert)
+			.filter(|_| alert == Alert::Bell);
+		let Some(p) = self.set_alert(pane, kept.or(Some(alert))) else {
+			return;
+		};
 		let detail = detail.unwrap_or_else(|| p.label());
 		if let (Alert::Bell, Some(tab)) = (alert, tab) {
 			self.inbox.ring(tab);
@@ -509,15 +520,17 @@ impl Session {
 		taken
 	}
 
-	/// Puts entries taken out back (Undo), except resolved status waits
-	/// and entries whose pane is gone, and restores their panes' marks.
+	/// Puts entries taken out back (Undo), except resolved waits and entries
+	/// whose pane is gone, and restores their panes' marks.
 	pub fn restore_entries(&mut self, entries: Vec<Entry>) {
 		let alive: Vec<Entry> = entries
 			.into_iter()
 			.filter(|e| {
-				self
-					.pane(e.pane)
-					.is_some_and(|p| e.kind != Kind::StatusWait || p.state() == Some(State::Blocked))
+				self.pane(e.pane).is_some_and(|p| match e.kind {
+					Kind::StatusWait => p.state() == Some(State::Blocked),
+					Kind::PasswordWait => p.awaits_password(),
+					_ => true,
+				})
 			})
 			.collect();
 		#[expect(
@@ -552,15 +565,13 @@ impl Session {
 	/// alert) by the entries they have now ([`Inbox::mark`]).
 	fn remark(&mut self, changed: impl Iterator<Item = (u64, Alert)>) {
 		for (pane, alert) in changed {
-			let mark = self.inbox.mark(pane);
-			if let Some(p) = self.pane_mut(pane) {
-				// A bell never decides over another mark, which a pane moved in
-				// from another window has without an entry.
-				if alert == Alert::Bell && p.signals.alert.is_some_and(|a| a != Alert::Bell) {
-					continue;
-				}
-				p.signals.alert = mark;
+			// A bell never decides over another mark, which a pane moved in
+			// from another window has without an entry.
+			let marked = self.pane(pane).and_then(|p| p.signals.alert);
+			if alert == Alert::Bell && marked.is_some_and(|a| a != Alert::Bell) {
+				continue;
 			}
+			self.set_alert(pane, self.inbox.mark(pane));
 		}
 		self.version += 1;
 	}
@@ -568,8 +579,8 @@ impl Session {
 	/// Clears the inbox and every pane's unseen mark (Clear all).
 	pub fn clear_inbox(&mut self) {
 		self.inbox.clear();
-		for pane in &mut self.panes {
-			pane.signals.alert = None;
+		for at in 0..self.panes.len() {
+			self.set_alert_at(at, None);
 		}
 		self.version += 1;
 	}

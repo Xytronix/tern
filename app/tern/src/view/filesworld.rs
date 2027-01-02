@@ -13,7 +13,10 @@ use stencil_harness::{CommandError, Settle};
 use stencil_window::grammar::{self, Arg, Grammar};
 
 use super::{Tern, files};
-use crate::filetree::{self, RootKey};
+use crate::{
+	filetree::{self, RootKey},
+	settings::FilesSide,
+};
 
 /// Settle after a command (ms).
 const SETTLED_MS: f64 = 350.0;
@@ -93,9 +96,12 @@ pub enum Files {
 	/// Watches the root again.
 	#[op("files watch")]
 	Watch,
-	/// Sets the pane's width in px.
+	/// Sets the current tab's Files pane width in px.
 	#[op("files width {px}")]
 	Width(u16),
+	/// Sets the side of the panes it stands on.
+	#[op("files side {side}")]
+	Side(FilesSide),
 	/// Reveals a path relative to the shown root and focuses its row.
 	#[op("files reveal {path}")]
 	Reveal(String),
@@ -296,9 +302,8 @@ impl Files {
 				app.render();
 				return Ok(Settle::Until { done: live_known, then: SETTLED_MS });
 			},
-			Self::Width(px) => {
-				app.session.settings.file_tree.width = *px;
-			},
+			Self::Width(px) => app.session.set_files_width(*px),
+			Self::Side(side) => app.session.settings.file_tree.side = *side,
 			Self::Reveal(rel) => {
 				files::set_open(app, true);
 				app.render();
@@ -362,7 +367,7 @@ fn disk_shown(app: &Tern) -> bool {
 /// Model operations by relative path; settles once the pane did.
 fn rows(app: &mut Tern, op: RowOp, paths: &[String]) -> Result<Settle<Tern>, String> {
 	app.render();
-	let view = filetree::view_of(&app.session.settings.file_tree);
+	let view = filetree::view_of(&app.session);
 	let mut picked = Vec::new();
 	for rel in paths {
 		let root = app.session.files.root_mut().ok_or("no root")?;
@@ -447,7 +452,7 @@ fn rows(app: &mut Tern, op: RowOp, paths: &[String]) -> Result<Settle<Tern>, Str
 /// `n / 100` files, every folder open.
 fn model(app: &mut Tern, n: usize) -> Result<(), String> {
 	use stencil_files::listing::{Flags, Kind, Listing};
-	let view = filetree::view_of(&app.session.settings.file_tree);
+	let view = filetree::view_of(&app.session);
 	let root = app.session.files.root_mut().ok_or("no root")?;
 	let folders = 100.min(n.max(1));
 	let per = n / folders;
@@ -732,7 +737,7 @@ impl Tern {
 		serde_json::json!({
 			"shown": files::shows(self),
 			"focused": files::has_focus(self),
-			"width": self.session.settings.file_tree.width,
+			"width": files::width(self),
 			"root": root.key.path.display().to_string(),
 			"host": root.key.host,
 			"pinned": self.session.tab().is_some_and(|t| files.pins.contains_key(&t.id)),
@@ -749,7 +754,7 @@ impl Tern {
 			"selected": flat.rows().iter().filter(|r| sel.contains(&r.tail))
 				.take(64).map(|r| rel(&r.tail)).collect::<Vec<_>>(),
 			"filter": root.filter.as_ref().map(|f| serde_json::json!({
-				"query": f.query, "matches": f.total, "indexed": f.indexed, "done": f.done, "ms": f.ms,
+				"query": f.query, "matches": f.visible, "indexed": f.indexed, "done": f.done, "ms": f.ms,
 				"applyMs": self.tree.apply_ms,
 			})),
 			"status": { "runs": root.status.0, "lastMs": root.status.1 },

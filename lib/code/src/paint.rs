@@ -49,6 +49,7 @@ use super::{
 	cells::{
 		Clusters, advance, control_picture, has_ligature_candidate, is_blank, is_ligature_byte, width,
 	},
+	find::SCOPE_FADE,
 };
 
 /// The mono cell at the current font size.
@@ -82,8 +83,14 @@ pub mod ink {
 	pub const BLAME: u8 = 26;
 	/// Gutter git blame text (`--ed-blame-gutter`).
 	pub const BLAME_GUTTER: u8 = 27;
+	/// Hex view: null bytes (`--ed-hex-null`).
+	pub const HEX_NULL: u8 = 28;
+	/// Hex view: ASCII control bytes (`--ed-hex-control`).
+	pub const HEX_CONTROL: u8 = 29;
+	/// Hex view: bytes outside ASCII (`--ed-hex-high`).
+	pub const HEX_HIGH: u8 = 30;
 	/// Number of ink slots.
-	pub const COUNT: usize = 28;
+	pub const COUNT: usize = 31;
 }
 
 /// The ink of a highlight token.
@@ -141,6 +148,9 @@ const INK_VARS: [&str; ink::COUNT] = [
 	"--ed-inlay-fg",
 	"--ed-blame",
 	"--ed-blame-gutter",
+	"--ed-hex-null",
+	"--ed-hex-control",
+	"--ed-hex-high",
 ];
 
 /// Fill slots.
@@ -478,6 +488,9 @@ pub struct Row {
 	pub words:        SmallVec<[(u32, u32); 2]>,
 	/// Selected display-column ranges; `true`: runs past the line's end.
 	pub sel:          SmallVec<[(u32, u32, bool); 2]>,
+	/// Text in the search scope ([`crate::find::FindBar::scope`]), as
+	/// display-column ranges.
+	pub scope:        SmallVec<[(u32, u32); 1]>,
 	/// Find marks: display-column ranges; `true`: the current match.
 	pub marks:        SmallVec<[(u32, u32, bool); 4]>,
 	/// The selection's other occurrences: display-column ranges.
@@ -529,6 +542,7 @@ impl Row {
 		self.text.clear();
 		self.spans.clear();
 		self.sel.clear();
+		self.scope.clear();
 		self.marks.clear();
 		self.occur.clear();
 		self.diags.clear();
@@ -728,7 +742,7 @@ pub struct Frame {
 	/// The visual row `glide` and `fx` count y from.
 	pub fx_row:         u64,
 	/// The view has keyboard focus in a focused window (else carets are
-	/// hollow and no line is current).
+	/// dimmed or outlined and no line is current).
 	pub focused:        bool,
 	/// Bracket boxes: (visual row, display column, columns).
 	pub brackets:       SmallVec<[(u64, u32, u32); 2]>,
@@ -904,6 +918,9 @@ struct Cache {
 	inks:     Inks,
 	/// The base text style and the `font-family` value it was built from.
 	style:    Option<(TextStyle, Value, f32)>,
+	/// The [`text::FontSystem::cascade_generation`] the clusters were shaped
+	/// at: one shaped before a fallback font was found shows a missing glyph.
+	cascade:  u64,
 	/// The baseline within a row.
 	baseline: f32,
 	/// A paragraph to call `glyph_key` on.
@@ -931,16 +948,19 @@ impl Painted for TextPainted {
 	}
 }
 
-/// Brings the base text style up to date (font family or size changed):
-/// true when it changed.
+/// Brings the base text style up to date (font family or size changed, or
+/// the fonts characters fall back to): true when it changed.
 fn update_style(cache: &mut Cache, cx: &mut PaintCx<'_>, m: Metrics) -> bool {
 	let family = cx.style.get(Property::FontFamily);
+	let cascade = cx.fonts.cascade_generation();
 	if let Some((_, f, size)) = &cache.style
 		&& f == family
 		&& *size == m.font
+		&& cache.cascade == cascade
 	{
 		return false;
 	}
+	cache.cascade = cascade;
 	let mut style = text_style(cx.style);
 	style.size = m.font;
 	style.line_height = LineHeight::Px(m.h);
@@ -1113,6 +1133,16 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>) {
 				);
 			}
 		}
+		let run = |a: u32, b: u32, eol: bool| {
+			let left = snap(x_of(a));
+			let right = snap(x_of(b) + if eol { m.w * 0.5 } else { 0.0 });
+			gfx::Rect::new(left, y, right - left, m.h)
+		};
+		for &(a, b) in &row.scope {
+			let ink = inks.fill[fill::SEL].fade(SCOPE_FADE);
+			cx.scene
+				.fill(run(a, b, false), gfx::Radii::ZERO, &gfx::Paint::Solid(ink));
+		}
 		let word =
 			if (row.ghost.is_some() && row.phantom_kind != PHANTOM_AI_ADD) || row.tint == TINT_DEL {
 				fill::WORD_DEL
@@ -1191,12 +1221,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>) {
 			);
 		}
 		for &(a, b, eol) in &row.sel {
-			let right = if eol {
-				snap(x_of(b) + m.w * 0.5)
-			} else {
-				snap(x_of(b))
-			};
-			let rect = gfx::Rect::new(snap(x_of(a)), y, right - snap(x_of(a)), m.h);
+			let rect = run(a, b, eol);
 			cx.scene.fill(rect, gfx::Radii::ZERO, &solid(fill::SEL));
 			if copied_a > 0.0 {
 				let c = inks.fill[fill::COPIED];
@@ -1553,7 +1578,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>) {
 	if !fx.is_empty() {
 		caret::draw(cx.scene, fx, caret, [origin_x, fx_y].into());
 	}
-	let fill_a = (1.0 - *blink) * crate::cursor::fill_alpha(*shape);
+	let fill_a = crate::cursor::fill_alpha(*shape, *focused, *blink);
 	for (k, c) in carets.iter().enumerate() {
 		let gliding = glide.filter(|(to, _)| k == 0 && to == c);
 		let b = if let Some((_, at)) = gliding {
@@ -1569,7 +1594,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>) {
 			);
 			gfx::Rect::from_origin_size(b.origin().map(snap), b.size())
 		};
-		if *focused {
+		if let Some(fill_a) = fill_a {
 			if fill_a > 0.0 {
 				let ink = if fill_a < 1.0 {
 					caret.with_alpha(caret.a() * fill_a)
@@ -1920,7 +1945,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>) {
 			}
 			let base = snap(y + baseline);
 			// Paint the sticky row's line number in the gutter.
-			if *gutter > GUTTER_PAD {
+			if line_numbers.shows_gutter() && *gutter > GUTTER_PAD {
 				let slot = if *sticky_hover == Some(idx) {
 					ink::NUM_CUR
 				} else {

@@ -197,13 +197,14 @@ const LINEAR_LOOKUP: usize = 16;
 
 impl Mounted {
 	/// A fresh record for `node`'s element `el`.
-	pub(super) fn new(node: &Node, el: NodeId) -> Self {
+	pub(super) fn new(node: &Node, el: NodeId, born: EpochId) -> Self {
 		Self {
 			kind: node.kind(),
 			tag: kinds::tag(node),
 			children: kinds::children(node),
 			el,
 			slot: None,
+			born,
 			version: None,
 			subtree: None,
 			kids: Vec::new(),
@@ -266,21 +267,21 @@ pub(super) fn sync_node(cx: &mut Cx<'_>, id: &str) -> Option<NodeId> {
 		Some((key, m)) => (key, Some(m)),
 		None => (id.to_owned().into(), None),
 	};
+	let born = cx.doc().birth_epoch(node);
 	let (tag, children) = (kinds::tag(node), kinds::children(node));
 	let (mut m, first) = match existing {
-		Some(mut m) if m.folded_stub => {
+		Some(mut m) if m.folded_stub && m.born == born && m.tag == tag => {
 			// A folded block's stub hydrates in place: its element stays, so
 			// `main`'s order and the fold's placement never glitch, and the
 			// kind draws for the first time.
 			m.folded_stub = false;
-			m.kind = kind;
-			m.tag = tag;
 			m.children = children;
 			cx.ui.add_class(m.el, &format!("sf-{}", kind.as_str()));
 			(m, true)
 		},
 		Some(m)
-			if m.kind == kind
+			if !m.folded_stub
+				&& m.kind == kind
 				&& m.tag == tag
 				&& m.children == children
 				&& !kinds::device_stale(&m, cx.env.phone) =>
@@ -289,9 +290,8 @@ pub(super) fn sync_node(cx: &mut Cx<'_>, id: &str) -> Option<NodeId> {
 		},
 		old => {
 			if let Some(old) = old {
-				// The kind or the element (an `el`'s `tag`) changed under the
-				// same id, or the device mode under parts built once: start
-				// over.
+				// The old mount cannot draw this node: discard its element
+				// and state before drawing the replacement.
 				drop_mounted(cx.ui, cx.st, cx.surface.doc(), id, old);
 			}
 			let el = cx.ui.create(tag);
@@ -315,7 +315,7 @@ pub(super) fn sync_node(cx: &mut Cx<'_>, id: &str) -> Option<NodeId> {
 					arm_flip(cx.ui, cx.st, None);
 				}
 			}
-			(Mounted::new(node, el), true)
+			(Mounted::new(node, el, born), true)
 		},
 	};
 	let epoch = cx.doc().node_epoch(node);
@@ -371,6 +371,7 @@ pub(super) fn sync_node(cx: &mut Cx<'_>, id: &str) -> Option<NodeId> {
 		// The kind no longer fits (a list that stopped virtualizing).
 		cx.st.fit.fitters.remove(id);
 	}
+	m.born = born;
 	m.version = Some(epoch);
 	m.subtree = Some(subtree);
 	m.drawn = drawn;
@@ -564,8 +565,8 @@ fn drop_mounted(
 	}
 	if taken {
 		// The head and lines of a run ([`crate::fold`]) before a call of a
-		// packed column outlive that column: taken out, they seat again with
-		// the call when it scrolls back.
+		// packed column are the fold's to drop: taken out, they seat again if
+		// the call mounts in another element by the time it looks.
 		let run =
 			|&deco: &NodeId| ui.has_class(deco, "sf-work-head") || ui.has_class(deco, "sf-work-line");
 		if ui.projected_prefix(m.el).iter().any(run)
@@ -604,7 +605,18 @@ fn common(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	let p = Props(node.props());
 	let el = m.el;
 	let ui = &mut *cx.ui;
-	set_attr_opt(ui, el, "data-role", p.str("role"));
+	let role = p.str("role");
+	let plain = cx.env.plain_ask;
+	set_attr_opt(
+		ui,
+		el,
+		"data-role",
+		if plain {
+			role.and_then(crate::ask_deck::plain_role)
+		} else {
+			role
+		},
+	);
 	// A fleet part's state, for sheets (`omp-fleet.css`): a receipt's or
 	// addressee's `status`, a thread step's `state`.
 	// Other kinds keep these attributes their own.
@@ -623,7 +635,21 @@ fn common(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		"data-tip-clear",
 		(part::composer(node) == Some("composer")).then_some("bar"),
 	);
-	set_attr_opt(ui, el, "data-chat-part", part::chat(node).map(part::Chat::name));
+	// Its part and slots decide which texts in it say what it says (`.sf-said`)
+	// too; those draw again only for their own props.
+	let chat = part::chat(node).map(part::Chat::name);
+	let doc = cx.surface.doc();
+	if chat.is_some() || ui.attr(el, "data-chat-part").is_some() {
+		for text in doc.children(node) {
+			if text.kind() == Kind::Text
+				&& let Some(drawn) = cx.st.nodes.get(text.id())
+			{
+				ui.toggle_class(drawn.el, "sf-said", crate::select::said(doc, text));
+			}
+		}
+	}
+	set_attr_opt(ui, el, "data-chat-part", chat);
+	ui.toggle_class(el, "sf-said", crate::select::said(doc, node));
 	// A thought still streaming: Expand thoughts leaves its head
 	// (omp-transcript.css).
 	set_attr_opt(ui, el, "data-live", (is_thought(node) && part::live(node)).then_some("true"));
@@ -637,14 +663,20 @@ fn common(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	let own = (node.kind() == Kind::Button)
 		.then(|| kinds::button::node_tooltip(node))
 		.flatten();
-	let title = if cx.st.chrome.hover.silences(el) {
+	let title = if plain && role == Some(crate::ask_deck::CARD) {
+		None
+	} else if cx.st.chrome.hover.silences(el) {
 		Some("")
 	} else {
 		own.as_deref().or_else(|| p.str("title"))
 	};
 	set_attr_opt(ui, el, "title", title);
 	set_attr_opt(ui, el, "aria-label", p.str("aria"));
-	ui.toggle_class(el, "sf-hidden", p.flag("hidden"));
+	ui.toggle_class(
+		el,
+		"sf-hidden",
+		p.flag("hidden") || plain && role.is_some_and(crate::ask_deck::plain_hidden),
+	);
 	let container = crate::transition::note(cx.st, node);
 	ui.toggle_class(el, "sf-transition", container);
 	let mut style = InlineStyle::new();

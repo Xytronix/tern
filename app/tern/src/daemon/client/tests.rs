@@ -13,6 +13,41 @@ use super::{
 	*,
 };
 
+#[test]
+fn held_completion_replies_are_not_merged_with_typing() {
+	use stencil_term::completion::{ack, pick};
+
+	let mut held = shared::Held::default();
+	held.keep(7, b"cd ");
+	held.keep(7, &ack(1));
+	held.keep(7, &pick(1, "other", ""));
+	held.keep(7, b"alpha");
+	assert_eq!(held.panes, [
+		(7, b"cd ".to_vec(), 1),
+		(7, ack(1), 0),
+		(7, pick(1, "other", ""), 0),
+		(7, b"alpha".to_vec(), 1),
+	]);
+}
+
+/// The link as window tests move it.
+impl Client {
+	/// The link drops.
+	pub(crate) fn drops(&self) {
+		self.shared.end_pending("the connection dropped");
+	}
+
+	/// The dropped link reaches a daemon of protocol `level`.
+	pub(crate) fn reconnects(&self, level: u32) {
+		self.shared.welcomed(2, level, None);
+	}
+
+	/// The daemon is gone for good (window tests).
+	pub(crate) fn lose(&self) {
+		self.shared.push(Update::Lost);
+	}
+}
+
 /// Requests within the byte budget arrive in the order sent, and `close`
 /// finishes the connection cleanly after them.
 #[cfg(unix)]
@@ -229,7 +264,10 @@ fn launches_racing_the_daemons_start_open_windows_of_their_own() {
 	let launches = [(); 2].map(|()| {
 		let socket = socket.clone();
 		stencil_thread::Builder::new("test-launch", stencil_thread::Qos::User)
-			.spawn(move || Client::await_daemon(&socket, "", Duration::from_secs(10), Attach::Fresh))
+			.spawn(move || {
+				let start = DaemonStart::Restart(Restart::Restored);
+				Client::await_daemon(&socket, "", start, Attach::Fresh)
+			})
 			.expect("spawn")
 	});
 	stencil_thread::Builder::new("test-daemon", stencil_thread::Qos::User)
@@ -242,6 +280,102 @@ fn launches_racing_the_daemons_start_open_windows_of_their_own() {
 	let mut keys: Vec<Option<&str>> = attached.iter().map(|(_, w)| w.window.as_deref()).collect();
 	keys.sort_unstable();
 	assert_eq!(keys, [Some(""), Some("2")]);
+}
+
+/// Runs the startup loop with a shared clock for attempts and retry sleeps.
+/// Each scripted attempt reports how long it took, including hello timeouts.
+#[cfg(native)]
+fn scripted_daemon_start<T>(
+	start: DaemonStart,
+	mut connect: impl FnMut(Duration) -> (Duration, io::Result<T>),
+) -> (Duration, Result<T, ConnectError>) {
+	let elapsed = std::cell::Cell::new(Duration::ZERO);
+	let result = retry_daemon_start(
+		start,
+		|| {
+			let (spent, result) = connect(elapsed.get());
+			elapsed.set(elapsed.get() + spent);
+			result
+		},
+		|| elapsed.get(),
+		|sleep| {
+			assert!(elapsed.get() < Duration::from_secs(17), "the retry budget did not expire");
+			elapsed.set(elapsed.get() + sleep);
+		},
+	);
+	(elapsed.get(), result)
+}
+
+#[cfg(native)]
+#[test]
+fn a_cold_restart_waits_for_the_socket_then_for_the_welcome() {
+	for timeout in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+		let mut saw_hello_timeout = false;
+		let (elapsed, result) =
+			scripted_daemon_start(DaemonStart::Restart(Restart::Restored), |now| {
+				if now < Duration::from_secs(5) {
+					return (Duration::ZERO, Err(io::ErrorKind::NotFound.into()));
+				}
+				if !saw_hello_timeout {
+					saw_hello_timeout = true;
+					return (HANDSHAKE, Err(timeout.into()));
+				}
+				(
+					Duration::ZERO,
+					Ok(Welcome {
+						ids:      1 << 20,
+						layout:   None,
+						identity: Identity::local(),
+						conn:     7,
+						build:    None,
+						version:  wire::VERSION,
+						plugins:  None,
+						window:   Some("restored".into()),
+					}),
+				)
+			});
+		assert!((Duration::from_secs(5)..Duration::from_secs(15)).contains(&elapsed));
+		assert_eq!(
+			result
+				.expect("the successor welcomes the window")
+				.window
+				.as_deref(),
+			Some("restored")
+		);
+	}
+}
+
+#[cfg(native)]
+#[test]
+fn a_missing_socket_reports_startup_failure_at_each_start_modes_deadline() {
+	for (start, seconds) in [
+		(DaemonStart::Launch, 5),
+		(DaemonStart::Restart(Restart::HandedOver), 10),
+		(DaemonStart::Restart(Restart::Restored), 15),
+	] {
+		let (elapsed, result) = scripted_daemon_start(start, |_| {
+			(Duration::ZERO, Err::<(), _>(io::ErrorKind::NotFound.into()))
+		});
+		assert_eq!(elapsed, Duration::from_secs(seconds));
+		assert!(
+			matches!(result, Err(ConnectError::Failed(message)) if message == "the session daemon did not start")
+		);
+	}
+}
+
+#[cfg(native)]
+#[test]
+fn unanswered_hellos_report_silent_after_the_cold_restart_budget_expires() {
+	for timeout in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+		let deadline = Duration::from_secs(15);
+		let (elapsed, result) =
+			scripted_daemon_start(DaemonStart::Restart(Restart::Restored), |now| {
+				assert!(now < deadline, "the final hello was already in progress at the deadline");
+				(HANDSHAKE, Err::<(), _>(timeout.into()))
+			});
+		assert!((deadline..deadline + HANDSHAKE).contains(&elapsed));
+		assert!(matches!(result, Err(ConnectError::Silent)));
+	}
 }
 
 /// The wait for a welcome the hand-over tests give a hello, briefer than
@@ -1077,6 +1211,7 @@ fn pane_restart_replaces_a_late_wake_atomically_and_supports_older_daemons() {
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	};
 	let (client, sent) = recording(wire::HIBERNATE_LEVEL, None);
 	let snapshot = |instance, restart_id| Reply::Snapshot {
@@ -1237,6 +1372,7 @@ fn mirrors_take_the_daemons_prompt_values_and_config_in_order_with_their_screens
 		plugin:    None,
 		limits:    None,
 		reopens:   None,
+		folder_of: None,
 	};
 	// While a preview shows, a new pane takes it; a commit ends it.
 	let rainbow = PromptConfig { style: PromptStyle::Rainbow, ..config.clone() };
@@ -1357,7 +1493,7 @@ fn a_reconnect_reopens_git_engines_before_their_reads_and_finds() {
 	let into = Arc::clone(&found);
 	let done = Box::new(move |root| *into.lock() = Some(root));
 	link.find(Path::new("/srv/x"), &GitConfig::default(), done);
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	let open = engine.submit(Job::Open);
 	let op = engine.submit(Job::Op(Op::StageAll));
 	let detail = engine.submit(Job::RepoPrefs);
@@ -1432,7 +1568,7 @@ fn a_reconnect_keeps_the_paged_history_and_reads_one_snapshot() {
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, super::super::wire::GIT_LEVEL, None);
 	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	let open = engine.submit(Job::Open);
 	let id = *shared
 		.git_line()
@@ -1478,7 +1614,7 @@ fn a_reconnect_to_a_daemon_without_git_sends_it_none() {
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, super::super::wire::GIT_LEVEL, None);
 	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	engine.submit(Job::Open);
 	shared.end_pending("gone");
 	sent.lock().clear();
@@ -1511,7 +1647,7 @@ fn a_daemon_too_old_to_host_git_gets_no_create_staging_or_avatar_asks() {
 	assert!(why.starts_with("box runs an older Tern"), "{why}");
 	assert!(why.ends_with("to create repositories there."), "{why}");
 
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	engine.submit(Job::Open);
 	sent.lock().clear();
 	let units = engine.submit(Job::StageUnits { tracked: Vec::new(), untracked: Vec::new() });
@@ -1524,6 +1660,383 @@ fn a_daemon_too_old_to_host_git_gets_no_create_staging_or_avatar_asks() {
 	link.avatar("a@example.com", None);
 	assert!(link.avatars().is_empty());
 	assert!(git_sent(&sent).is_empty(), "nothing goes out");
+}
+
+/// A remote ask is answered in its order by the host's reply, told that
+/// nobody answered when the link drops (who asked asks again after the
+/// reconnect), and goes to no daemon below
+/// [`super::super::wire::GIT_REMOTES_LEVEL`].
+#[test]
+fn a_remote_ask_is_answered_by_the_host_or_left_open() {
+	use super::super::{
+		git::{GitReply, GitRequest},
+		wire::GIT_REMOTES_LEVEL,
+	};
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, GIT_REMOTES_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let answer = Arc::new(Mutex::new(None));
+	let ask = || {
+		let into = Arc::clone(&answer);
+		let dirs = ["/srv/x", "/srv/y"].map(std::path::PathBuf::from);
+		link.remotes(&dirs, Box::new(move |found| *into.lock() = Some(found)));
+	};
+
+	assert!(link.names_remotes());
+	ask();
+	let dirs = vec![String::from("/srv/x"), String::from("/srv/y")];
+	assert_eq!(git_sent(&sent), [GitRequest::Remotes(dirs)]);
+	let id = sent
+		.lock()
+		.iter()
+		.find_map(|r| match r {
+			Request::Git { id, .. } => Some(*id),
+			_ => None,
+		})
+		.expect("a git request");
+	let remotes = vec![None, Some(String::from("github.com/o/r"))];
+	let reply = serde_json::to_string(&GitReply::Remotes(remotes.clone())).expect("encode");
+	shared.git_line().reply(id, &reply);
+	assert_eq!(answer.lock().take(), Some(Some(remotes)));
+
+	ask();
+	assert_eq!(answer.lock().take(), None, "in flight");
+	shared.end_pending("gone");
+	assert_eq!(answer.lock().take(), Some(None), "the link dropped");
+	assert!(!link.names_remotes(), "while down");
+
+	sent.lock().clear();
+	shared.welcomed(0, GIT_REMOTES_LEVEL - 1, None);
+	shared.reconnected();
+	assert!(!link.names_remotes(), "too old");
+	ask();
+	assert_eq!(answer.lock().take(), Some(None));
+	assert!(git_sent(&sent).is_empty(), "nothing goes out");
+}
+
+/// A GitHub repository ask is answered by the host's reply, fails when the
+/// link drops and while it is down, and goes to no daemon below
+/// [`super::super::wire::GITHUB_REPO_LEVEL`].
+#[test]
+fn a_github_repository_ask_is_answered_by_the_host_or_fails_at_once() {
+	use super::super::{
+		git::{GitReply, GitRequest},
+		wire::GITHUB_REPO_LEVEL,
+	};
+	use crate::github::Repo;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, GITHUB_REPO_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let answer = Arc::new(Mutex::new(None));
+	let ask = || {
+		let into = Arc::clone(&answer);
+		link.github(Path::new("/srv/x"), Box::new(move |found| *into.lock() = Some(found)));
+	};
+
+	ask();
+	assert_eq!(git_sent(&sent), [GitRequest::GitHub { dir: String::from("/srv/x") }]);
+	let id = sent
+		.lock()
+		.iter()
+		.find_map(|r| match r {
+			Request::Git { id, .. } => Some(*id),
+			_ => None,
+		})
+		.expect("a git request");
+	let reply = GitReply::GitHub(Ok(Some(Repo::new("o", "r"))));
+	shared
+		.git_line()
+		.reply(id, &serde_json::to_string(&reply).expect("encode"));
+	assert_eq!(answer.lock().take(), Some(Ok(Some(Repo::new("o", "r")))));
+
+	ask();
+	assert_eq!(answer.lock().take(), None, "in flight");
+	shared.end_pending("gone");
+	assert_eq!(answer.lock().take(), Some(Err(GIT_LOST.to_owned())));
+	sent.lock().clear();
+	ask();
+	assert_eq!(answer.lock().take(), Some(Err(GIT_LOST.to_owned())), "while down");
+
+	shared.welcomed(0, GITHUB_REPO_LEVEL - 1, None);
+	shared.reconnected();
+	ask();
+	let why = answer
+		.lock()
+		.take()
+		.expect("answered at once")
+		.expect_err("too old");
+	assert!(why.starts_with("box runs an older Tern"), "{why}");
+	assert!(git_sent(&sent).is_empty(), "nothing goes out");
+}
+
+/// Every job and operation a daemon below
+/// [`super::super::wire::GIT_DESKTOP_LEVEL`] would drop unanswered.
+fn desktop_git_jobs() -> Vec<Job> {
+	use std::path::PathBuf;
+
+	use stencil_git::{
+		merge::{ConflictSide, ConflictStamp},
+		model::{PullMode, Record, Rev},
+		ops::{AuthInput, AuthPromptKind},
+		rebase::{RebaseMode, RebasePlanStep},
+	};
+
+	let s = String::from;
+	let commit = |no_verify, gpg_sign| Op::Commit {
+		summary: s("one"),
+		body: String::new(),
+		amend: false,
+		push: false,
+		no_verify,
+		gpg_sign,
+	};
+	let ops = vec![
+		commit(true, None),
+		commit(false, Some(false)),
+		Op::Pull(PullMode::Merge),
+		Op::StashFiles { paths: vec![s("a.rs")], message: Some(s("wip")) },
+		Op::StashDropMany(vec![s("aaaa"), s("bbbb")]),
+		Op::RewordCommit { sha: s("aaaa"), summary: s("fix"), body: String::new() },
+		Op::InteractiveRebase {
+			base:          Some(s("main")),
+			steps:         vec![RebasePlanStep::pick("aaaa")],
+			auto_stash:    true,
+			expected_head: None,
+		},
+		Op::InteractiveCherryPick { steps: vec![RebasePlanStep::pick("aaaa")] },
+		Op::CherryPickMany(vec![s("aaaa"), s("bbbb")]),
+		Op::Squash {
+			oldest:  s("aaaa"),
+			newest:  s("bbbb"),
+			summary: s("one"),
+			body:    String::new(),
+		},
+		Op::DropCommits(vec![s("aaaa")]),
+		Op::Skip,
+		Op::SaveConflictResolution {
+			path:     s("a.rs"),
+			content:  b"ok\n".to_vec(),
+			stage:    true,
+			expected: ConflictStamp::default(),
+		},
+		Op::TakeConflictSide { path: s("a.rs"), side: ConflictSide::Ours },
+		Op::MarkAllResolved,
+		Op::MarkConflicted(vec![s("a.rs")]),
+		Op::MergeInto { source: s("feature"), target: s("main") },
+		Op::PushBranch {
+			local:         s("feat"),
+			remote:        s("origin"),
+			remote_branch: s("feat"),
+		},
+		Op::FetchRemote(s("origin")),
+		Op::EditRemote {
+			name:     s("origin"),
+			url:      s("https://example.com/r.git"),
+			push_url: None,
+		},
+		Op::SetUpstream { branch: s("main"), upstream: Some(s("origin/main")) },
+		Op::DeleteBranchBoth {
+			name:          s("feat"),
+			remote:        s("origin"),
+			remote_branch: s("feat"),
+		},
+		Op::PushTagAll(s("v1.0")),
+		Op::DeleteTagRemote { remote: s("origin"), name: s("v1.0") },
+		Op::DeleteTagAllRemotes(s("v1.0")),
+		Op::AnnotateTag { name: s("v1.0"), message: s("Release 1.0") },
+		Op::EditStashMessage { target: s("aaaa"), message: s("wip") },
+		Op::CreateBranchFromStash { target: s("aaaa"), name: s("from-stash") },
+		Op::ApplyPatch(PathBuf::from("/srv/fix.patch")),
+		Op::DeleteFiles(vec![s("a.rs")]),
+		Op::IgnoreMany(vec![s("*.log")]),
+		Op::RestoreFilesFromCommit { commit: s("aaaa"), paths: vec![s("a.rs")] },
+		Op::UnstageAndDiscard(vec![s("a.rs")]),
+		Op::InitialCommit { summary: String::new() },
+		Op::Maintenance,
+		Op::Deepen(10),
+		Op::Unshallow,
+		Op::SubmoduleAdd { url: s("https://example.com/sub.git"), path: s("sub") },
+		Op::SubmoduleInit(None),
+		Op::SubmoduleUpdate { path: None, init: true, recursive: false },
+		Op::SubmoduleSync(None),
+		Op::SubmoduleUseHead(s("sub")),
+		Op::SubmoduleDiscard(s("sub")),
+		Op::SubmoduleRemove(s("sub")),
+		Op::SubmoduleEditUrl { path: s("sub"), url: s("https://example.com/sub.git") },
+		Op::SubmoduleCommit { path: s("sub"), message: s("Update sub") },
+		Op::WorktreeAdd {
+			path:       PathBuf::from("/srv/wt"),
+			target:     s("main"),
+			new_branch: None,
+		},
+		Op::WorktreeLock { path: PathBuf::from("/srv/wt"), reason: None },
+		Op::WorktreeUnlock(PathBuf::from("/srv/wt")),
+		Op::WorktreePrune,
+		Op::WorktreeRemove { path: PathBuf::from("/srv/wt"), force: false },
+		Op::WorktreeRemoveWithBranch {
+			path:          PathBuf::from("/srv/wt"),
+			branch:        s("feat"),
+			delete_remote: None,
+			force:         false,
+		},
+		Op::Undo(Record::Discard { stash: s("aaaa"), paths: vec![s("a.rs")] }),
+	];
+	let mut jobs: Vec<Job> = ops.into_iter().map(Job::Op).collect();
+	jobs.extend([
+		Job::OpWithAuth {
+			op:   Op::Fetch { prune: false },
+			auth: AuthInput {
+				kind:     AuthPromptKind::GpgPassphrase,
+				username: String::new(),
+				secret:   s("secret"),
+			},
+		},
+		Job::RebasePlan { mode: RebaseMode::Rebase, base: Some(s("main")), shas: Vec::new() },
+		Job::MergeConflict { path: s("a.rs") },
+		Job::Blame { path: s("a.rs"), rev: Rev::Worktree },
+		Job::Batch { ids: vec![s("aaaa"), s("bbbb")] },
+		Job::CommitStats { ids: vec![s("aaaa")] },
+		Job::VerifySignature { id: s("aaaa") },
+	]);
+	jobs
+}
+
+/// Below [`super::super::wire::GIT_DESKTOP_LEVEL`] every job and operation
+/// such a daemon would drop unanswered is answered here at once, an operation
+/// naming the host to update, and nothing goes out; from it on they go out.
+#[test]
+fn a_daemon_too_old_for_the_desktop_git_views_is_sent_none_of_their_jobs() {
+	use stencil_git::ops::StashVerb;
+
+	use super::super::git::{GitReply, GitRequest};
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
+	engine.submit(Job::Open);
+	sent.lock().clear();
+
+	for job in desktop_git_jobs() {
+		let ticket = engine.submit(job.clone());
+		let drained = engine.drain();
+		assert!(matches!(&drained[..], [(t, _)] if *t == ticket), "{job:?}: {drained:?}");
+		if let Job::Op(op) | Job::OpWithAuth { op, .. } = &job {
+			assert!(
+				matches!(&drained[0].1, Event::Done { op: got, result: Err(why) }
+					if got == op && why.starts_with("box runs an older Tern")),
+				"{job:?}: {drained:?}"
+			);
+		}
+	}
+	assert!(git_sent(&sent).is_empty(), "{:?}", git_sent(&sent));
+	// It takes a stash by its place, and the answer names what was asked.
+	let pop = Op::StashEntry { verb: StashVerb::Pop, index: 2, target: String::from("aaaa") };
+	let popped = engine.submit(Job::Op(pop.clone()));
+	assert!(
+		matches!(&git_sent(&sent)[..], [GitRequest::Job { job: Job::Op(Op::StashPop(2)), .. }]),
+		"{:?}",
+		git_sent(&sent)
+	);
+	let id = *shared
+		.git_line()
+		.state
+		.lock()
+		.tracks
+		.keys()
+		.next()
+		.expect("a session");
+	let event = Event::Done { op: Op::StashPop(2), result: Err(String::from("no")) };
+	let json = serde_json::to_string(&GitReply::Event { ticket: popped, event }).expect("json");
+	shared.git_line().reply(id, &json);
+	assert!(
+		matches!(&engine.drain()[..], [(t, Event::Done { op, .. })] if *t == popped && *op == pop),
+		"the operation asked for ends"
+	);
+	sent.lock().clear();
+	let plain = engine.submit(Job::Op(Op::StageAll));
+	assert!(
+		matches!(&git_sent(&sent)[..], [GitRequest::Job { ticket, .. }] if *ticket == plain),
+		"what it knows goes out"
+	);
+
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	for job in desktop_git_jobs() {
+		sent.lock().clear();
+		let ticket = engine.submit(job.clone());
+		assert!(
+			matches!(&git_sent(&sent)[..], [GitRequest::Job { ticket: t, job: got }]
+				if *t == ticket && *got == job),
+			"{job:?}"
+		);
+		assert!(engine.drain().is_empty(), "the daemon answers {job:?}");
+	}
+}
+
+/// A daemon below [`super::super::wire::GIT_DESKTOP_LEVEL`] cannot read a
+/// request naming a newer text encoding, so the repository would never open:
+/// it gets the nearest it knows. It would also clone all of a history asked
+/// for in part, so shallow clones are refused.
+#[test]
+fn a_daemon_too_old_for_an_encoding_still_opens_the_repository() {
+	use std::path::PathBuf;
+
+	use stencil_git::{Encoding, repos::Create};
+
+	use super::super::git::GitRequest;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let config = GitConfig { encoding: Encoding::Windows1252, ..GitConfig::default() };
+	let engine = link.open(Path::new("/srv/x"), config.clone(), Default::default());
+	engine.submit(Job::Open);
+	engine.submit(Job::Configure(GitConfig { encoding: Encoding::Utf16Le, ..config.clone() }));
+	let requests = git_sent(&sent);
+	assert!(
+		matches!(&requests[..], [
+			GitRequest::Open { config: open, .. },
+			GitRequest::Job { job: Job::Configure(next), .. },
+		] if open.encoding == Encoding::Latin1 && next.encoding == Encoding::Utf8),
+		"{requests:?}"
+	);
+
+	sent.lock().clear();
+	let clone = |depth| Create::Clone {
+		url: String::from("https://example.com/repo.git"),
+		dest: PathBuf::from("/srv/repo"),
+		depth,
+	};
+	let answer = Arc::new(Mutex::new(None));
+	let slot = Arc::clone(&answer);
+	link.create(clone(Some(1)), &config, Box::new(move |r| *slot.lock() = Some(r)));
+	let why = answer
+		.lock()
+		.take()
+		.expect("answered at once")
+		.expect_err("too old");
+	assert!(why.starts_with("box runs an older Tern"), "{why}");
+	assert!(git_sent(&sent).is_empty(), "nothing goes out");
+	link.create(clone(None), &config, Box::new(|_| {}));
+	assert_eq!(git_sent(&sent).len(), 1, "a full clone does");
+
+	// A newer daemon gets the settings as they are.
+	sent.lock().clear();
+	shared.end_pending("gone");
+	shared.welcomed(1, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	shared.reconnected();
+	let requests = git_sent(&sent);
+	assert!(
+		matches!(&requests[..], [GitRequest::Open { config, .. }]
+			if config.encoding == Encoding::Utf16Le),
+		"{requests:?}"
+	);
 }
 
 /// Below [`super::super::wire::GIT_BLOB_LEVEL`] a stored file read is
@@ -1539,7 +2052,7 @@ fn a_daemon_too_old_to_read_blobs_gets_no_blob_reads() {
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, super::super::wire::GIT_BLOB_LEVEL - 1, None);
 	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	engine.submit(Job::Open);
 	sent.lock().clear();
 	let spec = String::from("HEAD:m.glb");
@@ -1564,6 +2077,76 @@ fn a_daemon_too_old_to_read_blobs_gets_no_blob_reads() {
 	);
 }
 
+#[test]
+fn git_link_evicts_superseded_blame_and_tracks_file_encodings_separately() {
+	use stencil_git::model::Rev;
+
+	use super::super::git::GitRequest;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
+	engine.submit(Job::Open);
+	sent.lock().clear();
+
+	// Superseding blame reads keep only the newest in `reads`.
+	let first_blame = engine.submit(Job::Blame { path: String::from("a.rs"), rev: Rev::Worktree });
+	let second_blame = engine.submit(Job::Blame { path: String::from("b.rs"), rev: Rev::Worktree });
+	assert_ne!(first_blame, second_blame);
+
+	// SetFileEncoding produces no reply event and must not accumulate in
+	// `reads`.
+	engine.submit(Job::SetFileEncoding {
+		path:     String::from("a.rs"),
+		encoding: Some(stencil_git::Encoding::Utf16Le),
+	});
+	engine.submit(Job::SetFileEncoding {
+		path:     String::from("a.rs"),
+		encoding: Some(stencil_git::Encoding::Windows1252),
+	});
+	engine.submit(Job::SetFileEncoding { path: String::from("b.rs"), encoding: None });
+
+	// Reattach onto a fresh connection and inspect what gets replayed.
+	let sent2 = Arc::new(Mutex::new(Vec::new()));
+	let shared2 = Arc::new(Shared::new(Recorder(Arc::clone(&sent2))));
+	shared2.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	assert!(link.reattach(&Client::from_shared(Arc::clone(&shared2))));
+	let replayed = git_sent(&sent2);
+	let blames: Vec<_> = replayed
+		.iter()
+		.filter(|r| matches!(r, GitRequest::Job { job: Job::Blame { .. }, .. }))
+		.collect();
+	assert_eq!(blames.len(), 1, "only newest blame should replay: {replayed:?}");
+	assert!(
+		matches!(
+			blames[0],
+			GitRequest::Job { ticket, job: Job::Blame { path, .. } }
+				if *ticket == second_blame && path == "b.rs"
+		),
+		"{blames:?}"
+	);
+	let encodings: Vec<_> = replayed
+		.iter()
+		.filter(|r| matches!(r, GitRequest::Job { job: Job::SetFileEncoding { .. }, .. }))
+		.collect();
+	assert_eq!(encodings.len(), 1, "only latest active encoding override replays: {replayed:?}");
+	assert!(
+		matches!(
+			encodings[0],
+			GitRequest::Job {
+				job: Job::SetFileEncoding {
+					path,
+					encoding: Some(stencil_git::Encoding::Windows1252),
+				},
+				..
+			} if path == "a.rs"
+		),
+		"{encodings:?}"
+	);
+}
+
 /// Below [`super::super::wire::GIT_PEEK_LEVEL`] a diff preview (which
 /// such a daemon drops unanswered) is answered here as unsupported, with
 /// no error and nothing sent; from it on it goes out.
@@ -1580,7 +2163,7 @@ fn a_daemon_too_old_to_read_previews_gets_none_and_the_preview_falls_back() {
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, super::super::wire::GIT_PEEK_LEVEL - 1, None);
 	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	engine.submit(Job::Open);
 	sent.lock().clear();
 	let request = DiffRequest {
@@ -1608,6 +2191,142 @@ fn a_daemon_too_old_to_read_previews_gets_none_and_the_preview_falls_back() {
 		git_sent(&sent)
 	);
 	assert!(engine.drain().is_empty(), "the daemon answers it");
+}
+
+/// Below [`super::super::wire::GIT_DESKTOP_LEVEL`] a visibility filter is
+/// refused locally ("too old") without sending anything; from it on it goes
+/// out, and a reconnect opens the repository with the last one.
+#[test]
+fn a_daemon_too_old_for_visibility_refuses_it_and_a_newer_one_reopens_with_it() {
+	use stencil_git::model::RefVisibility;
+
+	use super::super::git::GitRequest;
+
+	let initial = RefVisibility {
+		exclude_tags: true,
+		pinned_branch: Some(String::from("refs/heads/main")),
+		..RefVisibility::default()
+	};
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), initial.clone());
+	let open = engine.submit(Job::Open);
+
+	sent.lock().clear();
+	let next = RefVisibility { exclude_remotes: true, ..initial };
+	let set = engine.submit(Job::SetVisibility(Box::new(next.clone())));
+	let drained = engine.drain();
+	assert!(
+		matches!(&drained[..], [(t, Event::Failed { what, error })]
+			if *t == set && what == "visibility" && error.starts_with("box runs an older Tern")),
+		"{drained:?}"
+	);
+	assert!(git_sent(&sent).is_empty(), "nothing goes out to an older daemon");
+
+	// Upgrading to GIT_DESKTOP_LEVEL sends SetVisibility without leaking into
+	// reads, and reconnect carries the updated visibility inside
+	// GitRequest::Open.
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	sent.lock().clear();
+	let set = engine.submit(Job::SetVisibility(Box::new(next.clone())));
+	assert!(
+		git_sent(&sent).iter().any(|r| matches!(
+			r,
+			GitRequest::Job { ticket, job: Job::SetVisibility(v) } if *ticket == set && **v == next
+		)),
+		"{:?}",
+		git_sent(&sent)
+	);
+	let id = *shared
+		.git_line()
+		.state
+		.lock()
+		.tracks
+		.keys()
+		.next()
+		.expect("a session");
+	let track = Arc::clone(&shared.git_line().state.lock().tracks[&id]);
+	assert!(track.state.lock().reads.is_empty(), "SetVisibility must not leak into reads");
+
+	sent.lock().clear();
+	shared.end_pending("gone");
+	shared.reconnected();
+	let again = git_sent(&sent);
+	assert_eq!(again.len(), 1, "{again:?}");
+	assert!(
+		matches!(&again[0], GitRequest::Open { ticket, visibility, .. }
+			if *ticket == open && *visibility == next),
+		"{again:?}"
+	);
+	assert!(track.state.lock().reads.is_empty());
+}
+
+/// Below [`super::super::wire::GIT_DESKTOP_LEVEL`] a commit-stats read
+/// (which such a daemon drops unanswered) is refused cleanly here without
+/// sending anything, without leaving `RepoSession::stats_loading` stuck
+/// `true`, and without replaying on reconnect; from it on it goes out.
+#[test]
+fn a_daemon_too_old_to_read_commit_stats_refuses_cleanly_without_replay() {
+	use std::path::PathBuf;
+
+	use stencil_git::{
+		notes::Notes,
+		repo::{Quiet, RepoSession},
+		repos::Place,
+	};
+
+	use super::super::git::GitRequest;
+
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL - 1, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
+	let mut session =
+		RepoSession::with_engine(Place::local(PathBuf::from("/srv/x")), engine, Default::default());
+	sent.lock().clear();
+
+	let ids = vec![String::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")];
+	session.request_commit_stats(ids.clone());
+	assert!(session.stats_loading);
+	assert!(git_sent(&sent).is_empty(), "nothing goes out to an older daemon");
+
+	let mut notes = Notes::default();
+	session.poll(&mut notes, Quiet::default());
+	assert!(!session.stats_loading, "refusal clears stats_loading");
+	assert!(notes.take_fresh().is_empty(), "refusal does not spam toast notes");
+	session.request_commit_stats(ids.clone());
+	assert!(!session.stats_loading, "unsupported daemon skips further requests");
+	assert!(git_sent(&sent).is_empty());
+
+	// Reconnecting must not replay the refused commit-stats read.
+	shared.end_pending("gone");
+	sent.lock().clear();
+	shared.reconnected();
+	assert!(
+		!git_sent(&sent)
+			.iter()
+			.any(|r| matches!(r, GitRequest::Job { job: Job::CommitStats { .. }, .. })),
+		"refused commit stats must not replay on reconnect: {:?}",
+		git_sent(&sent)
+	);
+
+	// Upgrading the daemon allows commit-stats requests after reload.
+	shared.welcomed(0, super::super::wire::GIT_DESKTOP_LEVEL, None);
+	sent.lock().clear();
+	session.reload();
+	session.request_commit_stats(ids.clone());
+	assert!(session.stats_loading);
+	assert!(
+		git_sent(&sent).iter().any(|r| matches!(
+			r,
+			GitRequest::Job { job: Job::CommitStats { ids: asked }, .. } if *asked == ids
+		)),
+		"{:?}",
+		git_sent(&sent)
+	);
 }
 
 /// Avatar asks go out once each, are asked again after a reconnect
@@ -1671,6 +2390,67 @@ fn a_reconnect_asks_again_for_avatars_not_received_and_fails_creates() {
 	);
 }
 
+#[test]
+fn arrived_git_avatars_can_be_taken_while_reconnect_replays_requests() {
+	use stencil_git::avatars::Avatar;
+	use stencil_thread::{Builder, Qos};
+
+	use super::super::git::GitReply;
+
+	struct PausedReplay {
+		started: Sender<()>,
+		release: flume::Receiver<()>,
+	}
+
+	impl Transport for PausedReplay {
+		fn send(&self, _: &Request) {}
+
+		fn send_git(&self, _: &Request, _: u64) {
+			self.started.send(()).expect("signal replay");
+			let _ = self.release.recv();
+		}
+
+		fn close(&self) {}
+
+		fn rtt(&self) -> Option<Duration> {
+			None
+		}
+	}
+
+	let (started, replaying) = flume::bounded(1);
+	let (release, paused) = flume::bounded(0);
+	let shared = Arc::new(Shared::new(PausedReplay { started, release: paused }));
+	shared.welcomed(0, wire::GIT_HOST_LEVEL, None);
+	let link = Client::from_shared(Arc::clone(&shared)).git_link("box");
+	let email = "a@example.com".to_owned();
+	let avatar =
+		Avatar { width: 1, height: 1, pixels: vec![stencil_color::PremulRgba8([0, 0, 0, 255])] };
+	let reply = GitReply::Avatar { email: email.clone(), avatar: avatar.clone() };
+	shared.apply(Reply::Git { id: GIT_AVATARS_ID, json: serde_json::to_string(&reply).unwrap() });
+	shared.end_pending("gone");
+	link.find(Path::new("/srv/x"), &GitConfig::default(), Box::new(|_| {}));
+
+	let reconnect = Builder::new("test-git-reconnect", Qos::User)
+		.spawn(move || shared.reconnected())
+		.unwrap();
+	replaying
+		.recv_timeout(Duration::from_secs(2))
+		.expect("replaying the find");
+
+	let (drained, pictures) = flume::bounded(1);
+	let poll = link.clone();
+	let window = Builder::new("test-git-avatar-poll", Qos::User)
+		.spawn(move || drained.send(poll.avatars()).unwrap())
+		.unwrap();
+	let arrived = pictures.recv_timeout(Duration::from_secs(2));
+	drop(release);
+	reconnect.join().unwrap();
+	window.join().unwrap();
+
+	assert_eq!(arrived.expect("avatar poll waited for Git replay"), [(email, avatar)]);
+	assert!(link.avatars().is_empty(), "the picture is delivered only once");
+}
+
 /// A git link reattached to a second connection (a browser tab's
 /// redial) re-sends the open and the unanswered reads there, fails the
 /// operations in flight, and the new connection's replies reach the same
@@ -1683,7 +2463,7 @@ fn a_reattached_git_link_reopens_its_sessions_on_the_new_connection() {
 	let old = Arc::new(Shared::new(Recorder(Arc::clone(&old_sent))));
 	old.welcomed(0, super::super::wire::GIT_HOST_LEVEL, None);
 	let link = Client::from_shared(Arc::clone(&old)).git_link("box");
-	let engine = link.open(Path::new("/srv/x"), GitConfig::default());
+	let engine = link.open(Path::new("/srv/x"), GitConfig::default(), Default::default());
 	let open = engine.submit(Job::Open);
 	let op = engine.submit(Job::Op(Op::StageAll));
 	let read = engine.submit(Job::HeadMessage);
@@ -1996,6 +2776,143 @@ fn restoring_a_window_snapshot_keeps_its_own_output_prompt_and_exit() {
 	assert_eq!(term.exit_status(), Some(7));
 	assert_eq!(drain(&sent), [Request::PaneCredit { pane: 1, bytes: 23 }]);
 	assert!(!client.screen_waits(1));
+}
+
+/// Bytes that report, as they are freed, whether the pane lock was free.
+struct FreedProbe {
+	shared: Weak<Shared>,
+	freed:  Sender<bool>,
+}
+
+impl AsRef<[u8]> for FreedProbe {
+	fn as_ref(&self) -> &[u8] {
+		b"x"
+	}
+}
+
+impl Drop for FreedProbe {
+	fn drop(&mut self) {
+		if let Some(shared) = self.shared.upgrade() {
+			let _ = self.freed.send(shared.panes.try_lock().is_some());
+		}
+	}
+}
+
+/// A retired mirror can own a decoded document, a flood of output and a
+/// split checkpoint. The window takes the pane lock every frame, so none
+/// of them may be freed while another thread holds it.
+#[test]
+fn a_retired_mirror_is_freed_after_the_pane_lock() {
+	let hibernated = Reply::Hibernated {
+		pane:             1,
+		snapshot:         17,
+		title:            String::new(),
+		cwd:              String::new(),
+		cols:             20,
+		rows:             4,
+		omp_session_file: None,
+		keep_awake:       false,
+		header:           Bytes::new(),
+		tail_screen:      Bytes::new(),
+		tail_chunks:      0,
+		loaded_chunks:    Vec::new(),
+		wake_error:       None,
+		instance:         0,
+		history_lines:    0,
+	};
+	let failed =
+		Reply::Failed { pane: 1, error: "gone".into(), terminal: true, restart_id: 0 };
+	let spawn = Spawn {
+		pane:      1,
+		cwd:       "/tmp".into(),
+		program:   "/bin/sh".into(),
+		args:      Vec::new(),
+		cols:      20,
+		rows:      4,
+		theme:     None,
+		keep_open: false,
+		prompt:    None,
+		plugin:    None,
+		limits:    None,
+		reopens:   None,
+		folder_of: None,
+	};
+	type Retire<'a> = &'a dyn Fn(&Client);
+	let retire: [(&str, usize, Retire<'_>); 5] = [
+		("hibernated", 3, &|client| client.shared.apply(hibernated.clone())),
+		("failed", 3, &|client| client.shared.apply(failed.clone())),
+		("forgotten", 3, &|client| client.forget(1)),
+		("restarted", 3, &|client| {
+			client.restart_pane(spawn.clone(), Config::default());
+		}),
+		// The mirror outlives the connection, its partial checkpoint doesn't.
+		("disconnected", 1, &|client| client.shared.end_pending("lost")),
+	];
+	for (how, count, retire) in retire {
+		let (client, _) = recording(wire::HIBERNATE_LEVEL, None);
+		let (freed, frees) = flume::unbounded();
+		let probe = || {
+			Bytes::from_owner(FreedProbe {
+				shared: Arc::downgrade(&client.shared),
+				freed:  freed.clone(),
+			})
+		};
+		client.shared.apply(Reply::Snapshot {
+			pane:       1,
+			cols:       20,
+			rows:       4,
+			exited:     None,
+			keep_open:  false,
+			screen:     probe(),
+			instance:   0,
+			restart_id: 0,
+		});
+		client
+			.shared
+			.apply(Reply::Output { pane: 1, seq: 1, bytes: probe(), credit: 0 });
+		client
+			.shared
+			.apply(Reply::CheckpointPart { pane: 1, bytes: probe() });
+		assert!(frees.is_empty(), "{how}: the mirror still waits");
+		retire(&client);
+		assert_eq!(frees.drain().collect::<Vec<_>>(), vec![true; count], "{how}");
+	}
+}
+
+/// Queuing a blob copies it, may start its pane's parser and wakes the
+/// window's consumers: the window must not wait for any of that.
+#[test]
+fn a_blob_is_queued_without_the_pane_lock() {
+	let (client, _) = recording(wire::VERSION, None);
+	let inbox = Inbox::new();
+	client.register_cold_inbox(1, &inbox);
+	let link = PaneLink { pane: 1, shared: Arc::clone(&client.shared) };
+	let mut term = Terminal::remote(Screen::new(20, 4), link, &inbox);
+	let (tx, parsed) = flume::unbounded();
+	term.parse_in_background(stencil_thread::Wake::new(move || {
+		let _ = tx.send(());
+	}));
+
+	// Stop the reader where it tells the window, past queuing the blob.
+	let delivery = client.shared.delivery.lock();
+	let shared = Arc::clone(&client.shared);
+	let reader = stencil_thread::Builder::new("test-blob-reader", stencil_thread::Qos::User)
+		.spawn(move || {
+			shared.apply(Reply::Blob {
+				pane:  1,
+				id:    "a".into(),
+				mime:  "image/png".into(),
+				bytes: Bytes::from_static(b"x"),
+			});
+		})
+		.unwrap();
+	let queued = parsed.recv_timeout(Duration::from_secs(2));
+	let free = client.shared.panes.try_lock().is_some();
+	drop(delivery);
+	reader.join().unwrap();
+
+	queued.expect("the parser takes the blob");
+	assert!(free, "the reader held the pane lock while it queued a blob");
 }
 
 #[test]
@@ -2360,6 +3277,68 @@ fn a_metered_reconnect_resumes_mirrors_and_returns_the_replays_credit() {
 	);
 }
 
+/// A screen that outlives its connection asked that one for its images: those
+/// that did not come are asked for again, once.
+#[test]
+fn images_lost_with_their_connection_are_asked_for_again() {
+	let level = wire::BLOBS_LEVEL.max(wire::PULL_LEVEL);
+	let (client, sent) = recording(level, None);
+	let mut link = PaneLink { pane: 1, shared: Arc::clone(&client.shared) };
+	let resumed = || Reply::Synced {
+		pane:       1,
+		seq:        4,
+		lines:      0,
+		replayed:   true,
+		gone:       false,
+		generation: 0,
+		child_pid:  None,
+	};
+	client.prioritize(&[1], 1);
+	client
+		.shared
+		.apply(Reply::Panes { epoch: 7, panes: vec![1] });
+	client.shared.apply(synced(1, 4, 0));
+	let [came, lost, away] = ["came", "lost", "away"].map(String::from);
+	link.want_blobs(vec![came.clone(), lost.clone()]);
+	client.shared.apply(Reply::Blob {
+		pane:  1,
+		id:    came,
+		mime:  String::new(),
+		bytes: Bytes::new(),
+	});
+	drain(&sent);
+	client.shared.apply(resumed());
+	assert_eq!(drain(&sent), none(), "this connection still owes it");
+
+	client.shared.end_pending("the connection dropped");
+	link.want_blobs(vec![away.clone()]);
+	client.shared.welcomed(2, level, None);
+	client
+		.shared
+		.apply(Reply::Panes { epoch: 7, panes: vec![1] });
+	drain(&sent);
+	client.shared.apply(resumed());
+	assert_eq!(drain(&sent), [Request::Blobs { pane: 1, ids: vec![lost, away] }]);
+}
+
+#[test]
+fn only_the_current_sleeping_screens_unanswered_images_are_retried() {
+	let (client, sent) = recording(wire::HIBERNATE_LEVEL, None);
+	let shared = &client.shared;
+	let answer = || shared.schedule(|panes, out| panes.pull.hibernated(1, out));
+	for image in ["old", "current", "current"] {
+		answer();
+		client.register_cold_inbox(1, &Inbox::new());
+		client.want_blobs(1, vec![image.to_owned()]);
+		client.relink(false);
+		client.relink(true);
+	}
+	answer();
+	drain(&sent);
+	client.keep_hibernated_mirror(1);
+	assert_eq!(drain(&sent), [Request::Blobs { pane: 1, ids: vec!["current".to_owned()] }]);
+}
+
 /// Scrollback comes a page at a time: a shown pane's first page right
 /// after its screen, the others' once every screen came, older pages
 /// only as the view scrolls up, until none remain.
@@ -2620,7 +3599,8 @@ fn handshake_marks_native_only_when_opted_in_and_gates_session_env_on_level() {
 			})
 			.expect("spawn peer");
 		let (client, _welcome) =
-			Client::handshake(ours, kind, "", Attach::Restore, HANDSHAKE, native).expect("handshake");
+			Client::handshake(ours, kind, "", Attach::Restore, HANDSHAKE, native, false)
+				.expect("handshake");
 		client.detach();
 		handle.join().expect("peer thread")
 	};
@@ -2703,4 +3683,44 @@ fn handshake_marks_native_only_when_opted_in_and_gates_session_env_on_level() {
 			.any(|req| matches!(req, Request::SessionEnv(_))),
 		"{follow_new:?}"
 	);
+}
+
+/// Of the panes a phone lists, only those it needs hold their chat; the rest
+/// still say whose session runs in them, also from a daemon's first screens
+/// for more of them than it decodes at once.
+#[test]
+fn only_the_panes_a_phone_needs_hold_their_chats() {
+	let (client, _sent) = recording(wire::VERSION, None);
+	let config = Config { surfaces: true, ..Config::default() };
+	let mut host = Screen::with_config(80, 24, config.clone());
+	host.feed(b"\x1b_tsp;o;{\"id\":\"s:1\",\"role\":\"omp.session\"}\x1b\\");
+	let frame = serde_json::json!({"sf": "s:1", "s": 1, "ops": [
+		["add", "m", "s:1", null, {"id": "m", "k": "text", "p": {"text": "a chat reply"}}],
+	]});
+	host.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	let checkpoint = Bytes::from(host.save_live());
+	let panes: Vec<u64> = (1..=48).collect();
+	client.prioritize_layout(&panes, 1, Some(&[1]));
+	client.hear(Reply::Panes { epoch: 7, panes: panes.clone() });
+	for &pane in &panes {
+		client.hear(Reply::Snapshot {
+			pane,
+			cols: 80,
+			rows: 24,
+			exited: None,
+			keep_open: false,
+			screen: checkpoint.clone(),
+			instance: 1,
+			restart_id: 0,
+		});
+		client.hear(synced(pane, 1, 0));
+	}
+	for pane in panes {
+		let term = client
+			.take_terminal(pane, config.clone())
+			.expect("its screen");
+		let live = term.screen().surfaces().live().expect("its session");
+		assert!(live.chat());
+		assert_eq!(live.doc().get("m").is_some(), pane == 1, "pane {pane}");
+	}
 }

@@ -487,7 +487,7 @@ fn each_declaration<'a, const CUSTOM_ONLY: bool>(
 		if CUSTOM_ONLY && !m.rule.has_custom() {
 			continue;
 		}
-		let confined = m.rule.confined;
+		let confined = m.rule.confined();
 		m.rule
 			.declarations()
 			.iter()
@@ -531,7 +531,7 @@ fn each_declaration<'a, const CUSTOM_ONLY: bool>(
 			if CUSTOM_ONLY && !m.rule.has_custom() {
 				continue;
 			}
-			let confined = m.rule.confined;
+			let confined = m.rule.confined();
 			m.rule
 				.declarations()
 				.iter()
@@ -791,7 +791,7 @@ impl<'a> Resolving<'a> {
 /// Fast ASCII check for a `var(` substring (case-insensitive).
 /// `css::substitute_vars` scans for literal `var(` (not CSS-escaped names) and
 /// skips strings/comments itself, so a value without `var(` never substitutes
-/// anything and skips full `cssparser` tokenization.
+/// anything and skips full CSS tokenization.
 #[inline]
 fn has_var_bytes(raw: &str) -> bool {
 	raw.as_bytes()

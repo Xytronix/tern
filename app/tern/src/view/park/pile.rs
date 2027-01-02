@@ -174,18 +174,21 @@ enum Gesture {
 #[derive(Default)]
 pub struct Pile {
 	/// `.pk-pile`.
-	root:     NodeId,
+	root:      NodeId,
 	/// The stage's size as last laid out ([`staged`]); `None` before the
 	/// first layout.
-	stage:    Option<Size>,
+	stage:     Option<Size>,
 	/// The caret or the pile may have moved since the pile last looked: the
 	/// next [`fit`] checks again ([`dodge`]).
-	recheck:  bool,
+	recheck:   bool,
 	/// Panes just parked: their cards rise in.
-	arriving: Vec<u64>,
+	arriving:  Vec<u64>,
 	/// The zoom it wears ([`zoom`] times its size; 0 before the stage first
 	/// laid out).
-	zoom:     f32,
+	zoom:      f32,
+	/// Live placement and size, committed only when the gesture ends.
+	drag_at:   Option<f32>,
+	drag_size: Option<f32>,
 }
 
 impl Pile {
@@ -239,12 +242,32 @@ pub fn mount(app: &mut Tern) {
 			Action::Deal(pane) => super::deal(app, pane),
 			Action::Hover(pane, on) => hover(app, pane, on),
 			Action::Drag(pane) => panedrag::start(app, panedrag::Dragged::Pane(pane)),
-			Action::Slide(share) => put(app, share),
-			Action::Size(to) => size(app, to),
+			Action::Slide(share) => {
+				let stage = app.ui.box_size(app.stage.root()).w;
+				if stage > 0.0 {
+					let z = app.park.pile.worn();
+					app.park.pile.drag_at = Some(center(stage, z, share) / stage);
+					place(app);
+					dodge(app);
+				}
+			},
+			Action::Size(to) => {
+				app.park.pile.drag_size = Some(rounded_size(to));
+				wear(app);
+				dodge(app);
+			},
 		});
 		true
 	});
 	app.park.pile.root = root;
+}
+
+/// How many cards of stack 1 and of stack 2 the pile has over the current
+/// tab ([`Session::piled`]).
+fn piled(session: &Session) -> (usize, usize) {
+	let count = |stack: &[u64]| stack.iter().filter(|&&pane| session.piled(pane)).count();
+	let deck = session.park();
+	(count(&deck.quiet), count(&deck.calling))
 }
 
 /// How many of `quiet` cards of stack 1 and `calling` of stack 2 the pile
@@ -292,9 +315,10 @@ pub(super) fn render(app: &mut Tern) {
 	wear(app);
 	let Tern { ui, session, park, .. } = app;
 	let deck = session.park();
-	let (quiet, calling) = front(deck.quiet.len(), deck.calling.len());
+	let (all_quiet, all_calling) = piled(session);
+	let (quiet, calling) = front(all_quiet, all_calling);
 	let n = quiet + calling;
-	let left_out = deck.len() - n;
+	let left_out = all_quiet + all_calling - n;
 	let pile = &mut park.pile;
 	let root = pile.root;
 	let layer = pile.fan(ui);
@@ -311,10 +335,21 @@ pub(super) fn render(app: &mut Tern) {
 		</button>
 	);
 	let session = &*session;
-	let rows = deck.quiet[deck.quiet.len() - quiet..]
+	let shown = |pane: &u64| session.piled(*pane);
+	let rows = deck
+		.quiet
 		.iter()
-		.chain(&deck.calling[deck.calling.len() - calling..])
 		.copied()
+		.filter(shown)
+		.skip(all_quiet - quiet)
+		.chain(
+			deck
+				.calling
+				.iter()
+				.copied()
+				.filter(shown)
+				.skip(all_calling - calling),
+		)
 		.zip(fan(quiet, calling))
 		.enumerate()
 		.filter_map(|(i, (pane, angle))| {
@@ -590,7 +625,7 @@ fn wear(app: &mut Tern) {
 	let Some(stage) = app.park.pile.stage else {
 		return;
 	};
-	let z = zoom(stage) * app.session.settings.park_pile_size;
+	let z = zoom(stage) * scale(app);
 	if app.park.pile.zoom != z {
 		app.park.pile.zoom = z;
 		let root = app.park.pile.root;
@@ -623,7 +658,21 @@ fn center(stage: f32, z: f32, share: f32) -> f32 {
 	left(stage, z, share) + WIDTH * z / 2.0
 }
 
-/// Puts the pile where the settings rest it on the stage's bottom edge;
+fn at(app: &Tern) -> f32 {
+	app.park
+		.pile
+		.drag_at
+		.unwrap_or(app.session.window_chrome().park_pile)
+}
+
+fn scale(app: &Tern) -> f32 {
+	app.park
+		.pile
+		.drag_size
+		.unwrap_or(app.session.window_chrome().park_pile_size)
+}
+
+/// Puts the pile on the stage's bottom edge at its current position;
 /// nothing before the stage laid out.
 fn place(app: &mut Tern) {
 	let Some(size) = app.park.pile.stage else {
@@ -631,7 +680,7 @@ fn place(app: &mut Tern) {
 	};
 	let stage = size.w;
 	let z = app.park.pile.worn();
-	let share = app.session.settings.park_pile;
+	let share = at(app);
 	let root = app.park.pile.root;
 	// The pile's own zoom scales the px written into its style.
 	app.ui.style(root).set(P::Left, left(stage, z, share) / z);
@@ -644,8 +693,8 @@ fn press(doc: &mut Document, stage: NodeId, root: NodeId, pane: u64, ev: &Event)
 	let ctrl_click = cfg!(target_os = "macos") && ev.mods.secondary;
 	let sizing =
 		ev.button == PointerButton::Secondary || (ev.button == PointerButton::Primary && ctrl_click);
+	release(doc, root);
 	if !sizing && (ev.button != PointerButton::Primary || ev.mods.secondary) {
-		let _ = doc.take_state::<Press>(root);
 		return;
 	}
 	let gesture = if sizing {
@@ -703,38 +752,50 @@ fn release(doc: &mut Document, root: NodeId) {
 		Gesture::Pending => {},
 		Gesture::Slide(_) => {
 			doc.remove_class(root, "sliding");
-			crate::view::defer(doc, |app| app.session.save_settings());
+			crate::view::defer(doc, |app| {
+				if let Some(share) = app.park.pile.drag_at.take() {
+					app.change_chrome(|c| c.park_pile = share);
+				}
+			});
 		},
-		Gesture::Size(from) => {
+		Gesture::Size(_) => {
 			doc.remove_class(root, "sizing");
-			crate::view::defer(doc, move |app| {
-				if from != app.session.settings.park_pile_size {
-					app.session.save_settings();
+			crate::view::defer(doc, |app| {
+				if let Some(size) = app.park.pile.drag_size.take() {
+					app.change_chrome(|c| c.park_pile_size = size);
 				}
 			});
 		},
 	}
 }
 
+fn rounded_size(to: f32) -> f32 {
+	let (least, most) = PARK_PILE_SIZE_RANGE;
+	(to.clamp(least, most) * 100.0).round() / 100.0
+}
+
 /// Sizes the pile at `to` times its own size (within
 /// [`PARK_PILE_SIZE_RANGE`], in hundredths) on top of the stage's zoom, and
-/// keeps that size (a secondary drag, scenarios).
+/// keeps that size.
 pub(super) fn size(app: &mut Tern, to: f32) {
-	let (least, most) = PARK_PILE_SIZE_RANGE;
-	app.session.settings.park_pile_size = (to.clamp(least, most) * 100.0).round() / 100.0;
+	let size = rounded_size(to);
+	app.park.pile.drag_size = None;
+	app.change_chrome(|c| c.park_pile_size = size);
 	wear(app);
 	dodge(app);
 }
 
 /// Rests the pile with its center as near `share` of the stage's width as
-/// keeps it inside, and keeps that place (a slide, scenarios).
+/// keeps it inside, and keeps that place.
 pub(super) fn put(app: &mut Tern, share: f32) {
 	let stage = app.ui.box_size(app.stage.root()).w;
 	if stage <= 0.0 {
 		return;
 	}
 	let z = app.park.pile.worn();
-	app.session.settings.park_pile = center(stage, z, share) / stage;
+	let share = center(stage, z, share) / stage;
+	app.park.pile.drag_at = None;
+	app.change_chrome(|c| c.park_pile = share);
 	place(app);
 	dodge(app);
 }
@@ -816,7 +877,8 @@ fn over(doc: &mut Document, ev: &mut Event) {
 	crate::view::defer(doc, |app| panedrag::set_hover(app, None));
 }
 
-/// A pane dropped on the pile: parks it.
+/// A pane dropped on the pile: parks it. The drag may have opened another
+/// tab on its way, whose pile then keeps the card.
 fn dropped(doc: &mut Document, ev: &mut Event) {
 	doc.remove_class(ev.current, "drop");
 	let Some(pane) = panedrag::payload(ev) else {
@@ -828,7 +890,9 @@ fn dropped(doc: &mut Document, ev: &mut Event) {
 	}
 	crate::view::defer(doc, move |app| {
 		panedrag::clear(app);
-		super::park(app, pane);
+		if super::park(app, pane) && app.session.home_here(pane) {
+			app.render();
+		}
 	});
 }
 
@@ -837,12 +901,13 @@ fn dropped(doc: &mut Document, ev: &mut Event) {
 /// and how many it leaves out.
 pub fn state(app: &Tern) -> serde_json::Value {
 	let pile = &app.park.pile;
+	let (quiet, calling) = piled(&app.session);
 	serde_json::json!({
-		"at": (app.session.settings.park_pile * 100.0).round() / 100.0,
-		"size": app.session.settings.park_pile_size,
+		"at": (at(app) * 100.0).round() / 100.0,
+		"size": scale(app),
 		"dodge": app.ui.has_class(pile.root, "dodge"),
 		"cards": app.ui.children(pile.fan(&app.ui)).len(),
-		"more": app.session.park().len().saturating_sub(SHOWN),
+		"more": (quiet + calling).saturating_sub(SHOWN),
 	})
 }
 

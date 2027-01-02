@@ -206,6 +206,9 @@ impl FileView {
 			// Something in the bar changed width: measure it again.
 			self.head.fitting.widths = None;
 		}
+		if first {
+			self.sync_history_titles(ui);
+		}
 		ui.toggle_class(self.head.back, "on", status.back);
 		ui.toggle_class(self.head.forward, "on", status.forward);
 		ui.set_attr(self.head.back, "disabled", !status.back);
@@ -484,6 +487,17 @@ impl FileView {
 		ui.set_attr(self.head.loc, "title", title);
 	}
 
+	fn sync_history_titles(&self, ui: &mut UiDocument) {
+		let keys = ui
+			.context::<EditorPolicy>(self.root)
+			.map(|p| p.history_keys)
+			.unwrap_or(crate::host::default_history_keys);
+		let back = shortcut_title(&tr!("file_toolbar.back"), &keys(ui, self.mode, false));
+		let forward = shortcut_title(&tr!("file_toolbar.forward"), &keys(ui, self.mode, true));
+		ui.set_attr(self.head.back, "title", back);
+		ui.set_attr(self.head.forward, "title", forward);
+	}
+
 	fn sync_save_titles(&self, ui: &mut UiDocument, status: &Status) {
 		let unsaved = status.dirty && !status.saving;
 		if !unsaved && self.head.new_file.is_none() {
@@ -506,12 +520,13 @@ impl FileView {
 		}
 	}
 
-	/// A rebind or mode switch can change whether Save and the location field
-	/// have a shortcut.
+	/// A rebind or mode switch can change whether Back, Forward, Save and the
+	/// location field have a shortcut.
 	fn refresh_status_keys(&mut self, ui: &mut UiDocument) {
 		let Some(status) = &self.disk.shown else {
 			return;
 		};
+		self.sync_history_titles(ui);
 		self.sync_location_title(ui, status);
 		self.sync_save_titles(ui, status);
 		if !self.touch.on && matches!(status.bar, Bar::Deleted { .. }) {
@@ -566,6 +581,10 @@ impl FileView {
 				_ => {},
 			}
 		}
+		if self.page && (self.kind, self.mode) == (Kind::Code, Mode::Text) {
+			spec.modes = PAGE_MODES;
+			spec.page = true;
+		}
 		if self.has_external_facts(ui) {
 			spec.tools = true;
 		}
@@ -605,22 +624,9 @@ impl FileView {
 			return;
 		}
 		let root = self.root;
-		let mut seg = Segmented::<()>::default().value(spec.mode.name());
-		for &mode in spec.modes {
-			seg = if self.touch.on {
-				// A thumb reads words: Preview | Source, Picture | Source.
-				seg.option(mode.name(), touch_label(spec.kind, mode))
-			} else {
-				let title = shortcut_title(&mode_label(spec.kind, mode), &self.head.mode_keys);
-				seg.icon_option(mode.name(), mode_icon(spec.kind, mode), title)
-			};
-		}
-		let seg_root = ui.mount_component::<Segmented<()>>(self.head.modes, seg);
-		let thumb = ui.children(seg_root)[0];
-		let handle = SegmentedHandle { root: seg_root, thumb };
-		ui.add_class(handle.root, "mode-seg");
-		ui.set_attr(handle.root, "aria-label", tr!("file_toolbar.view"));
-		ui.on_action::<stencil_kit::SegmentedAction>(seg_root, move |ui, action| {
+		let handle =
+			mount_mode_control(ui, self.head.modes, spec, self.touch.on, &self.head.mode_keys);
+		ui.on_action::<stencil_kit::SegmentedAction>(handle.root, move |ui, action| {
 			let stencil_kit::SegmentedAction::Select(value) = action;
 			let Some(mode) = Mode::parse(value) else {
 				return false;
@@ -643,9 +649,10 @@ impl FileView {
 			.copied()
 			.find(|&m| m != spec.mode)
 			.map(|mode| {
-				let label = show_mode_label(spec.kind, mode);
+				let named = spec.named(mode);
+				let label = show_mode_label(spec.kind, named);
 				let title = shortcut_title(&label, keys);
-				(mode, label, title, mode_icon(spec.kind, mode))
+				(mode, label, title, mode_icon(spec.kind, named))
 			});
 		ui!(patch ui, self.head.mode_t =>
 			<span class="ed-mode-t">

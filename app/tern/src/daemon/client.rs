@@ -91,7 +91,7 @@ mod sqlite_session;
 pub use fs_session::FsSession;
 use fs_session::Tree;
 use git_link::GitLine;
-pub use git_link::{GitLink, GitSession};
+pub use git_link::{GitHubFound, GitLink, GitSession};
 #[cfg(native)]
 pub(super) use launch::*;
 use listing::Listed;
@@ -125,6 +125,10 @@ const RESTORE_JOBS: usize = 2;
 /// what it takes, as a computer under full load holds it back for seconds.
 #[cfg(native)]
 const STARTUP: Duration = Duration::from_secs(5);
+/// A cold replacement must start a new process and restore the saved
+/// session before answering. On macOS launchd can also delay the launch.
+#[cfg(native)]
+const RESTORE_STARTUP: Duration = Duration::from_secs(15);
 /// How long a daemon being replaced gets to stop: after SIGTERM, and again
 /// after SIGKILL, or after `TerminateProcess` ([`Client::replace`]), or
 /// after [`Request::Stop`] ([`Client::restart_local`]). A daemon stopping
@@ -244,6 +248,24 @@ pub enum Restart {
 	/// programs started again (agent panes resuming their omp sessions,
 	/// agents and editors running again, the rest as shells).
 	Restored,
+}
+
+/// How the daemon the window is waiting for was started.
+#[cfg(native)]
+enum DaemonStart {
+	Launch,
+	Restart(Restart),
+}
+
+#[cfg(native)]
+impl DaemonStart {
+	fn budget(self) -> Duration {
+		match self {
+			Self::Launch => STARTUP,
+			Self::Restart(Restart::HandedOver) => UPGRADE,
+			Self::Restart(Restart::Restored) => RESTORE_STARTUP,
+		}
+	}
 }
 
 /// What [`Client::restart_local`] may do to the programs the daemon runs:
@@ -410,6 +432,36 @@ fn unanswered(error: &io::Error) -> bool {
 	matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
+/// Tries to attach until the daemon welcomes the window or its startup
+/// budget expires. A hello can already be in progress at the deadline.
+#[cfg(native)]
+fn retry_daemon_start<T>(
+	start: DaemonStart,
+	mut connect: impl FnMut() -> io::Result<T>,
+	mut elapsed: impl FnMut() -> Duration,
+	mut sleep: impl FnMut(Duration),
+) -> Result<T, ConnectError> {
+	let budget = start.budget();
+	loop {
+		match connect() {
+			Ok(attached) => return Ok(attached),
+			Err(error) if elapsed() >= budget => {
+				return Err(match error.kind() {
+					io::ErrorKind::NotFound => {
+						ConnectError::Failed("the session daemon did not start".into())
+					},
+					_ if unanswered(&error) => ConnectError::Silent,
+					_ => ConnectError::Failed(stencil_i18n::tr!(
+						"daemon.client.session_did_answer",
+						error = stencil_i18n::Arg::display(&error),
+					)),
+				});
+			},
+			Err(_) => sleep(Duration::from_millis(5)),
+		}
+	}
+}
+
 /// A timeout on the socket or pipe alone applies separately to every
 /// read. A partial length or payload must not renew the hello's budget.
 #[cfg(native)]
@@ -541,6 +593,15 @@ pub enum Update {
 		/// The pane.
 		pane: u64,
 	},
+	/// The daemon, asked for the screen of pane `pane`, which the window
+	/// holds, runs no such pane. [`Client::take_gone`] tells whether it was
+	/// started again since.
+	Gone {
+		/// The pane.
+		pane:    u64,
+		/// The restart asked for while the link was down, which never went out.
+		restart: Option<u64>,
+	},
 	/// A network link's state changed.
 	Link(LinkState),
 	/// A script's browser automation op for this window
@@ -606,7 +667,7 @@ pub enum Update {
 	/// [`Client::shared_hosts`].
 	SharedHosts(Vec<wire::SharedHost>),
 	/// The daemon's plugin catalog (JSON) after a reload of `plugin` (empty:
-	/// all of them).
+	/// all of them), or as a reconnected link's welcome gave it (all).
 	Plugins {
 		/// The catalog.
 		catalog: String,
@@ -634,6 +695,8 @@ pub enum Update {
 		/// Encoded `tern_plugins::replica::ViewFrame`.
 		packet: bytes::Bytes,
 	},
+	/// A remote connection could not confirm all the input it was given.
+	InputLost,
 	/// Restricted pane UI update for both the native and browser replica.
 	UiFrame {
 		/// Pane receiving the new model or operations.
@@ -889,7 +952,7 @@ impl Client {
 		let mut wait = handshake;
 		loop {
 			let stream = transport::connect(socket)?;
-			match Self::handshake(stream, ClientKind::Window, window, attach, wait, true) {
+			match Self::handshake(stream, ClientKind::Window, window, attach, wait, true, false) {
 				Err(error)
 					if error.get_ref().is_some_and(|e| e.is::<Stale>()) && Instant::now() < deadline =>
 				{
@@ -931,7 +994,7 @@ impl Client {
 	pub fn connect_launched(window: &str, attach: Attach) -> Result<(Self, Welcome), ConnectError> {
 		let path = super::socket_path()
 			.ok_or_else(|| ConnectError::Failed("no directory for the daemon's socket".into()))?;
-		Self::await_daemon(&path, window, STARTUP, attach)
+		Self::await_daemon(&path, window, DaemonStart::Launch, attach)
 	}
 
 	/// Stops the stale daemon `stale` names and starts `exe`'s daemon on
@@ -994,12 +1057,9 @@ impl Client {
 			return Err(RestartError::Failed(String::from("no directory for the daemon's socket")));
 		};
 		let how = self.restart_unattached(version, programs)?;
-		let within = match how {
-			Restart::HandedOver => UPGRADE,
-			Restart::Restored => STARTUP,
-		};
-		let (client, welcome) = Self::await_daemon(&path, window, within, Attach::Restore)
-			.map_err(|e| RestartError::Failed(e.to_string()))?;
+		let (client, welcome) =
+			Self::await_daemon(&path, window, DaemonStart::Restart(how), Attach::Restore)
+				.map_err(|e| RestartError::Failed(e.to_string()))?;
 		Ok((client, welcome, how))
 	}
 
@@ -1193,7 +1253,8 @@ impl Client {
 		start_daemon(exe, socket).map_err(|e| {
 			stencil_i18n::tr!("daemon.client.start", e = stencil_i18n::Arg::display(&e),)
 		})?;
-		Self::await_daemon(socket, window, STARTUP, attach).map_err(|e| e.to_string())
+		Self::await_daemon(socket, window, DaemonStart::Restart(Restart::Restored), attach)
+			.map_err(|e| e.to_string())
 	}
 
 	/// [`Client::replace`] with this executable and this machine's socket
@@ -1214,7 +1275,7 @@ impl Client {
 	}
 
 	/// Connects window key `window` to a daemon just started on `socket`,
-	/// giving it `within` to answer, taking the key as `attach` says.
+	/// using the budget for `start` and taking the key as `attach` says.
 	///
 	/// # Errors
 	/// When it never answers: no socket (the daemon never started), a
@@ -1224,28 +1285,16 @@ impl Client {
 	fn await_daemon(
 		socket: &Path,
 		window: &str,
-		within: Duration,
+		start: DaemonStart,
 		attach: Attach,
 	) -> Result<(Self, Welcome), ConnectError> {
-		let deadline = Instant::now() + within;
-		loop {
-			match Self::connect_window(socket, window, attach) {
-				Ok(attached) => return Ok(attached),
-				Err(error) if Instant::now() >= deadline => {
-					return Err(match error.kind() {
-						io::ErrorKind::NotFound => {
-							ConnectError::Failed("the session daemon did not start".into())
-						},
-						_ if unanswered(&error) => ConnectError::Silent,
-						_ => ConnectError::Failed(stencil_i18n::tr!(
-							"daemon.client.session_did_answer",
-							error = stencil_i18n::Arg::display(&error),
-						)),
-					});
-				},
-				Err(_) => thread::sleep(Duration::from_millis(5)),
-			}
-		}
+		let began = Instant::now();
+		retry_daemon_start(
+			start,
+			|| Self::connect_window(socket, window, attach),
+			|| began.elapsed(),
+			thread::sleep,
+		)
 	}
 
 	/// Connects the first window (window key empty) to the daemon on
@@ -1312,7 +1361,8 @@ impl Client {
 			native = true
 		)
 		.entered();
-		Self::handshake(transport::connect(socket)?, kind, window, Attach::Restore, HANDSHAKE, true)
+		let stream = transport::connect(socket)?;
+		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, true, false)
 	}
 
 	/// [`Client::connect_as`] over `stream`, already connected to the
@@ -1327,12 +1377,27 @@ impl Client {
 		kind: ClientKind,
 		window: &str,
 	) -> io::Result<(Self, Welcome)> {
-		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, false)
+		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, false, false)
+	}
+
+	/// A window's client over `stream`, connected to a daemon inside this
+	/// process; `every` as [`crate::daemon::remote::Options::every`].
+	///
+	/// # Errors
+	/// As [`Client::connect_as`], once connected.
+	#[cfg(unix)]
+	pub(in crate::daemon) fn in_process(
+		stream: Stream,
+		window: &str,
+		every: bool,
+	) -> io::Result<(Self, Welcome)> {
+		Self::handshake(stream, ClientKind::Window, window, Attach::Restore, HANDSHAKE, false, every)
 	}
 
 	/// [`Client::over`], taking the key as `attach` says, giving the daemon
 	/// `wait` to welcome it, and marking the connection as `native` only when
-	/// opted in by a direct native window or local CLI entry point.
+	/// opted in by a direct native window or local CLI entry point; `every`
+	/// asks for every window's sessions at once.
 	#[cfg(native)]
 	fn handshake(
 		mut stream: Stream,
@@ -1341,6 +1406,7 @@ impl Client {
 		attach: Attach,
 		wait: Duration,
 		native: bool,
+		every: bool,
 	) -> io::Result<(Self, Welcome)> {
 		// Asked now: macOS no longer says once a refusing daemon hangs up.
 		let peer = transport::peer_pid(&stream).ok();
@@ -1356,7 +1422,7 @@ impl Client {
 				kind,
 				window: window.to_owned(),
 				fresh: attach == Attach::Fresh,
-				every: false,
+				every,
 				native,
 			}
 			.frame()?,
@@ -1400,7 +1466,9 @@ impl Client {
 				stencil_i18n::tr!("daemon.client.did_say_hello",).into_owned(),
 			));
 		};
-		let shared = Arc::new(Shared::new(Socket::open(stream.try_clone()?, SEND_BUDGET)?));
+		let mut shared = Shared::new(Socket::open(stream.try_clone()?, SEND_BUDGET)?);
+		shared.every = every;
+		let shared = Arc::new(shared);
 		shared.welcomed(conn, version, room);
 		#[cfg(target_os = "macos")]
 		if let Some(pid) = peer {
@@ -1534,6 +1602,12 @@ impl Client {
 		self.shared.panes.lock().map.get(&pane)?.child_pid
 	}
 
+	/// The program in front of pane `pane`'s terminal as its daemon last
+	/// said ([`wire::Reply::Foreground`]).
+	pub fn foreground(&self, pane: u64) -> Option<String> {
+		self.shared.panes.lock().map.get(&pane)?.foreground.clone()
+	}
+
 	/// Pane `pane`'s recording as the daemon last said; `None` while it is
 	/// not recorded.
 	pub fn recording(&self, pane: u64) -> Option<Recording> {
@@ -1580,23 +1654,25 @@ impl Client {
 			return RestartOutcome::Legacy(self.spawn_terminal(spawn, config, true));
 		}
 		let restart_id = self.shared.subsystems().answers.next_id();
-		let generation = {
+		let (generation, retired) = {
 			let mut panes = self.shared.panes.lock();
 			let generation = panes.pull.generation();
-			panes.pull.invalidate(pane);
+			panes.pull.restarting(pane);
 			// A pending screen has no parser to repay its receipts. Release
 			// its credit before the daemon tries to sync a replacement (or
 			// the original if restart fails). Keep an installed mirror live.
 			let state = panes.map.entry(pane).or_default();
 			state.exit = None;
+			state.gone = false;
 			state.pending_restart = Some(restart_id);
+			let mut discarded = None;
 			if state.pending.is_some() {
 				state.resync = true;
-				self.shared.discard_inbox(&mut panes, pane);
+				discarded = Some(self.shared.discard_inbox(&mut panes, pane));
 			}
-			panes.checkpoint.take_if(|(of, ..)| *of == pane);
-			generation
+			(generation, (discarded, panes.take_checkpoint(pane)))
 		};
+		drop(retired);
 		self
 			.shared
 			.send_gen(&Request::RestartPane { id: restart_id, spawn }, generation);
@@ -1606,24 +1682,25 @@ impl Client {
 	/// Opens the mirror before sending the start or restart request.
 	fn spawn_terminal(&self, spawn: Spawn, config: Config, restart: bool) -> Terminal {
 		let pane = spawn.pane;
-		let inbox = {
+		let (inbox, retired) = {
 			let mut panes = self.shared.panes.lock();
-			self.shared.discard_inbox(&mut panes, pane);
-			if restart {
-				panes.map.remove(&pane);
-				panes.checkpoint.take_if(|(of, ..)| *of == pane);
-			}
+			let discarded = self.shared.discard_inbox(&mut panes, pane);
+			let replaced = restart.then(|| (panes.map.remove(&pane), panes.take_checkpoint(pane)));
 			let inbox = self.shared.pane_inbox(&mut panes, pane);
 			let state = panes.map.entry(pane).or_default();
-			state.pending = None;
+			state.gone = false;
 			state.child_pid = None;
+			state.foreground = None;
 			state.inbox = Some(inbox.clone());
-			state.cold_inbox = None;
+			let cold = state.cold_inbox.take();
 			state.told = Some((spawn.cols, spawn.rows));
 			state.strayed = false;
+			// The daemon may not send this window the new pane's snapshot.
+			state.kept = spawn.keep_open;
 			panes.pull.spawned(pane);
-			inbox
+			(inbox, (discarded, replaced, cold))
 		};
+		drop(retired);
 		// The daemon's screen takes the config shown now; its values follow.
 		let (surfaces, prompt) = {
 			let looks = &self.shared.session.lock().looks;
@@ -1681,10 +1758,10 @@ impl Client {
 					let (tx, rx) = flume::bounded(1);
 					pending.restoring = Some(rx);
 					let snapshot = std::mem::take(&mut pending.screen);
-					let size = pending.size;
+					let (size, outline) = (pending.size, pending.outline);
 					panes.restoring += 1;
 					drop(panes);
-					self.restore_later(pane, snapshot, size, config, tx);
+					self.restore_later(pane, snapshot, size, config, outline, tx);
 					return None;
 				}
 			}
@@ -1692,6 +1769,7 @@ impl Client {
 		};
 		let Pending {
 			screen,
+			outline,
 			size,
 			inbox,
 			instance,
@@ -1713,8 +1791,8 @@ impl Client {
 				screen.set_scrollback_lines(config.scrollback_lines);
 				screen
 			},
-			None => Screen::restore(&screen, config.clone())
-				.unwrap_or_else(|_| Screen::with_config(size.0, size.1, config)),
+			None => decode(&screen, config.clone(), outline)
+				.unwrap_or_else(|| Screen::with_config(size.0, size.1, config)),
 		};
 		let surfaces = self.shared.session.lock().looks.surfaces;
 		screen.set_surface_env(surfaces);
@@ -1736,6 +1814,7 @@ impl Client {
 		bytes: Bytes,
 		size: (u16, u16),
 		config: Config,
+		outline: bool,
 		tx: Sender<Box<Screen>>,
 	) {
 		let shared = Arc::downgrade(&self.shared);
@@ -1744,7 +1823,7 @@ impl Client {
 				let screen = crate::unwind::isolate(
 					"snapshot",
 					pane,
-					std::panic::AssertUnwindSafe(|| Screen::restore(&bytes, config.clone()).ok()),
+					std::panic::AssertUnwindSafe(|| decode(&bytes, config.clone(), outline)),
 				)
 				.flatten()
 				.unwrap_or_else(|| Screen::with_config(size.0, size.1, config));
@@ -1768,17 +1847,45 @@ impl Client {
 	/// sync again after reconnecting even without a call here.
 	pub fn prioritize(&self, order: &[u64], shown: usize) {
 		self.shared.schedule(|panes, out| {
-			panes.pull.prioritize(order, shown, order.is_empty(), out);
+			panes
+				.pull
+				.prioritize(order, shown, order.is_empty(), None, out);
 		});
 	}
 
 	/// [`Self::prioritize`] for a window's layout: only the panes it names
 	/// (every pane it can show) are pulled, so an empty layout pulls none,
-	/// not every pane in the daemon's order.
-	pub(crate) fn prioritize_layout(&self, order: &[u64], shown: usize) {
+	/// not every pane in the daemon's order. With `whole`, the mirrors of the
+	/// panes it leaves out are outlines ([`Screen::outline`]) until a later
+	/// call names them.
+	pub(crate) fn prioritize_layout(&self, order: &[u64], shown: usize, whole: Option<&[u64]>) {
 		self.shared.schedule(|panes, out| {
-			panes.pull.prioritize(order, shown, false, out);
+			panes.pull.prioritize(order, shown, false, whole, out);
 		});
+	}
+
+	/// Whether pane `pane`'s mirror can be cut down to its outline
+	/// ([`Client::outline`]).
+	pub(crate) fn can_outline(&self, pane: u64) -> bool {
+		let panes = self.shared.panes.lock();
+		!panes.waits(pane) && panes.pull.can_outline(pane)
+	}
+
+	/// Cuts pane `pane`'s mirror `term` down to its outline
+	/// ([`Screen::outline`]) if its daemon can send the screen again when
+	/// the window needs it whole; true when it did.
+	pub(crate) fn outline(&self, pane: u64, term: &mut Terminal) -> bool {
+		let mut outlined = false;
+		self.shared.schedule(|panes, out| {
+			outlined = !panes.waits(pane) && panes.pull.can_outline(pane);
+			if outlined {
+				panes.pull.outlined(pane, out);
+			}
+		});
+		if outlined {
+			term.screen_mut().outline();
+		}
+		outlined
 	}
 
 	/// The view scrolled to the top of pane `pane`'s scrollback: its next
@@ -1795,6 +1902,19 @@ impl Client {
 	/// reconnect left it behind since.
 	pub fn in_sync(&self, pane: u64) -> bool {
 		self.shared.panes.lock().pull.in_sync(pane)
+	}
+
+	/// Whether pane `pane`'s program waits for a password; `None` while its
+	/// mirror is not in sync or the daemon has yet to say so on this
+	/// connection.
+	#[cfg(native)]
+	pub fn password_input(&self, pane: u64) -> Option<bool> {
+		let panes = self.shared.panes.lock();
+		if panes.pull.in_sync(pane) {
+			panes.map.get(&pane)?.password
+		} else {
+			panes.pull.lacks(pane).then_some(false)
+		}
 	}
 
 	/// Whether pane `pane`'s screen came and waits for
@@ -1837,10 +1957,35 @@ impl Client {
 		panes.waits(pane) || panes.pull.runs(pane)
 	}
 
+	/// Whether the daemon said that it runs pane `pane` no more
+	/// ([`Update::Gone`]) and neither this window nor another started it
+	/// again since; says so once.
+	pub fn take_gone(&self, pane: u64) -> bool {
+		self
+			.shared
+			.panes
+			.lock()
+			.map
+			.get_mut(&pane)
+			.is_some_and(|state| std::mem::take(&mut state.gone))
+	}
+
 	/// Takes `reply` as if the daemon sent it (window tests).
 	#[cfg(all(test, desktop))]
 	pub(crate) fn hear(&self, reply: Reply) {
 		self.shared.apply(reply);
+	}
+
+	/// Drops the connection, or (`up`) has the next one, as the transport
+	/// would: of the same number, as from a restarted daemon (window tests).
+	#[cfg(all(test, desktop))]
+	pub(crate) fn relink(&self, up: bool) {
+		if up {
+			self.shared.welcomed(self.conn_id(), self.level(), None);
+			self.shared.push(Update::Link(LinkState::Connected));
+		} else {
+			self.shared.end_pending("the connection dropped");
+		}
 	}
 
 	/// Closes this window for good, not as the app quits: unless another
@@ -1881,9 +2026,11 @@ impl Client {
 
 	/// Forgets pane `pane` without ending it (another window closed it).
 	pub fn forget(&self, pane: u64) {
-		let mut panes = self.shared.panes.lock();
-		self.shared.discard_inbox(&mut panes, pane);
-		panes.forget(pane);
+		let retired = {
+			let mut panes = self.shared.panes.lock();
+			(self.shared.discard_inbox(&mut panes, pane), panes.forget(pane))
+		};
+		drop(retired);
 	}
 
 	/// What the daemon's prompt engine sent for pane `pane` since the last
@@ -2076,28 +2223,38 @@ impl Client {
 	/// mirror), if the daemon supports [`wire::BLOBS_LEVEL`].
 	pub fn want_blobs(&self, pane: u64, ids: Vec<String>) {
 		if self.shared.level() >= wire::BLOBS_LEVEL {
-			self.shared.send(&Request::Blobs { pane, ids });
+			self
+				.shared
+				.schedule(|panes, out| panes.pull.want_blobs(pane, ids, out));
 		}
 	}
 
 	/// Registers `inbox` to receive [`wire::Reply::Blob`]s for sleeping pane
 	/// `pane` without reinstating a live output inbox.
 	pub fn register_cold_inbox(&self, pane: u64, inbox: &Inbox) {
-		self
-			.shared
-			.panes
-			.lock()
-			.map
-			.entry(pane)
-			.or_default()
-			.cold_inbox = Some(inbox.clone());
+		let previous = {
+			let mut panes = self.shared.panes.lock();
+			panes.pull.replace_cold_screen(pane);
+			panes
+				.map
+				.entry(pane)
+				.or_default()
+				.cold_inbox
+				.replace(inbox.clone())
+		};
+		drop(previous);
 	}
 
 	/// Unregisters sleeping pane `pane`'s cold blob inbox.
 	pub fn unregister_cold_inbox(&self, pane: u64) {
-		if let Some(state) = self.shared.panes.lock().map.get_mut(&pane) {
-			state.cold_inbox = None;
-		}
+		let retired = self
+			.shared
+			.panes
+			.lock()
+			.map
+			.get_mut(&pane)
+			.and_then(|state| state.cold_inbox.take());
+		drop(retired);
 	}
 
 	/// Requests cold chunk `chunk` of `snapshot` as an [`Update::SurfaceChunk`].
@@ -2110,6 +2267,14 @@ impl Client {
 	/// again ([`Client::prioritize`]). A newer live screen stays intact.
 	pub fn drop_hibernated_mirror(&self, pane: u64) {
 		self.shared.panes.lock().pull.evict_hibernated(pane);
+	}
+
+	/// Keeps sleeping pane `pane`'s mirror as its daemon answers: images it
+	/// asked an earlier connection for are asked for again.
+	pub fn keep_hibernated_mirror(&self, pane: u64) {
+		self
+			.shared
+			.schedule(|panes, out| panes.pull.kept(pane, out));
 	}
 
 	/// Shows window `@window` of the tmux session the tmux client in pane
@@ -2601,7 +2766,9 @@ impl Client {
 
 	/// Send a keyed event to the pane's host service.
 	pub fn plugin_ui_input(&self, pane: u64, input: tern_plugins::replica::UiInput) {
-		self.shared.send(&Request::PluginUiInput { pane, input });
+		self
+			.shared
+			.send(&Request::PluginUiInput { pane, input, writer: 0, sequence: 0 });
 	}
 
 	/// Tells the daemon this window's own settings a plugin UI may read
@@ -2945,6 +3112,12 @@ impl Client {
 		self.shared.every && self.shared.level() >= wire::EVERY_LEVEL
 	}
 
+	/// Whether a live screen the daemon sends carries the chunked message its
+	/// program is in the middle of ([`wire::SURFACE_CHUNKS_LEVEL`]).
+	pub(crate) fn sends_chunks(&self) -> bool {
+		self.shared.level() >= wire::SURFACE_CHUNKS_LEVEL
+	}
+
 	/// Whether the daemon (as its last welcome said) takes a structure only
 	/// over the one it was edited from ([`Client::swap_layout`],
 	/// [`wire::SWAP_LEVEL`]); a replayed recording, which answers nothing,
@@ -3143,15 +3316,52 @@ impl Client {
 		localhost: RemoteLocalhost,
 	) -> Option<stencil_webview::WebAddresses> {
 		let forward = localhost == RemoteLocalhost::Host && self.forwards();
+		self
+			.shared
+			.transport
+			.page_addresses(forward, &|| self.page_wake())
+	}
+
+	/// Readies `url`, a page of the remote host's `localhost`
+	/// ([`forwardable`](crate::daemon::remote::forwardable)), for this
+	/// machine's default browser: its port is forwarded to this machine's
+	/// loopback the first time, for as long as the link lives.
+	///
+	/// # Errors
+	/// The daemon is on this machine, `url` is no such page, or the link is
+	/// not running or no loopback port is to be had.
+	#[cfg(desktop)]
+	pub fn forward_page(&self, url: &str) -> io::Result<crate::daemon::remote::LocalPage> {
+		self
+			.shared
+			.transport
+			.forward_page(url, &|| self.page_wake())
+	}
+
+	/// The ports of the remote host's `localhost` forwarded for the default
+	/// browser ([`Client::forward_page`]), in the order they started.
+	#[cfg(desktop)]
+	pub fn forwarded_ports(&self) -> Vec<crate::daemon::remote::ForwardedPort> {
+		self.shared.transport.forwarded_ports()
+	}
+
+	/// Stops forwarding `port`, one of [`Client::forwarded_ports`]: it and
+	/// the connections open through it close.
+	#[cfg(desktop)]
+	pub fn stop_forward(&self, port: &crate::daemon::remote::ForwardedPort) {
+		self.shared.transport.stop_forward(port);
+	}
+
+	/// What wakes the window when one of the remote host's pages asks for a
+	/// file.
+	#[cfg(native)]
+	fn page_wake(&self) -> stencil_thread::Wake {
 		let shared = Arc::downgrade(&self.shared);
-		self.shared.transport.page_addresses(forward, &move || {
-			let shared = shared.clone();
-			stencil_thread::Wake::new(move || {
-				if let Some(shared) = shared.upgrade() {
-					shared.notify(Capability::Files);
-					shared.wake();
-				}
-			})
+		stencil_thread::Wake::new(move || {
+			if let Some(shared) = shared.upgrade() {
+				shared.notify(Capability::Files);
+				shared.wake();
+			}
 		})
 	}
 
@@ -3205,8 +3415,9 @@ impl Client {
 			.held
 			.panes
 			.iter()
-			.find(|(p, ..)| *p == pane)
-			.map_or(0, |(.., keys)| *keys)
+			.filter(|(p, ..)| *p == pane)
+			.map(|(.., keys)| *keys)
+			.sum()
 	}
 
 	/// Forgets what was held for pane `pane`'s program: it never goes out.
@@ -3277,6 +3488,13 @@ impl Client {
 	/// window ([`OmpSession::agent`]).
 	pub fn runs_carly(&self) -> bool {
 		self.shared.level() >= wire::CARLY_LEVEL
+	}
+
+	/// Whether the daemon (as its last welcome said) connects its hosted
+	/// Carly's realtime voice to a window's own microphone and speaker
+	/// ([`tern_carly::remote::Request::VoiceConnect`]).
+	pub fn runs_carly_voice(&self) -> bool {
+		self.shared.level() >= wire::CARLY_VOICE_LEVEL
 	}
 
 	/// Whether the daemon (as its last welcome said) runs notebook kernels
@@ -3521,6 +3739,16 @@ impl Transport for Recorder {
 	}
 }
 
+/// The screen, or its `outline`, a daemon's snapshot `bytes` hold; `None`
+/// when they do not read.
+fn decode(bytes: &[u8], config: Config, outline: bool) -> Option<Screen> {
+	if outline {
+		Screen::restore_outline(bytes, config).ok()
+	} else {
+		Screen::restore(bytes, config).ok()
+	}
+}
+
 /// A client of a daemon at protocol `level` on a machine with `room`, which
 /// records what it would send instead (window tests).
 #[cfg(all(test, desktop))]
@@ -3529,6 +3757,29 @@ pub(crate) fn recording(level: u32, room: Option<Room>) -> (Client, Arc<Mutex<Ve
 	let shared = Arc::new(Shared::new(Recorder(Arc::clone(&sent))));
 	shared.welcomed(0, level, room);
 	(Client::from_shared(shared), sent)
+}
+
+/// Drops `client`'s link, as an outage does (window tests).
+#[cfg(all(test, desktop))]
+pub(crate) fn drop_link(client: &Client) {
+	client.shared.end_pending("the link dropped");
+}
+
+/// Brings `client`'s link back after [`drop_link`].
+#[cfg(all(test, desktop))]
+pub(crate) fn restore_link(client: &Client) {
+	client.shared.push(Update::Link(LinkState::Connected));
+}
+
+/// [`recording`] for a phone, which shows every window's sessions
+/// ([`Client::shows_every`]).
+#[cfg(all(test, desktop))]
+pub(crate) fn recording_every(level: u32) -> (Client, Arc<Mutex<Vec<Request>>>) {
+	let sent = Arc::new(Mutex::new(Vec::new()));
+	let mut shared = Shared::new(Recorder(Arc::clone(&sent)));
+	shared.every = true;
+	shared.welcomed(0, level, None);
+	(Client::from_shared(Arc::new(shared)), sent)
 }
 
 #[cfg(all(test, desktop))]

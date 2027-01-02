@@ -6,10 +6,7 @@ use std::{
 };
 
 use super::{Launch, Pane, Park, Session, Tab, TabColor, hosts};
-use crate::{
-	layout::{Axis, Corner, Dir, Floor, Node, Split},
-	limits::Limits,
-};
+use crate::layout::{Axis, Corner, Dir, Floor, Node, Split};
 
 /// A declarative tab tree, with launch descriptions at its leaves.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -24,6 +21,9 @@ pub struct TabSpec {
 	pub ratio:  Option<f32>,
 	/// What a leaf runs.
 	pub launch: Launch,
+	/// Whether a leaf's pane takes the focus once the tab is built, in place
+	/// of the last pane opened; the first such leaf wins.
+	pub focus:  bool,
 	/// The first and second subtrees.
 	pub sides:  Option<Box<(Self, Self)>>,
 }
@@ -192,8 +192,8 @@ impl Shown {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Arrangement {
 	tabs:   Vec<Tab>,
-	/// Each session's id, name, tab sharing that name and deck.
-	spaces: Vec<(u64, String, Option<u64>, Park)>,
+	/// Each session's id, name, color, tab sharing that name and deck.
+	spaces: Vec<(u64, String, Option<TabColor>, Option<u64>, Park)>,
 	/// Every block in a tab or a deck.
 	panes:  HashSet<u64>,
 }
@@ -402,7 +402,7 @@ impl Session {
 			spaces: self
 				.spaces
 				.iter()
-				.map(|s| (s.id, s.name.clone(), s.shared_tab, s.park.clone()))
+				.map(|s| (s.id, s.name.clone(), s.color, s.shared_tab, s.park.clone()))
 				.collect(),
 			panes:  self.placed(),
 		}
@@ -438,8 +438,9 @@ impl Session {
 		self.tabs.clone_from(&snap.tabs);
 		for space in &mut self.spaces {
 			match snap.spaces.iter().find(|(id, ..)| *id == space.id) {
-				Some((_, name, shared_tab, park)) => {
+				Some((_, name, color, shared_tab, park)) => {
 					space.name.clone_from(name);
+					space.color = *color;
 					space.shared_tab = *shared_tab;
 					space.park.clone_from(park);
 				},
@@ -488,7 +489,8 @@ impl Session {
 	}
 
 	/// Builds a tab from a Rust split specification, returning any launches that
-	/// failed.
+	/// failed. The pane of the leaf that asks for it ([`TabSpec::focus`]) has
+	/// the focus, else the last one opened.
 	pub fn build_tab(&mut self, space: u64, spec: &TabSpec) -> (Option<u64>, Vec<String>) {
 		if self.space_of(space).is_none() {
 			return (None, vec![
@@ -505,24 +507,29 @@ impl Session {
 			return (None, vec![what]);
 		};
 		let mut missing = Vec::new();
-		self.fill_spec(spec, pane, None, &mut missing);
+		let focus = self.fill_spec(spec, pane, None, &mut missing);
 		let tab = self.tab_of(pane).map(|at| self.tabs[at].id);
 		if let Some(tab) = tab {
 			self.name_tab(tab, spec.name.as_deref());
 		}
+		if let Some(focus) = focus {
+			self.focus(focus);
+		}
 		(tab, missing)
 	}
 
+	/// Splits `pane` into `spec`'s subtrees; returns the pane of the first
+	/// leaf that asks for the focus.
 	fn fill_spec(
 		&mut self,
 		spec: &TabSpec,
 		pane: u64,
 		cwd: Option<&Path>,
 		missing: &mut Vec<String>,
-	) {
+	) -> Option<u64> {
 		let cwd = spec.cwd.as_deref().or(cwd);
 		let Some(sides) = &spec.sides else {
-			return;
+			return spec.focus.then_some(pane);
 		};
 		let launch = sides.1.leaf(cwd);
 		let what = describe(&launch);
@@ -542,12 +549,14 @@ impl Session {
 			};
 			self.tabs[at].root.set_ratio(divider, ratio, Floor::NONE);
 		}
-		self.fill_spec(&sides.0, pane, cwd, missing);
-		if let Some(other) = other {
-			self.fill_spec(&sides.1, other, cwd, missing);
+		let first = self.fill_spec(&sides.0, pane, cwd, missing);
+		let second = if let Some(other) = other {
+			self.fill_spec(&sides.1, other, cwd, missing)
 		} else {
 			missing.push(what);
-		}
+			None
+		};
+		first.or(second)
 	}
 
 	/// Regroups tabs atomically without ending programs, keeping the previously
@@ -691,6 +700,7 @@ impl Session {
 			let kept = |id: u64| moves.get(&id).is_none_or(|to| *to == tab_id);
 			let root = prune(&tab.root, &kept);
 			tab.pips.retain(|p| kept(p.pane));
+			tab.terminal_glimpse.take_if(|id| !kept(*id));
 			tab.sheets.retain(|s| kept(s.pane));
 			for sheet in &mut tab.sheets {
 				sheet.tiles.retain(|t| kept(t.pane));
@@ -717,7 +727,7 @@ impl Session {
 		}
 		for (id, group) in &groups {
 			if !tabs.iter().any(|t| t.id == *id) {
-				tabs.push(empty_tab(*id, space));
+				tabs.push(Tab::alone(*id, space, 0));
 			}
 			let tab = tabs.iter_mut().find(|t| t.id == *id).expect("group tab");
 			for &pane in &group.blocks {
@@ -747,7 +757,7 @@ impl Session {
 			}
 		}
 		if let Some(id) = other {
-			let mut tab = empty_tab(id, space);
+			let mut tab = Tab::alone(id, space, 0);
 			tab.name = Some(String::from("Other"));
 			let panes: Vec<_> = self
 				.tabs
@@ -811,6 +821,14 @@ impl Session {
 				id = stencil_i18n::Arg::display(&id),
 			));
 		}
+		let ended: Vec<_> = self
+			.tabs
+			.iter()
+			.filter(|t| arranged.iter().all(|next| next.id != t.id))
+			.filter_map(|t| t.terminal_glimpse)
+			.filter(|id| !moves.contains_key(id))
+			.collect();
+		self.end(&ended);
 		self.arrangement_events(&arranged);
 		self.tabs = arranged;
 		for &id in &named {
@@ -965,22 +983,6 @@ fn append(root: &mut Node, pane: u64, split: u64) {
 	}
 }
 
-const fn empty_tab(id: u64, space: u64) -> Tab {
-	Tab {
-		id,
-		space,
-		name: None,
-		color: None,
-		limits: Limits::NONE,
-		root: Node::Leaf(0),
-		focus: 0,
-		zoomed: false,
-		pips: Vec::new(),
-		sheets: Vec::new(),
-		glimpse: None,
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1039,8 +1041,10 @@ mod tests {
 		s.color_tab(tab, Some(TabColor::Teal));
 		s.move_tab_to(tab, 1);
 		s.rename_space(s.space, String::from("changed session"));
+		s.color_space(s.space, Some(TabColor::Purple));
 		s.restore(&before).expect("restore");
 		assert_eq!(s.snapshot(), before);
+		assert_eq!(s.current_space().color, None);
 		s.new_tab();
 		assert_eq!(s.restore(&before), Err("blocks opened or closed since"));
 		s.close_focused();
@@ -1059,15 +1063,17 @@ mod tests {
 		// A session opened since parks a pane the snapshot had in a tab.
 		let other = s.id_on(hosts::LOCAL);
 		s.spaces.push(Space {
-			id:         other,
-			name:       String::from("other"),
-			shared_tab: None,
-			key:        crate::session::webdata::space_key(),
-			locked:     false,
-			protected:  Vec::new(),
-			folded:     false,
-			note:       None,
-			park:       Park::default(),
+			id:           other,
+			name:         String::from("other"),
+			color:        None,
+			shared_tab:   None,
+			key:          crate::session::webdata::space_key(),
+			start_folder: None,
+			locked:       false,
+			protected:    Vec::new(),
+			folded:       false,
+			note:         None,
+			park:         Park::default(),
 		});
 		assert!(s.move_pane_to_space(panes[2], other));
 		assert!(s.park_pane(panes[2]));
@@ -1325,15 +1331,17 @@ mod tests {
 		let remote = hosts::tagged(1, 50);
 		let pane = hosts::tagged(1, 52);
 		s.spaces.push(Space {
-			id:         remote,
-			name:       String::from("far"),
-			shared_tab: None,
-			key:        crate::session::webdata::space_key(),
-			locked:     false,
-			protected:  Vec::new(),
-			folded:     false,
-			note:       None,
-			park:       Park::default(),
+			id:           remote,
+			name:         String::from("far"),
+			color:        None,
+			shared_tab:   None,
+			key:          crate::session::webdata::space_key(),
+			start_folder: None,
+			locked:       false,
+			protected:    Vec::new(),
+			folded:       false,
+			note:         None,
+			park:         Park::default(),
 		});
 		s.tabs.push(Tab::alone(hosts::tagged(1, 51), remote, pane));
 		let before = s.snapshot();

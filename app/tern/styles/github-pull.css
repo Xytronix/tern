@@ -10,6 +10,7 @@
 @scope (.gh) {
 	/* ---------- the page */
 	.gh-pv {
+		position: relative;
 		--gh-pv-max: 1180px;
 		--gh-gut: 32px;
 		flex: 1;
@@ -176,7 +177,6 @@
 		flex: 1;
 		min-height: 0;
 		overflow-y: auto;
-		scrollbar-width: thin;
 	}
 	.gh-pv-convo {
 		display: grid;
@@ -1000,6 +1000,26 @@
 		}
 		.gh-tl-item {
 			column-gap: 10px;
+		}
+	}
+	@container gh (width < 640px) {
+		.gh-mb-row {
+			flex-wrap: wrap;
+			row-gap: 8px;
+		}
+		.gh-mb-text {
+			flex: 1 1 160px;
+		}
+		.gh-pv-meta > .btn,
+		.gh-mb-btn {
+			max-width: 100%;
+			min-width: 0;
+			overflow: hidden;
+		}
+		.gh-pv-meta > .btn > span,
+		.gh-mb-btn > span {
+			overflow: hidden;
+			text-overflow: ellipsis;
 		}
 	}
 }

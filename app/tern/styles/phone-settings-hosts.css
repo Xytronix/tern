@@ -499,16 +499,14 @@
 			}
 		}
 
-		/* ---------- confirm sheets, over .ps-danger's header (phone-sheet.css): Cancel bold, the whole
-	   sentence saying exactly what goes (never cut short), and the one action centered */
+		/* ---------- confirm sheets: Cancel bold, then the question centered over the whole sentence
+	   saying exactly what goes (never cut short), and the one action centered */
 		.ps-sheet.tn-hc {
 			.ps-cancel {
 				font-weight: 600;
 			}
-			.tn-hc-say {
-				margin: 0 12px 16px;
+			.ps-sub {
 				font: 15px/21px var(--sans);
-				text-align: center;
 				color: var(--t2);
 			}
 			.ps-row .ps-lbl {

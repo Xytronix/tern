@@ -1,4 +1,4 @@
-//! Keyboard: on a touch client the key row's keys of your own
+//! Keyboard: on a touch client where the key row shows and its keys
 //! ([`key_row`]), on macOS the Option and Ctrl/⌘ keys and Secure Keyboard
 //! Entry, the global hotkeys, the quick terminal, whether input methods
 //! compose in terminals and editors, then the preset the defaults come from
@@ -30,20 +30,24 @@ use smallvec::SmallVec;
 use stencil_i18n::tr;
 use stencil_kit::{
 	Kbds, ToastLevel,
-	prefs::{self as kit, KeyEdit, actions, keys, section, segmented, switch, text},
+	prefs::{self as kit, KeyEdit, Steps, actions, keys, section, segmented, stepper, switch, text},
 	toast_action,
 };
-use stencil_ui::{Document, Key, KeyPress, Modifiers, Shortcut, Tag, ui};
+use stencil_ui::{AttrValue, Document, Key, KeyPress, Modifiers, Shortcut, Tag, ui};
 use tern_icons::Icon;
 
 use super::{At, TernPrefsModel};
 use crate::{
 	layout::Dir,
 	plugins::PluginKeys,
-	settings::{Binding, DEFAULT_PREFIX, KeymapPreset, OptionKey, QuickStyle, RowKey, Settings},
+	settings::{
+		Binding, DEFAULT_PREFIX, KeymapPreset, MAX_QUICK_DROP_OFFSET, OptionKey, QuickStyle, RowKey,
+		Settings, ShowKeyRow,
+	},
 	view::{
 		commands::Command,
 		keymap::{self, Action, Keymap},
+		keys::switches_markdown_view,
 	},
 };
 
@@ -82,7 +86,107 @@ struct Chord {
 }
 
 /// Commands by keymap name, shared by the shortcut rows and the rebind toast.
-pub(super) type PluginCommands = BTreeMap<Rc<str>, crate::plugins::Command>;
+pub type PluginCommands = BTreeMap<Rc<str>, crate::plugins::Command>;
+
+/// One topic section in the live keyboard shortcuts cheatsheet.
+#[derive(Clone, Debug)]
+pub struct ShortcutGroup {
+	/// Localized section title.
+	pub title: String,
+	/// Bound shortcuts in this group, in display order.
+	pub items: Vec<ShortcutItem>,
+}
+
+/// One bound shortcut entry in the live keyboard shortcuts cheatsheet.
+#[derive(Clone, Debug)]
+pub struct ShortcutItem {
+	/// Human-readable command or action label.
+	pub label:  String,
+	/// Optional scope/context hint.
+	pub hint:   String,
+	/// Keymap action id (`settings.json` name) for search matching.
+	pub action: String,
+	/// Bound chords, each as a sequence of keycap labels (primary first).
+	pub chords: Vec<Vec<Cow<'static, str>>>,
+}
+
+/// Returns live bound shortcuts grouped by topic, reflecting active presets,
+/// user rebindings, and loaded plugins.
+pub fn cheatsheet_groups(
+	settings: &Settings,
+	plugins: &PluginCommands,
+	plugin_keys: &PluginKeys,
+) -> Vec<ShortcutGroup> {
+	let all = rows(settings, plugins, plugin_keys);
+	let mut groups = Vec::new();
+	for mine in all.chunk_by(|a, b| a.topic == b.topic) {
+		let items: Vec<ShortcutItem> = mine
+			.iter()
+			.filter(|row| !row.chords.is_empty())
+			.map(|row| {
+				let hint = match &row.target {
+					// The caps say which tabs (`⌘1–9`); only the tenth's own key
+					// needs words.
+					Target::Tabs => {
+						let tenth = keymap::shown_label(&Action::Tab(9));
+						let zero_based = row
+							.chords
+							.iter()
+							.any(|c| c.caps.last().is_some_and(|cap| cap.as_ref() == "0–9"));
+						if zero_based || tenth.is_empty() {
+							String::new()
+						} else {
+							tr!("prefs.keyboard.tenth_tab", tenth = stencil_i18n::Arg::display(&tenth))
+						}
+					},
+					Target::One(_) => row.hint.clone(),
+				};
+				ShortcutItem {
+					label: row.label.clone(),
+					hint,
+					action: match &row.target {
+						Target::One(action) => action.to_string(),
+						Target::Tabs => String::from("goto_tab"),
+					},
+					chords: row.chords.iter().map(|c| c.caps.clone()).collect(),
+				}
+			})
+			.collect();
+		if items.is_empty() {
+			continue;
+		}
+		groups.push(ShortcutGroup { title: topic_title(&mine[0].topic).into_owned(), items });
+	}
+	groups
+}
+
+/// Localized heading for `topic`.
+fn topic_title(topic: &Topic) -> Cow<'_, str> {
+	match topic {
+		Topic::Plugin(group) => Cow::Borrowed(group.as_str()),
+		Topic::Builtin(i) => match TOPICS[*i] {
+			"topic_tabs_and_sessions" => {
+				stencil_i18n::tr!("prefs.keyboard.topic_tabs_and_sessions")
+			},
+			"topic_blocks_and_splits" => {
+				stencil_i18n::tr!("prefs.keyboard.topic_blocks_and_splits")
+			},
+			"topic_scrollback_find_and_clipboard" => {
+				stencil_i18n::tr!("prefs.keyboard.topic_scrollback_find_and_clipboard")
+			},
+			"topic_window" => stencil_i18n::tr!("prefs.keyboard.topic_window"),
+			"topic_typing" => stencil_i18n::tr!("prefs.keyboard.topic_typing"),
+			"topic_editor" => stencil_i18n::tr!("prefs.keyboard.topic_editor"),
+			"topic_databases" => stencil_i18n::tr!("prefs.keyboard.topic_databases"),
+			"topic_notebooks" => stencil_i18n::tr!("prefs.keyboard.topic_notebooks"),
+			"topic_boards" => stencil_i18n::tr!("prefs.keyboard.topic_boards"),
+			"topic_canvases" => stencil_i18n::tr!("prefs.keyboard.topic_canvases"),
+			"topic_disassembler" => tr!("prefs.disasm.title"),
+			"topic_git" => stencil_i18n::tr!("prefs.keyboard.topic_git"),
+			_ => unreachable!("unknown shortcut topic"),
+		},
+	}
+}
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Topic {
@@ -142,7 +246,7 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 	let presets = std::array::from_fn::<_, { KeymapPreset::ALL.len() }, _>(|i| {
 		(KeymapPreset::ALL[i], labels[i].as_ref())
 	});
-	segmented(
+	let ctl = segmented(
 		doc,
 		prefs,
 		model,
@@ -153,6 +257,13 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 		|s| s.keymap,
 		|s, v| s.keymap = v,
 	);
+	if let Some(row) = doc.parent(ctl)
+		&& let Some(q) = doc.attr(row, "data-q").and_then(AttrValue::text)
+	{
+		// Search finds the presets by name too.
+		let q = format!("{q} {}", stencil_i18n::search_key(&labels.join(" ")));
+		doc.set_attr(row, "data-q", q);
+	}
 	if model.settings.keymap == KeymapPreset::Tmux {
 		let prefix = keymap::caps(&[keymap::prefix(&model.settings)]);
 		let prefix = cap_refs(&prefix);
@@ -215,30 +326,7 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 	pane_actions(doc, prefs, model);
 	let rows = rows(&model.settings, &model.plugin_commands, &model.plugin_keys);
 	for mine in rows.chunk_by(|a, b| a.topic == b.topic) {
-		let title = match &mine[0].topic {
-			Topic::Plugin(group) => Cow::Borrowed(group.as_str()),
-			Topic::Builtin(topic) => match TOPICS[*topic] {
-				"topic_tabs_and_sessions" => {
-					stencil_i18n::tr!("prefs.keyboard.topic_tabs_and_sessions")
-				},
-				"topic_blocks_and_splits" => {
-					stencil_i18n::tr!("prefs.keyboard.topic_blocks_and_splits")
-				},
-				"topic_scrollback_find_and_clipboard" => {
-					stencil_i18n::tr!("prefs.keyboard.topic_scrollback_find_and_clipboard")
-				},
-				"topic_window" => stencil_i18n::tr!("prefs.keyboard.topic_window"),
-				"topic_typing" => stencil_i18n::tr!("prefs.keyboard.topic_typing"),
-				"topic_editor" => stencil_i18n::tr!("prefs.keyboard.topic_editor"),
-				"topic_databases" => stencil_i18n::tr!("prefs.keyboard.topic_databases"),
-				"topic_notebooks" => stencil_i18n::tr!("prefs.keyboard.topic_notebooks"),
-				"topic_boards" => stencil_i18n::tr!("prefs.keyboard.topic_boards"),
-				"topic_canvases" => stencil_i18n::tr!("prefs.keyboard.topic_canvases"),
-				"topic_disassembler" => tr!("prefs.disasm.title"),
-				"topic_git" => stencil_i18n::tr!("prefs.keyboard.topic_git"),
-				_ => unreachable!("unknown shortcut topic"),
-			},
-		};
+		let title = topic_title(&mine[0].topic);
 		let sec = section(doc, prefs, &title);
 		for row in mine {
 			let labels: SmallVec<[_; 4]> = row.chords.iter().map(|c| cap_refs(&c.caps)).collect();
@@ -311,8 +399,8 @@ fn cap_refs<'a>(caps: &'a [Cow<'static, str>]) -> SmallVec<[&'a str; 8]> {
 	caps.iter().map(Cow::as_ref).collect()
 }
 
-/// Modifiers (macOS): which Option keys are Alt, and Ctrl and ⌘ swapped
-/// back for a keyboard the system swaps them on.
+/// Modifiers (macOS): which Option keys are Alt, right Option as Control,
+/// and Ctrl and ⌘ swapped back for a keyboard the system swaps them on.
 fn modifiers(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.keyboard.modifiers"));
 	let labels = std::array::from_fn::<_, { OptionKey::ALL.len() }, _>(|i| {
@@ -331,6 +419,16 @@ fn modifiers(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 		&options,
 		|s| s.option_as_alt,
 		|s, v| s.option_as_alt = v,
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.keyboard.right_option_as_control"),
+		&stencil_i18n::tr!("prefs.keyboard.right_option_as_control_hint"),
+		|s| s.right_option_as_ctrl,
+		|s, v| s.right_option_as_ctrl = v,
 	);
 	switch(
 		doc,
@@ -450,9 +548,9 @@ fn clear_hotkey(_: &mut Document, model: &mut TernPrefsModel, hotkey: &Hotkey, _
 	hotkey.setting(&mut model.settings).clear();
 }
 
-/// The quick terminal (`super::super::quick`): its style and whether it
-/// hides when it loses the focus. Linux has no global hotkeys: there the
-/// desktop's own shortcut runs `tern quick`.
+/// The quick terminal (`super::super::quick`): its style, how much lower
+/// Drop hangs, and whether it hides when it loses the focus. Linux has no
+/// global hotkeys: there the desktop's own shortcut runs `tern quick`.
 fn quick_terminal(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.keyboard.quick_terminal"));
 	let labels = std::array::from_fn::<_, { QuickStyle::ALL.len() }, _>(|i| {
@@ -477,6 +575,19 @@ fn quick_terminal(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMo
 		|s| s.quick_style,
 		|s, v| s.quick_style = v,
 	);
+	if model.settings.quick_style == QuickStyle::Drop {
+		stepper(
+			doc,
+			prefs,
+			model,
+			sec,
+			&tr!("prefs.keyboard.quick_drop_offset"),
+			&tr!("prefs.keyboard.quick_drop_offset_hint"),
+			|s| i64::from(s.quick_drop_offset),
+			|s, v| s.quick_drop_offset = u16::try_from(v).unwrap_or(0),
+			Steps::new(0, i64::from(MAX_QUICK_DROP_OFFSET), 4).unit(tr!("prefs.units.px")),
+		);
+	}
 	switch(
 		doc,
 		prefs,
@@ -489,10 +600,26 @@ fn quick_terminal(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMo
 	);
 }
 
-/// Touch clients: the built-in row in screen order, then any keys left
-/// off it. Custom chords and sequences have a strip of their own.
+/// Touch clients: where the row shows, then the built-in row in screen order,
+/// then any keys left off it. Custom chords and sequences have a strip of their
+/// own.
 fn key_row(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.keyboard.key_row"));
+	segmented(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.keyboard.show_key_row"),
+		&stencil_i18n::tr!("prefs.keyboard.show_key_row_hint"),
+		&[
+			(ShowKeyRow::Always, &stencil_i18n::tr!("prefs.pages.always")),
+			(ShowKeyRow::Terminals, &stencil_i18n::tr!("prefs.keyboard.only_in_terminals")),
+			(ShowKeyRow::Never, &stencil_i18n::tr!("prefs.pages.never")),
+		],
+		|s| s.show_key_row,
+		|s, v| s.show_key_row = v,
+	);
 	let settings = &model.settings;
 	let wrong: Vec<String> = settings
 		.extra_keys
@@ -557,7 +684,8 @@ fn key_row(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 }
 
 /// Input method: whether input methods (IME) compose in terminals and in
-/// file blocks' editors.
+/// file blocks' editors, and on Android whether the keyboard suggests words
+/// to coding agents in terminals.
 fn input_method(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.keyboard.input_method"));
 	switch(
@@ -570,6 +698,18 @@ fn input_method(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 		|s| s.terminal_ime,
 		|s, v| s.terminal_ime = v,
 	);
+	if cfg!(target_os = "android") {
+		switch(
+			doc,
+			prefs,
+			model,
+			sec,
+			&stencil_i18n::tr!("prefs.keyboard.your_keyboards_autocorrect_in_agent_prompts"),
+			&stencil_i18n::tr!("prefs.keyboard.the_keyboard_suggests_words_to_agents"),
+			|s| s.agent_suggestions,
+			|s, v| s.agent_suggestions = v,
+		);
+	}
 	switch(
 		doc,
 		prefs,
@@ -742,12 +882,12 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 					None => scope,
 				}
 			} else {
-				description.map_or_else(|| hint(action), str::to_owned)
+				description.map_or_else(|| hint(action, now), str::to_owned)
 			};
 			(Topic::Plugin(cmd.group.clone()), 0, hint)
 		} else {
 			let (topic, order) = place(action);
-			(Topic::Builtin(topic), order, hint(action))
+			(Topic::Builtin(topic), order, hint(action, now))
 		};
 		rows.push(Row {
 			topic,
@@ -760,14 +900,17 @@ fn rows(settings: &Settings, plugins: &PluginCommands, plugin_keys: &PluginKeys)
 		});
 	}
 	let (topic, order) = place(&Action::Run(Command::NextTab));
+	let tenth = keymap::shown_label(&Action::Tab(9));
+	let tab_hint = if tenth.is_empty() {
+		tr!("prefs.keyboard.bind_any_digit_hint").into_owned()
+	} else {
+		tr!("prefs.keyboard.bind_digit_hint", tenth = stencil_i18n::Arg::display(&tenth))
+	};
 	rows.push(Row {
 		topic: Topic::Builtin(topic),
 		order,
 		label: stencil_i18n::tr!("prefs.keyboard.show_tab_by_number").into_owned(),
-		hint: tr!(
-			"prefs.keyboard.bind_digit_hint",
-			tenth = stencil_i18n::Arg::display(&keymap::shown_label(&Action::Tab(9)))
-		),
+		hint: tab_hint,
 		target: Target::Tabs,
 		chords: tabs,
 		changed: tabs_changed,
@@ -1148,19 +1291,29 @@ fn label(action: &Action, plugin: Option<&crate::plugins::Command>) -> String {
 	}
 }
 
-/// When the row's keys apply, if not always: its hint (the keymap name is on
-/// its tooltip and in its search words, not in the sentence).
-fn hint(action: &Action) -> String {
+/// When the row's `bound` keys apply, if not always: its hint (the keymap name
+/// is on its tooltip and in its search words, not in the sentence).
+fn hint(action: &Action, bound: &[&[Shortcut]]) -> String {
 	let when = match action {
 		Action::FindStep(_) => tr!("prefs.keyboard.context_find"),
 		Action::Edge(_) => tr!("prefs.keyboard.context_block"),
 		Action::Send(_) => tr!("prefs.keyboard.context_shell"),
 		Action::Edit(_) => tr!("prefs.keyboard.context_text"),
-		Action::Code(
-			stencil_code::keys::Chord::Find(_)
-			| stencil_code::keys::Chord::FindStep(_)
-			| stencil_code::keys::Chord::UseSelection,
-		) => tr!("prefs.keyboard.context_code_and_markdown"),
+		Action::Code(stencil_code::keys::Chord::Find(_) | stencil_code::keys::Chord::FindStep(_)) => {
+			tr!("prefs.keyboard.context_code_and_markdown")
+		},
+		Action::Code(stencil_code::keys::Chord::UseSelection) => {
+			let taken: Vec<String> = bound
+				.iter()
+				.filter(|keys| switches_markdown_view(keys))
+				.map(|keys| keymap::label(&keymap::caps(keys)))
+				.collect();
+			if taken.is_empty() {
+				tr!("prefs.keyboard.context_code_and_rendered_markdown")
+			} else {
+				tr!("prefs.keyboard.context_code_markdown_switches", keys = taken.join(", ")).into()
+			}
+		},
 		Action::Code(_) => tr!("prefs.keyboard.context_code"),
 		Action::Markdown(_) => tr!("prefs.keyboard.context_markdown"),
 		Action::Git(_) => tr!("prefs.keyboard.context_git"),
@@ -1245,6 +1398,7 @@ const fn topic(command: Command) -> usize {
 		| Command::ShowRunning
 		| Command::NewSession
 		| Command::RenameSession
+		| Command::SetSessionStartFolder
 		| Command::LockSession
 		| Command::CloseSession
 		| Command::MoveSessionUp
@@ -1263,14 +1417,18 @@ const fn topic(command: Command) -> usize {
 		| Command::ShowPreviousTab
 		| Command::TidyTabTitle
 		| Command::CopySessionLink
+		| Command::CopyTabId
 		| Command::FocusTabs
 		| Command::Peek
 		| Command::MissionControl
 		| Command::ToggleTabOrientation
 		| Command::Tabs(_)
+		| Command::GroupTabs(_)
+		| Command::SortTabs(_)
 		| Command::Sidebar
 		| Command::SwitchHost
 		| Command::AddRemoteHost
+		| Command::TryDemo
 		| Command::ConnectMobile
 		| Command::NewSessionOnHost
 		| Command::DisconnectHost
@@ -1279,6 +1437,7 @@ const fn topic(command: Command) -> usize {
 		| Command::CloudEnvironment
 		| Command::SetUpCloudEnvironment => 0,
 		Command::NewShellBlock
+		| Command::ToggleTerminalGlimpse
 		| Command::NewAgentBlock
 		| Command::NewBrowserBlock
 		| Command::NewTaskManagerBlock
@@ -1335,9 +1494,11 @@ const fn topic(command: Command) -> usize {
 		| Command::PromptUp
 		| Command::PromptDown
 		| Command::ReplyStart
+		| Command::ReplyWithSelection
 		| Command::OpenScrollback
 		| Command::CopyCommand
 		| Command::CopyCommandOutput
+		| Command::CopyCommandAndOutput
 		| Command::FoldOutput
 		| Command::Clear
 		| Command::GotoDirectory
@@ -1350,7 +1511,29 @@ const fn topic(command: Command) -> usize {
 mod tests {
 	use stencil_ui::{Key, KeyPress, Modifiers, Physical};
 
-	use super::{Command, PluginKeys, Settings, TOPICS, digit_row, rows};
+	use super::{AttrValue, Command, KeymapPreset, PluginKeys, Settings, TOPICS, digit_row, rows};
+
+	#[test]
+	fn settings_search_finds_the_shortcut_presets_by_name() {
+		let session = crate::session::Session::new(Settings::default(), std::env::temp_dir(), true);
+		let mut app = crate::view::Tern::new(session);
+		crate::view::prefs::open(&mut app, Some(crate::view::prefs::Page::General));
+		let label = stencil_i18n::search_key(&stencil_i18n::tr!("prefs.keyboard.shortcuts"));
+		for preset in KeymapPreset::ALL {
+			let name = preset.localized_label();
+			stencil_kit::prefs::set_query(&mut app.ui, app.prefs.kit, &name);
+			stencil_kit::prefs::sync(&mut app.ui, app.prefs.kit);
+			let doc = &app.ui;
+			let shown = doc.query_all(".pf-row").unwrap().into_iter().any(|row| {
+				doc.attr(row, "hidden").is_none()
+					&& doc
+						.attr(row, "data-q")
+						.and_then(AttrValue::text)
+						.is_some_and(|q| q.starts_with(label.as_str()))
+			});
+			assert!(shown, "{name} finds the Shortcuts row");
+		}
+	}
 
 	#[test]
 	fn numbered_tabs_share_a_row_and_every_command_has_one() {
@@ -1525,6 +1708,47 @@ mod tests {
 		let _ = keymap::apply(&settings, &bindings);
 		assert_eq!(keymap::current().get(keys), [action]);
 		let _ = keymap::apply(&settings, &PluginKeys::default());
+	}
+
+	#[test]
+	fn use_selection_hint_names_only_the_shortcuts_that_switch_markdown_views() {
+		use stencil_code::keys::Chord;
+		use stencil_i18n::tr;
+
+		use super::{Action, Target, keymap};
+
+		let plugins = PluginKeys::default();
+		let action = Action::Code(Chord::UseSelection);
+		let mut settings = Settings::default();
+		let hint = |settings: &Settings| {
+			let _ = keymap::apply(settings, &plugins);
+			rows(settings, &super::PluginCommands::new(), &plugins)
+				.into_iter()
+				.find(|row| matches!(&row.target, Target::One(a) if *a == action))
+				.expect("Use selection for find row")
+				.hint
+				.clone()
+		};
+		let _ = keymap::apply(&settings, &plugins);
+		let default = keymap::current()
+			.keys(&action)
+			.next()
+			.expect("a default shortcut")
+			.to_vec();
+		let shared = tr!(
+			"prefs.keyboard.context_code_markdown_switches",
+			keys = keymap::label(&keymap::caps(&default))
+		);
+		let everywhere = tr!("prefs.keyboard.context_code_and_rendered_markdown");
+		assert_eq!(hint(&settings), shared);
+
+		let f6: stencil_ui::Shortcut = "f6".parse().expect("parses");
+		let _ = keymap::bind(&mut settings, &[f6], &action);
+		assert_eq!(hint(&settings), shared, "the default still switches views beside F6");
+
+		keymap::unbind(&mut settings, &default, &action);
+		assert_eq!(hint(&settings), everywhere, "F6 alone runs in rendered Markdown");
+		let _ = keymap::apply(&Settings::default(), &plugins);
 	}
 
 	#[test]

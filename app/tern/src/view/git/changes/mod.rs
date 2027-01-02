@@ -123,6 +123,13 @@ pub(in crate::view::git) enum View {
 	Opening,
 	/// It could not open.
 	Failed(String),
+	/// Git refused access due to dubious repository ownership.
+	Untrusted {
+		/// Directory path to add to `safe.directory`.
+		path:    std::path::PathBuf,
+		/// Git's dubious-ownership refusal message.
+		message: String,
+	},
 	/// The working tree.
 	Wip(wip::WipFrame),
 }
@@ -140,6 +147,7 @@ pub fn mount(app: &mut Tern) {
 			<div ref={&mut foot} class="ki-foot"/>
 		</div>
 	);
+	let _ = stencil_kit::Scrollbar::attach(&mut app.ui, root, scroll);
 	app.ui.attach_component_sheets(root, "tn-git-changes", &[
 		git::GRAPH,
 		git::INSPECTOR,
@@ -161,7 +169,7 @@ pub fn sync(app: &mut Tern) {
 		app.git.changes.panel.root = None;
 		return;
 	}
-	let next = git::focused_root(app).map(|dir| follow(app, dir));
+	let next = git::focused_root(app).map(|dir| follow(app, dir, Sheet::Changes));
 	app.git.changes.panel.root = next
 		.as_ref()
 		.map(|(root, _)| root)
@@ -196,19 +204,30 @@ pub(in crate::view::git) fn sync_sheet(app: &mut Tern, sheet: Sheet) {
 	wip::sync_staging(app, sheet);
 }
 
-/// The repository at (or around) `dir`, opening it: its root once found,
-/// and what its working tree's sheet shows.
-pub(in crate::view::git) fn follow(app: &mut Tern, dir: Place) -> (Place, View) {
+/// Opens the repository at (or around) `dir` and builds its frame for `sheet`.
+pub(in crate::view::git) fn follow(app: &mut Tern, dir: Place, sheet: Sheet) -> (Place, View) {
 	match app.session.repos.open(&dir) {
 		// A provisional (cached) snapshot refuses changes: the lists show
 		// once the repository is read.
 		Opening::Open(root) => {
-			let view = match app.session.repos.get(&root) {
-				Some(repo) if repo.ready => {
-					View::Wip(wip::frame(repo, app.session.settings.git.path_tree))
-				},
-				_ => View::Opening,
+			let filter = sheet.panel(app).map_or_default(|p| p.lists.filter.clone());
+			let staged_picked = if crate::view::phone::on(app) {
+				Vec::new()
+			} else {
+				files::picked_paths(app, sheet, &files::ListKind::Staged)
 			};
+			let view = app.session.repos.get(&root).map_or(View::Opening, |repo| {
+				if let Some(untrusted) = &repo.untrusted {
+					View::Untrusted {
+						path:    untrusted.path.clone(),
+						message: untrusted.message.clone(),
+					}
+				} else if repo.ready {
+					View::Wip(wip::frame(repo, &app.session.settings.git, &filter, staged_picked, sheet))
+				} else {
+					View::Opening
+				}
+			});
 			(root, view)
 		},
 		Opening::Finding => (dir, View::Opening),
@@ -271,9 +290,65 @@ pub(in crate::view::git) fn mount_view(
 		},
 		View::Failed(error) => {
 			reconcile_slots(&mut app.ui, acts, &[]);
-			card(app, sheet, &git::cannot_open(), error);
+			if let Some(untrusted) = stencil_git::model::detect_untrusted_repo(error, &root.root) {
+				untrusted_card(app, sheet, root.clone(), untrusted.path, error);
+			} else {
+				card(app, sheet, &git::cannot_open(), error);
+			}
+		},
+		View::Untrusted { path, message } => {
+			reconcile_slots(&mut app.ui, acts, &[]);
+			untrusted_card(app, sheet, root.clone(), path.clone(), message);
 		},
 		View::Wip(w) => wip::mount(app, sheet, acts, w),
+	}
+}
+
+/// A calm card in `sheet`'s body offering 1-click trust for a dubious-ownership
+/// repository refusal.
+fn untrusted_card(
+	app: &mut Tern,
+	sheet: Sheet,
+	dir: Place,
+	safe_path: std::path::PathBuf,
+	detail: &str,
+) {
+	let Some(scroll) = sheet.panel(app).map(|p| p.lists.scroll) else {
+		return;
+	};
+	let slots = reconcile_slots(&mut app.ui, scroll, &[("card", Tag::Div)]);
+	let mut empty_node = None;
+	let props = Empty::default()
+		.icon(Icon::ShieldAlert)
+		.title(tr!("git.mod.untrusted_repository"))
+		.body(detail)
+		.skin(stencil_kit::EmptySkin {
+			root: "ki-empty",
+			icon: "ring",
+			title: "t",
+			body: "s",
+			..Default::default()
+		});
+	ui!(patch &mut app.ui, slots[0] =>
+		<div><Empty ref={&mut empty_node} props={props}/></div>
+	);
+	if let Some(empty) = empty_node
+		&& let Some(actions) = app.ui.component_state::<Empty>(empty).map(|st| st.actions)
+	{
+		ui!(patch &mut app.ui, actions =>
+			<div>
+				<button class="btn sm accent" on:click={move |ui, _| {
+					let dir = dir.clone();
+					let safe_path = safe_path.clone();
+					crate::view::defer(ui, move |app| {
+						app.session.repos.trust_repository(&dir, safe_path, false);
+						app.render();
+					});
+				}}>
+					{tr!("git.dialog.trust_repository")}
+				</button>
+			</div>
+		);
 	}
 }
 
@@ -389,10 +464,14 @@ mod tests {
 	use std::{
 		path::{Path, PathBuf},
 		process::Command,
+		rc::Rc,
 		time::{Duration, Instant},
 	};
 
-	use stencil_git::repo::RepoSession;
+	use stencil_git::{
+		model::{Worktree, WorktreeKind},
+		repo::RepoSession,
+	};
 	use stencil_ui::{InputEvent, Key, Modifiers, ScrollBehavior};
 
 	use super::*;
@@ -478,6 +557,186 @@ mod tests {
 	fn input(app: &mut Tern, event: InputEvent) {
 		app.ui.handle_input(event);
 		app.drain_deferred();
+	}
+
+	#[test]
+	fn checkout_counts_follow_the_source_snapshot_and_open_the_checkout_review() {
+		let source = TempRepo::new("checkout-source");
+		source.git(&["commit", "-qm", "start clean"]);
+		let checkout = TempRepo::new("checkout-task");
+		std::fs::write(checkout.0.join("task.txt"), "checkout edit\n").unwrap();
+		let mut app = changes_app(&source.0);
+		let pane = app.session.focus_id().unwrap();
+		let dir = app.session.pane(pane).unwrap().dir.path.clone();
+		let root = app.git.changes.panel.root.clone().unwrap();
+		let row = |name: &str, path: PathBuf, kind, changes| Worktree {
+			name: name.to_owned(),
+			path,
+			branch: None,
+			head: None,
+			changes,
+			diff_counts: stencil_git::model::DiffCounts::default(),
+			locked: false,
+			locked_reason: None,
+			prunable: false,
+			kind,
+		};
+		let selector = ".ki-checkouts .ki-row";
+		assert!(app.ui.query_all(selector).unwrap().is_empty());
+
+		app.session.repos.with(&root, |repo, _| {
+			Rc::make_mut(&mut repo.snap).worktrees = vec![
+				row("task", checkout.0.clone(), WorktreeKind::Checkout, 2),
+				row("finished", root.root.join("finished"), WorktreeKind::Checkout, 1),
+				row("clean", root.root.join("clean"), WorktreeKind::Checkout, 0),
+				row("linked", root.root.join("linked"), WorktreeKind::Linked, 4),
+			];
+		});
+		app.render();
+		let rows = app.ui.query_all(selector).unwrap();
+		assert_eq!(rows.len(), 2);
+		let task = rows[0];
+		let label = |app: &Tern, node| {
+			app.ui
+				.attr(node, "aria-label")
+				.unwrap()
+				.text()
+				.unwrap()
+				.to_string()
+		};
+		assert_eq!(label(&app, task), "task · 2 changed files");
+
+		checkout.git(&["commit", "-qm", "finish staged work"]);
+		app.session.repos.with(&root, |repo, _| {
+			let trees = &mut Rc::make_mut(&mut repo.snap).worktrees;
+			trees[0].changes = 1;
+			trees[1].changes = 0;
+		});
+		app.render();
+		assert_eq!(app.ui.query_all(selector).unwrap(), [task]);
+		assert_eq!(label(&app, task), "task · 1 changed file");
+
+		assert!(app.ui.click(task));
+		app.drain_deferred();
+		let review = app.session.glimpse().unwrap().pane;
+		settle(&mut app, |app| {
+			git::review::showing(app, review)
+				.is_some_and(|shown| shown.path.as_deref() == Some("task.txt"))
+		});
+		assert_eq!(git::root(&app, review), Some(root.at(checkout.0.canonicalize().unwrap())));
+		assert_eq!(app.session.pane(pane).unwrap().dir.path, dir);
+		assert!(source.git(&["status", "--porcelain"]).is_empty());
+	}
+
+	/// A window on clean `source` whose Changes tab opened the review of
+	/// `checkout` (a staged and a new file) from its Checkouts row, and that
+	/// review.
+	fn checkout_review(source: &TempRepo, checkout: &TempRepo) -> (Tern, u64) {
+		source.git(&["commit", "-qm", "start clean"]);
+		std::fs::write(checkout.0.join("task.txt"), "checkout edit\n").unwrap();
+		let mut app = changes_app(&source.0);
+		let root = app.git.changes.panel.root.clone().unwrap();
+		app.session.repos.with(&root, |repo, _| {
+			Rc::make_mut(&mut repo.snap).worktrees = vec![Worktree {
+				name:          "task".to_owned(),
+				path:          checkout.0.clone(),
+				branch:        None,
+				head:          None,
+				changes:       2,
+				locked:        false,
+				diff_counts:   Default::default(),
+				locked_reason: None,
+				prunable:      false,
+				kind:          WorktreeKind::Checkout,
+			}];
+		});
+		app.render();
+		let row = app.ui.query_all(".ki-checkouts .ki-row").unwrap()[0];
+		assert!(app.ui.click(row));
+		app.drain_deferred();
+		let review = app.session.glimpse().unwrap().pane;
+		settle(&mut app, |app| {
+			git::review::showing(app, review)
+				.is_some_and(|shown| shown.path.as_deref() == Some("task.txt"))
+		});
+		(app, review)
+	}
+
+	/// A primary click at viewport point (`x`, `y`), as the mouse makes it.
+	fn click_at(app: &mut Tern, x: f32, y: f32) {
+		use stencil_ui::{Pointer, PointerButton};
+
+		let button = PointerButton::Primary;
+		let pointer = Pointer::MOUSE;
+		let mods = Modifiers::default();
+		input(app, InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+		input(app, InputEvent::PointerUp { x, y, button, pointer, mods });
+		app.poll();
+		app.render();
+		app.drain_deferred();
+	}
+
+	#[test]
+	fn a_press_in_the_files_pane_keeps_the_checkout_review_open() {
+		let source = TempRepo::new("checkout-press-source");
+		let checkout = TempRepo::new("checkout-press-task");
+		let (mut app, review) = checkout_review(&source, &checkout);
+
+		// An empty spot of the Files pane, between its lists and the composer.
+		let r = app.ui.rect(app.tree.root).raw();
+		click_at(&mut app, r.x + r.w / 2.0, r.y + r.h / 2.0);
+		assert_eq!(app.session.glimpse().map(|g| g.pane), Some(review));
+	}
+
+	/// The rows are virtual and none mounts here: Enter on the focused list
+	/// opens its row through the `open` a click on it reaches.
+	#[test]
+	fn a_changes_row_opened_under_a_checkout_review_shows_in_that_review() {
+		use stencil_git::{
+			model::{DiffRequest, Scope},
+			repo::OpenMode,
+		};
+
+		let source = TempRepo::new("checkout-row-source");
+		let checkout = TempRepo::new("checkout-row-task");
+		let (mut app, review) = checkout_review(&source, &checkout);
+		let root = git::root(&app, review).unwrap();
+
+		// Another repository's file is not the review's to show.
+		let request = DiffRequest {
+			path:       "staged.txt".to_owned(),
+			old_path:   None,
+			scope:      Scope::Staged,
+			whitespace: Default::default(),
+		};
+		let elsewhere = root.at(source.0.clone());
+		assert!(!git::review::show(&mut app, &elsewhere, &request, OpenMode::Diff));
+
+		// The tab follows the review's checkout: its lists are Unstaged
+		// (`task.txt`, which the review opened on), then Staged (`staged.txt`).
+		let lists = ".gb-changes .ki-list";
+		settle(&mut app, |app| {
+			app.git.changes.panel.root.as_ref() == Some(&root)
+				&& app.ui.query_all(lists).unwrap().len() == 2
+		});
+		let list = app.ui.query_all(lists).unwrap()[1];
+		app.ui.focus(list);
+		app.ui.dispatch_pending();
+		app.drain_deferred();
+		app.render();
+		input(&mut app, InputEvent::KeyDown {
+			key:      Key::Enter,
+			mods:     Modifiers::default(),
+			repeat:   false,
+			physical: Default::default(),
+		});
+		assert_eq!(app.session.glimpse().map(|g| g.pane), Some(review));
+		settle(&mut app, |app| {
+			git::review::showing(app, review)
+				.is_some_and(|shown| shown.path.as_deref() == Some("staged.txt"))
+		});
+		assert_eq!(app.session.glimpse().map(|g| g.pane), Some(review));
+		assert_eq!(git::review::showing(&app, review).unwrap().side, Some("staged"));
 	}
 
 	#[test]

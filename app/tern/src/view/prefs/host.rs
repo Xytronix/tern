@@ -39,7 +39,7 @@ use crate::{
 		Tern,
 		hosts::{self as hostview, Pick},
 		menus,
-		phone_sheet::{self, Detent, Row, Spec},
+		phone_sheet::{self, Row, Spec},
 		touch::{self, Haptic},
 	},
 };
@@ -881,9 +881,8 @@ fn tick(doc: &mut Document, root: NodeId) {
 // confirmations
 
 /// A small sheet confirming a destructive action titled `title`, saying
-/// exactly what it does (`sentence`) over `action`, the page's one row, so a
-/// sentence longer than the sheet scrolls: Cancel (bold) leads. A warning tap
-/// as it rises; a rigid one on confirming.
+/// exactly what it does (`sentence`): Cancel (bold) leads, `action` is the
+/// one row. A warning tap as it rises; a rigid one on confirming.
 fn confirm(
 	app: &mut Tern,
 	title: &str,
@@ -893,19 +892,14 @@ fn confirm(
 ) {
 	touch::haptic(app, Haptic::Warning);
 	let f = Rc::new(f);
-	let sentence = sentence.to_owned();
 	let spec = Spec::new(title)
-		.destructive()
-		.at(Detent::Medium)
+		.sub(sentence)
+		.confirm()
 		.class("tn-hc")
 		.skins(&[super::PHONE_SETTINGS_HOSTS]);
 	phone_sheet::open(app, spec, move |app, parts| {
 		let ui = &mut app.ui;
-		let say = ui.create(Tag::P);
-		ui.add_class(say, "tn-hc-say");
-		ui.append_text(say, &sentence);
-		ui.append(parts.page, say);
-		let group = phone_sheet::group(ui, parts.page, &action);
+		let group = phone_sheet::group(ui, parts.foot, &action);
 		let f = Rc::clone(&f);
 		Row::new(action)
 			.destructive()
@@ -1170,7 +1164,7 @@ mod tests {
 			}
 			assert!(app.ui.query_all(".tn-hc").expect("selector").is_empty(), "it left");
 		};
-		let forget = [".tn-hc .ps-title", ".tn-hc-say", ".tn-hc .ps-lbl"];
+		let forget = [".tn-hc .ps-title", ".tn-hc .ps-sub", ".tn-hc .ps-lbl"];
 		asks(&|app| confirm_forget(app, id), &forget);
 		asks(&|app| confirm_forget_saved(app, spec.clone(), name.to_owned()), &forget);
 		asks(&|app| confirm_disconnect(app, id), &forget[..2]);
