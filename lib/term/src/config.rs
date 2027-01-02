@@ -88,10 +88,11 @@ pub struct Config {
 	pub blob_cache: Option<PathBuf>,
 	/// Whether the screen only notes the blobs its nodes name, for the
 	/// [`crate::Terminal::remote`] mirroring it to read from
-	/// [`Config::blob_cache`] once it is pumped: on its parser's thread, when
-	/// it parses in the background ([`crate::Terminal::parse_in_background`]).
-	/// For a mirror whose owner restores the screen or splices chunks into it
-	/// on a thread that must not wait for the disk.
+	/// [`Config::blob_cache`] once pumped or released: on its parser's thread,
+	/// when it parses in the background
+	/// ([`crate::Terminal::parse_in_background`]). For a mirror whose owner
+	/// restores the screen or splices chunks into it on a thread that must not
+	/// wait for the disk.
 	pub defer_blobs: bool,
 	/// Whether the screen keeps each blob it newly takes in (from a `b`
 	/// message, or from [`Config::blob_cache`] for a `blobs` query or a

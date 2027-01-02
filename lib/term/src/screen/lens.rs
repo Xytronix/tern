@@ -51,33 +51,36 @@ const DEFER_LENS_BYTES: usize = 16 * 1024;
 /// A command's output being diverted into its block.
 pub(super) struct Capture {
 	/// The block surface.
-	key:     SurfaceId,
+	key:       SurfaceId,
 	/// The command's reader.
-	lens:    Box<dyn Lens>,
+	lens:      Box<dyn Lens>,
 	/// The terminal the output is replayed on to resolve it into lines.
-	scratch: Box<Screen>,
+	scratch:   Box<Screen>,
 	/// The logical line being joined from wrapped rows.
-	line:    OutputLine,
+	line:      OutputLine,
 	/// Captured bytes not yet appended to the `raw` node.
-	pending: String,
+	pending:   String,
 	/// Bytes captured so far.
-	len:     usize,
+	len:       usize,
 	/// A line the lens read had visible text.
-	printed: bool,
+	printed:   bool,
 	/// Output reached the capture since the lens's last view.
-	dirty:   bool,
+	dirty:     bool,
 	/// The surface clock at the last view.
-	viewed:  Option<u64>,
+	viewed:    Option<u64>,
 	/// A view the block does not show yet.
-	view:    Option<Value>,
+	view:      Option<Value>,
 	/// The lens read the whole output of the finished command.
-	ended:   bool,
+	ended:     bool,
+	/// The surface clock when the command ended, if the lens read its output
+	/// after that ([`Screen::lens_defers_end`]).
+	end_clock: Option<u64>,
 	/// What the anchor row replaced; `None` for a capture resumed from a
 	/// snapshot or shadowing a `ConPTY` screen whose grid rows remain intact.
-	undo:    Option<Anchored>,
+	undo:      Option<Anchored>,
 	/// Whether output continues into the main grid alongside this capture
 	/// (Windows `ConPTY` shadow mode) rather than being diverted away.
-	shadow:  bool,
+	shadow:    bool,
 }
 
 /// Where a CSI sequence goes while a command's output is diverted.
@@ -111,6 +114,7 @@ impl Capture {
 			viewed: None,
 			view: None,
 			ended: false,
+			end_clock: None,
 			undo,
 			shadow,
 		}
@@ -830,6 +834,7 @@ impl Screen {
 		else {
 			return false;
 		};
+		cap.end_clock = Some(self.tsp.surfaces.clock);
 		let key = cap.key;
 		let mut ops = Vec::new();
 		cap.flush(&mut ops);
@@ -897,7 +902,7 @@ impl Screen {
 			self.lens_unwind(*cap);
 			return;
 		}
-		let clock = self.tsp.surfaces.clock;
+		let clock = cap.end_clock.unwrap_or(self.tsp.surfaces.clock);
 		let surface = self.tsp.surfaces.get(cap.key);
 		let took = surface
 			.and_then(|s| s.doc.get("b"))

@@ -1366,6 +1366,7 @@ fn images_naming_unheld_blobs_read_the_blob_cache_or_report_them_once() {
 /// With [`Config::defer_blobs`], neither a restore nor a spliced chunk reads
 /// the cache: the terminal does once pumped, on either parser, says that there
 /// is something to draw and asks its far end for the rest.
+#[cfg(native)]
 #[test]
 fn a_mirror_deferring_blobs_looks_them_up_once_pumped() {
 	use std::time::{Duration, Instant};

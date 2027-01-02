@@ -338,7 +338,7 @@ fn a_sleeping_screen_kept_over_a_reconnect_asks_for_its_images_again() {
 
 /// A sleeping pane coming into sight is rebuilt on the window's thread, which
 /// must not wait for the disk the images it names are cached on.
-#[cfg(unix)]
+#[cfg(all(unix, desktop))]
 #[test]
 fn a_sleeping_pane_comes_into_sight_while_its_image_cache_stalls() {
 	use std::{fs, process::Command, time::Duration};

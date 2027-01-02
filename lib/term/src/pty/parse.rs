@@ -459,6 +459,10 @@ impl Lease {
 				phase != IDLE
 			};
 			return self.deferred
+				|| self
+					.held
+					.get()
+					.is_some_and(|state| state.screen.has_unread_blobs())
 				|| parsing
 				|| job.fresh.load(Ordering::Acquire)
 				|| job.inbox.pending();
@@ -570,6 +574,11 @@ impl Lease {
 			&& job.phase.load(Ordering::Acquire) != ON_OWNER
 		{
 			if let Some(mut state) = self.held.take() {
+				// Blobs the owner's changes named: the job looks them up.
+				let unread = state.screen.take_unread_blobs();
+				if !unread.is_empty() {
+					job.inbox.enqueue(Output::Unread(unread));
+				}
 				job.publish(&mut state);
 				if job.summary_changed.load(Ordering::Relaxed) {
 					self.known.clone_from(&state.published);
