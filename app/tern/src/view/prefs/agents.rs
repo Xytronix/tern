@@ -47,9 +47,8 @@ use crate::{
 	view::{commands::Command, keymap::command_label as key, menus},
 };
 
-/// The agents section the host rows edit: the focused tab's host's, which
-/// runs the agents typed in its shells (all but the notifications are host
-/// preferences: [`crate::settings::side`]).
+/// The agent settings for the focused tab’s host, which runs the agents
+/// typed in its shells.
 #[cfg(desktop)]
 fn host_agents(model: &mut TernPrefsModel) -> &mut AgentSettings {
 	&mut super::remote::settings(model, At::Host).agents
@@ -444,6 +443,16 @@ fn chat(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 		&chats,
 		|s| s.surface_chat,
 		|s, v| s.surface_chat = v,
+	);
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&stencil_i18n::tr!("prefs.agents.ask_swipe_cards"),
+		&stencil_i18n::tr!("prefs.agents.ask_swipe_cards_detail"),
+		|s| s.agents.ask_swipe_cards,
+		|s, v| s.agents.ask_swipe_cards = v,
 	);
 	switch(
 		doc,

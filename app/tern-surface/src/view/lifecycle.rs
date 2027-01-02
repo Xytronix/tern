@@ -314,6 +314,8 @@ impl View {
 		// the change.
 		st.look.force |= st.host.phone != env.phone;
 		st.host.phone = env.phone;
+		st.look.force |= st.look.plain_ask != env.plain_ask;
+		st.look.plain_ask = env.plain_ask;
 		// Lost with its program, every clock redraws at the count it stopped at.
 		let lost = env.surfaces.lost();
 		st.look.force |= st.host.lost_at.is_some() != lost;

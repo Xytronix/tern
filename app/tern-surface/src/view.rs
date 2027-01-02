@@ -412,6 +412,8 @@ pub struct Env<'a> {
 	/// Tern's "Edits" setting for `diff` nodes whose `mode` is absent or
 	/// `auto`: side by side when the block is wide enough; off, inline.
 	pub split_diffs:       bool,
+	/// Draw omp's swipe-card asks as plain questions with labeled buttons.
+	pub plain_ask:         bool,
 	/// Tern's "Tab width" setting: columns per tab stop in `code`, `diff`,
 	/// Markdown code, ANSI output and code run output. Diffs draw their
 	/// indent guides by it; pre-rendered `rows` keep their authored geometry.
@@ -1855,6 +1857,8 @@ pub(crate) struct Look {
 	pub(crate) force: bool,
 	/// [`Env::split_diffs`] the DOM was drawn with.
 	split_diffs: bool,
+	/// [`Env::plain_ask`] the DOM was drawn with.
+	plain_ask: bool,
 	/// [`Env::tab_width`] the DOM was drawn with.
 	pub(crate) tab_width: u8,
 	/// The effective work and thought policies for this surface
