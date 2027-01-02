@@ -4461,8 +4461,6 @@ pub(super) fn element_bounds(doc: &Document, parent: NodeId) -> (Option<NodeId>,
 
 #[cfg(test)]
 thread_local! {
-	/// Earlier siblings [`AncestorDeps::has_anchors`] tested on this thread.
-	pub(super) static HAS_SIBLINGS_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 	/// Active subjects [`push_subject`] searched for a repeat on this thread.
 	pub(super) static SUBJECTS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 	/// Elements [`Finder::retain_below`] tested on this thread.

@@ -1005,6 +1005,10 @@ impl RuleIndex {
 
 	/// Drops rules from `removed` sheets, and any bucket left empty.
 	pub(super) fn remove_sheets(&mut self, removed: &[SheetRecord]) {
+		for sheet in removed {
+			self.scopes.release(sheet.program.as_slice());
+		}
+		self.scope_cache.get_mut().clear_all();
 		let rules = removed.iter().flat_map(|sheet| &sheet.rules);
 		// The sheet records keep these allocations alive through the sweep.
 		let discarded: HashSet<_> = rules.clone().map(Rc::as_ptr).collect();
@@ -1026,7 +1030,6 @@ impl RuleIndex {
 				self.scopes.release(&group.ids);
 			}
 		}
-		self.scope_cache.get_mut().clear_all();
 	}
 
 	pub(super) fn clear_scope_cache(&mut self) {

@@ -1123,9 +1123,6 @@ impl Styles {
 				}
 			}
 		}
-		for sheet in removed {
-			self.index.scopes.release(sheet.program.as_slice());
-		}
 		self.index.remove_sheets(removed);
 		if removed.iter().flat_map(|sheet| &sheet.rules).any(|rule| {
 			rule
@@ -1640,11 +1637,16 @@ pub(crate) fn extension_hook<R>(doc: &mut Document, hook: impl FnOnce(&mut Docum
 	let generation = doc.generation();
 	doc.styles.walking = false;
 	let result = hook(doc);
-	doc.styles.walking = true;
-	if doc.generation() != generation {
+	// Demand resolution keeps the generation still, whatever the hook changed.
+	if doc.styles.demand_resolution || doc.generation() != generation {
+		// The walk may style the trees the hook built: no later change may
+		// take them for unstyled ones ([`HasSeen::fresh`]).
+		flush_has_changes(doc);
+		doc.styles.has_epoch += 1;
 		doc.styles.index.clear_scope_cache();
 		doc.styles.has_memo.get_mut().clear();
 	}
+	doc.styles.walking = true;
 	result
 }
 
@@ -2901,8 +2903,11 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 			doc.styles.deps.has_context(n)
 		}
 	};
-	// What waits on a root changed in place goes on waiting.
-	let pending = seen.pending.filter(|_| tree == Some(node));
+	// What waits on a root changed in place goes on waiting, also once a new
+	// tree took it in ([`merge_nested_has_changes`]).
+	let pending = seen
+		.pending
+		.filter(|_| event == HasEvent::Changed && seen.fresh == epoch);
 	doc.nodes[node].style.cache.has_seen =
 		HasSeen { parent: stands, generation, groups, fresh, root, pending };
 	let Some(tree) = tree else {
@@ -3002,7 +3007,13 @@ fn flush_has_changes(doc: &mut Document) {
 		let (parent, only) = list[0];
 		let children = match list {
 			[_] => std::slice::from_ref(&only),
-			_ => doc.nodes[parent].children.as_slice(),
+			// Unstyled roots are dirty, so none stands before the bound.
+			_ => {
+				let n = &doc.nodes[parent];
+				n.children
+					.get(n.style.cache.dirty_from..)
+					.unwrap_or(&n.children)
+			},
 		};
 		let mut first = None;
 		let mut waiting = None;
