@@ -212,6 +212,7 @@ versions (`src/changelog.rs`).
 - The window could freeze shortly after launch or while Carly saved task history on a slow disk, or when a window plugin listed panes as a remote pane processed output
 - Opening a plugin view could freeze the window
 - A window plugin making repeated slow calls could freeze Tern for several seconds
+- The window could freeze shortly after launch, while Carly saved task history on a slow disk, when a window plugin listed panes as a remote pane processed output, or after an animation ran for hours
 - Windows could stutter as a pane went to sleep, closed or failed to start, or as an image arrived in a chat
 - A file reopened while still opening, or opened just as another window closed it, could stay empty, stop updating or no longer save what you typed
 - Zooming or changing a setting could undo unrelated changes made in `settings.json` or from the tray, and another window could undo resizing the Files pane
