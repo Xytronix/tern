@@ -93,7 +93,7 @@ versions (`src/changelog.rs`).
 
 #### Plugins
 
-- Plugins can add actions to the right-click menu of a tab, or of several selected tabs, with `tern.chrome.tab_item`
+- Plugins can add actions to the right-click menus of tabs (`tern.chrome.tab_item`) and sessions (`tern.chrome.session_item`), with a label that can follow what was clicked
 - Window plugins can read what each pane's program reports with `cx.session:panes()`, follow it with `status_changed`, and see the program in front with `foreground_program` (macOS and Linux hosts)
 - Plugins can open a tab in a named session, created when missing, with the `session` option of `cx.layout:new_tab` and `cx.layout:tab`; `focus = true` on a pane in a `cx.layout:tab` spec focuses it
 - `cx.agents:list()` and `tern inspect --json` name the session of each open agent chat as `acp_session`, so a plugin or script can reopen the same conversation

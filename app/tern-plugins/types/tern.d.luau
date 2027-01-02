@@ -1941,13 +1941,36 @@ export type TabMenuInfo = {
 export type TabItemDef = {
 	--- Id within the plugin (letters, digits, `_` and `-`).
 	id: string,
-	title: string,
+	--- Its label, or a function giving it each time the menu opens, without a cx (4 ms). An error hides the item.
+	title: string | ((info: TabMenuInfo) -> string),
 	--- Named icon (default and unknown: `puzzle`).
 	icon: string?,
 	--- Called when the menu opens, without a cx (4 ms). False or an error hides the item.
 	available: ((info: TabMenuInfo) -> boolean)?,
 	--- Runs without activating the pressed tab (50 ms).
 	run: (info: TabMenuInfo, cx: WindowCx) -> (),
+}
+
+--- The session menu when it opened.
+export type SessionMenuInfo = {
+	--- The session the user pressed, not necessarily the current one.
+	session: SessionInfo,
+	--- Display name of its host.
+	host: string,
+}
+
+--- Window only: an item after Tern's own in a session's context menu.
+export type SessionItemDef = {
+	--- Id within the plugin (letters, digits, `_` and `-`).
+	id: string,
+	--- Its label, or a function giving it each time the menu opens, without a cx (4 ms). An error hides the item.
+	title: string | ((info: SessionMenuInfo) -> string),
+	--- Named icon (default and unknown: `puzzle`).
+	icon: string?,
+	--- Called when the menu opens, without a cx (4 ms). False or an error hides the item.
+	available: ((info: SessionMenuInfo) -> boolean)?,
+	--- Runs without switching to the pressed session (50 ms).
+	run: (info: SessionMenuInfo, cx: WindowCx) -> (),
 }
 
 --- Window only: the window being titled, as a table of its state.
@@ -3676,6 +3699,9 @@ declare tern: {
 		tab_title: (fn: (tab: TabInfo) -> string?) -> (),
 		--- Window only: adds an action to tab context menus. Reusing an id replaces it in place; unloading removes it.
 		tab_item: (def: TabItemDef) -> (),
+		--- Window only: adds an action to session context menus (a session's sidebar heading, the tab strip's session
+		--- button, and Session in a strip tab's menu). Reusing an id replaces it in place; unloading removes it.
+		session_item: (def: SessionItemDef) -> (),
 		--- Window only: the window's title; nil keeps the default.
 		window_title: (fn: (win: WindowInfo) -> string?) -> (),
 		--- Window only: segments for the focused pane, shown in the widget bar's "Plugin segments" widget; nil

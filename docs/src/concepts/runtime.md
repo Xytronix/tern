@@ -105,7 +105,7 @@ Every call into Lua runs under a time budget that depends on where it runs:
 | --- | --- | --- |
 | Host: every call, including running `host.luau` | 2 s | A slow worker stalls only its own plugin |
 | Host: a widget's `render` | 4 ms | A pure formatter, as in a window |
-| Window: chrome formatters (`tab_title`, `window_title`, `status`, a widget's `render`) and `available` | 4 ms | They run while the window builds a frame |
+| Window: chrome formatters (`tab_title`, `window_title`, `status`, a widget's `render`, a menu item's `title`) and `available` | 4 ms | They run while the window builds a frame |
 | Window: every other call, including running `window.luau` | 50 ms | It runs on the UI thread; the window does nothing else meanwhile |
 | Daemon waiting for a `spawn` or `reopen` filter | 50 ms per plugin | The shell is waiting to start |
 
@@ -177,7 +177,7 @@ The hook is the unit that is paused:
 | Context | Hook names |
 | --- | --- |
 | Host | `load` (the entry); `<block>.init`, `<block>.view`, `<block>.title`, `<block>.key`, `<block>.event`, `<block>.resize`, `<block>.save`; `<lens>.open`, `<lens>.line`, `<lens>.finish`, `<lens>.view`, `<lens>.event`; each `tern.on` event name (`command_started`, `cwd`, …) and `spawn`; `timer`; `process`; `fetch` |
-| Window | `load`; `command <id>`; `bind <n>`; `override <command>`; `available plugin.<plugin>.<id>`; `available chrome.tab_item <id>`; `chrome.tab_item <id>`; `route.open`; `route.link`; `tab_title`; `window_title`; `status`; each `tern.on` event name (`window_start`, `focus`, …); `timer`; `process`; `fetch` |
+| Window | `load`; `command <id>`; `bind <n>`; `override <command>`; `available plugin.<plugin>.<id>`; `available chrome.<function> <id>`, `title chrome.<function> <id>` and `chrome.<function> <id>` (`tab_item`, `session_item`); `route.open`; `route.link`; `tab_title`; `window_title`; `status`; each `tern.on` event name (`window_start`, `focus`, …); `timer`; `process`; `fetch` |
 
 So a `view` that trips stops rendering every block of that type while it is
 paused, and one slow timer callback holds all of the plugin's timer
