@@ -376,6 +376,60 @@ fn sheets_replace_and_drop() {
 }
 
 #[test]
+fn dropping_a_program_sheet_does_not_compare_every_rule_pair() {
+	use std::fmt::Write as _;
+
+	const PANES: usize = 32;
+	const RULES: usize = 256;
+	let mut css = String::new();
+	for i in 0..RULES {
+		writeln!(css, ".row-{i} {{ width: 23px }}").unwrap();
+	}
+
+	let mut doc = doc_with(".row-0 { width: 19px }");
+	for i in 0..PANES {
+		let pane = format!("pane-{i}");
+		assert!(doc.replace_scoped_sheet(&pane, &css, &pane).is_empty());
+	}
+	let body = doc.body();
+	let first = el(&mut doc, body, Tag::Div, "");
+	let last = el(&mut doc, body, Tag::Div, "");
+	doc.set_attr(first, "data-scope", "pane-0");
+	doc.set_attr(last, "data-scope", format!("pane-{}", PANES - 1));
+	let removed = el(&mut doc, first, Tag::Div, "row-0");
+	let kept = el(&mut doc, last, Tag::Div, "row-0");
+	assert_eq!(px(&style(&mut doc, removed), Property::Width), 23.0);
+	assert_eq!(px(&style(&mut doc, kept), Property::Width), 23.0);
+
+	super::sheet::SHEET_REMOVAL_CHECKS.set(0);
+	assert_eq!(doc.remove_sheet("pane-0"), 1);
+	let checks = super::sheet::SHEET_REMOVAL_CHECKS.get();
+	assert_eq!(px(&style(&mut doc, removed), Property::Width), 19.0);
+	assert_eq!(px(&style(&mut doc, kept), Property::Width), 23.0);
+	assert!(checks <= 2 * PANES * RULES, "removing one sheet made {checks} identity checks");
+}
+
+#[test]
+fn removing_sheets_with_the_same_name_preserves_intervening_sheets() {
+	let mut doc = doc_with(".row { width: 20px; height: 21px }");
+	doc.add_sheet("drop.css", ".row { width: 24px }");
+	doc.add_sheet("keep.css", ".row { width: 25px }");
+	doc.add_sheet("drop.css", ".row { height: 26px }");
+	let body = doc.body();
+	let row = el(&mut doc, body, Tag::Div, "row");
+	let before = style(&mut doc, row);
+	assert_eq!(px(&before, Property::Width), 25.0);
+	assert_eq!(px(&before, Property::Height), 26.0);
+
+	assert_eq!(doc.remove_sheet("drop.css"), 2);
+	let after = style(&mut doc, row);
+	assert_eq!(px(&after, Property::Width), 25.0);
+	assert_eq!(px(&after, Property::Height), 21.0);
+	doc.remove_sheet("keep.css");
+	assert_eq!(px(&style(&mut doc, row), Property::Width), 20.0);
+}
+
+#[test]
 fn wide_nested_selector_list_keeps_specificity_across_reload() {
 	// Each `&` expands to 256 parents. Only the last group, past index
 	// 65535, can beat the later ID rule: even the div inherits #other's

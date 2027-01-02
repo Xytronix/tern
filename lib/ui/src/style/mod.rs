@@ -81,7 +81,7 @@ use self::{
 		ActiveSubject, AncestorDeps, Bloom, Feature, Finder, HasChange, HasReach, Placement, STATES,
 		activate_subjects, element_bounds, matches_any, push_subject, reach_below, subject_classes,
 	},
-	sheet::{Matched, Rule, RuleIndex, SheetRecord},
+	sheet::{Matched, RuleIndex, SheetRecord},
 };
 pub(crate) use self::{
 	cascade::{departs_undeclared, undeclared_style, zoom_lengths},
@@ -1087,8 +1087,7 @@ impl Styles {
 		removed
 	}
 
-	/// Drops the rules of `removed` sheets from the index and the
-	/// `@keyframes` they introduced.
+	/// Drops the rules and `@keyframes` of `removed` sheets.
 	fn forget(&mut self, removed: &[SheetRecord]) {
 		if removed.is_empty() {
 			return;
@@ -1096,10 +1095,6 @@ impl Styles {
 		for key in removed.iter().filter_map(SheetRecord::component_key) {
 			self.component_sheets.remove(&key);
 		}
-		let rules: Vec<Rc<Rule>> = removed
-			.iter()
-			.flat_map(|s| s.rules.iter().cloned())
-			.collect();
 		for old in removed.iter().flat_map(|s| &s.keyframes) {
 			if let Some(active) = self.keyframes.get_mut(old.block.name.as_str())
 				&& Rc::ptr_eq(active, old)
@@ -1117,8 +1112,8 @@ impl Styles {
 				}
 			}
 		}
-		self.index.remove_rules(&rules);
-		if rules.iter().any(|rule| {
+		self.index.remove_sheets(removed);
+		if removed.iter().flat_map(|sheet| &sheet.rules).any(|rule| {
 			rule
 				.selectors
 				.iter()
