@@ -631,6 +631,11 @@ impl PhoneHost {
 
 	/// The daemon answers a sync of tab `at`'s pane with its whole screen.
 	fn send_screen(&mut self, at: usize) {
+		self.send_screen_of(at, &editing_chat(60));
+	}
+
+	/// [`Self::send_screen`], the program showing `screen`.
+	fn send_screen_of(&mut self, at: usize, screen: &stencil_term::Screen) {
 		let pane = Self::native(self.panes[at]);
 		self.client.hear(wire::Reply::Snapshot {
 			pane,
@@ -638,7 +643,7 @@ impl PhoneHost {
 			rows: 24,
 			exited: None,
 			keep_open: false,
-			screen: bytes::Bytes::from(editing_chat(60).save_live()),
+			screen: bytes::Bytes::from(screen.save_live()),
 			instance: 1,
 			restart_id: 0,
 		});
@@ -881,6 +886,162 @@ fn touch_client(width: f32) -> Tern {
 		.unwrap();
 	play(&mut app);
 	app
+}
+
+const WORKING: &[u8] = b"\x1b]7501;state=working:app=omp\x07";
+const DONE: &[u8] = b"\x1b]7501;state=done:app=omp\x07";
+
+impl PhoneHost {
+	/// Stops tab `at`'s chat as a plugin does.
+	fn stop(&mut self, at: usize) -> Result<(), String> {
+		crate::plugins::ops::agents::interrupt(&mut self.app, self.panes[at])
+	}
+
+	/// The bytes tab `at`'s program was sent.
+	fn typed(&self, at: usize) -> Vec<u8> {
+		let pane = Self::native(self.panes[at]);
+		let sent = self.sent.lock();
+		let bytes = sent.iter().filter_map(|request| match request {
+			wire::Request::Input { pane: p, bytes } if *p == pane => Some(&bytes[..]),
+			_ => None,
+		});
+		bytes.collect::<Vec<_>>().concat()
+	}
+
+	/// The actions and prompts tab `at`'s program was sent, and never a
+	/// Ctrl-C, on which omp clears its draft.
+	fn told(&self, at: usize) -> Vec<serde_json::Value> {
+		let typed = self.typed(at);
+		assert!(!typed.contains(&0x03), "omp clears its draft on Ctrl-C");
+		let mut events = captured_events(&typed);
+		events.retain(|event| event["ev"] == "action" || event["ev"] == "send");
+		events
+	}
+}
+
+/// An omp chat held only as its outline is sent what its composer's Stop
+/// sends, as omp itself names the composer (a recording of it).
+#[test]
+fn stopping_an_outlined_chat_on_a_phone_sends_its_composers_stop() {
+	let recording = include_str!("../../../goldens/fixtures/omp-ask.jsonl");
+	// Without its last line, which closes the chat.
+	let recording = &recording[..recording.trim_end().rfind('\n').expect("lines")];
+	let mut chat = surface_screen();
+	chat.feed(&crate::view::surface::recorded(recording));
+	let mut phone = PhoneHost::new();
+	phone.show(1, 100.0);
+	phone.send_screen_of(1, &chat);
+	assert!(!phone.outlined()[1], "on screen");
+	phone.stop(1).expect("stopped");
+	let stop = phone.told(1);
+	assert_eq!(stop.len(), 1);
+
+	phone.show(0, 200.0);
+	outlast(&mut phone.app, 200.0);
+	assert!(phone.outlined()[1], "out of sight");
+	phone.sent.lock().clear();
+	phone.stop(1).expect("stopped");
+	assert_eq!(phone.told(1), stop);
+}
+
+/// While a full-screen page of omp covers the chat, omp hears no stop for it:
+/// its outline gets the Ctrl-C that closes the page.
+#[test]
+fn stopping_an_outlined_omp_page_on_a_phone_sends_ctrl_c() {
+	for recording in [
+		include_str!("../../../goldens/fixtures/omp-app-git.jsonl"),
+		include_str!("../../../goldens/fixtures/omp-rewind.jsonl"),
+	] {
+		// Without the lines that close the page and the session beneath it.
+		let open = recording.split_inclusive('\n');
+		let open: String = open
+			.filter(|line| !line.contains(r#""verb":"x""#))
+			.collect();
+		let mut page = editing_chat(1);
+		page.feed(&crate::view::surface::recorded(&open));
+		let mut phone = PhoneHost::new();
+		phone.show(1, 100.0);
+		phone.send_screen_of(1, &page);
+		phone.show(0, 200.0);
+		outlast(&mut phone.app, 200.0);
+		assert!(phone.outlined()[1], "out of sight");
+		phone.sent.lock().clear();
+		phone.stop(1).expect("stopped");
+		assert_eq!(phone.typed(1), b"\x03");
+	}
+}
+
+/// A screen surface omp draws in place of its chat (a subagent's) is no page:
+/// it has the composer, and its outline is sent the composer's stop.
+#[test]
+fn stopping_an_outlined_stand_in_on_a_phone_sends_its_composers_stop() {
+	let mut phone = PhoneHost::new();
+	phone.output(
+		1,
+		b"\x1b_tsp;o;{\"id\":\"s2\",\"mode\":\"screen\",\"inline\":true,\"role\":\"omp.session\"}\x1b\\",
+	);
+	assert!(phone.outlined()[1]);
+	phone.sent.lock().clear();
+	phone.stop(1).expect("stopped");
+	let stop = phone.told(1);
+	assert!(
+		matches!(&stop[..], [only] if only["sf"] == "s2" && only["act"] == "interrupt"),
+		"{stop:?}"
+	);
+}
+
+/// The stop goes out as it is asked: nothing waits for the chat's screen that
+/// could reach a turn begun since, and a prompt asked next comes after it.
+#[test]
+fn stopping_an_outlined_chat_on_a_phone_spares_a_later_turn() {
+	let mut phone = PhoneHost::new();
+	let mut screen = editing_chat(60);
+	let sendable =
+		serde_json::json!({"sf": "s1", "s": 2, "ops": [["set", "ed", {"sendable": true}]]});
+	screen.feed(format!("\x1b_tsp;f;{sendable}\x1b\\").as_bytes());
+	screen.feed(WORKING);
+	for (at, asked_in) in [(1, WORKING), (2, DONE)] {
+		phone.output(at, asked_in);
+		assert!(phone.outlined()[at]);
+		phone.sent.lock().clear();
+		phone.stop(at).expect("stopped");
+		let stop = phone.told(at);
+		assert!(matches!(&stop[..], [only] if only["act"] == "interrupt"), "{stop:?}");
+
+		phone.output(at, DONE);
+		phone.output(at, WORKING);
+		let pane = phone.panes[at];
+		crate::plugins::ops::agents::ask(&mut phone.app, pane, "instead", false).expect("queued");
+		phone.app.session.poll();
+		phone.send_screen_of(at, &screen);
+		phone.app.session.poll();
+		let told = phone.told(at);
+		assert!(!phone.outlined()[at], "its screen came");
+		assert_eq!(told[..1], stop);
+		assert!(matches!(&told[1..], [only] if only["text"] == "instead"), "{told:?}");
+	}
+}
+
+/// A lost link keeps what is typed until it is back: a stop it kept could
+/// reach a later turn, so it fails instead.
+#[test]
+fn stopping_an_outlined_chat_on_a_phone_fails_without_its_link() {
+	use crate::daemon::client::LinkState;
+
+	let mut phone = PhoneHost::new();
+	phone.output(1, WORKING);
+	assert!(phone.outlined()[1]);
+	phone.sent.lock().clear();
+	let lost = LinkState::Reconnecting { attempt: 1, error: String::new() };
+	for link in [LinkState::Stalled, lost] {
+		phone.app.session.hear_link(link);
+		assert!(phone.stop(1).is_err());
+	}
+	phone.app.session.hear_link(LinkState::Connected);
+	phone.app.session.poll();
+	assert!(phone.told(1).is_empty());
+	phone.stop(1).expect("stopped");
+	assert_eq!(phone.told(1).len(), 1);
 }
 
 /// Puts a played program ([`feed`]) in place of the focused pane's shell and

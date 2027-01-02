@@ -1543,6 +1543,13 @@ pub(crate) mod tests {
 		assert_eq!(*dialect_input.lock(), b"\x03");
 		assert_eq!(*plain_input.lock(), b"\x03");
 
+		// So does one held only as its outline.
+		dialect_input.lock().clear();
+		let term = app.session.pane_mut(dialect).unwrap().term.as_mut();
+		term.unwrap().screen_mut().outline();
+		ops::interrupt(&mut app, dialect).expect("interrupted");
+		assert_eq!(*dialect_input.lock(), b"\x03");
+
 		app.session.pane_mut(omp).unwrap().exited = Some(0);
 		omp_input.lock().clear();
 		assert!(ops::interrupt(&mut app, omp).is_err());

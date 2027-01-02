@@ -1725,6 +1725,13 @@ fn shell_titles_that_restate_the_directory_fall_back_to_its_name() {
 	assert_eq!(label(&mut s, ""), "fish");
 }
 
+impl Session {
+	/// Takes this machine's link news (the view's tests).
+	pub(crate) fn hear_link(&mut self, link: crate::daemon::client::LinkState) {
+		self.link_changed(hosts::LOCAL, link);
+	}
+}
+
 /// The far end of a pane whose output the test plays (here, and in the
 /// view's tests): input goes nowhere.
 pub struct Played;

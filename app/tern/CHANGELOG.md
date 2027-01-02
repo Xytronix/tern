@@ -15,6 +15,8 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- A plugin or Carly stopping an omp chat that was out of sight on a phone cleared your unsent draft instead of stopping the turn
+
 #### Windows
 
 - Files, Git status, themes and plugins did not notice a file edited in place

@@ -688,7 +688,9 @@ pub fn try_ask(
 ///
 /// # Errors
 ///
-/// An agent that runs no program.
+/// An agent that runs no program, or an omp held only as its outline
+/// ([`Pane::outlined`]) while its host does not answer: the link would keep
+/// the stop, and hand it to whichever turn runs once it is back.
 pub fn interrupt(app: &mut Tern, id: u64) -> Result<(), String> {
 	let pane = app
 		.session
@@ -699,6 +701,9 @@ pub fn interrupt(app: &mut Tern, id: u64) -> Result<(), String> {
 		})?;
 	let stop = omp_stop(pane);
 	let term = pane.term.as_mut().expect("a running program");
+	if stop.is_some() && term.input_held() && term.screen().is_outline() {
+		return Err(stencil_i18n::tr!("cli.session_hosts.the_host_is_not_connected").into_owned());
+	}
 	match stop {
 		Some(event) => term.respond(|screen| screen.surface_event(&event)),
 		None => term.write(b"\x03"),
@@ -706,16 +711,30 @@ pub fn interrupt(app: &mut Tern, id: u64) -> Result<(), String> {
 	Ok(())
 }
 
-/// The event omp's Stop sends, while `pane` runs omp and shows its composer.
+/// The id omp gives its composer's node (since 19.7.0; one that knows no node
+/// by it ignores the event). An outline holds no document to find it in.
+const OMP_COMPOSER: &str = "dock/composer/composer";
+
+/// The event omp's Stop sends, while `pane` runs omp and shows its composer,
+/// or is only the outline of its chat. A page omp covers the chat with (`/git`,
+/// its rewind) hears no Stop for it: omp closes the page on Ctrl-C.
 fn omp_stop(pane: &Pane) -> Option<Json> {
-	if pane.term.as_ref()?.screen().surfaces().app() != Some("omp") {
+	let screen = pane.term.as_ref()?.screen();
+	if screen.surfaces().app() != Some("omp") {
 		return None;
 	}
 	let surface = chat(pane).filter(|surface| surface.listens())?;
-	let doc = surface.doc();
-	let composer = find(doc, doc.get("dock")?, &|node| part::composer(node) == Some("composer"))?;
+	let composer = if screen.is_outline() {
+		if screen.surfaces().page().is_some() {
+			return None;
+		}
+		OMP_COMPOSER
+	} else {
+		let doc = surface.doc();
+		find(doc, doc.get("dock")?, &|node| part::composer(node) == Some("composer"))?.id()
+	};
 	Some(json!({
-		"ev": "action", "sf": surface.id(), "id": composer.id(), "act": "interrupt",
+		"ev": "action", "sf": surface.id(), "id": composer, "act": "interrupt",
 	}))
 }
 
