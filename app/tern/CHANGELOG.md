@@ -347,6 +347,7 @@ versions (`src/changelog.rs`).
 - Spotlight totals beside "Worked for" and on a step's line no longer count tokens that held-out results only would have saved
 - A long draft with many words marked as misspelled could freeze the window whenever its chat was on screen, also after a restart
 - A very long run of thoughts in a chat could slow or freeze the window with each new message
+- A change to a long text of many styled pieces in an omp chat could freeze the window for seconds
 - In a long bash command an agent runs, selected text was deselected and indented lines jumped to the left edge once the command passed 32 lines
 - A code block indented slightly under a list in a reply lost the lines after its first blank line
 - Chats of other programs that call themselves omp offered omp-only actions such as Copy link to chat

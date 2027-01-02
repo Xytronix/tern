@@ -2832,8 +2832,9 @@ fn has_event(doc: &mut Document, node: NodeId, event: HasEvent, index: Option<us
 /// here. State alone cannot change those groups. An inserted element, or one
 /// under another parent than at the last run, is new where it stands and
 /// matched nothing there before (a leaving one is recorded as standing
-/// nowhere); groups read before the sheets' arguments changed count as
-/// every group.
+/// nowhere). Once the sheets' arguments changed, the groups read before
+/// count as every group for a changed element and as its present ones for a
+/// leaving one, which has not changed since or it would have been seen.
 ///
 /// An element never styled that comes in under a parent outside such a
 /// tree roots one until the next style walk ([`HasSeen::fresh`]): changes
@@ -2861,15 +2862,14 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 	let (generation, groups) = doc.styles.deps.has_groups(doc, node);
 	// One never observed did not come: what it matched here is not known.
 	let came = event == HasEvent::Entered || seen.parent.is_some_and(|p| Some(p) != parent);
-	// A sheet may introduce the first `:has()` after the tree was built.
-	// Without a previous observation, only an actual insertion is known
-	// to have matched nothing at this position.
-	let before = if event != HasEvent::Entered && seen.generation != generation {
-		u32::MAX
-	} else if came {
-		0
-	} else {
-		seen.groups
+	let before = match event {
+		// A sheet brought new arguments after the element was last seen. What
+		// it matched before a change is not known, but a leaving element would
+		// have been seen changing: it matches what it did all along.
+		HasEvent::Changed if seen.generation != generation => u32::MAX,
+		HasEvent::Leaving if seen.generation != generation => groups,
+		_ if came => 0,
+		_ => seen.groups,
 	};
 	let stands = if event == HasEvent::Leaving {
 		None

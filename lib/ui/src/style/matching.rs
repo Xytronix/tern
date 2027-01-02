@@ -4396,6 +4396,9 @@ const fn is_element_sibling(node: &Node) -> bool {
 thread_local! {
 	/// Child list entries [`sibling_index`] scanned on this thread.
 	pub(super) static SIBLINGS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+	/// Earlier siblings [`AncestorDeps::has_anchors`] tested as anchors on
+	/// this thread.
+	pub(super) static HAS_SIBLINGS_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The elements of `siblings`, the part of a child list from index `start`

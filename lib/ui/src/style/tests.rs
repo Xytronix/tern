@@ -6886,6 +6886,50 @@ fn a_state_older_than_the_first_has_rule_still_clears_it() {
 	assert_eq!(red(&mut doc, row), 1);
 }
 
+/// A sheet with a new `:has()` argument starts a new generation of the
+/// argument groups. Rows that stood there before it and leave still search
+/// the anchors before them only for the arguments they match.
+#[test]
+fn rows_older_than_a_has_rule_leave_without_searching_every_sibling() {
+	const COUNT: usize = 400;
+	for moved in [false, true] {
+		let mut doc = doc_with(
+			".row{color:rgb(1,0,0)}
+			.row:has(~ .mark){color:rgb(2,0,0)}",
+		);
+		let body = doc.body();
+		let list = el(&mut doc, body, Tag::Div, "");
+		let rows: Vec<NodeId> = (0..COUNT)
+			.map(|_| el(&mut doc, list, Tag::Div, "row"))
+			.collect();
+		let mark = el(&mut doc, list, Tag::Div, "mark late");
+		let first = |doc: &mut Document| {
+			(red(doc, rows[0]), px(&doc.nodes[rows[0]].style.computed, Property::MarginLeft))
+		};
+		restyle(&mut doc);
+		doc.add_sheet("late.css", ".row:has(~ .late){margin-left:3px}");
+		restyle(&mut doc);
+		assert_eq!(first(&mut doc), (2, 3.0));
+
+		super::matching::HAS_SIBLINGS_TESTED.set(0);
+		for &row in rows[1..].iter().rev() {
+			if moved {
+				doc.lift(row);
+				doc.insert_before(list, row, Some(mark));
+			} else {
+				doc.remove(row);
+			}
+		}
+		let tested = super::matching::HAS_SIBLINGS_TESTED.get();
+		assert!(tested <= 4 * COUNT, "moved: {moved}, {COUNT} rows tested {tested} siblings");
+
+		// The one that does match an argument still ends the match it made.
+		doc.remove(mark);
+		restyle(&mut doc);
+		assert_eq!(first(&mut doc), (1, 0.0), "moved: {moved}");
+	}
+}
+
 /// `+ *` is tested on every element, so finding the sibling before one must
 /// not read the child list again for each: a paragraph of many inline runs
 /// restyles in time linear in them.
