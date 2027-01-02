@@ -573,6 +573,32 @@ fn a_tap_beside_the_menu_only_drops_the_selection_and_a_pan_keeps_it() {
 	assert!(chat.copied().is_some(), "the next one does");
 }
 
+/// The dashes at the chat's edge are beside the menu too.
+#[test]
+fn a_tap_on_the_dashes_beside_the_menu_only_drops_the_selection() {
+	let main: Vec<Value> = (0..12)
+		.flat_map(|i| {
+			let reply = format!("Step {i} is merged.\n\n{}", "It went well.\n\n".repeat(6));
+			[("prompt", format!("u{i}"), format!("ask {i}")), ("reply", format!("r{i}"), reply)]
+		})
+		.map(|(part, id, text)| {
+			json!({"id": id, "k": "col", "p": {"chatPart": part}, "c": [
+				{"id": format!("{id}.t"), "k": "md", "p": {"text": text}},
+			]})
+		})
+		.collect();
+	let mut chat = Chat::of("agent.session", &Value::Array(main));
+	let at = chat.word("r11", "merged");
+	chat.hold(at);
+	chat.pan(60.0);
+	assert_eq!((chat.selected().as_str(), chat.pill()), ("merged", true));
+	chat.tap(".tv-bar.marked.on");
+	assert_eq!((chat.selected(), chat.count(".ts-menu")), (String::new(), 0));
+	assert_eq!(chat.count(".ps-sheet"), 0, "the tap opens nothing");
+	chat.tap(".tv-bar.marked.on");
+	assert_eq!(chat.count(".ps-sheet"), 1, "the next one does");
+}
+
 /// A press on the chat's grid beside what the program drew there, such as in
 /// its padding or under a short chat, is one on the chat too: a pan from there
 /// keeps the selection, and a tap drops it as it lifts, the keys staying where

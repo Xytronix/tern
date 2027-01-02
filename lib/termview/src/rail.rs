@@ -156,7 +156,8 @@ pub fn moved(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 
 /// The finger lifted (true: it was one on the rail): a scrub hides the knob, a
 /// tap asks for the list of prompts on a phone ([`TermAction::Prompts`]), and
-/// elsewhere one on a tick glides to its mark.
+/// elsewhere one on a tick glides to its mark. A tap whose lift the host
+/// prevented does neither.
 pub fn up(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 	let mut handled = false;
 	lend(doc, root, |grid, doc, term| {
@@ -165,7 +166,7 @@ pub fn up(doc: &mut Document, root: NodeId, ev: &Event) -> bool {
 		};
 		handled = true;
 		// A tap lifts while the hold still waits.
-		let tap = finger.timer.is_some();
+		let tap = finger.timer.is_some() && !ev.is_prevented();
 		if let Some(timer) = finger.timer {
 			doc.cancel_timer_for(root, timer);
 		}

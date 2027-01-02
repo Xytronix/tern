@@ -258,11 +258,17 @@ fn panned(doc: &mut Document) {
 
 /// The finger [`press`] noted lifted: a tap when it stayed in place and
 /// selected nothing. The transcript pans by moves of its own, so a pan ends
-/// here too.
+/// here too. With the menu in sight the tap does no more than that: what acts
+/// on the lift itself (the scrollbar's dashes) sees it prevented.
 fn lift(doc: &mut Document, ev: &mut Event) {
 	stray(doc, ev);
 	let body = doc.body();
-	if ev.button == PointerButton::Primary && doc.take_state::<Outside>(body).is_some() {
+	if ev.button == PointerButton::Primary
+		&& let Some(Outside { unseen, .. }) = doc.take_state::<Outside>(body)
+	{
+		if unseen.is_none() {
+			ev.prevent();
+		}
 		drop_selection(doc);
 	}
 }
