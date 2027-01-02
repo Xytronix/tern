@@ -303,8 +303,9 @@ pub trait Device<B: Backend>: Threaded + Debug + 'static {
 	#[cfg(native)]
 	fn keep_pipelines(&self) {}
 
-	/// Whether the device is gone: its driver removed or reset it. Every
-	/// call still returns, doing nothing.
+	/// Whether the device is known to be gone: its driver removed or reset
+	/// it. Every call still returns, doing nothing. The UI thread asks every
+	/// frame: never waits for the driver.
 	fn lost(&self) -> bool;
 
 	/// Why the system removed the device, where the API says.

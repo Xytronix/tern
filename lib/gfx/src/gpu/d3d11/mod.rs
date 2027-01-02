@@ -68,7 +68,10 @@
 //!   same format and size.
 //! - **Device removal**, from whatever call reports it, marks the device lost
 //!   with the reason the system gives and raises it once as a fault; every
-//!   later call returns doing nothing.
+//!   later call returns doing nothing. Asking whether the device is lost never
+//!   waits for the driver, which can hold the answer back for seconds while it
+//!   resets: it reads what is known and has a pool thread ask the system, at
+//!   most once a second.
 //!
 //! [`Immediate`]: context::Immediate
 
