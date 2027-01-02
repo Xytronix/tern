@@ -6,7 +6,7 @@
 -- Budgets: every call into a plugin may run 2 s of Lua in the host half, 50 ms in the
 -- window half and 4 ms in chrome formatters and `available`; native calls (the `cx` API,
 -- `tern.fs`, `tern.kv`, starting a process, `require`'s compile) don't count, but a call
--- may take at most ten budgets of wall time with them. A call past either raises
+-- has ten budgets of CPU time and 100 of wall time (capped at 500 ms in windows). A trip raises
 -- `tern: <hook> exceeded <n> ms` and pauses that hook (every timer callback, say): 5 s, doubling
 -- for each trip within 10 min of the last pause's end, up to 5 min; due timer, process and fetch
 -- callbacks wait for the pause to end. Window halves hear `tern.on("budget")` as hooks pause and

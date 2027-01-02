@@ -354,7 +354,7 @@ versions (`src/changelog.rs`).
 
 #### Carly
 
-- Long Carly conversations could reopen empty after a restart with “RPC response exceeded the transport limit”.
+- Long Carly conversations could reopen empty after a restart with “RPC response exceeded the transport limit”
 
 #### Tabs
 
@@ -423,9 +423,7 @@ versions (`src/changelog.rs`).
 
 - Signing in to a site through a popup, such as Sign in with Google, did not finish in browser blocks
 - Pinching on a touchpad didn't change the text size (fixed for Windows 11 24H2 and later)
-- Tern could freeze when you closed a folder or read-only database another program was writing to, when the graphics driver reset while a new window was opening, or while Windows was slow to list the displays
-- Tern could freeze when you closed a folder or read-only database another program was writing to, when a window changed size while the graphics driver was busy, or when the driver reset while a new window was opening
-- Tern could freeze when you closed a folder or read-only database another program was writing to, or when the graphics driver reset
+- Tern could freeze when you closed a folder or read-only database another program was writing to, when a window changed size while the graphics driver was busy, when the driver reset, or while Windows was slow to list the displays
 - Running an external formatter could briefly open a console window
 - The task manager could show 0% GPU for every process after more programs started using the GPU
 - Open in terminal during SSH setup could fail to start in PowerShell
