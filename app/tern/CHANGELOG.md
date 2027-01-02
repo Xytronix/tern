@@ -216,6 +216,7 @@ versions (`src/changelog.rs`).
 - Resizing a window drawn with OpenGL could freeze Tern while the graphics driver was slow to show a frame (Linux, Windows, Android)
 - The window could freeze while Tern built its own view of a command's long output, such as `go build`, `mypy` or `brew list` printing very long lines
 - Windows could stutter as a pane went to sleep, closed or failed to start, or as an image arrived in a chat
+- The window could freeze when you opened a tab with a hibernated chat, or scrolled up in one, while the disk was slow to read its images
 - A file reopened while still opening, or opened just as another window closed it, could stay empty, stop updating or no longer save what you typed
 - Zooming or changing a setting could undo unrelated changes made in `settings.json` or from the tray, and another window could undo resizing the Files pane
 - Full-screen windows on macOS and Windows came back from an update or restart out of full screen, sometimes on another display and too large to move; windows also no longer jump from the default position when their saved one is ready at launch
