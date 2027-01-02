@@ -226,6 +226,7 @@ versions (`src/changelog.rs`).
 - On Linux, Android and BSD, the window could freeze while loading a font for a character your chosen fonts don't cover
 - Terminal programs that listen for keys being let go, such as games, never heard it, nor repeats, bare Shift, Ctrl and Alt, or the keypad's own keys
 - Clicks and drags landed left of the pointer in terminal programs that read the mouse in pixels, and letting go of one of two held buttons could leave the other down
+- With translucent panes, earlier terminal output could show through native apps such as omp and the status line in tmux
 - Terminal programs could skip text when changing its formatting across lines or change text outside the scrolling area
 - Keys typed just after a terminal paste could reach the shell before the pasted text, and pasting and running several commands at once in fish could print an error
 - Tab completion could insert stray text on the command line in Git Bash or when a phone and computer shared a terminal
