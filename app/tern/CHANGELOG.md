@@ -374,6 +374,7 @@ versions (`src/changelog.rs`).
 - The menu bar icon no longer shows a tooltip, which could get stuck on top of other apps on macOS 27; its menu still starts with what is running
 - Control-clicking an image in an omp chat also opened the viewer over the context menu
 - Saving a file on a network share (SMB) could fail with “Operation not supported (os error 45)”
+- The window could freeze for seconds on a busy Mac, for example when it moved to a display with another resolution
 
 #### Windows
 
