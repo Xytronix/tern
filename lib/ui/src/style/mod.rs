@@ -2901,8 +2901,10 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 			doc.styles.deps.has_context(n)
 		}
 	};
+	// What waits on a root changed in place goes on waiting.
+	let pending = seen.pending.filter(|_| tree == Some(node));
 	doc.nodes[node].style.cache.has_seen =
-		HasSeen { parent: stands, generation, groups, fresh, root, pending: None };
+		HasSeen { parent: stands, generation, groups, fresh, root, pending };
 	let Some(tree) = tree else {
 		let change = HasChange {
 			groups: before | groups,
@@ -2932,27 +2934,100 @@ fn invalidate_has(doc: &mut Document, node: NodeId, event: HasEvent, index: Opti
 	}
 }
 
+/// Whether `node` roots a tree built since the last style walk, whose `epoch`
+/// this is ([`HasSeen::fresh`]): all of it matches anew in the next one.
+fn roots_fresh_tree(doc: &Document, node: NodeId, epoch: u64) -> bool {
+	let seen = &doc.nodes[node].style.cache.has_seen;
+	seen.fresh == epoch && seen.root == node
+}
+
+/// Hands the changes waiting on `roots` to the outermost tree built since the
+/// last walk around each, adding its root when none waited there. A tree
+/// filled off the document roots each branch by itself, as nothing around it
+/// has come in yet.
+fn merge_nested_has_changes(doc: &mut Document, roots: &mut Vec<NodeId>, epoch: u64) {
+	for i in 0..roots.len() {
+		let root = roots[i];
+		if !doc.contains(root) {
+			continue;
+		}
+		let outer = doc
+			.inclusive_ancestors(root)
+			.take_while(|&id| doc.nodes[id].style.cache.has_seen.fresh == epoch)
+			.last();
+		let Some(outer) = outer.filter(|&id| id != root && roots_fresh_tree(doc, id, epoch)) else {
+			continue;
+		};
+		let Some(groups) = doc.nodes[root].style.cache.has_seen.pending.take() else {
+			continue;
+		};
+		let pending = &mut doc.nodes[outer].style.cache.has_seen.pending;
+		if pending.is_none() {
+			roots.push(outer);
+		}
+		*pending = Some(pending.unwrap_or(0) | groups);
+	}
+}
+
 /// Searches the anchors the changes inside each tree built since the last
 /// walk may flip, from its root ([`has_event`]); run before a walk or a path
 /// read consumes the marks. A root that left its place since searched then,
 /// with everything below it.
+///
+/// Such trees side by side search once, from the first of them: it stands no
+/// further from an anchor before them than the others do, and those among
+/// them match anew. Otherwise each item of a long list mounted at once would
+/// go through all the items before it.
 fn flush_has_changes(doc: &mut Document) {
 	if doc.styles.has_pending.is_empty() {
 		return;
 	}
 	let epoch = doc.styles.has_epoch;
-	for root in std::mem::take(&mut doc.styles.has_pending) {
-		if !doc.contains(root) {
-			continue;
-		}
-		let seen = &mut doc.nodes[root].style.cache.has_seen;
-		let Some(groups) = seen.pending.take() else {
-			continue;
+	let mut roots = std::mem::take(&mut doc.styles.has_pending);
+	merge_nested_has_changes(doc, &mut roots, epoch);
+	let mut placed: Vec<(NodeId, NodeId)> = roots
+		.into_iter()
+		.filter(|&root| doc.contains(root) && roots_fresh_tree(doc, root, epoch))
+		.filter_map(|root| {
+			let n = &doc.nodes[root];
+			n.style.cache.has_seen.pending?;
+			Some((n.parent?, root))
+		})
+		.collect();
+	placed.sort_unstable();
+	// The root to search from, the argument groups and whether a context
+	// compound of an argument matches a root.
+	let mut searches: SmallVec<[(NodeId, (u32, bool)); 4]> = SmallVec::new();
+	for list in placed.chunk_by(|a, b| a.0 == b.0) {
+		let (parent, only) = list[0];
+		let children = match list {
+			[_] => std::slice::from_ref(&only),
+			_ => doc.nodes[parent].children.as_slice(),
 		};
-		if seen.fresh != epoch || seen.root != root {
-			continue;
+		let mut first = None;
+		let mut waiting = None;
+		for &child in children {
+			let n = &doc.nodes[child];
+			if n.is_text() || n.pseudo.is_some() {
+				continue;
+			}
+			if !roots_fresh_tree(doc, child, epoch) {
+				searches.extend(first.take().zip(waiting.take()));
+				continue;
+			}
+			first.get_or_insert(child);
+			if let Some(groups) = n.style.cache.has_seen.pending {
+				let (all, context) = waiting.get_or_insert((0, false));
+				*all |= groups;
+				*context |= doc.styles.deps.has_context(n);
+			}
 		}
-		let context_changed = doc.styles.deps.has_context(&doc.nodes[root]);
+		searches.extend(first.zip(waiting));
+	}
+	for (_, root) in placed {
+		doc.nodes[root].style.cache.has_seen.pending = None;
+	}
+	for (root, (groups, context_changed)) in searches {
 		let change = HasChange { groups, states: None, subtree: false, index: None, context_changed };
 		apply_has_change(doc, root, change);
 	}

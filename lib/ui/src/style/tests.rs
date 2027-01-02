@@ -2796,6 +2796,23 @@ fn has_follows_trees_built_in_place() {
 	assert_eq!(px(&style(&mut doc, boxed), Property::MarginTop), 3.0);
 }
 
+/// A class given to the root of a tree built in place keeps what changed
+/// inside the tree before.
+#[test]
+fn has_follows_a_new_trees_contents_when_its_root_changes_after() {
+	let mut doc = doc_with(".card:has(.x){margin-left:1px} .slot:has(> .y){margin-top:1px}");
+	let body = doc.body();
+	let card = el(&mut doc, body, Tag::Div, "card");
+	let slot = el(&mut doc, card, Tag::Div, "slot");
+	restyle(&mut doc);
+	let root = el(&mut doc, slot, Tag::Div, "");
+	let inner = el(&mut doc, root, Tag::Span, "");
+	doc.add_class(inner, "x");
+	doc.add_class(root, "y");
+	assert_eq!(px(&style(&mut doc, slot), Property::MarginTop), 1.0, "the root's class");
+	assert_eq!(px(&style(&mut doc, card), Property::MarginLeft), 1.0, "the class inside it");
+}
+
 #[test]
 fn a_context_inside_has_reaches_anchors_below_it() {
 	let mut doc = doc_with(".box:has(:is(.ctx .x)){margin-left:1px}");
@@ -5940,6 +5957,107 @@ fn has_far_sibling_invalidation_skips_unrelated_and_matches_full_restyle() {
 	shift_doc.remove(mid);
 	shift_doc.remove(end);
 	assert_matches_full(&mut shift_doc, &shift_rows, "mid and end removed");
+}
+
+/// The rows of a list mounted at once do not each search the rows before them
+/// for `:has(~ …)` anchors, whether the list fills off the document or in it.
+#[test]
+fn rows_mounted_together_search_earlier_has_anchors_once() {
+	const ROWS: usize = 400;
+	for in_place in [true, false] {
+		let mut doc = doc_with(".row:has(~ .slot .leaf){margin-left:3px}");
+		let body = doc.body();
+		let list = doc.create(Tag::Div);
+		if in_place {
+			doc.append(body, list);
+			restyle(&mut doc);
+		}
+		super::matching::HAS_SIBLINGS_TESTED.set(0);
+		let rows: Vec<NodeId> = (0..ROWS)
+			.map(|_| {
+				let row = doc.create(Tag::Div);
+				doc.append(list, row);
+				doc.add_class(row, "row");
+				doc.add_class(row, "slot");
+				el(&mut doc, row, Tag::Span, "leaf");
+				row
+			})
+			.collect();
+		if !in_place {
+			doc.append(body, list);
+		}
+		restyle(&mut doc);
+		let tested = super::matching::HAS_SIBLINGS_TESTED.get();
+		assert!(tested <= 8 * ROWS, "in place {in_place}: {ROWS} rows tested {tested} siblings");
+		let margin = |row: NodeId| px(&doc.nodes[row].style.computed, Property::MarginLeft);
+		assert_eq!(margin(rows[0]), 3.0);
+		assert_eq!(margin(rows[ROWS - 1]), 0.0, "nothing after the last row");
+	}
+}
+
+/// Trees that come in side by side between styled siblings still reach every
+/// anchor any one of them flips: beside them, around them, and through a
+/// context compound.
+#[test]
+fn trees_mounted_side_by_side_flip_the_styled_anchors_around_them() {
+	let css = ".row:has(~ * .far){margin-left:3px}
+		.row:has(+ * .near){margin-top:3px}
+		.list:has(.inner){margin-right:3px}
+		.row:has(:is(.ctx ~ * .y)){margin-bottom:3px}";
+	// What the second of three new rows between the styled ones holds or is.
+	for (row, leaf) in [("", "far"), ("", "near"), ("", "inner"), ("ctx", "")] {
+		// Filled where they stand, or inside a wrapper off the document.
+		for wrapped in [false, true] {
+			let mut doc = doc_with(css);
+			let body = doc.body();
+			let list = el(&mut doc, body, Tag::Div, "list");
+			let styled = [(); 4].map(|()| el(&mut doc, list, Tag::Div, "row"));
+			for row in styled {
+				el(&mut doc, row, Tag::Span, "y");
+			}
+			restyle(&mut doc);
+			for (at, before) in [(1, styled[1]), (3, styled[3])] {
+				for i in 0..3 {
+					let new = doc.create(Tag::Div);
+					if !wrapped {
+						doc.insert_before(list, new, Some(before));
+					}
+					let branch = el(&mut doc, new, Tag::Div, "");
+					let end = el(&mut doc, branch, Tag::Span, "");
+					// The first of the later run is what `+` sees.
+					if i == usize::from(at == 1) {
+						if !leaf.is_empty() {
+							doc.add_class(end, leaf);
+						}
+						if !row.is_empty() {
+							doc.add_class(new, row);
+						}
+					}
+					if wrapped {
+						doc.insert_before(list, new, Some(before));
+					}
+				}
+			}
+			let margins = |doc: &mut Document| {
+				restyle(doc);
+				styled.map(|row| {
+					let list = &doc.nodes[list].style.computed;
+					let row = &doc.nodes[row].style.computed;
+					[
+						px(row, Property::MarginLeft),
+						px(row, Property::MarginTop),
+						px(row, Property::MarginBottom),
+						px(list, Property::MarginRight),
+					]
+				})
+			};
+			let changed = margins(&mut doc);
+			assert_ne!(changed, [[0.0; 4]; 4], "row `{row}` leaf `{leaf}` flips an anchor");
+			doc.styles.full = true;
+			let full = margins(&mut doc);
+			assert_eq!(changed, full, "row `{row}` leaf `{leaf}` wrapped {wrapped}");
+		}
+	}
 }
 
 /// Removing large checklist sections must not invalidate earlier rows for
