@@ -85,6 +85,7 @@ impl App {
 				changed = true;
 			}
 		}
+		self.date_replay();
 		if changed && self.overlays.contains(Roster::KEY) {
 			self
 				.overlays
@@ -93,6 +94,26 @@ impl App {
 		self.refresh_log();
 		self.show_waiting();
 		self.sync_status(ui);
+	}
+
+	/// Gives the chat a load replayed its times and tokens once agy's store
+	/// told them, unless another session took its place.
+	fn date_replay(&mut self) {
+		let Some((session, records)) = &self.session.past else {
+			return;
+		};
+		let records = match records.try_recv() {
+			Ok(records) => records,
+			Err(flume::TryRecvError::Empty) => return,
+			Err(flume::TryRecvError::Disconnected) => Vec::new(),
+		};
+		if self.session.id.as_ref() == Some(session) {
+			// Another load may have set the chat aside meanwhile.
+			let transcript = self.session.kept.as_mut().unwrap_or(&mut self.transcript);
+			transcript.date_replay(&records);
+			self.screen.dirty = true;
+		}
+		self.session.past = None;
 	}
 
 	/// One event from the agent.
