@@ -2021,12 +2021,12 @@ impl State {
 				.wait_deadline(deadline);
 			match woke {
 				Ok(Wake::Msg(Ok(Msg::Stop) | Err(_))) => break,
-				Ok(Wake::Msg(Ok(msg))) => self.handle(msg, Instant::now()),
+				Ok(Wake::Msg(Ok(msg))) => self.handle(msg),
 				Ok(Wake::Lsp(Ok(ev))) => self.handle_lsp_event(ev),
 				Ok(Wake::Lsp(Err(_))) => {},
 				Err(flume::select::SelectError::Timeout) => {},
 			}
-			self.timers(Instant::now());
+			self.timers();
 		}
 		self.stop(rx);
 	}
@@ -2071,9 +2071,14 @@ impl State {
 			.min()
 	}
 
-	/// At `now`, compares the buffers whose changed file has rested, writes
-	/// due journals and notes, and drops expired buffers.
-	fn timers(&mut self, now: Instant) {
+	/// Compares the buffers whose changed file has rested, writes due
+	/// journals and notes, and drops expired buffers.
+	fn timers(&mut self) {
+		self.timers_at(Instant::now());
+	}
+
+	/// [`State::timers`] as of `now`.
+	fn timers_at(&mut self, now: Instant) {
 		let settled: Vec<u64> = self
 			.files
 			.iter()
@@ -2145,8 +2150,13 @@ impl State {
 		}
 	}
 
+	/// Applies one message.
+	fn handle(&mut self, msg: Msg) {
+		self.handle_at(msg, Instant::now());
+	}
+
 	/// Applies one message that came at `now`.
-	fn handle(&mut self, msg: Msg, now: Instant) {
+	fn handle_at(&mut self, msg: Msg, now: Instant) {
 		let _span = tracing::trace_span!("file_hub_message").entered();
 		match msg {
 			Msg::Join(conn, access, sink) => {
@@ -4606,9 +4616,7 @@ impl State {
 		self.pool.finish();
 		while let Ok(msg) = rx.try_recv() {
 			match msg {
-				Msg::Saved { .. } | Msg::Journaled { .. } | Msg::Loaded { .. } => {
-					self.handle(msg, Instant::now());
-				},
+				Msg::Saved { .. } | Msg::Journaled { .. } | Msg::Loaded { .. } => self.handle(msg),
 				_ => {},
 			}
 		}
@@ -5587,14 +5595,11 @@ mod tests {
 		let mut state =
 			State::new(flume::unbounded().0, Pool::start(1).unwrap(), None, None, Notes::new(None));
 		let (tx, replies) = flume::unbounded();
-		state.handle(
-			Msg::Join(
-				1,
-				Access::Edit,
-				Sink::Values(std::sync::Arc::new(move |r| tx.send(r).unwrap())),
-			),
-			std::time::Instant::now(),
-		);
+		state.handle(Msg::Join(
+			1,
+			Access::Edit,
+			Sink::Values(std::sync::Arc::new(move |r| tx.send(r).unwrap())),
+		));
 		let mut entry = Entry::new(path.clone(), Rope::new(), TextMeta::default());
 		entry.loading = Some(Vec::new());
 		state.files.insert(42, entry);
@@ -5636,7 +5641,7 @@ mod tests {
 		let mut state = State::new(tx, Pool::start(1).unwrap(), None, None, Notes::new(None));
 		let (tx, replies) = flume::unbounded();
 		let mut now = Instant::now();
-		state.handle(
+		state.handle_at(
 			Msg::Join(
 				1,
 				Access::Edit,
@@ -5647,16 +5652,20 @@ mod tests {
 		let mut entry = Entry::new(path.clone(), Rope::from("mine x\n"), TextMeta::default());
 		entry.disk = Some(write("x\n"));
 		entry.clean = None;
-		entry
-			.replicas
-			.push(Replica { id: 1, conn: Some(1), seq: 0 });
+		entry.replicas.push(Replica {
+			id:      1,
+			conn:    Some(1),
+			opening: None,
+			sent:    None,
+			seq:     0,
+		});
 		state.files.insert(42, entry);
 		state.paths.insert(path.clone(), 42);
 		// The disk states the window hears of when the hub looks at `now`.
 		let heard = |state: &mut State, now: Instant| -> Vec<Disk> {
-			state.timers(now);
+			state.timers_at(now);
 			while state.files[&42].checking {
-				state.handle(rx.recv_timeout(Duration::from_secs(10)).unwrap(), now);
+				state.handle_at(rx.recv_timeout(Duration::from_secs(10)).unwrap(), now);
 			}
 			replies
 				.try_iter()
@@ -5670,12 +5679,12 @@ mod tests {
 
 		let batch = || Msg::Watch(vec![path.clone()]);
 		let mut last = write("theirs 1\n");
-		state.handle(batch(), now);
+		state.handle_at(batch(), now);
 		for step in 2..=5 {
 			now += WATCH_SETTLE * 3 / 4;
 			assert_eq!(heard(&mut state, now), [], "before step {step}");
 			last = write(&format!("theirs {step}\n"));
-			state.handle(batch(), now);
+			state.handle_at(batch(), now);
 		}
 		assert_eq!(heard(&mut state, now + nearly), []);
 		now += WATCH_SETTLE;
@@ -5685,7 +5694,7 @@ mod tests {
 		// Written again after it rested: heard of again.
 		now += WATCH_SETTLE;
 		let again = write("theirs again\n");
-		state.handle(batch(), now);
+		state.handle_at(batch(), now);
 		assert_eq!(heard(&mut state, now + nearly), []);
 		assert_eq!(heard(&mut state, now + WATCH_SETTLE), [again]);
 	}
