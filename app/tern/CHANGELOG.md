@@ -173,6 +173,7 @@ versions (`src/changelog.rs`).
 
 - Inactive colored tabs show a tint instead of a dot on desktop; selected tabs in Rail and the vertical list keep their dot, as does the phone drawer
 - Side tabs and Rail have larger icons in rows of the same height, and finished, waiting, failed, running and bell marks are larger, solid badges wherever app icons show them
+- The Shell tab icon uses a dark Tern mark on a light tile in light appearance; dark appearance is unchanged
 
 #### Git
 
