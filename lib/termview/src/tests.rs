@@ -85,6 +85,14 @@ fn minimap_and_thumb_reset_when_overflow_ends_or_alt_screen_starts() {
 	}
 }
 
+/// The index of the mark `glide` heads for.
+fn aimed_mark(glide: Glide) -> usize {
+	match glide.aim {
+		Aim::Mark { index, .. } => index,
+		Aim::Prompt { .. } => panic!("the glide heads for a shell prompt"),
+	}
+}
+
 /// A chat's marks, one every 100 px, each of the topic named, if any, with a
 /// tick where that changes, or each one without topics.
 fn topic_marks(topics: &[Option<&str>]) -> Vec<Mark> {
@@ -110,6 +118,7 @@ fn a_topics_tick_names_it_and_jumps_to_its_first_prompt_while_replies_go_one_by_
 	<stencil_effects::Effects as stencil_ui::Plugin>::register();
 	<stencil_kit::Kit as stencil_ui::Plugin>::register();
 	let mut doc = Document::new();
+	doc.add_compiled(&stencil_kit::sheets::SCROLLBAR);
 	doc.add_compiled(&SHEET);
 	doc.set_viewport(800.0, 600.0, 1.0);
 	let body = doc.body();
@@ -160,7 +169,7 @@ fn a_topics_tick_names_it_and_jumps_to_its_first_prompt_while_replies_go_one_by_
 	// A press on a topic's tick heads for its first prompt.
 	let top = grid.mark_scroll(key, 3, false).expect("a mark");
 	grid.glide_to(&mut doc, &mut term, key, grid.track.tick_at[1].index, false);
-	assert_eq!(grid.scrolling.glide.map(|g| g.index), Some(3));
+	assert_eq!(grid.scrolling.glide.map(aimed_mark), Some(3));
 	assert!((top - 300.0).abs() <= MARK_LEAD + 20.0, "{top}");
 	// The reply command still goes back message by message, inside a topic.
 	grid.scrolling.glide = None;
@@ -168,7 +177,7 @@ fn a_topics_tick_names_it_and_jumps_to_its_first_prompt_while_replies_go_one_by_
 	let mut heads = Vec::new();
 	for _ in 0..3 {
 		assert!(grid.scroll_to_reply(&mut doc, &mut term));
-		heads.push(grid.scrolling.glide.expect("a glide").index);
+		heads.push(aimed_mark(grid.scrolling.glide.expect("a glide")));
 	}
 	assert_eq!(heads, [4, 3, 2]);
 }
@@ -1901,6 +1910,7 @@ impl Reader {
 		<stencil_effects::Effects as stencil_ui::Plugin>::register();
 		<stencil_kit::Kit as stencil_ui::Plugin>::register();
 		let mut ui = Document::new();
+		ui.add_compiled(&stencil_kit::sheets::SCROLLBAR);
 		ui.add_compiled(&SHEET);
 		ui.set_viewport(800.0, 600.0, 1.0);
 		let body = ui.body();
@@ -2149,7 +2159,7 @@ fn clicked(was: &[Mark], then: &[&[Mark]], n: usize) -> Option<usize> {
 	}
 	assert!(overview::held(&r.ui, r.grid().track.bar), "the thumb stays held");
 	bar_up(&mut r.ui, handle.root(), &mut up);
-	r.grid().scrolling.glide.map(|g| g.index)
+	r.grid().scrolling.glide.map(aimed_mark)
 }
 
 #[test]
@@ -2179,7 +2189,7 @@ fn finger_tapped(was: &[Mark], then: &[Mark], n: usize, lift: usize) -> Option<u
 	bar_down(&mut r.ui, root, &mut down);
 	r.set_marks(then.to_vec());
 	bar_up(&mut r.ui, root, &mut up);
-	r.grid().scrolling.glide.map(|g| g.index)
+	r.grid().scrolling.glide.map(aimed_mark)
 }
 
 #[test]
