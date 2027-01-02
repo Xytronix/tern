@@ -4460,12 +4460,10 @@ fn sync_head(
 	if pane.file().is_some() {
 		view.body.show_facts(ui, &facts);
 	}
-	let file = pane.file().map(|b| FileHead {
-		dirty: b.dirty,
-		preview: b.preview,
-		saving,
-		icon: b.glyph().icon(),
-	});
+	let file =
+		pane
+			.file()
+			.map(|b| FileHead { dirty: b.dirty, preview: b.preview, saving, icon: b.icon() });
 	// The process table and Carly have no directory to name; a file block's
 	// toolbar names its location, a git block's its branch, a SQLite block's
 	// its database. A file's page without a title goes by the file's name.

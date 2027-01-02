@@ -150,6 +150,8 @@ versions (`src/changelog.rs`).
 - On desktop, Tern's window opens faster, most of all in dark mode or with many plugins installed
 - Command palette search lists exact names first, then names with a word that starts with your text, and finds panes by their tab's name and folder too
 - Files search highlights matches in the current folder and opens pasted paths, including escaped spaces; remove individual entries from Recent or clear its 10-file history
+- The command palette, project search, tabs, file pickers, previews and Git file lists show the same file icons as Files, such as Rust's or TypeScript's
+- `AGENTS.md` has a neutral agent icon instead of Claude's
 - Open scrollback in editor opens a Tern editor block by default on desktop, with an External editor choice in Settings › Terminal › Scrolling
 - Links to a range of lines (`src/app.rs:10-20`, `src/app.rs#L10-L20`) open the file with those lines selected, and link previews mark them all
 - In dark themes, picture-in-picture and other floating blocks stand out with a lighter edge, as do windows with Tern's own title bar on Linux

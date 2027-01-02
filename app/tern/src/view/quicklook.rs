@@ -470,8 +470,7 @@ pub fn open(app: &mut Tern, owner: u64, target: &OpenTarget, at: Rect) -> bool {
 				(Some(l), None) => format!(":{l}"),
 				_ => String::new(),
 			};
-			let kind = Kind::guess(&file.path);
-			(kind.icon(), dir, name, at_text, kind)
+			(Icon::for_path(&file.path), dir, name, at_text, Kind::guess(&file.path))
 		},
 		Target::Url(url) => {
 			let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
@@ -481,7 +480,7 @@ pub fn open(app: &mut Tern, owner: u64, target: &OpenTarget, at: Rect) -> bool {
 			} else {
 				format!("/{path}")
 			};
-			(stencil_icons::Icon::Globe, String::new(), host.to_owned(), path, Kind::External)
+			(Icon::Globe, String::new(), host.to_owned(), path, Kind::External)
 		},
 	};
 	let label = tr!("stage.quicklook.quick_look", name = AsRef::<str>::as_ref(&name));
@@ -652,12 +651,12 @@ fn fill_head(
 	full: String,
 	dir: String,
 	name: String,
-	kind: Kind,
+	icon: Icon,
 ) -> NodeId {
 	let mut stat = NodeId::default();
 	ui!(patch ui, head =>
 		<div class="tn-ql-head" title={full}>
-			<span class="tn-ql-ico" aria-hidden="true"><i:{kind.icon()}/></span>
+			<span class="tn-ql-ico" aria-hidden="true"><i:{icon}/></span>
 			<span class="tn-ql-path"><span class="tn-ql-dir">{dir}</span><span class="tn-ql-name">{name}</span></span>
 			<span ref={&mut stat} class="tn-ql-stat"/>
 			<span class="tn-ql-chip">{tr!("stage.quicklook.peek")}</span>
@@ -763,7 +762,7 @@ fn show_row(
 		None => (mount_frame(ui, &label), None),
 	};
 	let head = child(ui, root, "tn-ql-head");
-	let stat = fill_head(ui, head, full, dir, name, kind);
+	let stat = fill_head(ui, head, full, dir, name, Icon::for_path(&file.path));
 	ui.toggle_class(root, "warm", warm);
 	// Transpose the stage to clamp the vertical position of this side-opening
 	// card with the same fixed-box placement used by the anchored card.
