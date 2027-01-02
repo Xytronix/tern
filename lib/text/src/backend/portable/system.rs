@@ -611,7 +611,7 @@ impl Installed {
 			},
 			Err(error) => {
 				tracing::warn!(%error, "cannot start font fallback worker");
-				Some(None)
+				Some(self.cascade.search(self.extra.as_ref(), query))
 			},
 		}
 	}
