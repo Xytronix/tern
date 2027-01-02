@@ -690,7 +690,8 @@ pub fn try_ask(
 ///
 /// An agent that runs no program, or an omp held only as its outline
 /// ([`Pane::outlined`]) while its host does not answer: the link would keep
-/// the stop, and hand it to whichever turn runs once it is back.
+/// the stop, and once it is back hand it to whichever turn runs, or as Ctrl-C
+/// to a chat whose page closed meanwhile.
 pub fn interrupt(app: &mut Tern, id: u64) -> Result<(), String> {
 	let pane = app
 		.session
@@ -701,7 +702,8 @@ pub fn interrupt(app: &mut Tern, id: u64) -> Result<(), String> {
 		})?;
 	let stop = omp_stop(pane);
 	let term = pane.term.as_mut().expect("a running program");
-	if stop.is_some() && term.input_held() && term.screen().is_outline() {
+	let screen = term.screen();
+	if term.input_held() && screen.is_outline() && screen.surfaces().app() == Some("omp") {
 		return Err(stencil_i18n::tr!("cli.session_hosts.the_host_is_not_connected").into_owned());
 	}
 	match stop {

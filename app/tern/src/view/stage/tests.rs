@@ -944,28 +944,38 @@ fn stopping_an_outlined_chat_on_a_phone_sends_its_composers_stop() {
 	assert_eq!(phone.told(1), stop);
 }
 
+/// omp's `/git` and its rewind, full-screen pages over the chat.
+const PAGES: [&str; 2] = [
+	include_str!("../../../goldens/fixtures/omp-app-git.jsonl"),
+	include_str!("../../../goldens/fixtures/omp-rewind.jsonl"),
+];
+
+/// A phone whose second tab, out of sight, runs omp with the page of
+/// `recording` open over its chat.
+fn phone_with_page(recording: &str) -> PhoneHost {
+	// Without the lines that close the page and the session beneath it.
+	let open = recording.split_inclusive('\n');
+	let open: String = open
+		.filter(|line| !line.contains(r#""verb":"x""#))
+		.collect();
+	let mut page = editing_chat(1);
+	page.feed(&crate::view::surface::recorded(&open));
+	let mut phone = PhoneHost::new();
+	phone.show(1, 100.0);
+	phone.send_screen_of(1, &page);
+	phone.show(0, 200.0);
+	outlast(&mut phone.app, 200.0);
+	assert!(phone.outlined()[1], "out of sight");
+	phone.sent.lock().clear();
+	phone
+}
+
 /// While a full-screen page of omp covers the chat, omp hears no stop for it:
 /// its outline gets the Ctrl-C that closes the page.
 #[test]
 fn stopping_an_outlined_omp_page_on_a_phone_sends_ctrl_c() {
-	for recording in [
-		include_str!("../../../goldens/fixtures/omp-app-git.jsonl"),
-		include_str!("../../../goldens/fixtures/omp-rewind.jsonl"),
-	] {
-		// Without the lines that close the page and the session beneath it.
-		let open = recording.split_inclusive('\n');
-		let open: String = open
-			.filter(|line| !line.contains(r#""verb":"x""#))
-			.collect();
-		let mut page = editing_chat(1);
-		page.feed(&crate::view::surface::recorded(&open));
-		let mut phone = PhoneHost::new();
-		phone.show(1, 100.0);
-		phone.send_screen_of(1, &page);
-		phone.show(0, 200.0);
-		outlast(&mut phone.app, 200.0);
-		assert!(phone.outlined()[1], "out of sight");
-		phone.sent.lock().clear();
+	for recording in PAGES {
+		let mut phone = phone_with_page(recording);
 		phone.stop(1).expect("stopped");
 		assert_eq!(phone.typed(1), b"\x03");
 	}
@@ -1023,25 +1033,27 @@ fn stopping_an_outlined_chat_on_a_phone_spares_a_later_turn() {
 }
 
 /// A lost link keeps what is typed until it is back: a stop it kept could
-/// reach a later turn, so it fails instead.
+/// reach a later turn, or clear the draft once the page it was to close is
+/// gone, so it fails instead.
 #[test]
 fn stopping_an_outlined_chat_on_a_phone_fails_without_its_link() {
 	use crate::daemon::client::LinkState;
 
-	let mut phone = PhoneHost::new();
-	phone.output(1, WORKING);
-	assert!(phone.outlined()[1]);
-	phone.sent.lock().clear();
-	let lost = LinkState::Reconnecting { attempt: 1, error: String::new() };
-	for link in [LinkState::Stalled, lost] {
-		phone.app.session.hear_link(link);
-		assert!(phone.stop(1).is_err());
+	for page in [None, Some(PAGES[0]), Some(PAGES[1])] {
+		let mut phone = page.map_or_else(PhoneHost::new, phone_with_page);
+		assert!(phone.outlined()[1]);
+		phone.sent.lock().clear();
+		let lost = LinkState::Reconnecting { attempt: 1, error: String::new() };
+		for link in [LinkState::Stalled, lost] {
+			phone.app.session.hear_link(link);
+			assert!(phone.stop(1).is_err());
+		}
+		phone.app.session.hear_link(LinkState::Connected);
+		phone.app.session.poll();
+		assert_eq!(phone.typed(1), b"");
+		phone.stop(1).expect("stopped");
+		assert_ne!(phone.typed(1), b"");
 	}
-	phone.app.session.hear_link(LinkState::Connected);
-	phone.app.session.poll();
-	assert!(phone.told(1).is_empty());
-	phone.stop(1).expect("stopped");
-	assert_eq!(phone.told(1).len(), 1);
 }
 
 /// Puts a played program ([`feed`]) in place of the focused pane's shell and
