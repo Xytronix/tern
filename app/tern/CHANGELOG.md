@@ -28,6 +28,7 @@ versions (`src/changelog.rs`).
 - **Session start folder**: give a session its own folder to start in
 - **Pane and tab IDs**: paste one into the command palette or open a `tern://` link to go there
 - **Nix flake** for Linux and Apple silicon Macs
+- See every keyboard shortcut with ⌘/ (Ctrl+Alt+/)
 - Copy a command together with its output from a shell's right-click menu, with Command blocks on
 - Turn off the question before quitting with programs running (Settings › Sessions › Confirm before quitting)
 - Play videos and download files in the web client
@@ -63,7 +64,6 @@ versions (`src/changelog.rs`).
 - **More from menus**: worktrees, submodules, tags, patches, branch cleanup, and signed or co-authored commits
 - Open the whole file around a diff's changes with ⇧Z
 - Draft a prompt for your agent from a pull request's review threads or failing checks
-- See every shortcut with ⌘/ (Ctrl+Alt+/)
 - Most of these need this version on a remote host too (Settings › Hosts updates it)
 
 #### Browser blocks
