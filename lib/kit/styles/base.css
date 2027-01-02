@@ -340,7 +340,7 @@
 			background: var(--accent-tint-strong);
 		}
 		&:active {
-			background: var(--accent-tint-strong);
+			background: var(--fill-4);
 		}
 	}
 	&.bad {
@@ -350,7 +350,7 @@
 			background: var(--bad-tint-strong);
 		}
 		&:active {
-			background: var(--bad-tint-strong);
+			background: var(--fill-4);
 		}
 	}
 	/* the one primary action: solid, white ink; it darkens (light) or lightens (dark) a step under the pointer */
