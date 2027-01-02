@@ -17,6 +17,10 @@ versions (`src/changelog.rs`).
 
 - Command palette text was hard to read over busy or contrasting panes; the palette now stays frosted at any Settings › Appearance › Glass frost
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
