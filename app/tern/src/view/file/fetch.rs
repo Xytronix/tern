@@ -27,6 +27,33 @@ pub(crate) fn worker_io<T: Send + 'static>(
 	job: impl FnOnce() -> T + Send + 'static,
 	reply: impl FnOnce(&mut Tern, T) + 'static,
 ) {
+	submit_io(app, Some(owner), job, reply);
+}
+
+/// [`worker_io`] for a followed link's lookup ([`super::paths::look_up`]),
+/// which no block's reload or close cancels.
+pub(super) fn link_io<T: Send + 'static>(
+	app: &mut Tern,
+	job: impl FnOnce() -> T + Send + 'static,
+	reply: impl FnOnce(&mut Tern, T) + 'static,
+) {
+	submit_io(app, None, job, reply);
+}
+
+/// Whether a followed link's file is still being looked up: what it opens is
+/// not in the session yet.
+pub(crate) fn looking_up(app: &Tern) -> bool {
+	app.files.io.iter().any(|(owner, _)| owner.is_none())
+}
+
+/// Runs `job` on the blocking pool, whose threads may wait for a disk or a
+/// mount that never answers without taking one a frame's work needs.
+fn submit_io<T: Send + 'static>(
+	app: &mut Tern,
+	owner: Option<ReadOwner>,
+	job: impl FnOnce() -> T + Send + 'static,
+	reply: impl FnOnce(&mut Tern, T) + 'static,
+) {
 	let (tx, rx) = flume::bounded(1);
 	let wake = app.files.waker.clone();
 	let run = move || {
@@ -35,7 +62,10 @@ pub(crate) fn worker_io<T: Send + 'static>(
 		}
 	};
 	#[cfg(native)]
-	stencil_thread::pool(stencil_thread::Qos::User).spawn(run);
+	if let Err(error) = stencil_thread::blocking::run(stencil_thread::Qos::User, run) {
+		tracing::error!(%error, "cannot start disk work");
+		return;
+	}
 	#[cfg(not(native))]
 	run();
 	let mut reply = Some(reply);
@@ -54,7 +84,8 @@ pub(super) fn poll_io(app: &mut Tern) -> bool {
 	let mut i = 0;
 	while i < app.files.io.len() {
 		if let Some(done) = (app.files.io[i].1)() {
-			drop(app.files.io.swap_remove(i));
+			// In the order asked: links followed together open in turn.
+			drop(app.files.io.remove(i));
 			done(app);
 			changed = true;
 		} else {
@@ -151,6 +182,19 @@ pub fn fetch_download(app: &mut Tern, job: u64, file: &FileRef) -> u64 {
 	ticket
 }
 
+/// Streams a browser download through the ordinary windowed hub read.
+#[cfg(wasm)]
+pub(in crate::view) fn fetch_web_download(app: &mut Tern, read: crate::view::web_download::Read) {
+	let (file, size) = read.source();
+	let ticket = app.files.client.bytes(file, 0..size);
+	app.files.fetches.push(Fetch {
+		ticket,
+		what: Fetching::WebDownload(read),
+		bytes: Vec::new(),
+		size: 0,
+	});
+}
+
 /// Reads only the file's signature window, through the owning host's hub.
 pub(crate) fn inspect(
 	app: &mut Tern,
@@ -209,8 +253,14 @@ pub fn fetch_asset(app: &mut Tern, id: u64, file: &FileRef, path: &str) {
 /// README's, else that absolute path; `~/` under the home; otherwise under
 /// the file's folder. Its `?query` and `#fragment` (GitHub's
 /// `#gh-dark-mode-only`) name no part of its file; its `%XX` escapes are
-/// its name's.
+/// its name's. An image kept with a note is `note:<name>`, which the note's
+/// hub reads ([`wire::Request::SaveNoteImage`]).
 pub(super) fn asset_path(base: &FileRef, src: &str) -> PathBuf {
+	if base.is_note()
+		&& let Some(name) = wire::linked_image(src)
+	{
+		return PathBuf::from(format!("{}{name}", wire::NOTE_PREFIX));
+	}
 	let src = src.split(['#', '?']).next().unwrap_or(src);
 	if let Some((path, ..)) = super::paths::file_url(src, base.host, &base.dir()) {
 		return normalize(&path);
@@ -239,10 +289,14 @@ pub(crate) fn cancel_fetches(app: &mut Tern, key: u64) {
 }
 
 pub(super) fn cancel_reads(app: &mut Tern, owner: ReadOwner) {
-	app.files
+	for fetch in app
+		.files
 		.fetches
-		.retain(|f| !matches!(f.what, Fetching::Read(id, _) if id == owner));
-	app.files.io.retain(|(id, _)| *id != owner);
+		.extract_if(.., |f| matches!(f.what, Fetching::Read(id, _) if id == owner))
+	{
+		app.files.client.cancel_bytes(fetch.ticket);
+	}
+	app.files.io.retain(|(id, _)| *id != Some(owner));
 }
 
 /// Fetches External document `id`'s bytes for the hex view (they are not
@@ -299,6 +353,10 @@ pub(super) fn fetched(app: &mut Tern, fetch: Fetch) {
 			handle.with_view(ui, |ui, view| view.compare(ui, &text, &disk.rope));
 		},
 		Fetching::Note(block) => disk::fetched(app, block, &fetch.bytes),
+		Fetching::Image(file) => app
+			.notebooks
+			.images
+			.arrived(file, Ok(Arc::from(fetch.bytes))),
 		Fetching::Block(block, key) => {
 			app.files
 				.arrived
@@ -309,6 +367,8 @@ pub(super) fn fetched(app: &mut Tern, fetch: Fetch) {
 		// Written as its pieces came (`transfer::piece`).
 		#[cfg(desktop)]
 		Fetching::Download(_) => {},
+		#[cfg(wasm)]
+		Fetching::WebDownload(_) => {},
 		// Handed over as its pieces came.
 		#[cfg(native)]
 		Fetching::Page(_) => {},
@@ -369,7 +429,20 @@ pub fn stat(
 	reply: impl FnOnce(&mut Tern, Result<wire::Stat, wire::Error>) + 'static,
 ) {
 	let ticket = app.files.client.stat(file);
-	let reply: StatReply = Box::new(reply);
+	let reply: StatReply = Box::new(move |app, found| reply(app, found.map(|(_, stat)| stat)));
+	app.files.stats.push((ticket, reply));
+}
+
+/// Asks `file`'s hub for its canonical path (a remote `~` expanded); `reply`
+/// gets `None` when nothing is there.
+pub(super) fn locate(
+	app: &mut Tern,
+	file: &FileRef,
+	reply: impl FnOnce(&mut Tern, Option<PathBuf>) + 'static,
+) {
+	let ticket = app.files.client.stat(file);
+	let reply: StatReply =
+		Box::new(move |app, found| reply(app, found.ok().map(|(path, _)| PathBuf::from(path))));
 	app.files.stats.push((ticket, reply));
 }
 
@@ -450,6 +523,17 @@ pub fn fetch_thumbnail(
 	app.files.fetches.push(Fetch {
 		ticket,
 		what: Fetching::Thumbnail(Box::new(reply)),
+		bytes: Vec::new(),
+		size: 0,
+	});
+}
+
+/// Reads into the window's image cache, even if the requesting pane closes.
+pub(in crate::view) fn fetch_image(app: &mut Tern, file: FileRef) {
+	let ticket = app.files.client.bytes(&file, 0..u64::MAX);
+	app.files.fetches.push(Fetch {
+		ticket,
+		what: Fetching::Image(file),
 		bytes: Vec::new(),
 		size: 0,
 	});

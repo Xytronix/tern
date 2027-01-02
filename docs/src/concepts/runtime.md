@@ -56,7 +56,13 @@ plugin directory:
 - A path that would leave the plugin directory fails as not found.
 - `.luaurc` files and `@alias` paths are not read.
 - A module runs once per VM; later `require`s of the same file return its
-  cached result.
+  cached result. A file that requires the same string again gets it without
+  touching the disk, so `require` inside a handler is cheap after the first
+  call.
+- A window half's modules are read before its entry runs (`.luau` and `.lua`
+  files up to 8 directories deep, 10,000 directory entries and 8 MiB in all),
+  so a later `require` gets the module as it was then. One left out is read
+  from the disk when it is required.
 
 Chunks are named after their absolute path, so error messages and
 tracebacks name the file and line.
@@ -99,7 +105,7 @@ Every call into Lua runs under a time budget that depends on where it runs:
 | --- | --- | --- |
 | Host: every call, including running `host.luau` | 2 s | A slow worker stalls only its own plugin |
 | Host: a widget's `render` | 4 ms | A pure formatter, as in a window |
-| Window: chrome formatters (`tab_title`, `window_title`, `status`, a widget's `render`) and `available` | 4 ms | They run while the window builds a frame |
+| Window: chrome formatters (`tab_title`, `window_title`, `status`, a widget's `render`, a menu item's `title`) and `available` | 4 ms | They run while the window builds a frame |
 | Window: every other call, including running `window.luau` | 50 ms | It runs on the UI thread; the window does nothing else meanwhile |
 | Daemon waiting for a `spawn` or `reopen` filter | 50 ms per plugin | The shell is waiting to start |
 
@@ -124,7 +130,7 @@ chrome formatter, 20 s in a host half); past that it raises
 `tern: <hook> exceeded <n> ms of CPU time, native calls included`. Time the
 thread doesn't run (blocked in a native call, or starved or napped by the
 system, as macOS App Nap does to a hidden window) doesn't count; a call
-blocked in native calls ends at a hundred budgets of wall time (5 s in a
+blocked in native calls ends at its wall-time limit (500 ms in a
 window, 400 ms in a chrome formatter, 200 s in a host half) with
 `tern: <hook> exceeded <n> ms of wall time, blocked native calls included`.
 
@@ -171,7 +177,7 @@ The hook is the unit that is paused:
 | Context | Hook names |
 | --- | --- |
 | Host | `load` (the entry); `<block>.init`, `<block>.view`, `<block>.title`, `<block>.key`, `<block>.event`, `<block>.resize`, `<block>.save`; `<lens>.open`, `<lens>.line`, `<lens>.finish`, `<lens>.view`, `<lens>.event`; each `tern.on` event name (`command_started`, `cwd`, …) and `spawn`; `timer`; `process`; `fetch` |
-| Window | `load`; `command <id>`; `bind <n>`; `override <command>`; `available plugin.<plugin>.<id>`; `route.open`; `route.link`; `tab_title`; `window_title`; `status`; each `tern.on` event name (`window_start`, `focus`, …); `timer`; `process`; `fetch` |
+| Window | `load`; `command <id>`; `bind <n>`; `override <command>`; `available plugin.<plugin>.<id>`; `available chrome.<function> <id>`, `title chrome.<function> <id>` and `chrome.<function> <id>` (`tab_item`, `session_item`); `route.open`; `route.link`; `tab_title`; `window_title`; `status`; each `tern.on` event name (`window_start`, `focus`, …); `timer`; `process`; `fetch` |
 
 So a `view` that trips stops rendering every block of that type while it is
 paused, and one slow timer callback holds all of the plugin's timer
@@ -259,11 +265,14 @@ or request itself runs to its end. See
 ## JIT
 
 On macOS, Linux and Windows, release builds of Tern include Luau's native code
-generator and compile every chunk they load (entries and modules) to native
-code when the CPU is one Luau's code generator supports; otherwise the
-interpreter runs it. Development builds from source leave the code generator
-out unless built with the `luau-jit` feature, and interpret. The macOS app is
-signed with the `com.apple.security.cs.allow-jit` entitlement, which the
+generator and compile every chunk a host half loads (its entry and modules) to
+native code when the CPU is one Luau's code generator supports; otherwise the
+interpreter runs it. Window halves are always interpreted: they load on the
+window's UI thread, which generating native code for a large plugin would
+freeze. Put heavy computation in the host half. Development builds from source
+leave the code generator out unless built with the `luau-jit` feature, and
+interpret. The macOS app is signed with the
+`com.apple.security.cs.allow-jit` entitlement, which the
 hardened runtime requires before a process may create executable memory. iOS
 forbids executable memory to apps, so Tern on iOS is built without the code
 generator and always interprets. Plugin code is the same in both modes; only
@@ -277,11 +286,17 @@ What `jit` can and cannot tell you:
 
 | `jit` reports | `jit` does not report |
 | --- | --- |
-| The build includes Luau's code generator (false on iOS and in development builds) | Whether a particular function was compiled to native code |
+| The VM runs a host half (false in every window half) | Whether a particular function was compiled to native code |
+| The build includes Luau's code generator (false on iOS and in development builds) | |
 | The CPU is supported by the code generator, checked when the VM is created | Whether the operating system actually granted executable memory |
 | | Anything about the other half or another host; each VM reports its own |
 
 Use it for diagnostics, not to choose between code paths.
+
+Plugin views are separate from plugin halves. Their scripts run in the
+interpreter when mounted in a native window, so loading the entry and its
+modules does not trigger native compilation on the UI thread. Views hosted
+for browser clients can still use JIT.
 
 ## Numbers and ids
 

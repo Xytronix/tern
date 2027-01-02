@@ -30,6 +30,8 @@ const CORPUS: &[&str] = &[
 	"Setext\n===\n\nTwo\nlines\n---\n\n* [ ] task\n* [x] done\n  - nested\n\n1. one\n\n2. two\n",
 	"> [!NOTE]\n> Callout *body*\n\n```mermaid\ngraph TD\nA-->B\n```\n\n    indented\n\n    more\n",
 	":::warning Breaking *change*\nFirst.\n\n```sh\n:::\n```\n\nSecond.\n:::\n\nafter\n",
+	":::::tabs\n::::columns\nlead\n\n:::column Inner\nbody\n:::\n::::\n\n:::tab \
+	 **Outer**\n:::\n:::::",
 	"::::tabs\n:::tab One\n# a\n\nbody\n:::\n:::tab Two\n\n- x\n\n  \
 	 y\n::::\n\n:::column\nl\n:::\n\n:::column Right\nr\n:::\n",
 	"> [!tip] Obsidian *title*\n> body\n\n:::details\nfolded\n\n:::insight\nnested\n:::\n\nPill \
@@ -510,6 +512,19 @@ fn copy<'s>(src: &'s str, from: &str, to: &str) -> &'s str {
 }
 
 #[test]
+fn text_before_the_first_pane_keeps_its_copy_and_caret_positions() {
+	for pane in ["tab", "column", "card"] {
+		let src = format!("# Skip\n\n:::{pane}s\n开头\n\n:::{pane} Title\nbody\n:::\n:::");
+		let opts = Options { skip_title: true, ..Options::default() };
+		let (doc, map) = parse_mapped(&src, &opts, &Definitions::default());
+		check(&src, &doc, &map).expect("map follows drawing order");
+		assert_eq!(copy(&src, "开头", "开头"), "开头");
+		let at = u32::try_from(src.find('头').expect("lead")).expect("short source");
+		assert_eq!(map.locate(&src, at).map(|pos| map.offset(pos)), Some(at));
+	}
+}
+
+#[test]
 fn a_copy_takes_whole_the_constructs_it_cuts() {
 	let link = "See [the docs](https://x.io/a \"T\") now.";
 	assert_eq!(copy(link, "docs", "now"), "[the docs](https://x.io/a \"T\") now");
@@ -669,6 +684,19 @@ fn a_line_leaving_a_list_item_closes_its_fence() {
 		"- a\n  ```\n  code\n- b\n\n",
 		"after\n"
 	]);
+}
+
+#[test]
+fn a_fence_indented_less_than_its_list_stays_whole_across_blank_lines() {
+	// Too shallow for any open item, the fence is the document's own.
+	for src in ["- item\n ~~~sh\none\n\ntwo\n", "1. x\n  ~~~sh\none\n\ntwo\n~~~\n"] {
+		assert_eq!(chunks(src).len(), 1, "{src:?}");
+		let blocks = parse(src, &Options::default()).blocks;
+		assert!(matches!(blocks[..], [Block::List { .. }, Block::Code { .. }]), "{blocks:?}");
+	}
+	// Deep enough for the outer item: a line leaving that item ends it.
+	let src = "- a\n  - b\n  ~~~\n  code\nout\n\nafter\n";
+	assert_eq!(chunks(src), [0..src.len() - 6, src.len() - 6..src.len()]);
 }
 
 #[test]

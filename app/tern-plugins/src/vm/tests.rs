@@ -8,7 +8,7 @@ use mlua::Value;
 use stencil_thread::{Builder, Qos};
 
 use super::*;
-use crate::manifest::{Manifest, Package};
+use crate::manifest::{Manifest, Package, Paths};
 
 struct Fixture {
 	tmp:   tempfile::TempDir,
@@ -24,11 +24,15 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 }
 
 fn fixture_profile(files: &[(&str, &str)], profile: Profile) -> Fixture {
-	fixture_on(files, profile, Clock::default())
+	fixture_with(files, Context::Host, profile, Clock::default())
 }
 
-/// A fixture whose timers read `clock`.
-fn fixture_on(files: &[(&str, &str)], profile: Profile, clock: Clock) -> Fixture {
+fn fixture_with(
+	files: &[(&str, &str)],
+	context: Context,
+	profile: Profile,
+	clock: Clock,
+) -> Fixture {
 	let tmp = tempfile::tempdir().unwrap();
 	let dir = tmp.path().join("plugin");
 	fs::create_dir_all(&dir).unwrap();
@@ -52,7 +56,7 @@ fn fixture_on(files: &[(&str, &str)], profile: Profile, clock: Clock) -> Fixture
 	let wakes = Arc::new(AtomicUsize::new(0));
 	let counter = Arc::clone(&wakes);
 	let vm = Vm::new(Setup {
-		context: Context::Host,
+		context,
 		owner: Owner::from(&package),
 		profile,
 		data: tmp.path().join("data/test"),
@@ -215,6 +219,106 @@ fn sandbox_and_require() {
 }
 
 #[test]
+fn a_loaded_module_is_required_again_without_the_disk() {
+	let f = fixture(&[
+		("util.luau", "loads = (loads or 0) + 1\nreturn { name = 'root' }"),
+		("lib/util.luau", "loads = (loads or 0) + 1\nreturn { name = 'lib' }"),
+		("lib/mod.luau", "return function() return require('./util') end"),
+	]);
+	run(
+		&f,
+		r#"
+		function modules()
+			return require("./util"), require("./lib/mod")(), select(2, pcall(require, "./util"))
+		end
+		local root, lib = modules()
+		function again()
+			local same, nested, protected = modules()
+			assert(same == root and nested == lib and protected == root, "another module")
+			-- One string names a different file from each directory.
+			return `{same.name} {nested.name} {loads}`
+		end
+		"#,
+	)
+	.unwrap();
+	// A disk that answers nothing useful any more: the modules are gone.
+	fs::remove_dir_all(&f.dir).unwrap();
+	assert_eq!(eval::<String>(&f.vm, "return again()").unwrap(), "root lib 2");
+}
+
+/// A window VM's package read ahead loads, and requires what it did not at
+/// first, with the package gone: nothing it does asks the disk.
+#[test]
+fn a_package_read_ahead_runs_without_the_disk() {
+	let tmp = tempfile::tempdir().unwrap();
+	let dir = tmp.path().join("plugin");
+	for (name, text) in [
+		(
+			"window.luau",
+			"local pods = require('./lib/pods')\nfunction later() return `{pods.name} \
+			 {require('./late').name} {tern.i18n.t('hi')}` end",
+		),
+		("lib/pods.luau", "return { name = require('./deep').name .. require('../util').name }"),
+		("lib/deep/init.lua", "return { name = 'deep' }"),
+		("util.luau", "return { name = 'util' }"),
+		("late.luau", "return { name = 'late' }"),
+		("locales/en.toml", "hi = 'Hello'\n"),
+	] {
+		let path = dir.join(name);
+		fs::create_dir_all(path.parent().unwrap()).unwrap();
+		fs::write(path, text).unwrap();
+	}
+	fs::write(tmp.path().join("secret.luau"), "return { name = 'secret' }").unwrap();
+	#[cfg(unix)]
+	std::os::unix::fs::symlink(tmp.path().join("secret.luau"), dir.join("out.luau")).unwrap();
+	let package = Package {
+		dir: dir.clone(),
+		manifest: Manifest { id: "test".into(), ..Manifest::default() },
+		..Package::default()
+	};
+	let paths = Paths { plugins: tmp.path().to_path_buf(), data: tmp.path().join("data") };
+	let start = || {
+		let sources = Sources::read(&package, "window.luau", &paths).unwrap();
+		let entry = sources.entry().to_owned();
+		let vm = Vm::new(Setup {
+			context: Context::Window,
+			owner:   Owner { sources: Some(sources), ..Owner::from(&package) },
+			profile: Profile::Plugin,
+			data:    package.data_dir(&paths),
+			wake:    Wake::Noop,
+			clock:   Clock::default(),
+		})
+		.unwrap();
+		vm.set_locale(Locale::EN);
+		(vm, entry)
+	};
+
+	// What was not read ahead is still found, and still confined.
+	let (vm, entry) = start();
+	assert!(package.data_dir(&paths).is_dir(), "the data directory is made ahead too");
+	fs::write(dir.join("newer.luau"), "return { name = 'newer' }").unwrap();
+	fs::write(
+		dir.join("probe.luau"),
+		"return { newer = require('./newer').name, out = pcall(require, './out') }",
+	)
+	.unwrap();
+	vm.run(&entry).unwrap();
+	vm.run(&dir.join("probe.luau")).unwrap();
+	fs::write(
+		dir.join("check.luau"),
+		"local p = require('./probe')\nassert(p.newer == 'newer' and p.out == false)",
+	)
+	.unwrap();
+	vm.run(&dir.join("check.luau")).unwrap();
+
+	let (vm, entry) = start();
+	fs::remove_dir_all(&dir).unwrap();
+	vm.run(&entry).unwrap();
+	assert_eq!(eval::<String>(&vm, "return later()").unwrap(), "deeputil late Hello");
+	assert!(Sources::read(&package, "window.luau", &paths).is_err(), "an entry that is gone");
+}
+
+#[test]
 fn budget_trips_and_disables() {
 	let f = fixture(&[]);
 	let failure = f
@@ -336,6 +440,46 @@ fn native_calls_do_not_count_against_the_budget_but_end_at_the_wall_limit() {
 			.contains("tern: loop exceeded 200 ms of wall time, blocked native calls included"),
 		"{failure:?}"
 	);
+}
+
+#[test]
+fn a_window_timer_with_repeated_native_waits_is_cut_short() {
+	let f = fixture_with(&[], Context::Window, Profile::Plugin, Clock::default());
+	let calls = Rc::new(Cell::new(0));
+	let count = Rc::clone(&calls);
+	let wait = f
+		.vm
+		.lua
+		.create_function(move |_, ()| {
+			count.update(|n| n + 1);
+			thread::sleep(Duration::from_millis(60));
+			Ok(())
+		})
+		.unwrap();
+	f.vm
+		.call("load", Context::Window.budget(), |lua| {
+			lua.load(
+				r#"
+				local wait = ...
+				local t = setmetatable({}, { __index = function() wait(); return 1 end })
+				tern.timer(0, function()
+					local sum = 0
+					for i = 1, 100 do sum += t.value end
+					return sum
+				end)
+				"#,
+			)
+			.call::<()>(wait)
+		})
+		.unwrap();
+
+	let ready = f.vm.ready().pop().unwrap();
+	let failure = f
+		.vm
+		.call(ready.hook, Context::Window.budget(), |_| ready.func.call::<()>(()))
+		.unwrap_err();
+	assert!(failure.tripped, "{failure:?}");
+	assert!(calls.get() < 20, "timer made {} slow native calls before pausing", calls.get());
 }
 
 /// A native call that spins the CPU for `ms`.
@@ -518,7 +662,7 @@ fn timer_delays_past_the_clock_raise_and_negative_ones_fire_at_once() {
 #[test]
 fn a_manual_clock_fires_due_timers_in_order_and_none_early() {
 	let clock = Clock::manual();
-	let f = fixture_on(&[], Profile::Plugin, clock.clone());
+	let f = fixture_with(&[], Context::Host, Profile::Plugin, clock.clone());
 	run(
 		&f,
 		r#"
@@ -890,6 +1034,38 @@ fn fetch_results_surface_through_ready() {
 	assert_eq!(summary, "404|gone|a, b|nil|false|0|true|true|0|false|true");
 }
 
+fn remove_result(vm: &Vm, path: &str) -> Result<Value, String> {
+	let fs: Table = vm.api().get("fs").unwrap();
+	let remove: Function = fs.get("remove").unwrap();
+	let value: AnyUserData = remove.call(path).unwrap();
+	let id = value.borrow::<Awaitable>().unwrap().id;
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		let _ = vm.ready();
+		if let Some(result) = vm.outcome(id) {
+			return result;
+		}
+		assert!(Instant::now() < deadline, "file removal never settled");
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
+fn write_result(vm: &Vm, path: &str, bytes: &str) -> Result<(), String> {
+	let fs: Table = vm.api().get("fs").unwrap();
+	let write: Function = fs.get("write").unwrap();
+	let value: AnyUserData = write.call((path, bytes)).unwrap();
+	let id = value.borrow::<Awaitable>().unwrap().id;
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		let _ = vm.ready();
+		if let Some(result) = vm.outcome(id) {
+			return result.map(|value| assert!(value.is_nil()));
+		}
+		assert!(Instant::now() < deadline, "file write never settled");
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
 #[test]
 fn kv_and_fs() {
 	let f = fixture(&[]);
@@ -903,17 +1079,25 @@ fn kv_and_fs() {
 		assert(tern.kv.get("count") == 3)
 		assert(tern.kv.get("missing") == nil)
 		tern.fs.mkdir("out/deep")
-		tern.fs.write("out/deep/a.txt", "hello")
+		"#,
+	)
+	.unwrap();
+	write_result(&f.vm, "out/deep/a.txt", "longer contents").unwrap();
+	write_result(&f.vm, "out/deep/a.txt", "hello").unwrap();
+	assert!(write_result(&f.vm, "out/missing/a.txt", "bad").is_err());
+	run(
+		&f,
+		r#"
 		assert(tern.fs.read("out/deep/a.txt") == "hello")
 		assert(tern.fs.exists("out/deep/a.txt"))
 		assert(tern.fs.list("out")[1] == "deep")
 		assert(tern.json.encode(tern.fs.list("out/deep")) == '["a.txt"]')
-		tern.fs.remove("out")
-		assert(not tern.fs.exists("out"))
 		assert(not pcall(tern.fs.read, "nope.txt"))
 		"#,
 	)
 	.unwrap();
+	remove_result(&f.vm, "out").unwrap();
+	assert!(!f.dir.join("out").exists());
 	let data = PathBuf::from(eval::<String>(&f.vm, "return tern.plugin.data").unwrap());
 	let kv: serde_json::Value =
 		serde_json::from_slice(&fs::read(data.join("kv.json")).unwrap()).unwrap();
@@ -1082,16 +1266,15 @@ fn write_root_blocks_traversal_and_allows_new_descendants() {
 	let f = fixture(&[]);
 	let root = f.dir.join("workspace");
 	fs::create_dir(&root).unwrap();
+	fs::write(f.dir.join("snippet"), "keep").unwrap();
 	f.vm.set_write_root(Some(root));
-	eval::<()>(&f.vm, "tern.fs.mkdir('workspace/a'); tern.fs.write('workspace/a/file', 'ok')")
-		.unwrap();
-	for code in [
-		"tern.fs.write('outside', 'bad')",
-		"tern.fs.mkdir('workspace/../outside')",
-		"tern.fs.remove('workspace/../snippet')",
-	] {
-		assert!(eval::<()>(&f.vm, code).is_err(), "{code}");
-	}
+	eval::<()>(&f.vm, "tern.fs.mkdir('workspace/a')").unwrap();
+	write_result(&f.vm, "workspace/a/file", "ok").unwrap();
+	assert!(write_result(&f.vm, "outside", "bad").is_err());
+	assert!(!f.dir.join("outside").exists());
+	assert!(eval::<()>(&f.vm, "tern.fs.mkdir('workspace/../outside')").is_err());
+	assert!(remove_result(&f.vm, "workspace/../snippet").is_err());
+	assert_eq!(fs::read_to_string(f.dir.join("snippet")).unwrap(), "keep");
 	assert_eq!(fs::read_to_string(f.dir.join("workspace/a/file")).unwrap(), "ok");
 }
 
@@ -1105,9 +1288,10 @@ fn carly_writes_refuse_symlink_escapes_while_modules_resolve_anywhere() {
 	fs::write(outside.join("module.luau"), "return 99").unwrap();
 	symlink(&outside, f.dir.join("escape")).unwrap();
 	f.vm.set_write_root(Some(f.dir.clone()));
-	assert!(eval::<()>(&f.vm, "tern.fs.write('escape/file', 'bad')").is_err());
+	assert!(write_result(&f.vm, "escape/file", "bad").is_err());
+	assert!(!outside.join("file").exists());
 	assert!(eval::<()>(&f.vm, "tern.fs.mkdir('escape/new')").is_err());
-	assert!(eval::<()>(&f.vm, "tern.fs.remove('escape/module.luau')").is_err());
+	assert!(remove_result(&f.vm, "escape/module.luau").is_err());
 	assert_eq!(eval::<i64>(&f.vm, "return require('./escape/module')").unwrap(), 99);
 }
 
@@ -1376,6 +1560,94 @@ fn a_stream_returning_false_stops_its_request() {
 	.unwrap();
 	assert_eq!(summary, "1|200:a|0|stopped|");
 	worker.join().unwrap();
+}
+
+/// Files compiled ahead run as their source does, down to the lines errors
+/// name.
+#[test]
+fn a_package_compiled_ahead_runs_as_its_source_does() {
+	let tmp = tempfile::tempdir().unwrap();
+	let dir = tmp.path().join("plugin");
+	fs::create_dir_all(&dir).unwrap();
+	for (name, text) in [
+		(
+			"window.luau",
+			"local util = require('./util')\nfunction greet() return util.greet('Ada') end\nfunction \
+			 fail() util.fail() end\nfunction broken() require('./broken') end",
+		),
+		(
+			"util.luau",
+			"return {\n\tgreet = function(name) return `Hello {name}` end,\n\tfail = function() \
+			 error('no') end,\n}",
+		),
+		("broken.luau", "local x = 1\nlocal = 2"),
+	] {
+		fs::write(dir.join(name), text).unwrap();
+	}
+	let package = Package {
+		dir,
+		manifest: Manifest { id: "test".into(), ..Manifest::default() },
+		..Package::default()
+	};
+	let paths = Paths { plugins: tmp.path().to_path_buf(), data: tmp.path().join("data") };
+	let outcomes = |compile: bool| {
+		let mut sources = Sources::read(&package, "window.luau", &paths).unwrap();
+		if compile {
+			sources.compile();
+		}
+		let entry = sources.entry().to_owned();
+		let vm = Vm::new(Setup {
+			context: Context::Window,
+			owner:   Owner { sources: Some(sources), ..Owner::from(&package) },
+			profile: Profile::Plugin,
+			data:    package.data_dir(&paths),
+			wake:    Wake::Noop,
+			clock:   Clock::default(),
+		})
+		.unwrap();
+		vm.run(&entry).unwrap();
+		["return greet()", "fail()", "broken()"].map(|code| {
+			vm.call("test", Duration::from_secs(5), |lua| lua.load(code).eval::<Option<String>>())
+				.map_err(|failure| failure.message)
+		})
+	};
+	let compiled = outcomes(true);
+	assert_eq!(compiled[0], Ok(Some("Hello Ada".to_owned())));
+	assert!(
+		compiled[1]
+			.as_ref()
+			.is_err_and(|e| e.contains("util.luau:3: no")),
+		"{compiled:?}"
+	);
+	assert!(
+		compiled[2]
+			.as_ref()
+			.is_err_and(|e| e.contains("broken.luau:2:")),
+		"{compiled:?}"
+	);
+	assert_eq!(compiled, outcomes(false));
+}
+
+/// Generating native code blocks the thread for as long as the chunk is large,
+/// with no interrupt to stop it: a window's VM, on the UI thread, never does.
+#[test]
+fn only_host_vms_generate_native_code() {
+	let tmp = tempfile::tempdir().unwrap();
+	let vm = |context| {
+		Vm::new(Setup {
+			context,
+			owner: Owner { dir: tmp.path().to_path_buf(), ..Owner::default() },
+			profile: Profile::Plugin,
+			data: tmp.path().join("data"),
+			wake: Wake::Noop,
+			clock: Clock::default(),
+		})
+		.unwrap()
+	};
+	let window = vm(Context::Window);
+	assert!(!window.jit());
+	assert!(!eval::<bool>(&window, "return tern.runtime.jit").unwrap());
+	assert_eq!(vm(Context::Host).jit(), codegen(), "a worker may take the time");
 }
 
 #[test]

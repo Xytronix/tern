@@ -79,6 +79,7 @@ Guide: [`docs/src/guide/remote.md`](docs/src/guide/remote.md). Transport: [`lib/
 - **Set up over your own ssh.** Add remote host… (⌃⌘N) or `tern remote setup [user@]HOST` logs in with your `~/.ssh/config`, installs Tern in your home folder (never with `sudo`), starts a per-user service and pins the host key.
 - **QUIC between devices.** Connections run over UDP port 8376, or through Stencil's relay when that port can't be reached, and move from the relay to a direct path once one answers. Hosts are also reached on Tailscale and Cloudflare Mesh addresses.
 - **Post-quantum host keys.** A host proves itself with Ed448 and ML-DSA-44 signatures together; its endpoint id names that key.
+- **Post-quantum encryption.** Connections between devices, through the relay and to web services that support it agree on their keys with X25519 and ML-KEM-768 together, so traffic recorded today stays unreadable to a later quantum computer.
 - **Attach to what is running.** `tern remote windows HOST` and `tern remote attach HOST` show another machine's running windows in yours.
 - **Remote blocks.** Notebooks, SQLite, git, boards and profiling work on remote hosts and in browser tabs ([changelog 0.8.0](app/tern/CHANGELOG.md)). The Files pane works on the host; `tern upload` and `tern download` move files between machines.
 - **Diagnostics.** `tern remote doctor [user@]HOST` tests the address, keys, UDP, the relay, the pinned key and login one by one, and prints the fix for whatever fails.
@@ -111,7 +112,7 @@ Every block opens beside the focused one and splits, tabs, floats and parks like
 Details worth knowing:
 
 - **Screen sharing** captures with ScreenCaptureKit (macOS), DXGI desktop duplication (Windows), MIT-SHM and XDamage (X11) or the desktop portal over PipeWire (Wayland). Tiles go lossless (LZ4) or as JPEG for photographic tiles, under credit-based flow control so a slow link gets fewer, newer frames ([`lib/screen/src/lib.rs`](lib/screen/src/lib.rs)).
-- **Browser blocks** use the system engine: `WKWebView` on macOS, WebView2 on Windows, WPE WebKit or WebKitGTK 4.1 on Linux ([`lib/platform/src/webview.rs`](lib/platform/src/webview.rs)). Agents and `tern browser` drive them, in a profile of their own.
+- **Browser blocks** use the system engine: `WKWebView` on macOS and iOS, WebView2 on Windows, WPE WebKit or WebKitGTK 4.1 on Linux, and Android WebView on Android ([`lib/platform/src/webview.rs`](lib/platform/src/webview.rs)). On desktop, agents and `tern browser` drive them in a profile of their own. On Android, pages use the phone's network. Embedded pages in agent replies use separate temporary profiles.
 - **Canvas records** are the unit of persistence, undo and sync, so replicas merge by record ([`lib/canvas/src/lib.rs`](lib/canvas/src/lib.rs)). Rough strokes snap into clean shapes; Apple Pencil Pro squeeze opens a tool palette.
 - **Notebooks** read and write nbformat 4 byte for byte as Jupyter does, and export to Python scripts, Markdown and HTML ([`lib/notebook/src/lib.rs`](lib/notebook/src/lib.rs)).
 
@@ -120,7 +121,7 @@ Details worth knowing:
 Guide: [`docs/src/guide/agents.md`](docs/src/guide/agents.md).
 
 - **omp, native.** omp, the oh-my-pi coding agent, draws its conversation through the Surface Protocol: folded tool calls and thinking, inline or split edits, subagent and background-job cards, a draft editor, image annotation and run review. Tern can install omp and keep it updated (Install omp in the palette; [`app/tern/src/managed.rs`](app/tern/src/managed.rs)).
-- **ACP agents in Tern's chat.** With Settings › Agents › ACP chats on, typing `claude`, `codex`, `copilot`, `agy` or `vibe` opens that agent in a native chat over the Agent Client Protocol, flags and all. Settings › Agents › Custom agents adds any ACP command; Settings › Agents › MCP servers gives them tools ([`lib/acp/src/lib.rs`](lib/acp/src/lib.rs)).
+- **ACP agents in Tern's chat.** With Settings › Agents › ACP chats on, typing `claude`, `codex`, `copilot`, `agy`, `vibe`, `opencode` or `pi` opens that agent in a native chat over the Agent Client Protocol, flags and all. Settings › Agents › Custom agents adds any ACP command; Settings › Agents › MCP servers gives them tools ([`lib/acp/src/lib.rs`](lib/acp/src/lib.rs)).
 - **Subagents.** In Claude Code, Codex and Antigravity chats each subagent gets a card you can follow live.
 - **When an agent needs you.** Approvals, questions and failed commands wait as cards at the top right. ⇧⌘I moves the keys to them, and again opens the Notification Center; Peek next waiting (⇧⌘U) brings up the pane that has waited longest; Bring to the middle shows a waiting agent from another tab over the one you are in.
 - **Program status.** Tools that speak OSC 7501 (omp, agent chats) show on their pane whether they are working, waiting, finished or failed, also over ssh.
@@ -480,7 +481,7 @@ The accessibility tree is built the way a browser maps HTML and WAI-ARIA, update
 
 - Every process writes a log file; `STENCIL_TRACE` at launch or `trace start` / `trace stop` over the control protocol writes a Chrome trace for [ui.perfetto.dev](https://ui.perfetto.dev).
 - Spans cover style, layout, paint, hit testing, animation, accessibility, the PTY read and parse path and shaping.
-- `STENCIL_PERF` prints frame timing; Tern's background profiling (Settings › Advanced, off by default) feeds `tern perf`.
+- `STENCIL_PERF` prints frame timing; Tern's background profiling (Settings › Advanced, off by default) feeds `tern perf`, and can send a digest to your own endpoint every 12 hours.
 - Panics leave a bounded crash report; Tern also reports freezes on desktop.
 
 ### Web and mobile

@@ -259,12 +259,6 @@
 	&.covered .tv-back {
 		visibility: hidden;
 	}
-	/* .scrolled and .far are read off the control itself, here and below
-	   (Grid::state_class): a rule reading them off .tv has every element of
-	   the view checked against it when one flips */
-	& .tv-back.scrolled {
-		bottom: calc(12px + var(--tv-dock-h, 0px));
-	}
 }
 
 /* ---------- cursor and input */
@@ -475,7 +469,7 @@
 .tv-back {
 	position: absolute;
 	right: calc(20px + var(--tv-aside, 0px));
-	bottom: 12px;
+	bottom: calc(12px + var(--tv-dock-h, 0px));
 	z-index: 4;
 	display: none;
 	flex-direction: row-reverse;
@@ -567,94 +561,62 @@
 			max-width 0s,
 			padding 0s;
 	}
-	/* the phone's label (below) */
-	.latest,
-	.turn {
-		display: none;
-	}
+	/* .scrolled is read off the control itself, here and below
+	   (Grid::set_scrolled): a rule reading it off .tv has every element of
+	   the view checked against it when it flips */
 	.tv &.scrolled {
 		display: inline-flex;
 	}
 }
-/* on a phone: a 44pt glass pill centred above the dock (a chat's working
-   row and composer), "↓ Latest" and, while the program works, the live
-   turn ("● turn 11", Grid::set_live). It shows from a screen back (.far),
-   rising 8px as it fades in, and fades out over .15s; a tap glides to the
-   end (Grid::glide_to_end) */
-html.tn-phone .tv-back {
-	left: 50%;
-	right: auto;
-	gap: 6px;
-	height: var(--tp-ctl);
-	padding: 0 18px 0 16px;
-	flex-direction: row;
+/* A 34pt disc inside a 44pt target, clear of the rail and dock. At the
+   newest message it fades out where it stood. */
+html.tn-phone .tv .tv-back {
+	right: calc(46px + var(--tv-aside, 0px));
+	box-sizing: border-box;
+	width: 44px;
+	height: 44px;
+	padding: 0;
+	background: none;
+	backdrop-filter: none;
+	/* the disc is the theme's own opaque face, so its ink stays the theme's */
+	-stencil-backdrop-sense: none;
+	justify-content: center;
 	clip-path: none;
-	font: 500 var(--tp-text) / 1 var(--sans);
-	color: var(--t1);
-	opacity: 0;
-	pointer-events: none;
-	transform: translateX(-50%) translateY(8px);
-	-stencil-vibrancy: primary;
-	background-image: linear-gradient(transparent, transparent);
+	box-shadow: none;
+	color: var(--t2);
 	animation: none;
 	transition:
-		opacity 0.15s var(--ease),
-		transform 0.15s var(--ease),
-		background-image 0.3s var(--out);
-	&:hover {
-		color: var(--t1);
+		opacity 0.1s var(--ease),
+		transform 0.3s var(--out);
+	&:active {
+		transition: transform 0.1s var(--out);
+	}
+	&:not(.scrolled) {
+		opacity: 0;
+		visibility: hidden;
+		pointer-events: none;
+		transition:
+			opacity 0.15s var(--ease),
+			visibility 0s 0.15s;
 	}
 	.ico {
-		width: 16px;
-		height: 16px;
-		color: var(--t2);
+		width: 18px;
+		height: 18px;
 	}
 	.lbl {
 		display: none;
 	}
-	.latest {
-		display: inline;
+	/* text scrolls under it: opaque, so none of it shows through the arrow */
+	&::before {
+		content: '';
+		position: absolute;
+		inset: 5px;
+		z-index: -1;
+		border-radius: 999px;
+		background: linear-gradient(var(--fill-2), var(--fill-2)), var(--tv-bg);
 	}
-}
-html.tn-phone .tv .tv-back.far {
-	opacity: 1;
-	pointer-events: auto;
-	transform: translateX(-50%);
-	transition:
-		opacity 0.3s var(--out),
-		transform 0.3s var(--out),
-		background-image 0.3s var(--out);
-	&:active {
-		transform: translateX(-50%) scale(0.97);
-		background-image: linear-gradient(var(--tp-tint), var(--tp-tint));
-		transition:
-			transform 0.1s var(--out),
-			background-image 0s;
-	}
-}
-html.tn-phone .tv.live .tv-back {
-	.turn {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		margin-left: 4px;
-		font: 400 var(--tp-meta) / 1 var(--sans);
-		color: var(--live-ink);
-		-stencil-vibrancy: none;
-		&::before {
-			content: '';
-			width: 6px;
-			height: 6px;
-			border-radius: 999px;
-			background: var(--live);
-		}
-	}
-}
-@media (prefers-reduced-motion: reduce) {
-	html.tn-phone .tv-back,
-	html.tn-phone .tv .tv-back.far,
-	html.tn-phone .tv .tv-back.far:active {
-		transform: translateX(-50%);
+	&:focus-visible::before {
+		box-shadow: 0 0 0 2px var(--accent);
 	}
 }
 @keyframes tvBack {
@@ -671,8 +633,7 @@ html.tn-phone .tv.live .tv-back {
 .tv.touch .tv-back {
 	display: none;
 }
-/* a chat (an agent's transcript) keeps its Latest pill on the phone, naming
-   the live turn, in place of the terminal's prompt stepper */
+/* In a phone chat the arrow replaces the terminal's prompt stepper. */
 html.tn-phone .tn-pane.agent .tv.touch .tv-back {
 	display: flex;
 }
@@ -828,6 +789,9 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 .tv-cmd-bar {
 	position: absolute;
 	right: var(--tv-px, 0px);
+	/* in a narrow pane the command gives way, never what follows it */
+	max-width: calc(100% - 2 * var(--tv-px, 0px));
+	justify-content: flex-end;
 	--tv-cmd-h: min(18px, var(--tv-lh, 17px));
 	top: calc(var(--tv-cmd-row, 0px) + (var(--tv-lh, 17px) - var(--tv-cmd-h)) / 2);
 	display: flex;
@@ -856,6 +820,9 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	--l1: var(--glass-l1);
 	--l2: var(--glass-l2);
 	opacity: 0;
+	/* a finger finds no hover: its tap goes to the output, not to a button
+	   that doesn't show */
+	pointer-events: none;
 	transition:
 		opacity 0.09s var(--ease),
 		backdrop-filter 0.09s var(--ease);
@@ -868,6 +835,7 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	.tv-cmd:hover > &,
 	&:focus-within {
 		opacity: 1;
+		pointer-events: auto;
 		backdrop-filter: var(--pop-filter);
 		transition:
 			opacity 0.18s var(--out),
@@ -878,7 +846,51 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 		display: none;
 	}
 }
+/* the command, while its prompt is above the view: one line, its middle cut
+   out when the room is short. Its inset is the text's, so it can give way
+   entirely. */
+.tv-cmd-line {
+	display: flex;
+	align-items: center;
+	flex: 0 1 auto;
+	min-width: 0;
+	max-width: 420px;
+	height: calc(var(--tv-cmd-h) - 2px);
+	overflow: hidden;
+	border-radius: 5px;
+	font: 400 12px/1 var(--tv-font);
+	color: var(--t1);
+	transition: background 0.15s var(--ease);
+	span {
+		min-width: 0;
+		margin: 0 0 0 6px;
+		line-height: normal;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		-stencil-ellipsis-at: middle;
+		white-space: nowrap;
+	}
+	&.gone {
+		display: none;
+	}
+	&:hover {
+		background: var(--fill-2);
+		transition: background 0s;
+	}
+	/* the keyboard's: a neutral plate lifted off the bar, which is as light as
+	   a selected card */
+	&:focus-visible {
+		outline: none;
+		background: var(--fill-3);
+		box-shadow: var(--sel-shadow);
+		transition: background 0s;
+	}
+	&:active {
+		background: var(--fill-3);
+	}
+}
 .tv-cmd-meta {
+	flex: none;
 	padding: 0 4px 0 6px;
 	&.failed {
 		color: var(--bad-ink);
@@ -889,6 +901,7 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 }
 /* answers on the press: in at once, out over .15s */
 .tv-cmd-btn {
+	flex: none;
 	display: grid;
 	place-items: center;
 	width: 16px;
@@ -1039,89 +1052,13 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	}
 }
 
-/* ---------- overlay scrollbar: a kit rail (Grid::bar) painting the thumb
-   and the marks' ticks into its content box, the track, which presses map
-   through too (rail::track_rect); the padding sets it in from the
-   element's sides and ends. It appears on the frame of the scroll (.on)
-   or when the pointer nears the right edge, fades after; the thumb
-   (-stencil-rail-thumb, a color that transitions) brightens and widens
-   under the pointer at once and while dragged, and eases back over .15s.
-   Under the pointer the bar stands on a platter, as a page control's dots
-   do (UIPageControl's automatic background): the element itself becomes a
-   capsule of the popovers' glass with their edge and shadow, forming at
-   once and letting go over .15s, the thumb and ticks on it, the thumb
-   concentric, 3px in all round.
-   The capsule keeps 3px clear of the pane's side and square ends
-   (--tv-bar-end: the element's end inset, which a dock's lift adds to,
-   Grid::dock_styles). Where the host rounds the corner an end runs into
-   (--tv-corner-tr, --tv-corner-br: the pane's top-right and bottom-right
-   radii), the capsule's end centre sits level with the corner's, so it
-   runs concentric with it and the gap holds round the curve: the corner's
-   radius less the capsule's (--tv-bar-r) inside the pane's end */
+/* ---------- overlay scrollbar: shares .kit-bar (kit/styles/scrollbar.css);
+   here only the terminal/chat hooks: --tv-aside, .docked bottom clearance,
+   the chat's .marked prompt dashes, and the phone scrubber (.scrub). */
 .tv-bar {
-	--tv-bar-end: 3px;
-	--tv-bar-r: 7px;
-	position: absolute;
-	top: max(var(--tv-bar-end), calc(var(--tv-corner-tr, 0px) - var(--tv-bar-r)));
-	right: calc(var(--tv-aside, 0px) + 3px);
-	bottom: max(var(--tv-bar-end), calc(var(--tv-corner-br, 0px) - var(--tv-bar-r)));
-	z-index: 4;
-	box-sizing: border-box;
-	width: 14px;
-	padding: 3px 3px 3px 5px;
-	border-radius: var(--tv-bar-r);
-	pointer-events: none;
-	visibility: hidden;
-	opacity: 0;
-	cursor: default;
-	-stencil-rail-thumb: var(--t3);
-	-stencil-rail-mark: var(--t3);
-	-stencil-rail-lit: var(--accent);
-	-stencil-rail-hover: var(--t1);
-	box-shadow: none;
-	transition:
-		opacity 0.35s var(--ease),
-		padding-left 0.15s var(--ease),
-		backdrop-filter 0.15s var(--ease),
-		box-shadow 0.15s var(--ease),
-		-stencil-rail-thumb 0.15s var(--ease);
+	--bar-aside: var(--tv-aside, 0px);
 	&.docked {
-		bottom: calc(var(--tv-dock-h) + var(--tv-py, 0px) + var(--tv-bar-end));
-	}
-	&.has {
-		pointer-events: auto;
-		visibility: visible;
-	}
-	&.on,
-	&.always {
-		opacity: 1;
-		transition:
-			opacity 0s,
-			padding-left 0.15s var(--ease),
-			backdrop-filter 0.15s var(--ease),
-			box-shadow 0.15s var(--ease),
-			-stencil-rail-thumb 0.15s var(--ease);
-	}
-	&:hover,
-	&.drag {
-		opacity: 1;
-		padding-left: 3px;
-		-stencil-rail-thumb: var(--t2);
-		background-color: var(--pop-fill);
-		backdrop-filter: var(--pop-filter);
-		box-shadow: var(--pop-shadow);
-		transition:
-			opacity 0s,
-			padding-left 0s,
-			backdrop-filter 0s,
-			box-shadow 0s,
-			-stencil-rail-thumb 0s;
-	}
-	&.at-mark {
-		cursor: pointer;
-	}
-	&.never {
-		display: none;
+		bottom: calc(var(--tv-dock-h) + var(--tv-py, 0px) + var(--bar-end));
 	}
 }
 /* marks (Grid::set_marks): a chat's prompts as a minimap of dashes that
@@ -1130,17 +1067,15 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
    each easing there (the painter's own ease). The thumb becomes a soft lens
    over them, there on the frame the bar would show and fading over .35s
    after; it is 2px in from the platter's sides and ends, which round at its
-   4px radius plus those 2px. At rest the ticks wait 4px further right, out
-   of the reading's way, and slide into place as the bar shows or the
-   pointer comes */
+   4px radius plus those 2px. The ticks slide in on the track's padding;
+   the bar's outer bounds stay put so hover cannot move its own hit target. */
 .tv-bar.has.marked {
-	--tv-bar-r: 6px;
+	--bar-r: 6px;
 	opacity: 1;
 	right: calc(var(--tv-aside, 0px) + 1px);
 	padding: 2px 0 2px 2px;
 	-stencil-rail-thumb: transparent;
 	transition:
-		right 0.35s var(--ease),
 		padding-right 0.35s var(--ease),
 		backdrop-filter 0.15s var(--ease),
 		box-shadow 0.15s var(--ease),
@@ -1148,13 +1083,11 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	&.on,
 	&:hover,
 	&.drag {
-		right: calc(var(--tv-aside, 0px) + 3px);
 		padding-right: 2px;
 	}
 	&.on {
 		-stencil-rail-thumb: var(--l2);
 		transition:
-			right 0.2s var(--ease),
 			padding-right 0.2s var(--ease),
 			backdrop-filter 0.15s var(--ease),
 			box-shadow 0.15s var(--ease),
@@ -1164,7 +1097,6 @@ html.tn-phone .tn-pane.agent .tv.touch .tv-step {
 	&.drag {
 		-stencil-rail-thumb: var(--l3);
 		transition:
-			right 0.2s var(--ease),
 			padding-right 0.2s var(--ease),
 			backdrop-filter 0s,
 			box-shadow 0s,
@@ -1183,7 +1115,6 @@ html.tn-phone {
 	.tv-bar.has.marked {
 		transition:
 			opacity 0.35s var(--ease),
-			right 0.2s var(--ease),
 			width 0.2s var(--ease),
 			padding-right 0.2s var(--ease),
 			-stencil-rail-thumb 0.35s var(--ease);
@@ -1264,7 +1195,6 @@ html.tn-phone {
 @media (prefers-reduced-motion: reduce) {
 	/* the ticks keep their place instead of sliding into it */
 	.tv-bar.has.marked {
-		right: calc(var(--tv-aside, 0px) + 3px);
 		padding-right: 2px;
 	}
 	html.tn-phone .tv-bar.has.marked,

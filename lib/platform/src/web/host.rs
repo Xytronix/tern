@@ -151,6 +151,13 @@ impl Host {
 		}
 	}
 
+	/// Whether the page has a software keyboard up, as far as a browser says:
+	/// the hidden `<textarea>` that raises it has the focus on a touch-first
+	/// device. Android's Back can put the keyboard away and leave the focus.
+	pub fn keyboard_up(&self) -> bool {
+		super::shared::touch_first() && self.shared.is_active(&self.shared.textarea)
+	}
+
 	/// Always `false`: the hidden `<textarea>` mirrors no field
 	/// ([`TextInput::field`] stays `None`).
 	pub const fn reads_text_fields(&self) -> bool {
@@ -413,6 +420,11 @@ impl Host {
 		webview::set_visible(&self.shared, id, visible);
 	}
 
+	/// Does nothing: this engine opens no popups of its own, every new window
+	/// is the app's ([`WebViewEvent::NewWindow`](crate::WebViewEvent::NewWindow)).
+	#[cfg(feature = "webview")]
+	pub const fn set_webview_popups(&mut self, _id: WebViewId, _on: bool) {}
+
 	/// Loads `url` in web view `id`.
 	#[cfg(feature = "webview")]
 	pub fn webview_navigate(&mut self, id: WebViewId, url: &str) {
@@ -478,6 +490,12 @@ impl Host {
 	/// yes, their CSS changes render with the page's frame.
 	#[cfg(feature = "webview")]
 	pub const fn webviews_in_step(&self) -> bool {
+		true
+	}
+
+	/// Always `true`: a web view is made at once.
+	#[cfg(feature = "webview")]
+	pub const fn webviews_ready(&self) -> bool {
 		true
 	}
 

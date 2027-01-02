@@ -40,7 +40,7 @@ use std::{
 	},
 };
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use stencil_hash::{HashMap as FastHashMap, HashSet as FastHashSet};
 use xutf::Text as _;
 
@@ -226,6 +226,7 @@ struct SubtreeCounts {
 	images:    u32,
 	agents:    u32,
 	content:   u32,
+	replies:   u32,
 }
 
 impl SubtreeCounts {
@@ -235,6 +236,7 @@ impl SubtreeCounts {
 			&& self.images == 0
 			&& self.agents == 0
 			&& self.content == 0
+			&& self.replies == 0
 	}
 
 	const fn add_assign(&mut self, other: Self) {
@@ -243,6 +245,7 @@ impl SubtreeCounts {
 		self.images += other.images;
 		self.agents += other.agents;
 		self.content += other.content;
+		self.replies += other.replies;
 	}
 
 	const fn sub_assign(&mut self, other: Self) {
@@ -251,6 +254,7 @@ impl SubtreeCounts {
 		self.images -= other.images;
 		self.agents -= other.agents;
 		self.content -= other.content;
+		self.replies -= other.replies;
 	}
 }
 
@@ -258,7 +262,7 @@ impl SubtreeCounts {
 /// collected in the same pass as applying or pre-building the frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FrameNamed {
-	/// Blob ids named by `image` nodes and `editor`/`input` `decor` ranges.
+	/// The ids of the blobs those nodes draw ([`super::drawn_blobs`]).
 	pub(crate) blobs: Vec<String>,
 	/// Ids of `media` nodes added or whose `path`/`rev` was set.
 	pub(crate) media: Vec<Arc<str>>,
@@ -449,6 +453,7 @@ impl Node {
 			images:    matches!(self.kind, Kind::Image) as u32,
 			agents:    matches!(self.kind, Kind::Agent) as u32,
 			content:   (self.flags & (FLAG_TEXT | FLAG_LINES | FLAG_HUNKS) != 0) as u32,
+			replies:   matches!(part::chat(self), Some(part::Chat::Reply)) as u32,
 		}
 	}
 
@@ -983,6 +988,27 @@ impl Document {
 		Some(node)
 	}
 
+	/// The last reply in `main` in document order, skipping branches with no
+	/// replies, including the bodies of rewound turns.
+	#[must_use]
+	pub fn chat_last_reply(&self) -> Option<&Node> {
+		let mut node = self
+			.nodes
+			.get("main")
+			.filter(|node| node.counts.replies != 0)?;
+		loop {
+			if node.counts.replies == 1 && part::chat(node) == Some(part::Chat::Reply) {
+				return Some(node);
+			}
+			node = node
+				.children
+				.iter()
+				.rev()
+				.filter_map(|id| self.nodes.get(id))
+				.find(|child| child.counts.replies != 0)?;
+		}
+	}
+
 	/// The outermost `agent` nodes at or under `node` of the program's tree,
 	/// in document order. Only branches leading to one are followed, so a
 	/// long transcript around them is never walked.
@@ -1096,6 +1122,14 @@ impl Document {
 	#[must_use]
 	pub const fn from_snapshot(&self, node: &Node) -> bool {
 		node.version <= self.restored
+	}
+
+	/// Whether this node came with a restored snapshot, however it changed
+	/// since: the program that drew it goes on. False for one the program
+	/// added as the host watched, or in a document it opened anew.
+	#[must_use]
+	pub const fn born_in_snapshot(&self, node: &Node) -> bool {
+		node.born <= self.restored
 	}
 
 	/// Records the snapshot provenance of the just-replayed nodes.
@@ -1434,6 +1468,67 @@ impl Document {
 		}
 	}
 
+	/// The program is unreachable and the window keeps what it showed: what
+	/// `dock` and `layer` hold joins the end of `main`, overlays as cards, so
+	/// all of it scrolls, copies and is found as transcript. Toasts, the
+	/// focus and the text of secret fields go, and so do pickers and settings
+	/// pages: they size to what holds them, so in `main` they would cover or
+	/// stretch the transcript, and only the program closes them.
+	pub(crate) fn keep_lost(&mut self) {
+		self.focus = None;
+		self.reveal = None;
+		self.scroll = None;
+		self.suspended = false;
+		self.bump_doc();
+		let gone: Vec<Arc<str>> = self
+			.nodes
+			.values()
+			.filter(|node| matches!(node.kind, Kind::Toast | Kind::Picker | Kind::Prefs))
+			.map(|node| Arc::clone(&node.id))
+			.collect();
+		for id in gone {
+			self.apply_frame(&[json!(["del", &*id])], 0);
+		}
+		for region in ["dock", "layer"] {
+			let Some(node) = self
+				.nodes
+				.get(region)
+				.filter(|n| n.parent.as_deref() == Some(&*self.root))
+			else {
+				continue;
+			};
+			let mut ops = Vec::new();
+			if !node.children.is_empty() && !self.nodes.contains_key("main") {
+				ops.push(json!(["add", "main", &*self.root, null, {"id": "main", "k": "col"}]));
+			}
+			ops.extend(
+				node
+					.children
+					.iter()
+					.map(|id| json!(["move", &**id, "main", null])),
+			);
+			ops.push(json!(["del", region]));
+			self.apply_frame(&ops, 0);
+		}
+		let secrets: Vec<Value> = self
+			.nodes
+			.values()
+			.filter(|node| secret(node) && node.has_text())
+			.map(|node| json!(["set", &*node.id, {"text": null}]))
+			.collect();
+		self.apply_frame(&secrets, 0);
+		let overlays: Vec<Arc<str>> = self
+			.nodes
+			.values()
+			.filter(|node| node.kind == Kind::Overlay)
+			.map(|node| Arc::clone(&node.id))
+			.collect();
+		for id in overlays {
+			self.nodes.get_mut(&id).expect("listed").kind = Kind::Card;
+			self.touch(&id);
+		}
+	}
+
 	/// Hibernation: drops `layer` and any toast or overlay elsewhere outside
 	/// `main` (none would ever be answered), the pending `reveal` and
 	/// `scroll` requests and the suspension. Unlike [`Document::close`],
@@ -1731,16 +1826,7 @@ impl Document {
 		let mut card_dirty = false;
 		let mut media_touched = false;
 		for (key, value) in entries {
-			if kind == Kind::Image
-				&& key == "blob"
-				&& let Some(blob) = value.as_str()
-			{
-				named.blobs.push(blob.to_owned());
-			} else if matches!(kind, Kind::Editor | Kind::Input) && key == "decor" {
-				named
-					.blobs
-					.extend(super::decor_blobs(Some(&value)).map(str::to_owned));
-			} else if kind == Kind::Media && (key == "path" || key == "rev") {
+			if kind == Kind::Media && (key == "path" || key == "rev") {
 				media_touched = true;
 			}
 			if key == "role" || key == "composerPart" {
@@ -1780,6 +1866,9 @@ impl Document {
 				}
 			}
 		}
+		named
+			.blobs
+			.extend(super::drawn_blobs(kind, &node.props).map(str::to_owned));
 		if media_touched {
 			named.media.push(Arc::clone(&id));
 		}
@@ -2455,14 +2544,14 @@ impl Document {
 			} else {
 				node.born = stamp;
 				node.version = stamp;
-				let mut counts = node.own_counts();
-				for child in &node.children {
-					if let Some(&(_, child_counts)) = stamped.get(child) {
-						counts.add_assign(child_counts);
-					}
-				}
-				node.counts = counts;
 			}
+			let mut counts = node.own_counts();
+			for child in &node.children {
+				if let Some(&(_, child_counts)) = stamped.get(child) {
+					counts.add_assign(child_counts);
+				}
+			}
+			node.counts = counts;
 			if !kept
 				|| node
 					.children
@@ -2777,6 +2866,11 @@ impl Document {
 		self.weight = self.weight - node.weight + weight;
 		node.weight = weight;
 	}
+}
+
+/// Whether `node` is a field that masks what is typed.
+fn secret(node: &Node) -> bool {
+	node.prop("secret").and_then(Value::as_bool) == Some(true)
 }
 
 /// What the last snapshot serialized of a document's blocks (the children
@@ -3117,19 +3211,12 @@ fn push_built_node(
 		if value.get("age").is_some_and(Value::is_number) {
 			nested.push((key.clone(), now));
 		}
-		if kind == Kind::Image
-			&& key == "blob"
-			&& let Some(blob) = value.as_str()
-		{
-			sink.named.blobs.push(blob.to_owned());
-		} else if matches!(kind, Kind::Editor | Kind::Input) && key == "decor" {
-			sink
-				.named
-				.blobs
-				.extend(super::decor_blobs(Some(value)).map(str::to_owned));
-		}
 		props_weight += key.len() + value_weight(value);
 	}
+	sink
+		.named
+		.blobs
+		.extend(super::drawn_blobs(kind, &props).map(str::to_owned));
 	if kind == Kind::Media {
 		sink.named.media.push(Arc::clone(&id));
 	}

@@ -1205,7 +1205,10 @@ fn vm_stat(texts: &[&str]) -> Option<Node> {
 		.map(|(k, n)| {
 			let pages = (k.starts_with("Pages ") || k.ends_with(" pages")) && !VM_EVENTS.contains(k);
 			let value = if pages {
-				vec![span(human(n * page), "num"), span(format!("  {} pages", grouped(*n)), "muted")]
+				vec![
+					span(human(n * page), "num"),
+					span(format!("  {}", stencil_i18n::tr!("system.pages", count = *n)), "muted"),
+				]
 			} else {
 				vec![span(grouped(*n), "num")]
 			};
@@ -1297,11 +1300,11 @@ fn uname(line: &str) -> Option<Vec<(String, String)>> {
 		end -= 1;
 	}
 	let mut items = vec![
-		("Kernel".to_owned(), w[0].to_owned()),
-		("Host".to_owned(), w[1].to_owned()),
-		("Release".to_owned(), w[2].to_owned()),
-		("Version".to_owned(), w[3..end].join(" ")),
-		("Machine".to_owned(), machine.to_owned()),
+		(stencil_i18n::tr!("system.kernel").into_owned(), w[0].to_owned()),
+		(stencil_i18n::tr!("system.host").into_owned(), w[1].to_owned()),
+		(stencil_i18n::tr!("system.release").into_owned(), w[2].to_owned()),
+		(stencil_i18n::tr!("system.version").into_owned(), w[3..end].join(" ")),
+		(stencil_i18n::tr!("system.machine").into_owned(), machine.to_owned()),
 	];
 	if let Some(os) = os {
 		items.push(("OS".to_owned(), os.to_owned()));
@@ -1550,18 +1553,10 @@ fn preamble(texts: &[&str]) -> usize {
 
 /// Names laid out in columns (`ls -C` style, column-major) in reading order.
 fn column_major<'a>(block: &[&'a str]) -> Vec<&'a str> {
-	let rows: Vec<Vec<(usize, &'a str)>> = block.iter().map(|&l| words(l)).collect();
-	let mut starts: Vec<usize> = rows.iter().flatten().map(|w| w.0).collect();
-	starts.sort_unstable();
-	starts.dedup();
-	starts
-		.iter()
-		.flat_map(|s| {
-			rows
-				.iter()
-				.filter_map(move |r| r.iter().find(|w| w.0 == *s).map(|w| w.1))
-		})
-		.collect()
+	let mut words: Vec<(usize, &'a str)> = block.iter().flat_map(|&l| words(l)).collect();
+	// Stable: a column's names keep the order of their rows.
+	words.sort_by_key(|&(start, _)| start);
+	words.into_iter().map(|(_, word)| word).collect()
 }
 
 /// A wrapping grid of name chips.
@@ -2175,6 +2170,16 @@ mod tests {
 		let all = text(&v);
 		assert!(all.contains("26.9 GiB"), "{all}");
 		assert!(all.contains("19,945,191,427"));
+		// The plural argument must stay a raw number: a grouped "1,000"
+		// string cannot be parsed by the formatter and leaks ICU syntax.
+		for (count, expected) in [(999, "999 pages"), (1000, "1,000 pages")] {
+			let input = format!(
+				"Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: {count}.\n"
+			);
+			let all = text(&run("vm_stat", &input));
+			assert!(all.contains(expected), "{all}");
+			assert!(!all.contains("plural"), "{all}");
+		}
 	}
 
 	#[test]

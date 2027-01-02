@@ -72,6 +72,9 @@ builtin unset KITTY_BASH_POSIX_ENV ENV
 
 _ksi_sourceable() { [[ -f $1 && -r $1 ]]; }
 
+# ble.sh looks for this marker to defer attaching until the prompt hooks are
+# installed. Otherwise a ble-attach in a startup file draws an unmarked prompt.
+kitty_bash_inject=1
 if [[ $_ksi_inject == *posix* ]]; then
 	# POSIX mode makes bash read $ENV instead of its startup files, so run that
 	# file too, the way bash would have.
@@ -127,7 +130,7 @@ if [[ $- == *u* ]]; then
 	builtin set +u
 fi
 builtin unset -f _ksi_sourceable
-builtin unset _ksi_file _ksi_rcfile _ksi_posix_env
+builtin unset kitty_bash_inject _ksi_file _ksi_rcfile _ksi_posix_env
 
 # The directories TERN_PATH_PREPEND named go first on PATH, in their order and
 # each once, now that the startup files have run.
@@ -173,12 +176,9 @@ case ${OSTYPE-} in msys* | cygwin*) _ksi_cygwin=1 ;; esac
 builtin unset _ksi_value _ksi_flag _ksi_inject
 
 # What the trap knows of the command line: 1 while one runs and until the
-# prompt command after it, 0 at the prompt, 2 in a prompt command that no
-# command line preceded (an empty line, Ctrl+C, a syntax error). 1 until the
-# first prompt has been printed, so that the trap which fires before the
-# prompt command has something to close.
-_ksi_state=1
-_ksi_seen_prompt=0
+# prompt command after it, 0 at the prompt, 2 in a prompt command with no
+# command to close (startup, an empty line, Ctrl+C, or a syntax error).
+_ksi_state=2
 # The statuses of the last pipeline, space-separated, as the trap found them
 # when the prompt command started.
 _ksi_pipestatus=
@@ -283,7 +283,8 @@ _ksi_hinted=()
 
 # With `TERN_LENSES=1`, the variables that keep command line `$1` from paging
 # or redrawing its progress, as name/value pairs in `_ksi_reply`, so Tern can
-# show its output natively. Lines with pipes, lists or redirections get none.
+# show its output natively. Lines with pipes, lists or redirections get none,
+# nor do commands whose lens is off (`TERN_LENSES_OFF`).
 _ksi_hints() {
 	_ksi_reply=()
 	[[ ${TERN_LENSES-} == 1 && $1 != *[\|\;\&\<\>]* ]] || return 0
@@ -299,7 +300,7 @@ _ksi_hints() {
 			*) break ;;
 		esac
 	done
-	builtin local prog=${w[0]-}
+	builtin local prog=${w[0]-} lens=
 	prog=${prog##*/}
 	w=("${w[@]:1}")
 	case $prog in
@@ -316,9 +317,12 @@ _ksi_hints() {
 			done
 			case ${w[0]-} in
 				diff)
+					lens=git.diff
 					_ksi_ext_diff "${w[@]:1}" || _ksi_reply=(GIT_PAGER cat) ;;
-				log|show|branch|tag|stash|reflog|blame|shortlog|grep|ls-files|ls-tree)
-					_ksi_reply=(GIT_PAGER cat) ;;
+				log|show|branch|tag|stash|reflog|blame|shortlog)
+					lens=git.${w[0]} _ksi_reply=(GIT_PAGER cat) ;;
+				grep) lens=search.grep _ksi_reply=(GIT_PAGER cat) ;;
+				ls-files|ls-tree) lens=git.files _ksi_reply=(GIT_PAGER cat) ;;
 			esac
 			;;
 		jj)
@@ -331,22 +335,30 @@ _ksi_hints() {
 				w=("${w[@]:1}")
 			done
 			case ${w[0]-} in
-				st|status|log|diff) _ksi_reply=(JJ_PAGER cat) ;;
+				st|status) lens=jj.status _ksi_reply=(JJ_PAGER cat) ;;
+				log|diff) lens=jj.${w[0]} _ksi_reply=(JJ_PAGER cat) ;;
 			esac
 			;;
-		gh) _ksi_reply=(GH_PAGER cat) ;;
-		man) _ksi_reply=(MANPAGER cat) ;;
-		systemctl|journalctl) _ksi_reply=(SYSTEMD_PAGER cat) ;;
-		aws) _ksi_reply=(AWS_PAGER '') ;;
-		bat) _ksi_reply=(BAT_PAGING never) ;;
-		psql) _ksi_reply=(PSQL_PAGER cat) ;;
-		ls) _ksi_reply=(CLICOLOR 1) ;;
+		gh)
+			_ksi_reply=(GH_PAGER cat)
+			case "${w[0]-} ${w[1]-}" in
+				'pr list'|'issue list'|'run list'|'repo list'|'release list') lens=gh.list ;;
+				'pr view'|'issue view'|'run view'|'pr checks') lens=gh.view ;;
+			esac
+			;;
+		man) lens=docs.man _ksi_reply=(MANPAGER cat) ;;
+		systemctl|journalctl) lens=docs.systemd _ksi_reply=(SYSTEMD_PAGER cat) ;;
+		aws) lens=cloud.json _ksi_reply=(AWS_PAGER '') ;;
+		bat) lens=view.file _ksi_reply=(BAT_PAGING never) ;;
+		psql) lens=view.sql _ksi_reply=(PSQL_PAGER cat) ;;
+		ls) lens=files.ls _ksi_reply=(CLICOLOR 1) ;;
 		docker)
 			if [[ ${w[0]-} == build || ( ( ${w[0]-} == compose || ${w[0]-} == buildx ) && ${w[1]-} == build ) ]]; then
-				_ksi_reply=(BUILDKIT_PROGRESS plain)
+				lens=docker.build _ksi_reply=(BUILDKIT_PROGRESS plain)
 			fi
 			;;
 	esac
+	[[ -z $lens || " ${TERN_LENSES_OFF-} " != *" $lens "* ]] || _ksi_reply=()
 }
 
 # Whether `git diff` with arguments `$@` runs an external diff tool
@@ -407,12 +419,11 @@ _ksi_prompt_command() {
 	[[ $- != *u* ]] || { _ksi_nounset_off _ksi_prompt_command; return 0; }
 	(( ! _ksi_npp )) || _npp_begin
 	_ksi_unhint
-	if [[ $_ksi_state == 1 ]] && (( _ksi_seen_prompt )) && (( _ksi_marks )); then
+	if [[ $_ksi_state == 1 ]] && (( _ksi_marks )); then
 		_ksi_osc "133;D;$_ksi_status"
 	fi
-	_ksi_seen_prompt=1
 	_ksi_report_cwd
-	_ksi_set_title "$PWD"
+	[[ -n ${_ksi_resume_file-} ]] || _ksi_set_title "$PWD"
 	(( _ksi_cursor )) && _ksi_emit "$_ksi_bar"
 	return 0
 }
@@ -658,23 +669,23 @@ _ksi_resume() {
 	builtin local -a args
 	args=()
 	builtin unset _ksi_resume_file
-	[[ -n $f && -r $f ]] || builtin return 0
+	[[ -n $f && -r $f ]] || { _ksi_set_title "$PWD"; builtin return 0; }
 	while IFS= builtin read -r line; do
 		args+=("$line")
 	done < "$f"
 	builtin command rm -f -- "$f" 2>/dev/null
-	(( ${#args[@]} > 0 )) || builtin return 0
+	(( ${#args[@]} > 0 )) || { _ksi_set_title "$PWD"; builtin return 0; }
 	if [[ ${args[0]} == /* ]]; then
 		resolved=${args[0]}
 	else
 		resolved=$(builtin type -P -- "${args[0]}" 2>/dev/null)
 	fi
-	[[ -n $resolved ]] || builtin return 0
+	[[ -n $resolved ]] || { _ksi_set_title "$PWD"; builtin return 0; }
 	builtin printf -v cmdline '%q ' "${args[@]}"
 	cmdline=${cmdline% }
 	(( ! _ksi_marks )) || _ksi_command_start "$cmdline"
 	_ksi_hint "$cmdline"
-	_ksi_set_title "$cmdline"
+	# Keep the restored title until the resumed program sets its own.
 	(( ! _ksi_cursor )) || _ksi_emit "$_ksi_block"
 	( builtin exec -a "${args[0]}" -- "$resolved" "${args[@]:1}" )
 	code=$?
@@ -739,7 +750,7 @@ if [[ -n $_ksi_ble ]]; then
 		def=$(builtin declare -f ble-edit/exec/.adjust-eol 2> /dev/null) || return 0
 		builtin eval "_ksi_ble_adjust_eol() ${def#*$'\n'}"
 		ble-edit/exec/.adjust-eol() {
-			if [[ $_ksi_state == 1 ]] && (( _ksi_seen_prompt && _ksi_marks )); then
+			if [[ $_ksi_state == 1 ]] && (( _ksi_marks )); then
 				_ksi_osc "133;D;${_ble_edit_exec_lastexit:-0}"
 				_ksi_state=2
 			fi
@@ -782,7 +793,7 @@ if [[ -n ${TERN_ACP-} ]]; then
 			builtin command "$cli" "$@"
 		fi
 	}
-	for _ksi_cli in claude codex copilot agy vibe; do
+	for _ksi_cli in claude codex copilot agy vibe opencode pi; do
 		builtin declare -F "$_ksi_cli" > /dev/null || builtin alias "$_ksi_cli" > /dev/null 2>&1 ||
 			builtin eval "$_ksi_cli() { _ksi_acp $_ksi_cli \"\$@\"; }"
 	done

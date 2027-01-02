@@ -99,7 +99,369 @@ fn probe_window(entry: &str) -> (super::Tern, tempfile::TempDir) {
 	plugins::use_dir_here(dir.path().to_owned());
 	app.session.reload_plugins();
 	plugins::reload(&mut app);
+	land_reload(&mut app);
 	(app, dir)
+}
+
+/// Waits until the reload under way has replaced the plugins.
+#[cfg(desktop)]
+fn land_reload(app: &mut super::Tern) {
+	let started = std::time::Instant::now();
+	while app.plugins.reading() {
+		assert!(started.elapsed() < std::time::Duration::from_secs(10), "the reload never landed");
+		std::thread::sleep(std::time::Duration::from_millis(1));
+		app.deliver_services();
+	}
+}
+
+/// A package's `plugin.toml` whose reads block, as on a disk that stopped
+/// answering: a FIFO nobody writes to.
+#[cfg(all(desktop, unix))]
+struct Stall {
+	answer:   flume::Sender<()>,
+	answered: std::thread::JoinHandle<()>,
+}
+
+#[cfg(all(desktop, unix))]
+impl Stall {
+	/// The longest a stall lasts, so a window that waits for it fails its
+	/// test instead of hanging it.
+	const LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+	/// Stalls reads of the manifest `path` until [`Stall::end`], which
+	/// answers them with what it held.
+	fn start(path: &std::path::Path) -> Self {
+		use std::{ffi::CString, io::Write as _, os::unix::ffi::OsStrExt};
+
+		let held = std::fs::read(path).unwrap();
+		let fifo = path.with_extension("fifo");
+		let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `name` is a live, NUL-terminated path; mkfifo retains no
+		// pointer.
+		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+		std::fs::rename(&fifo, path).unwrap();
+		let path = path.to_owned();
+		let (answer, asked) = flume::bounded(1);
+		let answered = stencil_thread::Builder::new("plugin-stall", stencil_thread::Qos::User)
+			.spawn(move || {
+				let _ = asked.recv_timeout(Self::LIMIT);
+				std::fs::rename(&path, &fifo).unwrap();
+				std::fs::write(&path, &held).unwrap();
+				// Read and write: opening a FIFO that way never blocks.
+				let mut pipe = std::fs::OpenOptions::new()
+					.read(true)
+					.write(true)
+					.open(&fifo)
+					.unwrap();
+				pipe.write_all(&held).unwrap();
+				std::fs::remove_file(&fifo).unwrap();
+			})
+			.unwrap();
+		Self { answer, answered }
+	}
+
+	fn end(self) {
+		let _ = self.answer.send(());
+		self.answered.join().unwrap();
+	}
+}
+
+/// Regression: a reload read every package on the UI thread, so a disk slow to
+/// answer froze the window. The plugins it has run on until the new ones are
+/// read.
+#[cfg(all(desktop, unix))]
+#[test]
+fn a_reload_on_a_stalled_disk_leaves_the_window_and_its_plugins_running() {
+	let entry = |id: &str| {
+		format!(
+			r#"
+			local tern = require("tern")
+			tern.command({{id = "{id}", title = "{id}", run = function()
+				tern.command({{id = "{id}_ran", title = "Ran", run = function() end}})
+			end}})
+			"#
+		)
+	};
+	let (mut app, dir) = probe_window(&entry("old"));
+	let has = |app: &super::Tern, id: &str| app.plugins.commands().iter().any(|c| c.action == id);
+	assert!(has(&app, "plugin.probe.old"));
+	let package = dir.path().join("probe");
+	std::fs::write(package.join("window.luau"), entry("new")).unwrap();
+
+	for one in [false, true] {
+		let stall = Stall::start(&package.join("plugin.toml"));
+		let started = std::time::Instant::now();
+		if one {
+			crate::plugins::reload_one(&mut app, "probe");
+		} else {
+			crate::plugins::reload(&mut app);
+		}
+		// Asked again meanwhile, as an edit's watch and the daemon both do.
+		crate::plugins::reload_one(&mut app, "probe");
+		let took = started.elapsed();
+		assert!(took < Stall::LIMIT / 2, "the window waited {took:?} for the disk");
+		let running = if one {
+			"plugin.probe.new"
+		} else {
+			"plugin.probe.old"
+		};
+		assert!(crate::plugins::run_action(&mut app, running), "the loaded plugin still runs");
+		assert!(has(&app, &format!("{running}_ran")));
+
+		stall.end();
+		land_reload(&mut app);
+		assert!(!has(&app, &format!("{running}_ran")), "the plugin started afresh");
+		assert!(has(&app, "plugin.probe.new") && !has(&app, "plugin.probe.old"));
+	}
+}
+
+#[cfg(desktop)]
+#[test]
+fn widget_styles_follow_the_renderer_through_focus_and_reload() {
+	use std::fs;
+
+	use stencil_ui::{color::Rgba, css::Property};
+	use tern_plugins::{
+		catalog::{Catalog, Entry},
+		widget::{HostWidget, WidgetView, style_revision},
+	};
+
+	use crate::{
+		daemon::{
+			client::{Client, Welcome},
+			identity::Identity,
+			wire::{self, Reply},
+		},
+		plugins,
+		session::{
+			Session,
+			hosts::{LOCAL, host_of},
+		},
+		settings::{Settings, ThemePref},
+		widgets::Placed,
+	};
+
+	const LOCAL_CSS: &str = ":scope .wg-v { color: #3399ff !important }";
+	const OLD_CSS: &str = ".wg-v { background-color: red }";
+	const NEW_CSS: &str = ".wg-v { background-color: green }";
+
+	let dir = tempfile::tempdir().unwrap();
+	let package = dir.path().join("css-probe");
+	fs::create_dir(&package).unwrap();
+	fs::write(
+		package.join("plugin.toml"),
+		"schema = 1\nid = \"css-probe\"\nname = \"CSS Probe\"\nversion = \"2\"\nhost = \
+		 \"host.luau\"\nwidget_styles = [\"widget.css\"]\n",
+	)
+	.unwrap();
+	fs::write(package.join("host.luau"), "").unwrap();
+	fs::write(package.join("widget.css"), LOCAL_CSS).unwrap();
+	plugins::use_dir_here(dir.path().to_path_buf());
+	let settings = Settings {
+		widgets: vec![Placed::new("css-probe/sample"), Placed::new("css-probe/remote-only")],
+		..Settings::default()
+	};
+	let mut app = super::Tern::new(Session::new(settings, dir.path().to_path_buf(), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	let welcome = |plugins| Welcome {
+		ids: 1 << 20,
+		layout: None,
+		identity: Identity::local(),
+		conn: 1,
+		build: None,
+		version: wire::VERSION,
+		plugins,
+		window: Some(String::from("1")),
+	};
+	let catalog = |css: &str| {
+		Catalog {
+			plugins: vec![Entry {
+				id: "css-probe".into(),
+				name: "CSS Probe".into(),
+				css: "html { --probe-global: red }".into(),
+				widget_css: css.into(),
+				..Entry::default()
+			}],
+			..Catalog::default()
+		}
+		.to_json()
+	};
+	let widgets = |client: &Client, text: &str, css: &str, ids: &[&str]| {
+		let widgets: Vec<_> = ids
+			.iter()
+			.map(|id| HostWidget {
+				plugin: "css-probe".into(),
+				id: (*id).into(),
+				name: (*id).into(),
+				styles: vec!["text".into()],
+				style_revision: style_revision(css),
+				view: Some(WidgetView { text: text.into(), ..WidgetView::default() }),
+				..HostWidget::default()
+			})
+			.collect();
+		client.replay(Reply::Widgets { widgets: serde_json::to_string(&widgets).unwrap() });
+	};
+	let local = Client::replaying(wire::VERSION);
+	app.session.attach(local.clone(), welcome(None));
+	widgets(&local, "v2", LOCAL_CSS, &["sample"]);
+	plugins::reload(&mut app);
+	land_reload(&mut app);
+	let remote = Client::replaying(wire::VERSION);
+	let host = app
+		.session
+		.attach_client("box", remote.clone(), welcome(Some(catalog(OLD_CSS))))
+		.unwrap();
+	widgets(&remote, "v1", OLD_CSS, &["sample", "remote-only"]);
+
+	let frame = |app: &mut super::Tern| {
+		app.poll();
+		super::plugins::sync_css(app);
+		super::widgets::sync(app);
+		app.ui.update(0.0);
+	};
+	#[track_caller]
+	fn check(app: &super::Tern, id: &str, text: &str, bg: stencil_ui::color::Rgba8) {
+		let node = app
+			.ui
+			.query_all(&format!("#widgetbar [data-widget='css-probe/{id}'] .wg-v"))
+			.unwrap()[0];
+		assert_eq!(
+			app.ui.text_content(node),
+			text,
+			"{id}, focused pane: {:?}",
+			app.session.focused().map(|pane| pane.id),
+		);
+		let style = &app.ui.node(node).style().computed;
+		assert_eq!(style.color(Property::BackgroundColor).to_rgba8(), bg, "{id} {text}");
+		if text == "v2" {
+			assert_eq!(style.color(Property::Color).to_rgba8(), Rgba::from_u32(0x3399ff).to_rgba8());
+		}
+	}
+	let focus = |app: &mut super::Tern, host| {
+		app.session.switch_host(host);
+		frame(app);
+		assert_eq!(app.session.focused().map(|pane| host_of(pane.id)), Some(host));
+	};
+	let clear = Rgba::TRANSPARENT.to_rgba8();
+	let red = Rgba::from_u32(0xff0000).to_rgba8();
+	let green = Rgba::from_u32(0x008000).to_rgba8();
+	for appearance in [ThemePref::Light, ThemePref::Dark] {
+		app.session.set_appearance(appearance);
+		focus(&mut app, LOCAL);
+		check(&app, "sample", "v2", clear);
+		check(&app, "remote-only", "v1", red);
+		assert_eq!(
+			app.ui
+				.node(app.ui.root())
+				.style()
+				.computed
+				.var_color("--probe-global"),
+			Some(Rgba::from_u32(0xff0000)),
+			"remote global CSS still applies"
+		);
+		focus(&mut app, host);
+		check(&app, "sample", "v1", red);
+	}
+
+	// Catalog and render replies can reach the window in either order. The
+	// intervening frame must not paint v1 with v3's CSS, or vice versa.
+	let update_catalog = |css| {
+		remote.replay(Reply::Plugins {
+			id:      0,
+			catalog: catalog(css),
+			plugin:  "css-probe".into(),
+		})
+	};
+	update_catalog(NEW_CSS);
+	frame(&mut app);
+	check(&app, "sample", "v1", clear);
+	widgets(&remote, "v3", NEW_CSS, &["sample", "remote-only"]);
+	frame(&mut app);
+	check(&app, "sample", "v3", green);
+	widgets(&remote, "v1", OLD_CSS, &["sample", "remote-only"]);
+	frame(&mut app);
+	check(&app, "sample", "v1", clear);
+	update_catalog(OLD_CSS);
+	frame(&mut app);
+	check(&app, "sample", "v1", red);
+	focus(&mut app, LOCAL);
+	check(&app, "sample", "v2", clear);
+	check(&app, "remote-only", "v1", red);
+
+	// Reinstall local after remote, reversing their registration order.
+	plugins::reload_one(&mut app, "css-probe");
+	land_reload(&mut app);
+	frame(&mut app);
+	check(&app, "sample", "v2", clear);
+	focus(&mut app, host);
+	check(&app, "sample", "v1", red);
+}
+
+/// Regression: the files a `tern.css` sheet names were looked up on the UI
+/// thread, so a disk slow to answer froze the window. The sheet waits for them
+/// instead: a new one styles what needs no file meanwhile, in its place in the
+/// cascade, and a replaced one stays until its successor is ready.
+#[cfg(desktop)]
+#[test]
+fn a_plugin_sheet_waits_for_the_files_it_names_off_the_window_thread() {
+	let (mut app, dir) = probe_window(
+		r##"
+		local tern = require("tern")
+		local function sheet(id, name, source)
+			tern.command({id = id, title = id, run = function() tern.css(name, source) end})
+		end
+		sheet("one", "art", ".a{color:red;background-image:url(one.svg)}")
+		sheet("two", "art", ".a{color:lime;background-image:url(two.svg)}")
+		sheet("none", "art", ".a{filter:url(#f)}")
+		sheet("later", "later", ".a{color:blue}")
+		"##,
+	);
+	let package = dir.path().join("probe");
+	for file in ["one.svg", "two.svg"] {
+		std::fs::write(package.join(file), "<svg/>").unwrap();
+	}
+	let run = |app: &mut super::Tern, id: &str| {
+		assert!(crate::plugins::run_action(app, &format!("plugin.probe.{id}")));
+	};
+	let sheets = |app: &super::Tern| -> Vec<(String, String)> {
+		app.ui
+			.sheets()
+			.iter()
+			.filter_map(|s| {
+				Some((s.name.strip_prefix("plugin:local:probe:")?.to_owned(), s.source.to_owned()))
+			})
+			.collect()
+	};
+
+	run(&mut app, "one");
+	let now = sheets(&app);
+	assert!(
+		now[0].1.contains("color:red") && !now[0].1.contains("one.svg"),
+		"the handler's call looked the file up itself: {now:?}"
+	);
+	run(&mut app, "later");
+	land_reload(&mut app);
+	let now = sheets(&app);
+	assert_eq!(now.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["art", "later"]);
+	assert!(now[0].1.contains("one.svg"), "{now:?}");
+
+	run(&mut app, "two");
+	assert_eq!(sheets(&app), now, "the sheet in place stays until the next is ready");
+	// Replaced again, maybe before its files are found: the last one wins.
+	run(&mut app, "one");
+	run(&mut app, "two");
+	land_reload(&mut app);
+	let now = sheets(&app);
+	assert!(now[0].1.contains("color:lime") && now[0].1.contains("two.svg"), "{now:?}");
+
+	// One that names no file is in place at once, and the lookup it overtook
+	// never lands on it.
+	run(&mut app, "one");
+	run(&mut app, "none");
+	assert_eq!(sheets(&app)[0].1, ".a{filter:url(#f)}");
+	assert!(!app.plugins.reading());
+	app.deliver_services();
+	assert_eq!(sheets(&app)[0].1, ".a{filter:url(#f)}");
 }
 
 /// What a headless frame does to the plugins at app time `ms`: moves their
@@ -186,6 +548,7 @@ fn a_window_timer_armed_by_one_plugin_reload_fires_as_time_passes() {
 	let entry = format!("{TICKING_WINDOW}\ntern.timer(100, tick)\n");
 	std::fs::write(dir.path().join("probe").join("window.luau"), entry).unwrap();
 	crate::plugins::reload_one(&mut app, "probe");
+	land_reload(&mut app);
 	assert_eq!(app.plugins.commands().len(), 0, "nothing is due at load");
 	for tick in 1..=3 {
 		plugin_frame(&mut app, 150.0 + f64::from(tick) * 150.0);
@@ -248,6 +611,132 @@ fn plugin_scheme_links_are_never_handed_to_the_system() {
 	assert!(!super::plugin_scheme("https://tern-x.dev"));
 	assert!(!super::plugin_scheme("mailto:tern-x@example.com"));
 	assert!(!super::plugin_scheme("file:///tmp/tern-x"));
+}
+
+/// Neither an unclaimed link nor a plugin redirect may send a system-delivered
+/// `tern:` link back to Tern. A click can still reach the registered instance.
+#[cfg(desktop)]
+#[test]
+fn an_own_link_the_system_hands_over_never_goes_back_to_it() {
+	use stencil_ui::Modifiers;
+	use stencil_window::system::{HasSystem, SystemEvent};
+
+	fn opened(app: &super::Tern) -> Vec<String> {
+		app.system.json()["log"]
+			.as_array()
+			.expect("a log")
+			.iter()
+			.filter(|entry| entry["op"] == "open-url")
+			.map(|entry| entry["url"].as_str().expect("a url").to_owned())
+			.collect()
+	}
+	let (mut app, _dir) = probe_window(
+		r#"
+		local tern = require("tern")
+		tern.route.link(function(link)
+			if link.url == "tern://probe/go" then
+				tern.command({id = "took", title = "Took", run = function() end})
+				return { handled = true }
+			elseif link.url == "tern://probe/echo" then
+				return { url = link.url }
+			elseif link.url == "tern://probe/other" then
+				return { url = "TeRn://other" }
+			elseif link.url == "tern://probe/contact" then
+				return { url = "mailto:help@example.com" }
+			end
+			return nil
+		end)
+	"#,
+	);
+	let hand_over = |app: &mut super::Tern, url: &str| {
+		app.system_event(&SystemEvent::OpenUrl(url.to_owned()));
+	};
+
+	hand_over(&mut app, "tern://probe/go");
+	assert!(
+		app.plugins
+			.commands()
+			.iter()
+			.any(|c| c.action == "plugin.probe.took"),
+		"a plugin still takes the link"
+	);
+	let shows_error = |app: &super::Tern| {
+		let message = stencil_i18n::tr!("stage.session_link.tern_can_t_open_this_link");
+		app.ui
+			.query_all(".toast[role=alert]")
+			.unwrap()
+			.into_iter()
+			.any(|el| app.ui.text_content(el).contains(message.as_ref()))
+	};
+	assert!(!shows_error(&app), "no error for a handled link");
+	hand_over(&mut app, "tern://something/else?x=1");
+	assert!(shows_error(&app), "an unclaimed link shows the error alert");
+	for url in
+		["TERN://Something", "tern:", "tern://ompx?v=1", "tern://probe/echo", "tern://probe/other"]
+	{
+		hand_over(&mut app, url);
+	}
+	assert_eq!(opened(&app), Vec::<String>::new());
+
+	hand_over(&mut app, "mailto:me@example.com");
+	hand_over(&mut app, "tern://probe/contact");
+	super::open_url(&mut app, 0, "tern://omp?v=1&pane=7", Modifiers::default());
+	super::open_url(&mut app, 0, "tern://probe/echo", Modifiers::default());
+	assert_eq!(opened(&app), [
+		"mailto:me@example.com",
+		"mailto:help@example.com",
+		"tern://omp?v=1&pane=7",
+		"tern://probe/echo"
+	]);
+}
+
+/// With "Tern for localhost" a click opens loopback links in a browser block
+/// and other sites in the default browser, ⌥ in the other place each; the
+/// two plain choices send every site to one place.
+#[test]
+fn web_links_open_where_the_setting_sends_their_host() {
+	use stencil_ui::Modifiers;
+
+	use crate::{
+		session::Session,
+		settings::{LinkTarget, Settings},
+	};
+
+	const LOCAL: [&str; 3] =
+		["http://localhost:5173/", "http://127.0.0.1:8080/callback?code=1", "http://[::1]:3000/"];
+	const OTHER: [&str; 2] =
+		["https://vitejs.dev/guide/", "https://example.com/?to=http://localhost"];
+
+	// Whether a click on `url` opened a browser block, not the browser.
+	let in_tern = |link_target: LinkTarget, url: &str, alt: bool| {
+		let settings =
+			Settings { shell: String::from("/bin/sh"), link_target, ..Settings::default() };
+		let mut app = super::Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let pane = app.session.focus_id().expect("a terminal");
+		let mods = Modifiers { alt, ..Modifiers::default() };
+		super::follow_link(&mut app, pane, url, mods, true, super::LinkOrigin::InApp);
+		let block = app.session.focused().is_some_and(|p| p.page().is_some());
+		let system = app.system.json();
+		let browser = system["log"]
+			.as_array()
+			.expect("the shell calls")
+			.iter()
+			.any(|call| call["op"] == "open-url" && call["url"] == url);
+		assert_ne!(block, browser, "{url} opens in one place");
+		block
+	};
+	for url in LOCAL {
+		assert!(in_tern(LinkTarget::Localhost, url, false), "{url}");
+		assert!(!in_tern(LinkTarget::Localhost, url, true), "⌥ {url}");
+	}
+	for url in OTHER {
+		assert!(!in_tern(LinkTarget::Localhost, url, false), "{url}");
+		assert!(in_tern(LinkTarget::Localhost, url, true), "⌥ {url}");
+	}
+	for url in LOCAL.into_iter().chain(OTHER) {
+		assert!(in_tern(LinkTarget::Tern, url, false), "{url}");
+		assert!(!in_tern(LinkTarget::Browser, url, false), "{url}");
+	}
 }
 
 /// Live edits parse without errors, whether the source parser reads
@@ -510,6 +999,71 @@ fn carly_outgoing_bubble_paints_an_opaque_contrast_safe_fill_in_both_appearances
 		assert_eq!(bg.a(), 1.0, "{appearance:?}: outgoing bubble background must be opaque");
 		let contrast = fg.to_rgba8().rgb().contrast(bg.to_rgba8().rgb());
 		assert!(contrast >= 4.5, "{appearance:?}: bubble contrast {contrast:.2}:1 < 4.5:1");
+	}
+}
+
+/// In a dark theme a window that decorates itself shows a light edge on every
+/// side, over whatever covers the window; one the system decorates shows none.
+#[cfg(native)]
+#[test]
+fn a_dark_window_without_system_decorations_draws_its_edge_over_everything() {
+	use stencil_kit::chrome::controls::Controls;
+	use stencil_ui::{
+		Tag,
+		color::Rgba,
+		css::{Keyword, Property},
+		gfx::{Gpu, Image, Renderer},
+	};
+
+	use super::{Tern, csd};
+	use crate::{
+		session::Session,
+		settings::{Settings, ThemePref},
+	};
+	const W: u32 = 320;
+	const H: u32 = 200;
+
+	let gpu = Gpu::new().expect("GPU");
+	let mut renderer = Renderer::new(&gpu);
+	let mut app = Tern::new(Session::new(
+		Settings { theme: ThemePref::Dark, ..Settings::default() },
+		std::env::temp_dir(),
+		true,
+	));
+	app.apply_theme(false);
+	app.ui.set_viewport(W as f32, H as f32, 1.0);
+	let cover = app.ui.create(Tag::Div);
+	app.ui
+		.style(cover)
+		.set(Property::Position, Keyword::Fixed)
+		.text(Property::Inset, "0")
+		.text(Property::ZIndex, "9999")
+		.set(Property::BackgroundColor, Rgba::BLACK);
+	let body = app.ui.body();
+	app.ui.append(body, cover);
+
+	let mut now = 0.0;
+	let mut frame = |app: &mut Tern, controls| -> Image {
+		csd::force(app, controls);
+		now += 1000.0;
+		app.ui.update(now);
+		let clear = app.ui.canvas_color();
+		app.ui.scene(&gpu, &mut renderer);
+		let (scene, glyphs) = app.ui.last_frame();
+		renderer.render_to_image(&gpu, scene, glyphs, W, H, 1.0, clear)
+	};
+	let sides = [(W / 2, 0), (W / 2, H - 1), (0, H / 2), (W - 1, H / 2)];
+	let inside = (W / 2, H / 2);
+
+	let own = frame(&mut app, Controls::Buttons);
+	let face = own.pixel(inside.0, inside.1).rgb();
+	for (x, y) in sides {
+		let edge = own.pixel(x, y).rgb();
+		assert!(edge.contrast(face) >= 1.25, "no edge at {x},{y}: {edge:?} on {face:?}");
+	}
+	let system = frame(&mut app, Controls::System);
+	for (x, y) in sides {
+		assert_eq!(system.pixel(x, y).rgb(), face, "an edge at {x},{y} inside the system's");
 	}
 }
 
@@ -804,4 +1358,375 @@ fn lens_bar_selected_option_stays_legible_when_backdrop_flips() {
 		".mdl-ic must keep light theme dark-ink --fill-2 wash instead of flipping white: \
 		 {mdl_ic_bg:?}"
 	);
+}
+
+/// An inactive window (`html.inactive` / `.sf-blurred`) pauses decorative
+/// working tab shimmers, working icon pulses, and surface shimmer/spindle
+/// loops so background windows stop burning GPU/CPU redraws while the user
+/// works in another app.
+#[cfg(native)]
+#[test]
+fn inactive_window_pauses_working_tab_and_surface_animations() {
+	use std::path::PathBuf;
+
+	use stencil_ui::{Tag, css::Property};
+
+	use crate::{session::Session, settings::Settings, view::Tern};
+
+	let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	// Mark the first tab working with a face + label and attach a blurred
+	// surface region holding a shimmer + spindle.
+	let tab = *app
+		.ui
+		.query_all("button.tt")
+		.expect("valid selector")
+		.first()
+		.expect("at least one rendered tab button");
+	app.ui.add_class(tab, "working");
+	let face = *app
+		.ui
+		.query_all("button.tt .tn-face")
+		.expect("valid selector")
+		.first()
+		.expect("tab face");
+	app.ui.set_attr(face, "data-st", "working");
+	let name = *app
+		.ui
+		.query_all("button.tt .nm")
+		.expect("valid selector")
+		.first()
+		.expect("tab label");
+
+	let body = app.ui.body();
+	let region = app.ui.create(Tag::Div);
+	app.ui.add_class(region, "sf-region");
+	app.ui.append(body, region);
+	let shimmer = app.ui.create(Tag::Span);
+	app.ui.add_class(shimmer, "sf-fx-shimmer");
+	app.ui.append(region, shimmer);
+	let spindle = app.ui.create(Tag::Span);
+	app.ui.add_class(spindle, "sf-spindle");
+	app.ui.append(region, spindle);
+	// Surface sheet is mounted lazily with a surface; attach it directly for
+	// testing `.sf-blurred` rules.
+	app.ui
+		.attach_component_sheets(region, "sf-test", tern_surface::SHEETS);
+
+	// Focused window: animations run and spindle is active.
+	stencil_window::update(&mut app, 100.0);
+	assert_ne!(
+		app.ui
+			.node(name)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"focused working tab shimmer runs"
+	);
+	assert_ne!(
+		app.ui
+			.node(face)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"focused working tab face pulse runs"
+	);
+	assert_ne!(
+		app.ui.node(spindle).style().computed.var("--sf-spindle"),
+		Some("still"),
+		"focused spindle runs"
+	);
+
+	// Unfocused window: html.inactive + .sf-blurred rest animations cleanly
+	// (`animation: none`) rather than freezing mid-opacity or off-track.
+	let root = app.ui.root();
+	app.ui.add_class(root, "inactive");
+	app.ui.add_class(region, "sf-blurred");
+
+	// Mount an indeterminate `.sf-progress` bar *while already blurred* and
+	// an OSC 9;4 `.tn-prog.on.ind` bar while inactive: both must show a
+	// visible resting fill overlapping their track instead of holding off-screen
+	// at translateX(-100%).
+	let progress = app.ui.create(Tag::Div);
+	app.ui.add_class(progress, "sf-progress");
+	app.ui.add_class(progress, "indeterminate");
+	app.ui.append(region, progress);
+	let track = app.ui.create(Tag::Div);
+	app.ui.add_class(track, "track");
+	app.ui.append(progress, track);
+	let fill = app.ui.create(Tag::Div);
+	app.ui.add_class(fill, "fill");
+	app.ui.append(track, fill);
+
+	let pane_body = *app
+		.ui
+		.query_all(".tn-body")
+		.expect("valid selector")
+		.first()
+		.expect("pane body");
+	let pane_prog = app.ui.create(Tag::Div);
+	app.ui.add_class(pane_prog, "tn-prog");
+	app.ui.add_class(pane_prog, "on");
+	app.ui.add_class(pane_prog, "ind");
+	app.ui
+		.style(pane_prog)
+		.set(Property::Width, stencil_ui::css::Length::Percent(30.0));
+	app.ui.append(pane_body, pane_prog);
+
+	stencil_window::update(&mut app, 200.0);
+	assert_eq!(
+		app.ui
+			.node(name)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"inactive window stops working tab shimmer"
+	);
+	assert_eq!(
+		app.ui
+			.node(face)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"inactive window rests working tab face at full opacity"
+	);
+	assert_eq!(
+		app.ui
+			.node(shimmer)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"blurred surface stops working shimmer"
+	);
+	assert_eq!(
+		app.ui.node(spindle).style().computed.var("--sf-spindle"),
+		Some("still"),
+		"blurred surface holds spindle still"
+	);
+
+	let track_rect = app.ui.rect(track).raw();
+	let fill_rect = app.ui.rect(fill).raw();
+	assert!(
+		track_rect.w > 0.0
+			&& fill_rect.w > 0.0
+			&& fill_rect.x >= track_rect.x - 0.5
+			&& fill_rect.x + fill_rect.w <= track_rect.x + track_rect.w + 0.5,
+		"blurred indeterminate .sf-progress fill must overlap its track: track={track_rect:?} \
+		 fill={fill_rect:?}"
+	);
+	let body_rect = app.ui.rect(pane_body).raw();
+	let prog_rect = app.ui.rect(pane_prog).raw();
+	assert!(
+		prog_rect.w >= body_rect.w * 0.95 && prog_rect.x >= body_rect.x - 0.5,
+		"inactive .tn-prog.ind must render full-width on-track instead of off-screen: \
+		 body={body_rect:?} prog={prog_rect:?}"
+	);
+}
+
+/// A window attached to a remote host whose service forwards connections
+/// for this login when `forward`; no link carries them.
+#[cfg(desktop)]
+fn remote_window(forward: bool) -> (super::Tern, crate::session::hosts::HostId) {
+	use crate::{
+		daemon::{
+			client::{self, Welcome},
+			identity::Identity,
+			remote::Service,
+			wire,
+		},
+		session::Session,
+		settings::Settings,
+	};
+
+	let mut app = super::Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+	let (client, _) = client::recording(wire::VERSION, None);
+	let welcome = Welcome {
+		ids:      1 << 20,
+		layout:   None,
+		identity: Identity::local(),
+		conn:     1,
+		build:    None,
+		version:  wire::VERSION,
+		plugins:  None,
+		window:   None,
+	};
+	let host = app
+		.session
+		.attach_client("box", client, welcome)
+		.expect("a host");
+	app.session
+		.set_host_service(host, Service { forward, ..Service::default() });
+	(app, host)
+}
+
+/// Only a link to the `localhost` of a remote host that forwards
+/// connections offers its page to the default browser through a port here,
+/// first when a click does that too.
+#[cfg(desktop)]
+#[test]
+fn a_remote_localhost_link_offers_to_forward_its_port() {
+	use crate::{
+		session::hosts::{LOCAL, tagged},
+		settings::LinkTarget,
+	};
+
+	let offered = |app: &super::Tern, host, url: &str| {
+		super::menus::link_items(app, tagged(host, 1), url.to_owned(), false, LinkTarget::Tern)
+			.iter()
+			.position(|item| item.label == "Forward port and open in default browser")
+	};
+	let page = "http://localhost:5173/app?x=1";
+	let (app, host) = remote_window(false);
+	assert_eq!(offered(&app, host, page), None, "the host forwards nothing for this login");
+	let (mut app, host) = remote_window(true);
+	for url in [page, "http://127.0.0.1:5173", "http://[::1]:5173/"] {
+		assert!(offered(&app, host, url).is_some_and(|at| at > 0), "{url}");
+		assert_eq!(offered(&app, LOCAL, url), None, "{url} is this machine's");
+	}
+	assert_eq!(offered(&app, host, "http://example.com:5173/"), None);
+	assert_eq!(offered(&app, host, "https://localhost:5173/"), None);
+	app.session.settings.forward_localhost_links = true;
+	assert_eq!(offered(&app, host, page), Some(0));
+}
+
+/// With the setting on, a click on a remote host's `localhost` link goes to
+/// the forward (which here has no link to run over, and says so) and an ⌥
+/// one to a browser block; every other click opens a browser block as before.
+#[cfg(desktop)]
+#[test]
+fn clicks_forward_remote_localhost_links_only_with_the_setting_on() {
+	use stencil_ui::Modifiers;
+
+	use crate::session::hosts::{HostId, LOCAL, tagged};
+
+	#[derive(Debug, PartialEq, Eq)]
+	enum Went {
+		Block,
+		Forward,
+	}
+	fn click(app: &mut super::Tern, host: HostId, url: &str, alt: bool) -> Went {
+		let toasts = |app: &super::Tern| app.ui.query_all(".toast").expect("a selector").len();
+		let before = toasts(app);
+		let mods = Modifiers { alt, ..Modifiers::default() };
+		super::follow_link(app, tagged(host, 1), url, mods, true, super::LinkOrigin::InApp);
+		let forwarded = toasts(app) > before;
+		assert_ne!(app.session.browser_showing(url).is_some(), forwarded, "{url}: one place");
+		if forwarded {
+			Went::Forward
+		} else {
+			Went::Block
+		}
+	}
+
+	let (mut app, host) = remote_window(true);
+	assert!(!app.session.settings.forward_localhost_links, "off until asked for");
+	assert_eq!(click(&mut app, host, "http://localhost:1/", false), Went::Block);
+	app.session.settings.forward_localhost_links = true;
+	assert_eq!(click(&mut app, host, "http://localhost:2/", false), Went::Forward);
+	assert_eq!(click(&mut app, host, "http://localhost:3/", true), Went::Block);
+	assert_eq!(click(&mut app, LOCAL, "http://localhost:4/", false), Went::Block);
+	assert_eq!(click(&mut app, host, "https://example.com/", false), Went::Block);
+
+	let (mut app, host) = remote_window(false);
+	app.session.settings.forward_localhost_links = true;
+	assert_eq!(click(&mut app, host, "http://localhost:5/", false), Went::Block);
+}
+
+/// The tab column of a see-through window over a desktop that hides its text:
+/// a white window through macOS's material behind a dark theme, black behind
+/// a light one. From the default opacity up its text is the theme's own.
+#[cfg(native)]
+#[test]
+fn side_tabs_read_over_a_desktop_at_every_opacity() {
+	use stencil_ui::{
+		Preferences,
+		color::{Rgb8, Rgba8},
+		css::Property,
+		gfx::{Gpu, Renderer},
+	};
+
+	use super::Tern;
+	use crate::{
+		session::Session,
+		settings::{Settings, TabOrientation, ThemePref},
+	};
+
+	const SIZE: (u32, u32) = (900, 600);
+	let over = |top: Rgba8, desktop: u8| {
+		let a = f32::from(top.a()) / 255.0;
+		let [r, g, b] = top.rgb().0.map(|c| {
+			f32::from(c)
+				.mul_add(a, f32::from(desktop) * (1.0 - a))
+				.round() as u8
+		});
+		Rgb8::new(r, g, b)
+	};
+
+	let gpu = Gpu::new().expect("GPU");
+	let mut renderer = Renderer::new(&gpu);
+	let mut app = Tern::new(Session::new(
+		Settings { tabs: TabOrientation::Vertical, ..Settings::default() },
+		std::env::temp_dir(),
+		true,
+	));
+	stencil_kit::set_glass(&mut app.ui);
+	app.ui.set_viewport(SIZE.0 as f32, SIZE.1 as f32, 1.0);
+	app.render();
+
+	let mut now = 0.0;
+	for (appearance, desktop) in [(ThemePref::Dark, 167), (ThemePref::Light, 0)] {
+		app.session.set_appearance(appearance);
+		app.apply_theme(false);
+		for increase_contrast in [false, true] {
+			let preferences = app.ui.preferences();
+			app.ui
+				.set_preferences(Preferences { increase_contrast, ..preferences });
+			for opacity in [0, 35, 60, 100] {
+				app.session.settings.opacity = opacity;
+				super::picker::sync_style(&mut app);
+				for _ in 0..3 {
+					now += 500.0;
+					app.ui.update(now);
+				}
+				if opacity >= 60 && !increase_contrast {
+					let bar = app.ui.query_all("#sidebar").unwrap()[0];
+					let ink = app.ui.node(bar).style().computed.color(Property::Color);
+					let own = app.tint.expect("a theme").chrome.ink;
+					assert_eq!(ink.to_rgba8(), own.opaque(), "{appearance:?} at {opacity} %");
+				}
+				let clear = app.ui.canvas_color();
+				app.ui.scene(&gpu, &mut renderer);
+				let (scene, glyphs) = app.ui.last_frame();
+				let frame = renderer.render_to_image(&gpu, scene, glyphs, SIZE.0, SIZE.1, 1.0, clear);
+				// Quiet tabs read as marks do; more contrast makes all of it text.
+				let min = if increase_contrast { 4.4 } else { 3.0 };
+
+				let mut labels = app.ui.query_all("#sidebar .lbl").unwrap();
+				labels.retain(|&label| app.ui.rect(label).raw().w > 0.0);
+				assert!(labels.len() >= 2, "the session and its tab: {}", labels.len());
+				for label in labels {
+					let at = app.ui.rect(label).raw();
+					let beside = frame.pixel(at.x as u32 - 3, at.center().y as u32);
+					let ground = over(beside, desktop);
+					let ink = app.ui.node(label).style().computed.color(Property::Color);
+					let contrast = ink.to_rgba8().rgb().contrast(ground);
+					assert!(
+						contrast >= min,
+						"{appearance:?} at {opacity} %, more contrast {increase_contrast}: \
+						 {contrast:.2}:1 ({ink:?} on {ground:?})"
+					);
+				}
+			}
+		}
+	}
 }

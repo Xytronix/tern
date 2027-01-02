@@ -11,8 +11,8 @@ use crate::{
 	doc::{Doc, History},
 	geom::{self, DRect, Skeleton},
 	model::{
-		Align, Arrow, Bind, Change, Form, Head, Id, Ids, Kind, Op, Route, Shape, Snapshot, Terminal,
-		Text, TextStyle, VAlign, ZIndex,
+		Align, Arrow, Bind, BoldSpans, Change, Form, Head, Id, Ids, Kind, Op, Route, Shape, Snapshot,
+		Terminal, Text, TextStyle, VAlign, ZIndex,
 	},
 	overlay::{Overlay, Selection},
 };
@@ -575,6 +575,11 @@ impl Core {
 	/// ([`Self::shape_at`]), a click inside a hollow shape selects it.
 	#[must_use]
 	pub fn hollow_at(&self, p: DVec2) -> Option<Id> {
+		self.hollow_leaf_at(p).map(|id| self.selectable(id))
+	}
+
+	/// The smallest unlocked shape enclosing `p`, even inside a group.
+	pub(crate) fn hollow_leaf_at(&self, p: DVec2) -> Option<Id> {
 		self
 			.candidates(p, 0.0)
 			.into_iter()
@@ -586,7 +591,7 @@ impl Core {
 			})
 			.filter_map(|id| Some((id, self.page_frame(id)?)))
 			.min_by(|(_, a), (_, b)| (a.w * a.h).total_cmp(&(b.w * b.h)))
-			.map(|(id, _)| self.selectable(id))
+			.map(|(id, _)| id)
 	}
 
 	/// Shape `id`'s hit geometry, local; `None` when it is absent. Built once
@@ -699,7 +704,7 @@ impl Core {
 		let style = TextStyle { align: Align::Start, valign: VAlign::Top, ..self.style.text };
 		let size = f64::from(style.size);
 		let (w, h) = (size, size * 1.2);
-		let text = Text { text: String::new(), w, h, style, autosize: true };
+		let text = Text { text: String::new(), w, h, style, bold: BoldSpans::NONE, autosize: true };
 		self.new_shape(Kind::Text(text), at - DVec2::new(0.0, h * 0.5))
 	}
 

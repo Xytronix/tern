@@ -287,15 +287,30 @@ pub(super) fn nested(encode: impl FnOnce(&mut Vec<u8>)) -> Bytes {
 	Bytes::from(out)
 }
 
+impl From<Method> for pb::Method {
+	fn from(method: Method) -> Self {
+		match method {
+			Method::Local => Self::Local,
+			Method::SshKey => Self::SshKey,
+			Method::Tailscale => Self::Tailscale,
+		}
+	}
+}
+
+/// How a hop was verified.
+pub(super) fn method_of(v: i32) -> Result<Method, DecodeError> {
+	Ok(match enum_of(v, pb::Method::Unspecified)? {
+		pb::Method::Local => Method::Local,
+		pb::Method::SshKey => Method::SshKey,
+		pb::Method::Tailscale | pb::Method::Unspecified => Method::Tailscale,
+	})
+}
+
 impl From<&Hop> for pb::Hop {
 	fn from(hop: &Hop) -> Self {
 		Self {
 			principal: hop.principal.clone(),
-			method:    match hop.method {
-				Method::Local => pb::Method::Local,
-				Method::SshKey => pb::Method::SshKey,
-				Method::Tailscale => pb::Method::Tailscale,
-			} as i32,
+			method:    pb::Method::from(hop.method) as i32,
 			from:      hop.from.clone(),
 			host:      hop.host.clone(),
 			user:      hop.user.clone(),
@@ -309,11 +324,7 @@ impl TryFrom<pb::Hop> for Hop {
 	fn try_from(hop: pb::Hop) -> Result<Self, DecodeError> {
 		Ok(Self {
 			principal: hop.principal,
-			method:    match enum_of(hop.method, pb::Method::Unspecified)? {
-				pb::Method::Local => Method::Local,
-				pb::Method::SshKey => Method::SshKey,
-				pb::Method::Tailscale | pb::Method::Unspecified => Method::Tailscale,
-			},
+			method:    method_of(hop.method)?,
 			from:      hop.from,
 			host:      hop.host,
 			user:      hop.user,
@@ -511,6 +522,7 @@ impl From<&Spawn> for pb::Spawn {
 			plugin:    spawn.plugin.as_ref().map(pb::PluginLaunch::from),
 			limits:    spawn.limits.as_ref().map(pb::TabLimits::from),
 			reopens:   spawn.reopens,
+			folder_of: spawn.folder_of,
 		}
 	}
 }
@@ -535,6 +547,7 @@ impl TryFrom<pb::Spawn> for Spawn {
 			plugin:    pb.plugin.map(PluginLaunch::from),
 			limits:    limits_of(pb.limits)?,
 			reopens:   pb.reopens,
+			folder_of: pb.folder_of,
 		})
 	}
 }
@@ -765,6 +778,7 @@ impl From<&PaneInfo> for pb::PaneInfo {
 			title:            pane.title.clone(),
 			followed:         pane.followed,
 			omp_session_file: pane.omp_session_file.clone(),
+			acp_session:      pane.acp_session.clone(),
 			quiet_ms:         pane.quiet_ms,
 			working:          pane.working,
 			hibernated:       pane.hibernated,
@@ -794,6 +808,7 @@ impl TryFrom<pb::PaneInfo> for PaneInfo {
 			title:            pb.title,
 			followed:         pb.followed,
 			omp_session_file: pb.omp_session_file,
+			acp_session:      pb.acp_session,
 			quiet_ms:         pb.quiet_ms,
 			working:          pb.working,
 			hibernated:       pb.hibernated,

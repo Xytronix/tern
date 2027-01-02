@@ -48,6 +48,14 @@ impl std::fmt::Display for Corrupt {
 
 impl std::error::Error for Corrupt {}
 
+/// Most wire bytes a snapshot's page, tail or grid may hold: they come from
+/// outside, and a few can inflate to any size.
+const MAX_UNPACKED: usize = 32 << 20;
+
+/// Most lines a snapshot's page, tail or grid may hold (a grid has at most
+/// `u16::MAX` rows).
+const MAX_UNPACKED_LINES: usize = 1 << 16;
+
 /// Segment flag: every cell is plain text.
 const SEG_PLAIN: u8 = 1;
 /// Segment flag: the pen follows (else the previous segment's).
@@ -94,9 +102,9 @@ fn mixed_text_step(cells: &[Cell], i: usize, style: Style, link: u32, mark: u8) 
 		return None;
 	}
 	match c.width() {
-		Width::Narrow => (char_width(c.ch()) != 2).then_some(1),
+		Width::Narrow => (u32::from(c.ch()) < 0x1100 || char_width(c.ch()) != 2).then_some(1),
 		Width::Wide => {
-			if char_width(c.ch()) != 2 {
+			if u32::from(c.ch()) < 0x1100 || char_width(c.ch()) != 2 {
 				return None;
 			}
 			let next = *cells.get(i + 1)?;
@@ -264,18 +272,18 @@ impl Writer {
 			let link = first.link();
 			let mark = first.mark();
 			let plain = first.is_plain();
-			// Keep the NEON SIMD `push_plain_segment` fast path whenever the
-			// run starts with ASCII (at least 2 ASCII cells or end of styled
-			// run) or when encoding snapshot wire bytes (`!live`).
+			// Keep the fast `push_plain_segment` path (NEON SIMD for ASCII,
+			// tight pointer UTF-8 loop for narrow non-ASCII) whenever the run
+			// has at least two plain narrow cells or ends the styled run, or
+			// when encoding snapshot wire bytes (`!live`).
 			let use_plain_fast = plain
 				&& (!live
-					|| (first.ch().is_ascii()
-						&& rest.get(1).is_none_or(|next| {
-							next.style() != new_style
-								|| next.link() != link
-								|| next.mark() != mark
-								|| (next.is_plain() && next.ch().is_ascii())
-						})));
+					|| rest.get(1).is_none_or(|next| {
+						next.is_plain()
+							|| next.style() != new_style
+							|| next.link() != link
+							|| next.mark() != mark
+					}));
 			// For non-ASCII, wide, or combining-mark runs in live mode, merge
 			// consecutive narrow + standard wide+spacer + inline-extra cells of
 			// the same `(style, link, mark)` into one `SEG_MIXED_TEXT` segment,
@@ -395,7 +403,9 @@ impl Writer {
 					self
 						.0
 						.extend_from_slice(cell.ch().encode_utf8(&mut buf).as_bytes());
-					if let Some(extra) = line.extra_of(cell) {
+					if cell.has_extra()
+						&& let Some(extra) = line.extra_of(cell)
+					{
 						let elen = extra.len();
 						if (1..=10).contains(&elen) {
 							self.u8(EXTRA_SHORT_MIN + (elen as u8 - 1));
@@ -738,7 +748,7 @@ impl<'a> Reader<'a> {
 					let cells = line.cells_mut();
 					for ch in text.chars() {
 						let col = cells.len();
-						if char_width(ch) == 2 {
+						if u32::from(ch) >= 0x1100 && char_width(ch) == 2 {
 							if 2 > count - col {
 								return Err(Corrupt);
 							}
@@ -1547,7 +1557,8 @@ impl Codec {
 				decompress_utf8bp_into(packed, &mut out)?;
 				Ok(out)
 			},
-			Self::Deflate => miniz_oxide::inflate::decompress_to_vec(packed).map_err(|_| Corrupt),
+			Self::Deflate => miniz_oxide::inflate::decompress_to_vec_with_limit(packed, MAX_UNPACKED)
+				.map_err(|_| Corrupt),
 		}
 	}
 
@@ -1563,7 +1574,7 @@ impl Codec {
 				Ok(())
 			},
 			Self::Deflate => {
-				*out = miniz_oxide::inflate::decompress_to_vec(packed).map_err(|_| Corrupt)?;
+				*out = self.decompress(packed)?;
 				Ok(())
 			},
 		}
@@ -2003,9 +2014,10 @@ pub(crate) fn decompress_live_lz4_into(packed: &[u8], out: &mut Vec<u8>) -> Resu
 pub(crate) fn decode_packed(codec: Codec, packed: &[u8]) -> Result<Vec<Line>, Corrupt> {
 	match codec {
 		Codec::Wire => decode_lines(packed),
-		Codec::WireLz4 | Codec::WireHuff | Codec::WireUtf8Bp | Codec::Deflate => {
+		Codec::WireLz4 | Codec::WireHuff | Codec::WireUtf8Bp => {
 			decode_lines(&codec.decompress(packed)?)
 		},
+		Codec::Deflate => unpack_lines(packed),
 		Codec::Live => decode_live(packed),
 		Codec::LiveLz4 | Codec::LiveHuff | Codec::LiveUtf8Bp => {
 			decode_live(&codec.decompress(packed)?)
@@ -2355,6 +2367,23 @@ pub(crate) fn decode_lines(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 	Ok(lines)
 }
 
+/// [`decode_lines`] for bytes from outside (a snapshot's page, tail or grid),
+/// refusing more than any real one holds.
+pub(crate) fn decode_untrusted(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
+	if raw.len() > MAX_UNPACKED {
+		return Err(Corrupt);
+	}
+	let mut r = Reader::new(raw);
+	let mut lines = Vec::new();
+	while !r.done() {
+		if lines.len() == MAX_UNPACKED_LINES {
+			return Err(Corrupt);
+		}
+		lines.push(r.line()?);
+	}
+	Ok(lines)
+}
+
 /// The lines [`encode_live`] packed.
 pub(crate) fn decode_live(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 	let mut r = Reader::new(raw);
@@ -2518,7 +2547,7 @@ pub(crate) fn pack_lines<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Box<[
 
 /// The lines [`pack_lines`] packed.
 pub(crate) fn unpack_lines(packed: &[u8]) -> Result<Vec<Line>, Corrupt> {
-	decode_lines(&Codec::Deflate.decompress(packed)?)
+	decode_untrusted(&Codec::Deflate.decompress(packed)?)
 }
 
 /// The exit statuses `lines`' prompt bars keep, each with its line's index:
@@ -2584,6 +2613,16 @@ mod tests {
 		let mut w = Writer::default();
 		encode_live(&mut w, &lines);
 		assert_eq!(decode_live(&w.0), Ok(lines));
+	}
+
+	#[test]
+	fn snapshot_lines_that_inflate_without_bound_are_corrupt() {
+		// Two zero bytes are one empty line.
+		let tail = |bytes: usize| unpack_lines(&Codec::Deflate.compress(&vec![0; bytes]));
+		assert_eq!(tail(2 * MAX_UNPACKED_LINES).map(|lines| lines.len()), Ok(MAX_UNPACKED_LINES));
+		assert_eq!(tail(2 * (MAX_UNPACKED_LINES + 1)), Err(Corrupt));
+		let bomb = Codec::Deflate.compress(&vec![0; MAX_UNPACKED + 1]);
+		assert_eq!(Codec::Deflate.decompress(&bomb), Err(Corrupt));
 	}
 
 	#[test]
@@ -3414,5 +3453,45 @@ mod tests {
 			});
 			assert!(case.is_ok(), "the rows of seed {seed} did not come back (see the panic above)");
 		}
+	}
+
+	#[test]
+	fn narrow_plain_utf8_runs_use_seg_plain_and_round_trip() {
+		// Verify the `< 0x1100` narrow invariant against xutf.
+		for cp in 0..0x1100u32 {
+			if let Some(ch) = char::from_u32(cp) {
+				assert_ne!(char_width(ch), 2, "U+{cp:04X} must not have width 2");
+			}
+		}
+
+		// Narrow non-ASCII UTF-8 runs (2-byte Latin/Greek/Cyrillic, 3-byte
+		// arrows/box drawing, 4-byte narrow SMP) should encode as `SEG_PLAIN`
+		// rather than falling into `SEG_MIXED_TEXT`.
+		let mut s = Screen::new(40, 2);
+		s.feed("café привет αβγδε →←↑↓ ─│┌┐ 𐌀𐌁\r\n".as_bytes());
+		let mut row = s.grid[0].clone();
+		row.truncate(row.content_len());
+		let mut w = Writer::default();
+		let used_live = encode_live(&mut w, std::slice::from_ref(&row));
+		assert!(
+			!used_live,
+			"plain narrow UTF-8 run with default style stays wire-compatible SEG_PLAIN"
+		);
+		assert_eq!(decode_live(&w.0), Ok(vec![row.clone()]));
+		assert_eq!(decode_lines(&w.0), Ok(vec![row]));
+
+		// Interleaved narrow UTF-8, combining marks, emoji ZWJ, regional
+		// indicator flags, variation selectors and CJK wide chars round-trip
+		// through every codec, transcoder and link rewriter.
+		let mut mixed_screen = Screen::new(80, 2);
+		mixed_screen.feed(
+			concat!(
+				"\x1b[32mé\x1b[33mж\x1b[m ",
+				"e\u{301} 👩\u{200d}👧 🇩🇪 ❤\u{fe0f} 🙂\u{fe0e} 中文가나다🦀",
+			)
+			.as_bytes(),
+		);
+		let mixed_rows: Vec<Line> = mixed_screen.grid.iter().cloned().collect();
+		check_rows(&mixed_rows, 3);
 	}
 }
