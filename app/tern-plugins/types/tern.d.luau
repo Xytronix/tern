@@ -6,14 +6,14 @@
 -- Budgets: every call into a plugin may run 2 s of Lua in the host half, 50 ms in the
 -- window half and 4 ms in chrome formatters and `available`; native calls (the `cx` API,
 -- `tern.fs`, `tern.kv`, starting a process, `require`'s compile) don't count, but a call
--- may take at most ten budgets of wall time with them. A call past either raises
+-- has ten budgets of CPU time and 100 of wall time (capped at 500 ms in windows). A trip raises
 -- `tern: <hook> exceeded <n> ms` and pauses that hook (every timer callback, say): 5 s, doubling
 -- for each trip within 10 min of the last pause's end, up to 5 min; due timer, process and fetch
 -- callbacks wait for the pause to end. Window halves hear `tern.on("budget")` as hooks pause and
 -- resume. A native call that never returns hangs its thread: in the window half, the window.
 
 --- API supplied to a pure pane UI program. Keys are per instance; "" is its mount root.
---- All callbacks are discrete, not animation/scroll callbacks. A browser receives the same
+--- Callbacks are discrete by default. A browser receives the same
 --- native operations from a connection-private UI VM. No I/O, clock or process APIs exist;
 --- `require(name)` loads only its `[ui.<name>]` entry's `modules` (by file stem, once per instance;
 --- a cycle or a failing module faults only this instance) and `tern.i18n.t(key, args)` reads only
@@ -29,13 +29,17 @@ export type PaneUI = {
 	--- Forward a native event as `event(ui, ev)`. `contextmenu` is a secondary press (⌃-click, a
 	--- touch long press) and claims it; `keydown`/`keyup` observe without claiming and never fire
 	--- while an IME composes; `wheel` and `scroll` arrive once as a burst starts and once as it
-	--- settles. `pointermove` arrives at most once a frame per pointer, folding the moves between
+	--- settles. Prefer `ui.vlist` or `ui.vgrid` for fixed-height rows from a `CapView`. For other
+	--- data or variable heights, `ui.bind(key,"scroll","frame")` reports the latest offset and sizes
+	--- after layout, at most once per frame. Rebinding changes the cadence for future scrolls.
+	--- Allow extra rows for the round trip in a browser. `pointermove` arrives at most once a frame
+	--- per pointer, folding the moves between
 	--- (`ev.coalesced` counts them), never while the node is hidden; a `pointerup` (bound anywhere or
 	--- not) delivers the pending move first, a `pointercancel` drops it. Over a `canvas`, pointer and
 	--- wheel events carry the hit region under the pointer as `value`.
 	bind: (key:string,event:"click"|"dblclick"|"contextmenu"|"pointerdown"|"pointerup"|"pointermove"
 		|"pointercancel"|"pointerenter"|"pointerleave"|"wheel"|"scroll"|"focus"|"blur"|"focusin"
-		|"focusout"|"keydown"|"keyup"|"input"|"submit"|"drop"|"dismiss")->(),
+		|"focusout"|"keydown"|"keyup"|"input"|"submit"|"drop"|"dismiss",cadence:"frame"?)->(),
 	--- Claim a keymap chord (`"escape"`, `"shift+down"`, `"cmd+a"`) while focus is inside the node; it
 	--- arrives as `{ev="shortcut", value=action}`. In a text field only chords that do not edit
 	--- (escape, up/down, page up/down, an input's enter, ⌘/⌃ chords) are taken; Tab is never
@@ -318,7 +322,7 @@ export type PluginInfo = {
 export type RuntimeInfo = {
 	--- Operating system: `"macos"`, `"linux"`, `"windows"` or `"ios"`.
 	os: string,
-	--- True when Luau native codegen is active (false on iOS, in development builds and where unsupported).
+	--- True when Luau native codegen is active (false in window halves, on iOS, in development builds and where unsupported).
 	jit: boolean,
 }
 
@@ -1004,6 +1008,9 @@ export type PaneInfo = {
 	cwd: string?,
 	--- Window inspection: program only for terminal/agent; host listing always supplies it.
 	program: string?,
+	--- Window terminal/agent only: name of the program in front of the terminal now (`nvim`), the shell's own at its
+	--- prompt; nil when it cannot be told.
+	foreground_program: string?,
 	--- Pane title.
 	title: string,
 	--- Window terminal/agent only: whether the program reports work in progress.
@@ -1026,6 +1033,9 @@ export type PaneInfo = {
 	--- Window only: startup error and unseen alert.
 	error: string?,
 	alert: boolean?,
+	--- Window terminal/agent/plugin only: what the program reports it is doing (OSC 7501, or OSC 9;4 progress
+	--- standing in), as `status_changed` tells it; `idle` without an outcome also when it never reported.
+	status: { state: "idle" | "working" | "waiting_input", outcome: ("done" | "error")? }?,
 	--- Window only: browser address, native file/root path and plugin-qualified block kind.
 	url: string?,
 	path: string?,
@@ -1246,8 +1256,8 @@ export type BlockRead = { info: PaneInfo } & (
 
 --- A session lifecycle row; ids use the same exact Lua numbering as panes and tabs.
 export type ManagedSession = {
-	id: number, name: string, host: number, current: boolean,
-	locked: boolean, note: string?, tabs: number,
+	id: number, name: string, color: TabColor?, host: number, current: boolean, locked: boolean,
+	note: string?, tabs: number,
 }
 --- Session ids, exact names, or "@current"; nil also means the current session.
 export type SessionSpec = number | string
@@ -1323,6 +1333,8 @@ export type AgentBlock = {
 	delivery_error: string?,
 	--- The session file of the omp it runs, a path on the pane's host, as `tern inspect --json` lists it.
 	omp_session_file: string?,
+	--- The session of the `tern acp` chat it runs, as `<agent>:<session>` (`agy:…`, `claude:…`), as `tern inspect --json` lists it.
+	acp_session: string?,
 }
 
 --- Prompt admission: accepted means dispatched by Tern, not acknowledged by the agent.
@@ -1508,7 +1520,7 @@ export type GitAnnotationSource =
 	| { kind: "commit", commit: string }
 	| { kind: "range", oldest: string, newest: string }
 	| { kind: "branch", tip: string, base: string? }
---- A plugin's replacement set on one Git or Review pane.
+--- A caller's replacement set on one local Git or Review pane.
 export type GitAnnotationSet = {
 	--- The root of the repository the pane has to show, as GitReview.repo, GitRepo.root and GitChangedEvent.repo name
 	--- it. Give it for a late result: a worktree `source` matches in every repository.
@@ -1516,6 +1528,63 @@ export type GitAnnotationSet = {
 	source: (GitAnnotationSource | GitReviewSource)?,
 	notes: { GitNoteSpec }?,
 	files: { [string]: { badge: string, tone: GitAnnotationTone? } }?,
+	--- When true, clears this owner's notes and file badges without supplying `notes` or `files`.
+	clear: boolean?,
+	--- Carly only: namespace under `"agent:<name>"` (defaults to `"agent:carly"`); plugins cannot override `owner`.
+	owner: string?,
+}
+--- One conflicted file entry returned by `cx.git:conflicts`.
+export type GitConflictFile = {
+	path: string, old_path: string?, kind: string, active: boolean, unresolved_hunks: number?,
+}
+--- Structured merge/rebase conflict summary returned by `cx.git:conflicts`.
+export type GitConflicts = {
+	operation: string?, count: number, active_file: string?, unresolved_hunks: number?,
+	files: { GitConflictFile },
+}
+--- Branch/commit metadata for one side of a 3-way conflict.
+export type GitConflictSide = { oid: string?, branch: string?, label: string }
+--- One 3-way text conflict hunk with 1-based starting line numbers on each side.
+export type GitConflictHunk = {
+	index: number, ours: { string }, theirs: { string }, base: { string },
+	resolved: boolean, output: { string }?, ours_start: number, theirs_start: number, base_start: number,
+}
+--- Size/mode/MIME metadata for one side of a binary or image conflict.
+export type GitConflictBinarySide = { size: number, mode: number, mime: string? }
+--- Structured 3-way conflict document returned by `cx.git:conflict`.
+export type GitConflictDoc = {
+	path: string, operation: string?,
+	kind: "text" | "auto_resolvable_text" | "modify_delete" | "image" | "binary" | "mixed_binary_text",
+	conflict_count: number, unresolved_count: number, resolved: boolean,
+	left: GitConflictSide, right: GitConflictSide, hunks: { GitConflictHunk },
+	ours: GitConflictBinarySide?, theirs: GitConflictBinarySide?, base: GitConflictBinarySide?,
+	detail: {
+		has_ancestor: boolean, modified_side: "ours" | "theirs" | "output",
+		modified_mode: number?, ancestor_mode: number?, both_deleted: boolean,
+	}?,
+}
+--- One contiguous same-commit line range returned by `cx.git:blame`.
+export type GitBlameRange = {
+	commit: string, author: string, time: number, line_start: number, line_end: number,
+	summary: string, uncommitted: boolean,
+}
+--- Collapsed line-attribution result returned by `cx.git:blame`.
+export type GitBlame = {
+	path: string, total_lines: number, from_line: number, to_line: number,
+	truncated: boolean, more_ranges: number, ranges: { GitBlameRange },
+}
+--- Draft commit message for `cx.git:propose_commit` (never runs `git commit`).
+export type GitCommitProposal = { summary: string, body: string?, amend: boolean? }
+--- One step in a `cx.git:propose_rebase` draft plan: a commit id of 4 or more digits and what to do with it.
+--- `message` is for `reword`, which keeps the commit's own without one.
+export type GitRebaseStepSpec = {
+	sha: string, action: ("pick" | "reword" | "squash" | "drop")?, message: string?,
+}
+--- Draft interactive rebase or cherry-pick for `cx.git:propose_rebase` (never runs `git rebase`), oldest commit first.
+--- `onto` defaults to the parent of the oldest commit named, `auto_stash` to Settings › Git.
+export type GitRebaseProposal = {
+	mode: ("rebase" | "cherry-pick")?, onto: string?, auto_stash: boolean?,
+	steps: { GitRebaseStepSpec },
 }
 --- Desktop window only: git block reads and mutations; await in Carly, :next(fn) in plugins.
 declare extern type GitCx with
@@ -1526,6 +1595,14 @@ declare extern type GitCx with
 	function repo(self, path_or_pane: GitTarget): Awaitable<GitRepo>
 	--- Reads fresh staged, unstaged and conflict paths, including rename sources and per-side line counts.
 	function status(self, repo: GitTarget): Awaitable<GitStatus>
+	--- Lists current conflict paths, operation and the open conflict's unresolved hunk count.
+	function conflicts(self, repo: GitTarget): Awaitable<GitConflicts>
+	--- Reads one conflicted file's 3-way hunks and sides, with what the user picked so far when it is open.
+	function conflict(self, repo: GitTarget, path: string): Awaitable<GitConflictDoc>
+	--- Returns collapsed per-commit blame ranges for `path` (default worktree; `rev` resolves refs/SHAs).
+	--- Optional 1-based `from_line`/`to_line` slice and `limit` (default 500, max 2000).
+	function blame(self, repo: GitTarget, path: string,
+		opts: { rev: string?, from_line: number?, to_line: number?, limit: number? }?): Awaitable<GitBlame>
 	--- Reads graph history across refs (default 50, maximum 100000); path follows HEAD file renames.
 	function log(self, repo: GitTarget, opts: { limit: number?, path: string? }?): Awaitable<{ any }>
 	--- Returns unified patch text: default unstaged, staged=true for index, rev for one commit's patch.
@@ -1535,8 +1612,19 @@ declare extern type GitCx with
 	function stage(self, repo: GitTarget, paths: { string }): Awaitable<string>
 	--- Unstages literal paths without changing worktree files; include both paths of a rename.
 	function unstage(self, repo: GitTarget, paths: { string }): Awaitable<string>
-	--- Commits staged changes with a full message; amend=true rewrites HEAD, not the worktree.
-	function commit(self, repo: GitTarget, message: string, opts: { amend: boolean? }?): Awaitable<string>
+	--- Commits staged changes with a full message; amend=true rewrites HEAD, not the worktree. no_verify=true skips hooks;
+	--- gpg_sign signs or not, else as the repository is configured.
+	function commit(self, repo: GitTarget, message: string,
+		opts: { amend: boolean?, no_verify: boolean?, gpg_sign: boolean? }?): Awaitable<string>
+	--- Fills a local Git pane's commit message for the user to review and commit; runs nothing.
+	--- `pane` nil is the focused or newest local Git pane. False for a missing, non-Git or remote pane; raises when the
+	--- user has written a message there. An unedited earlier proposal is replaced.
+	function propose_commit(self, pane: (number | string)?, spec: GitCommitProposal): boolean
+	--- Opens an interactive rebase or cherry-pick plan in a local Git pane for the user to review and start; runs nothing.
+	--- `pane` as in propose_commit; false for a missing, non-Git or remote pane. A rebase has to name every commit after
+	--- its base, with `drop` for those to remove. Fails when a plan is open there, a file has unsaved edits or git is
+	--- in the middle of an operation.
+	function propose_rebase(self, pane: (number | string)?, spec: GitRebaseProposal): Awaitable<boolean>
 	--- Lists local and remote branches with name/target/remote/upstream/ahead/behind/current/gone fields.
 	function branches(self, repo: GitTarget): Awaitable<{ any }>
 	--- Checks out a local/remote branch; detached=true checks out a revision without moving a branch.
@@ -1550,10 +1638,74 @@ declare extern type GitCx with
 	--- Opens a git block (default focuses one in the tab); how uses native block placement.
 	--- All mutations use the block's shared worker, undo journal and refresh; failures reject awaitables.
 	function open(self, repo: GitTarget, opts: { how: How? }?): Awaitable<number>
-	--- Plugins only: synchronously replaces this plugin's diff notes and file badges; {} clears.
+	--- Synchronously replaces the caller's diff notes and file badges on a local Git pane; `{}` or `{ clear = true }`
+	--- clears. Accepts `(pane, spec)` or `(spec)` (nil/omitted `pane` targets the focused or newest local Git pane).
+	--- Plugins stay isolated to their plugin id; Carly writes under `"agent:<name>"` (default `"agent:carly"`).
 	--- False for a missing, non-Git or remote pane or a repo or source mismatch. A diff note click, or Enter with a
 	--- review's line cursor on it, emits annotation.
-	function annotate(self, pane: number | string, spec: GitAnnotationSet): boolean
+	function annotate(self, pane: (number | string | GitAnnotationSet)?, spec: GitAnnotationSet?): boolean
+end
+
+--- Pull request target for `cx.github` reads: nil (focused GitHub pane), pane id, resolve spec (`"@focused"`),
+--- PR URL, or `{ owner, repo, number }` (or `{ repo = "owner/name", number }`).
+export type GitHubTarget = number | string | { owner: string?, repo: string?, name: string?, number: number }
+--- Page target for `cx.github:open`: a github.com URL or spec table (`url`, `number`, `run`, or `page`).
+export type GitHubOpenTarget = string | {
+	url: string?, owner: string?, repo: string?, name: string?,
+	number: number?, kind: ("pull" | "issue")?, tab: ("conversation" | "commits" | "checks" | "files")?,
+	run: number?, job: number?, page: ("pulls" | "issues" | "runs" | "actions")?,
+}
+--- Where `cx.github:open` opens a GitHub block.
+export type GitHubOpenHow = "beside" | "split" | "default" | "tab" | "here" | "replace" | "below"
+--- Cached pull request metadata returned by `cx.github:pr`.
+export type GitHubPull = {
+	owner: string, repo: string, number: number, title: string, body: string, url: string,
+	state: string, draft: boolean, author: string?, base: string, head: string, head_sha: string,
+	mergeable: string, merge_state: string, review_decision: string,
+	additions: number, deletions: number, changed_files: number, commits: number,
+	created_at: string, updated_at: string,
+	labels: { string }, assignees: { string },
+	reviewers: { { login: string, state: string } }, requested_reviewers: { string },
+	active_tab: string?,
+}
+--- Cached changed file entry returned by `cx.github:files`.
+export type GitHubFile = {
+	path: string, from: string?, status: string, additions: number, deletions: number,
+	binary: boolean?, viewed: boolean,
+}
+--- One follow-up reply inside a cached PR review thread.
+export type GitHubReviewReply = {
+	id: number, author: string, body: string, created_at: string, url: string,
+}
+--- Cached pull request review thread returned by `cx.github:threads`. `outdated`: its lines are gone from the
+--- current diff. Whether it was resolved on GitHub is not known.
+export type GitHubReviewThread = {
+	id: number, file: string, line: number?, start_line: number?, side: string,
+	author: string, body: string,
+	outdated: boolean,
+	created_at: string, url: string, replies: { GitHubReviewReply },
+}
+--- Cached PR status check or Actions job returned by `cx.github:checks`.
+export type GitHubCheck = {
+	name: string, status: string, conclusion: string, outcome: string,
+	url: string?, summary: string?,
+}
+--- Window only: read-first cached GitHub pull request inspection and GitHub block navigation.
+--- Every read method pulls strictly from Tern's in-memory cache with zero network or subprocess calls,
+--- returning nil when the requested item is not cached.
+declare extern type GitHubCx with
+	--- Reads cached pull request metadata, body, labels, reviewers and state; nil when uncached.
+	function pr(self, target: GitHubTarget?): GitHubPull?
+	--- Reads cached changed file paths, statuses, line deltas and viewed flags for a PR; nil when uncached.
+	function files(self, target: GitHubTarget?): { GitHubFile }?
+	--- Returns a bounded (64 KiB) unified diff patch for one file of a cached PR; nil when uncached or absent.
+	function diff(self, target: GitHubTarget?, path: string): string?
+	--- Reads cached pull request review threads; `{ outdated = false }` leaves out those whose lines are gone.
+	function threads(self, target: GitHubTarget?, opts: { outdated: boolean? }?): { GitHubReviewThread }?
+	--- Reads cached check runs and commit statuses (with cached failure/log excerpts when available).
+	function checks(self, target: GitHubTarget?): { GitHubCheck }?
+	--- Opens or navigates a GitHub block to a PR, issue, Actions run or list and returns its pane id.
+	function open(self, target: GitHubOpenTarget, opts: { how: GitHubOpenHow? }?): number
 end
 
 --- Description derived from the real preference's serde type, defaults and Rust docs.
@@ -1717,6 +1869,9 @@ export type Corner = "tl" | "tr" | "bl" | "br"
 export type TabColor = "red" | "orange" | "yellow" | "green" | "teal" | "blue" | "purple" | "pink"
 --- Reveal a result (default true); plugins and Carly share the same defaults.
 export type Reveal = { focus: boolean? }
+--- Window only: where `cx.layout:new_tab` and `:tab` open their tab. `session` names the session (any case) on the
+--- host the tab opens on; a missing one is created with the tab as its first. Default: the current session.
+export type TabOpts = { focus: boolean?, session: string? }
 --- Window only: `cx.layout:float` options. `size = {w, h}` sets its glance size (focusing still grows it): each
 --- value up to 1 is that share of the frame it floats over, above 1 about that many terminal cells (columns wide,
 --- rows tall); the layout clamps it to the frame.
@@ -1726,7 +1881,7 @@ export type FloatOpts = { focus: boolean?, size: { number }? }
 --- share of the split it opens in, set before it shows, so it appears at that width with no resize.
 export type BlockOpts = { focus: boolean?, target: number?, dir: Dir?, ratio: number? }
 --- Window only: a named session and its ordered tabs.
-export type SessionInfo = { id: number, name: string, current: boolean, locked: boolean, tabs: { number } }
+export type SessionInfo = { id: number, name: string, color: TabColor?, current: boolean, locked: boolean, tabs: { number } }
 --- A split tree: pane and its kind at a leaf; id, [1] left/top and [2] right/bottom at a split.
 export type TabTree = { pane: number?, kind: PaneKind?, id: number?, split: ("right" | "down")?, ratio: number?, [number]: TabTree }
 --- A floating block and its tiled owner.
@@ -1770,6 +1925,52 @@ export type TabInfo = {
 	panes: number,
 	--- Whether a command is running in it.
 	busy: boolean,
+}
+
+--- The tab menu when it opened, not the window's current focus.
+export type TabMenuInfo = {
+	--- The tab the user pressed.
+	tab: TabInfo,
+	--- Tabs picked together in session order, or just `tab`. Always includes `tab`.
+	selection: { TabInfo },
+	--- Display name of their host.
+	host: string,
+}
+
+--- Window only: an item after Tern's own in a tab's context menu.
+export type TabItemDef = {
+	--- Id within the plugin (letters, digits, `_` and `-`).
+	id: string,
+	--- Its label, or a function giving it each time the menu opens, without a cx (4 ms). An error hides the item.
+	title: string | ((info: TabMenuInfo) -> string),
+	--- Named icon (default and unknown: `puzzle`).
+	icon: string?,
+	--- Called when the menu opens, without a cx (4 ms). False or an error hides the item.
+	available: ((info: TabMenuInfo) -> boolean)?,
+	--- Runs without activating the pressed tab (50 ms).
+	run: (info: TabMenuInfo, cx: WindowCx) -> (),
+}
+
+--- The session menu when it opened.
+export type SessionMenuInfo = {
+	--- The session the user pressed, not necessarily the current one.
+	session: SessionInfo,
+	--- Display name of its host.
+	host: string,
+}
+
+--- Window only: an item after Tern's own in a session's context menu.
+export type SessionItemDef = {
+	--- Id within the plugin (letters, digits, `_` and `-`).
+	id: string,
+	--- Its label, or a function giving it each time the menu opens, without a cx (4 ms). An error hides the item.
+	title: string | ((info: SessionMenuInfo) -> string),
+	--- Named icon (default and unknown: `puzzle`).
+	icon: string?,
+	--- Called when the menu opens, without a cx (4 ms). False or an error hides the item.
+	available: ((info: SessionMenuInfo) -> boolean)?,
+	--- Runs without switching to the pressed session (50 ms).
+	run: (info: SessionMenuInfo, cx: WindowCx) -> (),
 }
 
 --- Window only: the window being titled, as a table of its state.
@@ -2134,6 +2335,8 @@ export type TabSpec = {
 	ratio: number?,
 	--- What this leaf runs.
 	launch: Launch?,
+	--- Gives this leaf's pane the tab's focus (default: the last pane opened has it; the first leaf that asks wins).
+	focus: boolean?,
 	--- `[1]` and `[2]`: the sides of `split`.
 	[number]: TabSpec,
 }
@@ -2225,6 +2428,17 @@ export type AgentStateEvent = {
 	old: ("working" | "waiting_input" | "idle" | "exited")?,
 	--- Its state now.
 	new: "working" | "waiting_input" | "idle" | "exited",
+}
+
+--- Window only: `status_changed` payload: the state of a pane's most urgent program status record changed, as
+--- `PaneInfo.status` gives it. Local and remote panes, agents or not.
+export type StatusChangedEvent = {
+	--- Pane id.
+	pane: number,
+	--- Its state now; `idle` also once the program cleared its status.
+	state: "idle" | "working" | "waiting_input",
+	--- How the work of an `idle` program ended, when it said so.
+	outcome: ("done" | "error")?,
 }
 
 --- Window only: `review_changed` payload: a review of a local repository opened, or shows another source, side or
@@ -2757,8 +2971,8 @@ end
 
 --- Window only: `cx.layout`, pane and tab arrangement.
 declare extern type LayoutCx with
-	--- Opens a tab running launch and reveals it by default.
-	function new_tab(self, launch: Launch?, reveal: Reveal?): number?
+	--- Opens a tab running launch and reveals it by default; `session` names its session, created when missing.
+	function new_tab(self, launch: Launch?, opts: TabOpts?): number?
 	--- Splits target; the default gives its tab's focus to the new pane without switching tabs.
 	function split(self, target: number, dir: Dir, launch: Launch?, reveal: Reveal?): number?
 	--- Focuses a pane in this window and clears its alert (inbox entry and tab mark).
@@ -2769,8 +2983,8 @@ declare extern type LayoutCx with
 	function move(self, pane: number, target: number, dir: Dir | "swap", reveal: Reveal?): boolean
 	--- Grows (or, negative, shrinks) pane toward dir by cells; false when no divider moved.
 	function resize(self, pane: number, dir: Dir, cells: number): boolean
-	--- Builds and names a workspace tree; returns tab and any launch failure.
-	function tab(self, spec: TabSpec, reveal: Reveal?): (number?, string?)
+	--- Builds and names a workspace tree; returns tab and any launch failure. Takes `new_tab`'s options.
+	function tab(self, spec: TabSpec, opts: TabOpts?): (number?, string?)
 	--- Moves pane beside the destination tab's focused leaf.
 	function move_to_tab(self, pane: number, tab: number, reveal: Reveal?): (boolean, string?)
 	--- Moves pane to a new last tab (default its own session), returning the tab.
@@ -2796,6 +3010,8 @@ declare extern type LayoutCx with
 	function order_tab(self, tab: number, position: number): ()
 	--- Renames a session; blank and unknown sessions return false with a reason.
 	function rename_session(self, session: number, name: string): (boolean, string?)
+	--- Sets a session's color; nil clears it. Unknown sessions return false with a reason.
+	function color_session(self, session: number, color: TabColor?): (boolean, string?)
 	--- Captures all trees, floats, names, colors, tab order and parked panes.
 	function snapshot(self): LayoutSnapshot
 	--- Restores a snapshot, refusing if blocks opened or closed since.
@@ -2905,6 +3121,8 @@ declare extern type WindowCx with
 	settings: SettingsCx
 	--- Local repository reads, staging, commits, branches and stashes through the git block engine.
 	git: GitCx
+	--- Read-first cached GitHub pull request inspection and GitHub block navigation.
+	github: GitHubCx
 	--- Notebook cells and asynchronous kernel execution.
 	notebook: NotebookCx
 	--- Palette actions and the effective keymap, including plugin commands.
@@ -2929,10 +3147,10 @@ declare extern type WindowCx with
 	function action(self, name: string, args: ReportArgs?): ()
 	--- Opens Carly and asks a shown question from a plugin callback.
 	function ask_carly(self, text: string): ()
-	--- Asks the user to choose one of `opts.items` in a picker over the focused pane; resolves with
-	--- the chosen item (the table passed in), nil when the user dismissed the picker.
+	--- Asks the user to choose one of `opts.items` in a picker, over the focused pane by default;
+	--- resolves with the chosen item (the table passed in), nil when the user dismissed the picker.
 	function pick(self, opts: PickOptions): Awaitable<PickItem?>
-	--- Asks the user to type a line in a field over the focused pane; resolves with the text,
+	--- Asks the user to type a line in a field, over the focused pane by default; resolves with the text,
 	--- nil when the user dismissed it.
 	function prompt(self, opts: PromptOptions?): Awaitable<string?>
 	--- Shows a toast; `sub` is a secondary line.
@@ -2997,6 +3215,9 @@ export type PickOptions = {
 	icon: string?,
 	--- What ↵ does, in the key legend (default `select`).
 	action: string?,
+	--- Where it is drawn (default `"pane"`, over the focused pane); `"window"` draws it like the command
+	--- palette, over the dimmed window.
+	placement: ("pane" | "window")?,
 }
 
 --- Window only: what `cx:prompt` asks.
@@ -3009,6 +3230,8 @@ export type PromptOptions = {
 	icon: string?,
 	--- What ↵ does, in the key legend (default `confirm`).
 	action: string?,
+	--- Where it is drawn, as for `cx:pick`.
+	placement: ("pane" | "window")?,
 }
 
 --- Desktop window only: durable Carly task. Exactly one of when/on is required.
@@ -3393,8 +3616,9 @@ declare tern: {
 	--- for `focus`, `pane_created`, `pane_closed` (PaneLifecycleEvent), `pane_exited` (PaneExitedEvent),
 	--- `pane_alert_changed` (PaneAlertChangedEvent),
 	--- `tab_created`, `tab_closed` (TabEvent), `command_started`, `command_finished`, `cwd`,
-	--- `title`, `agent_finished`, `agent_state` (AgentStateEvent), `review_changed` (ReviewChangedEvent),
-	--- `git_changed` (GitChangedEvent), `settings_changed` (SettingsChangedEvent),
+	--- `title`, `agent_finished`, `agent_state` (AgentStateEvent), `status_changed` (StatusChangedEvent),
+	--- `review_changed` (ReviewChangedEvent), `git_changed` (GitChangedEvent),
+	--- `settings_changed` (SettingsChangedEvent),
 	--- `float_moved` (FloatMovedEvent), `split_resized` (SplitResizedEvent), `zoom_changed` (ZoomChangedEvent), `session_ended` (SessionEndedEvent), `budget`
 	--- (BudgetEvent), `canvas_action(ev: CanvasAction, cx) -> boolean?` (truthy consumes the owner's click),
 	--- `canvas_resized` (CanvasResized; every owner handler runs),
@@ -3426,6 +3650,7 @@ declare tern: {
 		& ((name: "title", fn: (ev: TitleEvent, cx: EffectCx) -> ()) -> ())
 		& ((name: "agent_finished", fn: (ev: AgentFinishedEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "agent_state", fn: (ev: AgentStateEvent, cx: WindowCx) -> ()) -> ())
+		& ((name: "status_changed", fn: (ev: StatusChangedEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "review_changed", fn: (ev: ReviewChangedEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "git_changed", fn: (ev: GitChangedEvent, cx: WindowCx) -> ()) -> ())
 		& ((name: "settings_changed", fn: (ev: SettingsChangedEvent, cx: WindowCx) -> ()) -> ())
@@ -3472,6 +3697,11 @@ declare tern: {
 	chrome: {
 		--- Window only: a tab's title; nil keeps the default.
 		tab_title: (fn: (tab: TabInfo) -> string?) -> (),
+		--- Window only: adds an action to tab context menus. Reusing an id replaces it in place; unloading removes it.
+		tab_item: (def: TabItemDef) -> (),
+		--- Window only: adds an action to session context menus (a session's sidebar heading, the tab strip's session
+		--- button, and Session in a strip tab's menu). Reusing an id replaces it in place; unloading removes it.
+		session_item: (def: SessionItemDef) -> (),
 		--- Window only: the window's title; nil keeps the default.
 		window_title: (fn: (win: WindowInfo) -> string?) -> (),
 		--- Window only: segments for the focused pane, shown in the widget bar's "Plugin segments" widget; nil

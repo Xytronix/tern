@@ -57,11 +57,11 @@
 //! takes a PC chord of its own, after Windows Terminal, VS Code or kitty
 //! where they have one:
 //! Ctrl+, opens the preferences, Alt+Shift+arrows move a divider, F3 and
-//! Shift+F3 step through find matches, Ctrl+S saves a file block, Ctrl+E
-//! switches a Markdown block
-//! between rendered and source (Obsidian's; Ctrl+Shift+E is the Files pane,
-//! as VS Code's Explorer). Kitty's Ctrl+Shift+V pastes in an editor or text
-//! field too, never running anything else there, and its Ctrl+Shift+←/→
+//! Shift+F3 step through find matches (the palette handles F3 locally on a
+//! selected session row), Ctrl+S saves a file block, and Ctrl+E switches a
+//! Markdown block between rendered and source (Obsidian's; Ctrl+Shift+E is the
+//! Files pane, as VS Code's Explorer). Kitty's Ctrl+Shift+V pastes in an editor
+//! or text field too, never running anything else there, and its Ctrl+Shift+←/→
 //! select a word there as PC text fields do, showing another tab elsewhere.
 //! The editor's own chords keep ⌘ as Ctrl (Ctrl+F finds in a code view), and
 //! a default's ⌘ tap is Ctrl's (Carly is Ctrl twice). In `keybinds` there
@@ -224,6 +224,22 @@ pub enum GitKey {
 	/// Select the previous commit (no diff open).
 	#[key(id = "previous_commit")]
 	PrevCommit,
+	/// Jump to the selected commit's first parent (`parents[0]`).
+	FirstParent,
+	/// Jump to the selected commit's first non-stash child.
+	FirstChild,
+	/// Jump to the `HEAD` commit.
+	#[key(id = "jump_to_head")]
+	JumpHead,
+	/// Jump to `HEAD`'s upstream commit.
+	#[key(id = "jump_to_upstream")]
+	JumpUpstream,
+	/// Jump to the first (newest) loaded commit.
+	FirstCommit,
+	/// Jump to the last (oldest) loaded commit.
+	LastCommit,
+	/// Fetch remotes in the active git block.
+	Fetch,
 	/// Peek at the selected commit, or close the peek.
 	Peek,
 	/// Select the working tree (no diff open).
@@ -236,6 +252,8 @@ pub enum GitKey {
 	Refresh,
 	/// The Refs tab's filter.
 	FilterRefs,
+	/// Open or toggle File History for the active file.
+	FileHistory,
 	/// The next hunk (the whole file: change) of the open diff.
 	NextHunk,
 	/// The previous hunk of the open diff.
@@ -277,11 +295,14 @@ pub enum GitKey {
 	Comment,
 	/// Mark the file a review shows reviewed, or no longer.
 	MarkReviewed,
+	/// Open the open diff in the external diff tool.
+	ExternalDiff,
+	/// Save and stage the open 3-way merge conflict resolution.
+	#[key(id = "save_merge")]
+	SaveMerge,
 }
 
-/// What a browser key does, where focus is in a browser block: its page
-/// moves through its history, as a browser's toolbar buttons do, and in a
-/// block with tabs its tabs open, close and take turns, as Chrome's do.
+/// Page and tab shortcuts in the focused browser block.
 #[keymap(no_keys)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserKey {
@@ -297,7 +318,7 @@ pub enum BrowserKey {
 	/// Find on the page (PCs: Ctrl+F; everywhere also `find`).
 	#[key(text = "Browser find on page")]
 	Find,
-	/// A new tab, in a block with tabs.
+	/// Open a new tab in this browser block.
 	#[key(text = "Browser new tab")]
 	NewTab,
 	/// Close the tab shown, in a block with tabs.
@@ -313,11 +334,9 @@ pub enum BrowserKey {
 }
 
 impl BrowserKey {
-	/// Whether it acts on a browser block's tabs, which only a block with
-	/// tabs takes: elsewhere its keys keep what else they do (a new Tern
-	/// tab, closing the block, showing the previous Tern tab).
-	pub const fn on_tabs(self) -> bool {
-		matches!(self, Self::NewTab | Self::CloseTab | Self::NextTab | Self::PrevTab)
+	/// With one page, closing and switching tabs remain Tern's shortcuts.
+	pub const fn requires_multiple_tabs(self) -> bool {
+		matches!(self, Self::CloseTab | Self::NextTab | Self::PrevTab)
 	}
 }
 
@@ -546,10 +565,9 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	// help key lists the commands there.
 	("apple:shift+cmd+p", Action::Run(Command::ShowCommands)),
 	("pc:ctrl+shift+f1", Action::Run(Command::ShowCommands)),
-	// A browser block with tabs takes Chrome's tab keys, ahead of Tern's on
-	// the same chords; one without keeps them Tern's (a new tab, closing
-	// the block, the previous tab). ⌃Tab stays the program's elsewhere:
-	// recording it for Next tab keeps the browser's ahead ([`bind`]).
+	// A focused browser opens its own tabs, and takes close and cycle
+	// shortcuts once it has more than one. Recording ⌃Tab for Next tab
+	// keeps the browser's binding ahead of Tern's ([`bind`]).
 	("apple:cmd+t", Action::Browser(BrowserKey::NewTab)),
 	("pc:ctrl+t", Action::Browser(BrowserKey::NewTab)),
 	("apple:cmd+t", Action::Run(Command::WorkspaceSymbols)),
@@ -605,8 +623,10 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	// Joining lines on PCs: the editor's ⌃J lands on the Windows key there.
 	("pc:ctrl+j", Action::Code(CodeChord::JoinLines)),
 	// Code views take ⌘L for selecting lines; elsewhere it focuses the
-	// location field. (PCs: the editor's Ctrl+L, the field's Ctrl+Shift+L.)
+	// location field (or fetches in a git block). (PCs: the editor's Ctrl+L,
+	// git block's Ctrl+L, the field's Ctrl+Shift+L.)
 	("apple:cmd+l", Action::Code(CodeChord::SelectLine)),
+	("pc:ctrl+l", Action::Code(CodeChord::SelectLine)),
 	("cmd+l", Action::Run(Command::FocusAddress)),
 	("pc:ctrl+shift+enter", Action::Run(Command::SplitRight)),
 	("cmd+d", Action::Code(CodeChord::AddNext)),
@@ -834,6 +854,9 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("apple:ctrl+shift+g", Action::Run(Command::FocusChanges)),
 	("pc:ctrl+alt+shift+v", Action::Run(Command::FocusChanges)),
 	("apple:ctrl+shift+b", Action::Run(Command::FocusBranches)),
+	// Google Docs' comment chord, while a rendered document has a passage
+	// picked.
+	("alt+cmd+m", Action::Run(Command::CommentOnSelection)),
 	("pc:ctrl+alt+shift+m", Action::Run(Command::FocusBranches)),
 	// Finder's Copy as Pathname key.
 	("apple:alt+cmd+c", Action::Run(Command::CopyRelativePath)),
@@ -851,6 +874,13 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("f12", Action::Run(Command::Devtools)),
 	("apple:cmd+,", Action::Run(Command::Preferences)),
 	("pc:ctrl+,", Action::Run(Command::Preferences)),
+	// Code views keep ⌘/ (PCs: Ctrl+/) to toggle comments; elsewhere ⌘/
+	// opens the keyboard shortcuts cheatsheet (PCs: Ctrl+Alt+/, leaving
+	// plain Ctrl+/ to terminal programs as 0x1f undo).
+	("apple:cmd+/", Action::Code(CodeChord::Comment)),
+	("pc:ctrl+/", Action::Code(CodeChord::Comment)),
+	("apple:cmd+/", Action::Run(Command::KeyboardShortcuts)),
+	("pc:ctrl+alt+/", Action::Run(Command::KeyboardShortcuts)),
 	("pc:ctrl+shift+f2", Action::Run(Command::OpenConfig)),
 	("pc:ctrl+shift+f5", Action::Run(Command::ReloadConfig)),
 	("apple:cmd+q", Action::Run(Command::Quit)),
@@ -950,10 +980,25 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("down", Action::Git(GitKey::NextCommit)),
 	("k", Action::Git(GitKey::PrevCommit)),
 	("up", Action::Git(GitKey::PrevCommit)),
+	("shift+down", Action::Git(GitKey::FirstParent)),
+	("shift+j", Action::Git(GitKey::FirstParent)),
+	("shift+up", Action::Git(GitKey::FirstChild)),
+	("shift+k", Action::Git(GitKey::FirstChild)),
+	("alt+h", Action::Git(GitKey::FileHistory)),
+	("h", Action::Git(GitKey::JumpHead)),
+	("shift+h", Action::Git(GitKey::JumpUpstream)),
+	("apple:cmd+home", Action::Git(GitKey::FirstCommit)),
+	("pc:ctrl+home", Action::Git(GitKey::FirstCommit)),
+	("apple:cmd+end", Action::Git(GitKey::LastCommit)),
+	("pc:ctrl+end", Action::Git(GitKey::LastCommit)),
+	("apple:cmd+l", Action::Git(GitKey::Fetch)),
+	("pc:ctrl+l", Action::Git(GitKey::Fetch)),
 	("space", Action::Git(GitKey::Peek)),
 	("w", Action::Git(GitKey::Wrap)),
+	("alt+z", Action::Git(GitKey::Wrap)),
 	("w", Action::Git(GitKey::SelectWip)),
 	("c", Action::Git(GitKey::Composer)),
+	("apple:shift+cmd+m", Action::Git(GitKey::Composer)),
 	("r", Action::Git(GitKey::Refresh)),
 	("/", Action::Git(GitKey::FilterRefs)),
 	("j", Action::Git(GitKey::NextLine)),
@@ -977,6 +1022,8 @@ pub const DEFAULTS: &[(&str, Action)] = &[
 	("v", Action::Git(GitKey::MarkReviewed)),
 	("delete", Action::Git(GitKey::DiscardFile)),
 	("backspace", Action::Git(GitKey::DiscardFile)),
+	("apple:cmd+s", Action::Git(GitKey::SaveMerge)),
+	("pc:ctrl+s", Action::Git(GitKey::SaveMerge)),
 ];
 
 /// Bindings in display order: keys (one chord, or a sequence) with their
@@ -2411,7 +2458,7 @@ mod tests {
 		let cmd = Modifiers { primary: true, ..Modifiers::default() };
 		assert_eq!(first_of(&press('&', cmd, Code::Digit1, '&')), Some(Action::Tab(0)));
 		// Russian: the letters read as their US keys, ⌘ on the key typing `е`
-		// (US T) opens a tab (a browser block's own first, where it has tabs),
+		// (US T) opens a tab (a browser block's own when focused),
 		// `л` (US K) the palette, Ctrl+Shift+Е on PCs too.
 		assert_eq!(
 			first_of(&press('е', cmd, Code::KeyT, 'е')),
@@ -2526,9 +2573,13 @@ mod tests {
 			assert!(errors.is_empty(), "{errors:?}");
 			let ctrl = |key| pc(&map, key, false, true, false, false);
 			let ctrl_shift = |key| pc(&map, key, true, true, false, false);
-			for c in ['c', 'd', 'w', 'k', 'l', 't', 'f', 'z'] {
+			for c in ['c', 'd', 'w', 'k', 'l', 't', 'f', 'z', '/'] {
 				assert_eq!(ctrl(Key::Char(c)), None, "Ctrl+{c} on {keyboard:?}");
 			}
+			assert_eq!(
+				pc(&map, Key::Char('/'), false, true, true, false),
+				run(Command::KeyboardShortcuts)
+			);
 			assert_eq!(ctrl_shift(Key::Char('T')), run(Command::NewTab));
 			assert_eq!(ctrl_shift(Key::Char('W')), run(Command::ClosePane));
 			assert_eq!(ctrl_shift(Key::Char('C')), run(Command::Copy));
@@ -2644,10 +2695,11 @@ mod tests {
 			Action::Run(Command::SplitRight),
 		]);
 		// Code views select lines; elsewhere ⌘L focuses the location field
-		// (a SQLite block's log).
+		// (or fetches in a git block, or opens a SQLite block's log).
 		assert_eq!(map.get(&keys("cmd+l")), [
 			Action::Code(CodeChord::SelectLine),
 			Action::Run(Command::FocusAddress),
+			Action::Git(GitKey::Fetch),
 			Action::Sqlite(SqliteChord::Log),
 		]);
 		// A git block's find first, then Tern's scrollback find; in files
@@ -3157,7 +3209,10 @@ mod tests {
 				| Command::InlineAiEdit
 				| Command::TriggerEditPrediction,
 			) => &[Place::Code],
-			Action::Markdown(_) | Action::Run(Command::ToggleSource) => &[Place::Markdown],
+			Action::Markdown(_) => &[Place::Markdown],
+			// An HTML file's code too, not code at large: there the chord is
+			// Use Selection for Find's.
+			Action::Run(Command::ToggleSource) => &[Place::Markdown, Place::Browser],
 			Action::Sqlite(_) => &[Place::Sqlite],
 			Action::Notebook(_) => &[Place::Notebook],
 			Action::Board(_) => &[Place::Board],
@@ -3171,6 +3226,8 @@ mod tests {
 			// Only in the quick terminal.
 			Action::Run(Command::KeepQuick) => return (&[Place::Terminal], true),
 			Action::Run(Command::ReopenNote) => return (ALL, true),
+			// Only while a rendered document has a passage picked.
+			Action::Run(Command::CommentOnSelection) => return (&[Place::Markdown], true),
 			// Only while a composer holds a draft or the draft editor is
 			// open.
 			Action::Run(Command::EditDraft) => return (&[Place::Terminal], true),
@@ -3210,9 +3267,11 @@ mod tests {
 				| Command::PromptUp
 				| Command::PromptDown
 				| Command::ReplyStart
+				| Command::ReplyWithSelection
 				| Command::OpenScrollback
 				| Command::CopyCommand
 				| Command::CopyCommandOutput
+				| Command::CopyCommandAndOutput
 				| Command::FoldOutput
 				| Command::Clear
 				| Command::Restart,
@@ -3367,7 +3426,8 @@ mod tests {
 		assert_eq!(get("ctrl+j"), [Action::Code(CodeChord::JoinLines)]);
 		assert_eq!(get("ctrl+l"), [
 			Action::Code(CodeChord::SelectLine),
-			Action::Sqlite(SqliteChord::Log)
+			Action::Git(GitKey::Fetch),
+			Action::Sqlite(SqliteChord::Log),
 		]);
 		// Ctrl+Enter runs a notebook cell (its editor too), leaves an inline
 		// block or opens a line below in other code views, else is the

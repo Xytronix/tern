@@ -18,7 +18,8 @@
 //! - [`rendered`]: a Markdown file's change drawn as documents, its changed
 //!   blocks and words marked (Rendered Markdown), in place of the rows.
 //! - [`minimap`]: the shared overlay scrollbar (`.kit-bar`) over the rows,
-//!   carrying find-hit marks while searching.
+//!   carrying find-hit marks while searching and change bands while every
+//!   unchanged line shows.
 //! - [`history`]: the file's commits (History mode).
 //! - [`phone`]: the page it is on the phone: one control row, a pinned hunk bar
 //!   and a floating thumb bar instead of the header and the floating
@@ -32,7 +33,7 @@
 //! The surface and its controls stay mounted across changes. The rows bind
 //! only the document's demand, using the file blocks' text size.
 
-mod body;
+pub(in crate::view::git) mod body;
 mod comments;
 mod head;
 mod history;
@@ -43,7 +44,7 @@ pub mod rendered;
 mod sheets;
 mod snippet;
 
-use stencil_code::find::{FindAction, FindBar, FindBarNodes, FindDirection, FindSkin};
+use stencil_code::find::{FindAction, FindBar, FindBarNodes, FindDirection, FindOption, FindSkin};
 use stencil_git::{
 	model::Scope,
 	repo::{Open, OpenMode},
@@ -59,11 +60,11 @@ pub use self::{
 		toggle_all_context,
 	},
 	comments::{comment, target},
-	head::{cycle_whitespace, hunk, step_file},
+	head::{cycle_whitespace, hunk, step_file, toggle_blame},
 	sheets::{files_sheet, view_sheet},
 	snippet::DiffSnippet,
 };
-use super::editor;
+use super::{Origin, dialog, editor};
 use crate::{
 	session::hosts,
 	settings::Settings,
@@ -113,6 +114,10 @@ impl Nodes {
 	fn history(self, ui: &Document) -> NodeId {
 		child(ui, child(ui, self.body(ui), "kd-hist"), "kd-hscr")
 	}
+
+	fn history_head(self, ui: &Document) -> NodeId {
+		child(ui, child(ui, self.body(ui), "kd-hist"), "kd-hist-h")
+	}
 }
 
 /// A git block's mounted diff surface.
@@ -124,6 +129,8 @@ pub struct Diff {
 	open:     bool,
 	/// Row state.
 	body:     body::Body,
+	/// What the scrollbar's change bands stand for.
+	bands:    Vec<minimap::Band>,
 	/// History list state.
 	history:  history::History,
 	/// Uploaded image previews.
@@ -191,11 +198,12 @@ pub fn mount(app: &mut Tern, id: u64) {
 			<div class="kd-file-notes"/>
 			<div class="kd-body">
 				<aside class="kd-hist">
-					<div class="kd-hist-h">{tr!("git.diff.history")}</div>
+					<div class="kd-hist-h"/>
 					<div class="kd-hscr"/>
 				</aside>
 				<div ref={&mut view} class="kd-view">
 					<div class="kp-hpin none"/>
+					<div class="kd-banners"/>
 					<div class="kd-cols"/>
 					<div ref={&mut scroll} class="kd-scroll" tabindex="0" role="document" aria-label={tr!("git.diff.diff")}>
 						<div ref={&mut space} class="kd-space"/>
@@ -204,7 +212,7 @@ pub fn mount(app: &mut Tern, id: u64) {
 				</div>
 			</div>
 			<div class="kd-foot"/>
-			<div ref={&mut cmt} class="kd-cmt"/>
+			<div ref={&mut cmt} class="cmt"/>
 		</div>
 	);
 	let scrollbar = Scrollbar::attach(ui, view, scroll)
@@ -233,14 +241,16 @@ pub fn mount(app: &mut Tern, id: u64) {
 	body::install(ui, root, space, id);
 	let bar = FindBar::mount(ui, view, FindSkin { root: "kd-find", ..FindSkin::EDITOR }, false);
 	let find = bar.nodes();
-	for node in [find.case, find.word, find.regex, find.within] {
-		ui.set_attr(node, "hidden", true);
-	}
+	ui.set_attr(find.within, "hidden", true);
 	ui.set_state(root, bar);
 	ui.on_action::<FindAction>(find.root, move |doc, act| {
 		match act {
 			FindAction::Changed => {
 				crate::view::defer(doc, move |app| head::find_input(app, id));
+			},
+			FindAction::Toggle(opt @ (FindOption::Case | FindOption::Word | FindOption::Regex)) => {
+				let opt = *opt;
+				crate::view::defer(doc, move |app| head::find_toggle(app, id, opt));
 			},
 			FindAction::Step(dir) => {
 				let delta = if *dir == FindDirection::Next { 1 } else { -1 };
@@ -399,9 +409,20 @@ pub fn sync(app: &mut Tern, id: u64) {
 	}
 	head::sync(app, id);
 	history::sync(app, id);
+	let before = unfolded(app, id);
 	body::sync(app, id);
+	if unfolded(app, id) != before {
+		// The header's toggle follows the rows.
+		head::sync(app, id);
+	}
 	head::sync_bar(app, id);
 	phone::sync_pin(app, id);
+}
+
+/// Whether block `id`'s rows show every unchanged line of their diff; `None`
+/// when there is none to reveal.
+fn unfolded(app: &Tern, id: u64) -> Option<bool> {
+	surface(app, id)?.body.unfolded()
 }
 
 /// Gives block `id`'s rows the keys (a review's focus home).
@@ -414,6 +435,21 @@ pub fn focus(app: &mut Tern, id: u64) {
 /// Block `id`'s `.kd-view`, where the whole file's code view mounts.
 pub fn view_node(app: &Tern, id: u64) -> Option<NodeId> {
 	nodes(app, id).and_then(|n| app.ui.parent(n.scroll))
+}
+
+/// Block `id`'s `.kd-hist` history pane, if mounted.
+pub fn history_node(app: &Tern, id: u64) -> Option<NodeId> {
+	let n = nodes(app, id)?;
+	if !app.ui.contains(n.scroll) {
+		return None;
+	}
+	let view = app.ui.parent(n.scroll)?;
+	let body = app.ui.parent(view)?;
+	app.ui
+		.children(body)
+		.iter()
+		.copied()
+		.find(|&el| app.ui.has_class(el, "kd-hist"))
 }
 
 /// Re-syncs block `id`'s header (the whole file's change position moved).
@@ -444,6 +480,12 @@ pub fn poll(app: &mut Tern, id: u64) {
 /// (or gets none); `None` while no row shows.
 pub fn lit(app: &Tern, id: u64) -> Option<bool> {
 	body::lit(app, id)
+}
+
+/// Whether block `id`'s surface has room for inline git blame in `open`'s
+/// current view mode.
+pub fn blame_fits(app: &Tern, id: u64, open: &Open) -> bool {
+	body::blame_fits(app, id, open)
 }
 
 /// Re-fills block `id`'s rows when the scroller changed size (window
@@ -573,8 +615,13 @@ pub fn open_search(app: &mut Tern, id: u64) {
 		return;
 	};
 	let (mode, query) = (open.mode, open.search.as_ref().map(|s| s.query.clone()));
-	if mode == OpenMode::File && editor::open_find(app, id) {
-		return;
+	if mode == OpenMode::File {
+		// The code view cannot take the keys while a rendered Markdown file
+		// hides it.
+		rendered::reset(app, id);
+		if editor::open_find(app, id) {
+			return;
+		}
 	}
 	// Find searches the rows: a rendered Markdown diff shows them while it
 	// is open, the setting left as it is.
@@ -592,6 +639,47 @@ pub fn open_search(app: &mut Tern, id: u64) {
 		app.ui.set_input_value(input, &query);
 	}
 	app.ui.focus(input);
+}
+
+/// Jumps from block `id`'s diff, file, or history view to commit `sha` on the
+/// repository's graph.
+///
+/// In a review block (which has no graph), reveals and focuses a non-review git
+/// block on the same repository and jumps there. Asks about unsaved inline
+/// edits first.
+pub fn jump_to_commit(app: &mut Tern, id: u64, sha: &str) {
+	if sha.is_empty() {
+		return;
+	}
+	let Some(place) = super::root(app, id) else {
+		return;
+	};
+	let review = super::review::is(app, id);
+	let origin = Origin { root: place.clone(), block: (!review).then_some(id) };
+	if dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::Jump { target: sha.to_owned() }) {
+		app.render();
+		return;
+	}
+	if review {
+		if let Some(git_id) = super::reveal(app, &place) {
+			if app.session.glimpse().is_some_and(|g| g.pane == id) {
+				app.session
+					.keep_glimpse(crate::session::file::Where::Default);
+			}
+			app.session.focus(git_id);
+			app.session.repos.with(&place, |repo, _| {
+				repo.close_file();
+				repo.jump(sha);
+			});
+			app.render();
+		}
+		return;
+	}
+	super::with_repo(app, id, |repo, _| {
+		repo.close_file();
+		repo.jump(sha);
+	});
+	app.render();
 }
 
 /// The open file of block `id`'s repository.

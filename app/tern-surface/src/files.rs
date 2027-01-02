@@ -26,7 +26,7 @@
 //! [`Output::StatFile`]: crate::Output::StatFile
 //! [`Output::ReadFile`]: crate::Output::ReadFile
 
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, ops::RangeInclusive, rc::Rc};
 
 use serde_json::Value;
 use stencil_hash::HashMap;
@@ -99,10 +99,10 @@ pub(crate) fn names_path(href: &str) -> bool {
 }
 
 /// Link target `href` as the host is asked about it: the path (a
-/// `file://` URL as written, any other path percent-decoded) and the line
-/// its `#L12` position names. `None` for an address (`https:`, `mailto:`),
-/// an in-page `#anchor` or nothing.
-pub(crate) fn target(href: &str) -> Option<(String, Option<u32>)> {
+/// `file://` URL as written, any other path percent-decoded) and the lines
+/// its `#L12` or `#L10-L20` position names. `None` for an address (`https:`,
+/// `mailto:`), an in-page `#anchor` or nothing.
+pub(crate) fn target(href: &str) -> Option<(String, Option<RangeInclusive<u32>>)> {
 	if !names_path(href) {
 		return None;
 	}
@@ -114,15 +114,20 @@ pub(crate) fn target(href: &str) -> Option<(String, Option<u32>)> {
 	} else {
 		stencil_encoding::percent::decode_str_lossy(path).into_owned()
 	};
-	let line = fragment
-		.and_then(|f| f.strip_prefix('L'))
-		.and_then(|f| {
-			f[..f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len())]
-				.parse()
-				.ok()
-		})
-		.filter(|&line| line > 0);
-	Some((path, line))
+	let line = |text: &str| {
+		text[..text
+			.find(|c: char| !c.is_ascii_digit())
+			.unwrap_or(text.len())]
+			.parse()
+			.ok()
+	};
+	let lines = fragment.and_then(|f| f.strip_prefix('L')).and_then(|f| {
+		let (first, last) = f.split_once('-').unwrap_or((f, f));
+		let first: u32 = line(first).filter(|&line| line > 0)?;
+		let last = line(last.strip_prefix('L').unwrap_or(last));
+		Some(first..=last.map_or(first, |last| last.max(first)))
+	});
+	Some((path, lines))
 }
 
 /// Link or image target `href` against directory `base` (an `md` node's
@@ -231,8 +236,11 @@ pub(crate) struct Files {
 	stats:    HashMap<ReadId, String>,
 	/// Links waiting for their path's answer.
 	waiting:  Vec<(NodeId, String)>,
-	/// Answers came since the waiting links were looked at.
+	/// The waiting links are due a look: answers came, or [`recheck`].
 	answered: bool,
+	/// The partial path each link led on by the history was written with
+	/// ([`alias`]).
+	aliased:  HashMap<NodeId, String>,
 	/// The texts read for previews, by path, the newest last.
 	heads:    Vec<(String, Head)>,
 	/// The paths the document's links name ([`alias`]).
@@ -262,6 +270,22 @@ impl Files {
 			self.kinds.insert(path, Some(kind));
 			self.answered = true;
 		}
+	}
+}
+
+/// Has the next [`sweep`] look up again the partial paths of the links kept
+/// under `root`, a chunk just drawn: the history may name another file now.
+pub(crate) fn recheck(ui: &UiDocument, st: &mut State, root: NodeId) {
+	let files = &mut st.resources.files;
+	files.aliased.retain(|&el, _| ui.contains(el));
+	for (el, path) in files
+		.aliased
+		.extract_if(|&el, _| ui.inclusive_ancestors(el).any(|a| a == root))
+	{
+		// What it waits for is where the history led it before.
+		files.waiting.retain(|(waits, _)| *waits != el);
+		files.waiting.push((el, path));
+		files.answered = true;
 	}
 }
 
@@ -325,8 +349,14 @@ fn resolve(ui: &mut UiDocument, st: &mut State, doc: &Document, el: NodeId, path
 			false
 		},
 		// A longer path each time: the lookup ends.
-		Some(FileKind::Missing) => alias(&mut st.resources.files, doc, &path)
-			.is_some_and(|found| resolve(ui, st, doc, el, found)),
+		Some(FileKind::Missing) => {
+			let files = &mut st.resources.files;
+			let Some(found) = alias(files, doc, &path) else {
+				return false;
+			};
+			files.aliased.entry(el).or_insert(path);
+			resolve(ui, st, doc, el, found)
+		},
 		Some(kind) => decorate(ui, el, &path, kind),
 	}
 }
@@ -587,9 +617,11 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn targets_are_paths_and_file_urls_with_their_line() {
-		assert_eq!(target("src/a.rs#L12C4"), Some(("src/a.rs".into(), Some(12))));
-		assert_eq!(target("src/100%25.md#L10-L20"), Some(("src/100%.md".into(), Some(10))));
+	fn targets_are_paths_and_file_urls_with_their_lines() {
+		assert_eq!(target("src/a.rs#L12C4"), Some(("src/a.rs".into(), Some(12..=12))));
+		assert_eq!(target("src/100%25.md#L10-L20"), Some(("src/100%.md".into(), Some(10..=20))));
+		assert_eq!(target("a.rs#L10-20"), Some(("a.rs".into(), Some(10..=20))));
+		assert_eq!(target("a.rs#L20-L10"), Some(("a.rs".into(), Some(20..=20))), "backwards");
 		assert_eq!(
 			target("file:///tmp/a%20b.rs"),
 			Some(("file:///tmp/a%20b.rs".into(), None)),

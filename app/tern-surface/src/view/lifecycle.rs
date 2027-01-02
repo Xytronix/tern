@@ -91,12 +91,13 @@ impl View {
 						if kind == EventKind::PointerDown {
 							kinds::web::pressed(&mut st, doc, &rc, ev.target);
 						}
-						acts::outside(&mut st, doc, ev, in_layer);
+						acts::outside(&mut st, doc, kind, ev.target, ev.mods);
 					}
 				});
 			}
 			let rc = Rc::clone(&st);
-			// A click on a link opens it ([`State::link_click`]).
+			// A click on a link opens it ([`State::link_click`]); a finger's on a
+			// message shows its footer ([`crate::times::tap`]).
 			ui.on_event(el, EventKind::Click, move |doc, ev| {
 				let Ok(mut st) = rc.try_borrow_mut() else {
 					return;
@@ -104,6 +105,8 @@ impl View {
 				if let Some(open) = st.link_click(doc, ev) {
 					st.out.push(open);
 					ev.stop();
+				} else if el == main {
+					crate::times::tap(&mut st, doc, ev);
 				}
 			});
 		}
@@ -314,6 +317,12 @@ impl View {
 		// the change.
 		st.look.force |= st.host.phone != env.phone;
 		st.host.phone = env.phone;
+		st.look.force |= st.look.plain_ask != env.plain_ask;
+		st.look.plain_ask = env.plain_ask;
+		// Lost with its program, every clock redraws at the count it stopped at.
+		let lost = env.surfaces.lost();
+		st.look.force |= st.host.lost_at.is_some() != lost;
+		st.host.lost_at = lost.then(|| st.host.lost_at.unwrap_or(env.now));
 		st.host.visible = env.visible;
 		let returned = returned || st.host.follow(env, surface.doc().epoch());
 		// A hibernated surface's controls stay live: what they send is the
@@ -460,6 +469,11 @@ impl View {
 			st.look.force = true;
 			changed = true;
 		}
+		// A class on the regions or the last messages: nothing redraws.
+		if st.look.times != env.times {
+			st.look.times = env.times;
+			changed = true;
+		}
 		// The intro is the regions' class alone: nothing redraws.
 		if st.look.intro != env.intro {
 			st.look.intro = env.intro;
@@ -506,6 +520,7 @@ impl View {
 			env.reduce_motion.then_some("sf-still"),
 			(!env.visible).then_some("sf-paused"),
 			st.host.hibernated.then_some("sf-hibernated"),
+			st.host.lost_at.is_some().then_some("sf-lost"),
 			(!env.focused).then_some("sf-unfocused"),
 			folded.then_some("sf-folded"),
 			(!env.window_focused).then_some("sf-blurred"),
@@ -513,13 +528,11 @@ impl View {
 			env.theme_markdown.then_some("sf-md-theme"),
 			expand_thoughts.then_some("sf-thoughts-open"),
 			env.wrap_code.then_some("sf-wrap-code"),
+			env.times.class(),
 			fresh.then_some("sf-fresh"),
 			env.compact.then_some("sf-compact"),
 			st.look.skin.map(Chat::class),
-			st.look
-				.skin
-				.filter(|chat| chat.sized())
-				.and_then(|_| env.chat_width.class()),
+			st.look.skin.and_then(|_| env.chat_width.class()),
 			chat_skin.then_some(env.intro.class()),
 		];
 		if st.sync.classes != classes {
@@ -623,6 +636,7 @@ impl View {
 				}
 			}
 		}
+		changed |= crate::times::sync(&mut cx);
 		// After the editors matched their expectations against the frame.
 		if drew.is_some() {
 			program_drew(&mut cx);
@@ -889,6 +903,7 @@ impl View {
 				&& (surface.doc().get("main").is_some() || cx.st.nodes.contains_key("main"))
 			{
 				changed |= sync_region(&mut cx, "main", main, reflow);
+				changed |= crate::times::sync(&mut cx);
 				crate::transition::collect(&mut cx);
 			}
 			changed |= sync_slot(&mut cx);
@@ -1017,7 +1032,12 @@ impl View {
 		// A hibernated program advances nothing: its timers, rates and
 		// streams hold as it left them, and only local motion asks for frames.
 		let hibernated = st.host.hibernated;
-		if !hibernated && let Some(t) = st.clocks.timers.tick(ui, now) {
+		// A lost one's timers hold too, but what it had sent still settles:
+		// rates reach their value, streams type out.
+		if !hibernated
+			&& st.host.lost_at.is_none()
+			&& let Some(t) = st.clocks.timers.tick(ui, now)
+		{
 			due(t);
 		}
 		for (el, rate, unit, settled) in st.clocks.rates.values_mut().filter(|_| !hibernated) {

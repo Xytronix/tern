@@ -25,7 +25,7 @@ use crate::{
 	Encoding, GitError, Repo,
 	asset::{self, MAX_FILE_BYTES, Sides, Source},
 	diff,
-	model::{DiffDoc, DiffRequest, Progress, Scope, Side, Update, Whitespace, short},
+	model::{DiffDoc, DiffRequest, ModeChange, Progress, Scope, Side, Update, Whitespace, short},
 };
 
 /// Bytes read per chunk.
@@ -48,7 +48,8 @@ const CONTEXT: u32 = 3;
 const MAX_EDIT: usize = 20_000;
 
 /// Working-tree sides up to this size skip the provisional stream: `git diff`
-/// shows them sooner than a stream would show anything.
+/// shows them sooner than a stream would show anything. Their lines come in
+/// one update with the doc ([`whole`]).
 const STREAM_BYTES: u64 = 256 * 1024;
 
 /// What a side's reader hands over to the final diff besides the stream.
@@ -422,9 +423,11 @@ fn read_source(
 /// then the aligned diff is returned. `canceled` is polled between chunks;
 /// once it returns `true` the stream stops and the result is `None`.
 ///
-/// A working-tree change whose sides are both at most [`STREAM_BYTES`] (or
-/// either one over [`MAX_FILE_BYTES`]) is not streamed: the doc comes
-/// straight from [`diff::diff`], without updates.
+/// A working-tree change whose sides are both at most [`STREAM_BYTES`] is not
+/// streamed: the doc comes straight from [`diff::diff`], and a text change to
+/// an existing file reports both sides whole in a single update just before
+/// it, for the unchanged lines around its hunks. With either side over
+/// [`MAX_FILE_BYTES`] the doc comes without updates.
 ///
 /// A commit or range diff of two text sides with exact whitespace is
 /// aligned in process from the streamed bytes ([`stencil_diff`], git's
@@ -447,7 +450,16 @@ pub fn diff(
 			if canceled() {
 				return Ok(None);
 			}
-			return diff::diff_sides(repo, req, sides).map(Some);
+			let doc = diff::diff_sides(repo, req, &mut sides)?;
+			if largest <= STREAM_BYTES
+				&& sides.both()
+				&& doc.assets.is_none()
+				&& !doc.rows.is_empty()
+				&& let Some(update) = whole(repo, &mut sides)
+			{
+				emit(update);
+			}
+			return Ok(Some(doc));
 		}
 	}
 	let (old_source, new_source) = (&sides.old.source, &sides.new.source);
@@ -514,7 +526,29 @@ pub fn diff(
 			return Ok(Some(doc));
 		}
 	}
-	diff::diff_sides(repo, req, sides).map(Some)
+	diff::diff_sides(repo, req, &mut sides).map(Some)
+}
+
+/// Every line of both `sides` as one finished update. `None` when a side
+/// cannot be read: the diff stands without the lines around its hunks.
+fn whole(repo: &Repo, sides: &mut Sides) -> Option<Update> {
+	let stream = DiffStream::new();
+	let read = sides.read_blobs(repo).and_then(|()| {
+		for (side, known) in [(Side::Old, &sides.old), (Side::New, &sides.new)] {
+			if let Source::Worktree(_) = known.source {
+				read_source(repo, &stream, side, &known.source, &AtomicBool::new(false))?;
+			} else {
+				stream.push(side, known.bytes());
+				stream.finish_side(side);
+			}
+		}
+		Ok(())
+	});
+	if let Err(error) = read {
+		tracing::warn!(error = %error, "cannot read a diff's sides");
+		return None;
+	}
+	stream.update(&mut [0, 0], &mut None, repo.config.encoding)
 }
 
 /// Queues the lines completed since the last update, if anything changed.
@@ -560,7 +594,16 @@ fn align(
 	let patch = unified(old, new)?;
 	let parsed = diff::parse(&patch);
 	let (rows, hunks) = diff::align(&parsed.hunks, repo.config.encoding);
+	if rows.is_empty() {
+		return None;
+	}
+	let mode_change = match tree_mode_change(repo, req, parent) {
+		TreeModes::None => None,
+		TreeModes::Changed(mc) => Some(mc),
+		TreeModes::Submodule => return None,
+	};
 	let (adds, dels) = parsed.counts();
+	let submodule = diff::parse_submodule_diff(&parsed.header, &rows);
 	Some(DiffDoc {
 		request: req.clone(),
 		old_label,
@@ -572,7 +615,93 @@ fn align(
 		dels,
 		patchable: false,
 		assets: None,
+		mode_change,
+		submodule,
 	})
+}
+
+/// Tree entry mode comparison for a committed diff (`Commit`, `Range`, or
+/// `Compare`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TreeModes {
+	/// Same mode or only present on one side.
+	None,
+	/// Both sides exist with differing non-gitlink modes.
+	Changed(ModeChange),
+	/// At least one side is a submodule gitlink (`160000`).
+	Submodule,
+}
+
+/// Checks tree entry mode differences between the two sides of a committed
+/// diff (`Commit`, `Range`, or `Compare`).
+fn tree_mode_change(repo: &Repo, req: &DiffRequest, parent: Option<&str>) -> TreeModes {
+	let (base, tip) = match &req.scope {
+		Scope::Commit(id) => (parent.unwrap_or(diff::EMPTY_TREE), id.as_str()),
+		Scope::Range { newest, .. } => (parent.unwrap_or(diff::EMPTY_TREE), newest.as_str()),
+		Scope::Compare { base, tip } => (base.as_str(), tip.as_str()),
+		Scope::Staged | Scope::Unstaged => return TreeModes::None,
+	};
+	let mut args = vec![
+		"--literal-pathspecs",
+		"diff",
+		"--raw",
+		"-z",
+		"-M",
+		"--no-color",
+		"--no-ext-diff",
+		base,
+		tip,
+		"--",
+		req.path.as_str(),
+	];
+	if let Some(old) = req.old_path.as_deref().filter(|old| *old != req.path) {
+		args.push(old);
+	}
+	let Ok(raw) = repo.git_bytes(&args, None) else {
+		return TreeModes::None;
+	};
+	parse_raw_modes(&raw, &req.path)
+}
+
+/// Parses `git diff --raw -z` output to extract any file mode change (or
+/// submodule gitlink mode `160000`) for `path`.
+fn parse_raw_modes(raw: &[u8], path: &str) -> TreeModes {
+	let mut tokens = raw.split(|&b| b == 0);
+	while let Some(meta) = tokens.next() {
+		if meta.is_empty() {
+			continue;
+		}
+		let Some(rest) = meta.strip_prefix(b":") else {
+			continue;
+		};
+		let Ok(header) = std::str::from_utf8(rest) else {
+			continue;
+		};
+		let mut fields = header.split_ascii_whitespace();
+		let (Some(old_mode), Some(new_mode), Some(_), Some(_), Some(status)) =
+			(fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+		else {
+			continue;
+		};
+		if status.starts_with('R') || status.starts_with('C') {
+			let _old = tokens.next();
+		}
+		let entry_path = tokens.next();
+		if entry_path != Some(path.as_bytes()) {
+			continue;
+		}
+		if old_mode == "160000" || new_mode == "160000" {
+			return TreeModes::Submodule;
+		}
+		if old_mode != "000000" && new_mode != "000000" && old_mode != new_mode {
+			return TreeModes::Changed(ModeChange {
+				old: old_mode.to_owned(),
+				new: new_mode.to_owned(),
+			});
+		}
+		return TreeModes::None;
+	}
+	TreeModes::None
 }
 
 /// The hunks of `old` → `new` as `git diff -U3` body text (headers with
@@ -850,7 +979,7 @@ mod tests {
 	}
 
 	#[test]
-	fn only_mid_sized_working_tree_changes_stream() {
+	fn small_working_tree_changes_report_both_sides_once() {
 		let temp = TempRepo::new();
 		let line = |byte: u8| [vec![byte; 63], vec![b'\n']].concat();
 		// `bytes` long: a first line of `first`, the rest `x` lines.
@@ -864,9 +993,25 @@ mod tests {
 		temp.write("over.txt", file(b'b', STREAM_BYTES + 64));
 		temp.write("huge.txt", file(b'b', MAX_FILE_BYTES + 64));
 
+		let lines = STREAM_BYTES as usize / 64;
 		let (at, updates) = run(&temp, &request("at.txt", Scope::Unstaged));
-		assert!(updates.is_empty());
+		assert!(updates.len() == 1 && updates[0].progress.done());
+		let [old, new] = replay(&updates);
+		assert_eq!((old.len(), new.len()), (lines, lines));
+		assert!(old[0].starts_with('a') && new[0].starts_with('b'));
 		assert_eq!((at.adds, at.dels), (1, 1));
+		temp.git(&["add", "at.txt"]);
+		let (_, updates) = run(&temp, &request("at.txt", Scope::Staged));
+		let [old, new] = replay(&updates);
+		assert_eq!((old.len(), new.len()), (lines, lines));
+		assert!(old[0].starts_with('a') && new[0].starts_with('b'));
+		// A new file has nothing around its one hunk.
+		temp.write("new.txt", "x\n");
+		assert!(
+			run(&temp, &request("new.txt", Scope::Unstaged))
+				.1
+				.is_empty()
+		);
 		let (over, updates) = run(&temp, &request("over.txt", Scope::Unstaged));
 		assert!(updates.last().unwrap().progress.done());
 		assert_eq!((over.adds, over.dels), (1, 1));
@@ -1019,5 +1164,31 @@ mod tests {
 		let out =
 			diff(&temp.repo(), &request("c.txt", Scope::Unstaged), &|| true, &mut |_| {}).unwrap();
 		assert!(out.is_none());
+	}
+
+	#[test]
+	fn parse_raw_modes_detects_mode_changes_renames_and_submodules() {
+		assert_eq!(
+			parse_raw_modes(b":100644 100755 abcdef0 1234567 M\0script.sh\0", "script.sh"),
+			TreeModes::Changed(ModeChange {
+				old: String::from("100644"),
+				new: String::from("100755"),
+			})
+		);
+		assert_eq!(
+			parse_raw_modes(b":100644 100755 abcdef0 1234567 R095\0old.sh\0new.sh\0", "new.sh"),
+			TreeModes::Changed(ModeChange {
+				old: String::from("100644"),
+				new: String::from("100755"),
+			})
+		);
+		assert_eq!(
+			parse_raw_modes(b":000000 100755 0000000 1234567 A\0new.sh\0", "new.sh"),
+			TreeModes::None
+		);
+		assert_eq!(
+			parse_raw_modes(b":160000 160000 abcdef0 1234567 M\0vendor/sub\0", "vendor/sub"),
+			TreeModes::Submodule
+		);
 	}
 }

@@ -247,6 +247,9 @@ pub enum World {
 	/// ([`super::csd`]).
 	#[op("decorations {controls}")]
 	Decorations(Controls),
+	/// Simulates the Windows tablet posture for title-bar controls.
+	#[op("tablet-posture {on}")]
+	TabletPosture(OnOff),
 	/// Has the home indicator reach this many points up into the window, as
 	/// an iPhone's or iPad's does under a window running to the screen's
 	/// foot (0: none, or the keyboard is up).
@@ -278,6 +281,10 @@ pub enum World {
 	/// and Summon's terminal rows and foot; the window stays the viewport.
 	#[op("quick {style}")]
 	Quick(QuickStyle),
+	/// Drags the staged quick terminal's bottom edge, as Summon, until its
+	/// card is that tall in points ([`super::quick::stage_drag`]).
+	#[op("quick drag {height}")]
+	QuickDrag(f32),
 	/// Needs-attention entries recorded on the focused pane
 	/// ([`super::inbox::Seed`]).
 	#[op(flatten)]
@@ -416,6 +423,9 @@ pub enum World {
 	/// Profile blocks ([`super::profiler::Script`]).
 	#[op(flatten)]
 	Profile(super::profiler::Script),
+	/// Disassembler blocks ([`super::disasm::world::Script`]).
+	#[op(flatten)]
+	Disasm(super::disasm::world::Script),
 	/// Workplanes ([`super::workplane::Script`]).
 	#[op(flatten)]
 	Workplane(super::workplane::Script),
@@ -805,6 +815,10 @@ impl scenario::World for World {
 				return Ok(Settle::After(SETTLED_MS));
 			},
 			Self::Decorations(controls) => super::csd::force(app, *controls),
+			Self::TabletPosture(on) => {
+				super::csd::set_tablet_posture(app, on.on());
+				return Ok(Settle::After(SETTLED_MS));
+			},
 			Self::HomeIndicator(points) => {
 				super::window::set_home_indicator(app, f64::from(*points));
 				app.render();
@@ -905,8 +919,19 @@ impl scenario::World for World {
 				super::quick::stage(app, *style);
 				return Ok(Settle::After(SETTLED_MS));
 			},
+			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+			Self::QuickDrag(height) if app.desktop.quick.is_some() => {
+				super::quick::stage_drag(app, *height);
+				return Ok(Settle::After(SETTLED_MS));
+			},
+			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+			Self::QuickDrag(_) => {
+				return Err(CommandError::Failed(String::from(
+					"no quick terminal here: `quick summon`",
+				)));
+			},
 			#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-			Self::Quick(_) => {
+			Self::Quick(_) | Self::QuickDrag(_) => {
 				return Err(CommandError::Failed(
 					stencil_i18n::tr!("core.world_scenario.quick_no_quick_terminal_here").into_owned(),
 				));
@@ -992,7 +1017,7 @@ impl scenario::World for World {
 					"theme": format!("{:?}", app.theme).to_lowercase(),
 					"active_tab": s.nav.active,
 					"focused": s.focus_id().map(|id| id.to_string()),
-					"settings": serde_json::to_value(&s.settings).map_err(|e| failed(e.to_string()))?,
+					"settings": crate::plugins::ops::settings::tree(&s.settings).map_err(failed)?,
 				});
 				crate::record::start(&dir, crate::record::Start { window, hosts, panes })
 					.map_err(|e| failed(e.to_string()))?;
@@ -1091,6 +1116,7 @@ impl scenario::World for World {
 				app.render();
 				return script.run(app);
 			},
+			Self::Disasm(script) => return Ok(script.run(app)),
 			Self::Workplane(script) => return script.run(app),
 			Self::Account(script) => return script.run(app),
 			#[cfg(target_os = "macos")]
@@ -1664,6 +1690,10 @@ pub(super) const HELP: stencil_harness::Help = stencil_harness::Help {
 			"core.help.open",
 		),
 		(
+			"tern review [--base REF] [--name NAME] [--focus] [DIR]",
+			"core.help.review",
+		),
+		(
 			"tern ls|inspect|new|split|run|move|pip|dock|rename|focus|close|kill|wait|keep-open|send|\
 			 capture|process|events|browser ...",
 			"core.help.scripting",
@@ -1849,8 +1879,16 @@ pub const WEB_VIEWS: stencil_window::WebViewPolicy = stencil_window::WebViewPoli
 /// `--dir` lacks its value, the directory does not resolve, or the file to
 /// open does not open.
 pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
-	stencil_secrets::boot(mode);
 	let headless = mode == Mode::Headless;
+	// Picking a window's store reads this executable's code signature on
+	// macOS, some 10 ms: beside the boot, which waits for it below. Nothing
+	// before that may ask for the store.
+	if cfg!(target_os = "macos") && !headless {
+		let _ = stencil_thread::Builder::new("secrets", stencil_thread::Qos::Interactive)
+			.spawn(move || stencil_secrets::boot(mode));
+	} else {
+		stencil_secrets::boot(mode);
+	}
 	// Listing the installed font families is a round trip to the font
 	// server: beside the boot, before the first text layout needs it.
 	#[cfg(target_os = "macos")]
@@ -1879,10 +1917,13 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	stencil_window::perf::launch_mark("settings");
 	// Headless runs (shots, goldens) highlight with the built-in grammars
 	// only, whatever the machine has in its syntax folder and plugins.
-	#[cfg(native)]
-	if !headless {
-		crate::syntaxes::install(&settings);
-	}
+	let installed = if headless {
+		None
+	} else {
+		// What is wrong with a plugin is said in the interface's language.
+		crate::i18n::init_locale(&settings.language);
+		crate::syntaxes::install(&settings)
+	};
 	// Grammar regexes compile off the UI thread while the window comes up,
 	// not on the first code block shown (omp's /copy picker).
 	#[cfg(native)]
@@ -1914,10 +1955,6 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 		stencil_screen::source::force_synthetic();
 		stencil_procs::force_synthetic();
 	}
-	// Windows integrates only when asked: a registration in place is kept
-	// current whatever the setting (Settings shows the registration).
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	let integrate = !headless && (cfg!(windows) || settings.desktop_integration);
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	let recovery = !headless && crate::launch_guard::recovering();
 	#[cfg(target_os = "macos")]
@@ -1950,18 +1987,18 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 	if !headless && !recovery {
 		session.attach_daemon();
 	}
-	// A macOS Tern bundle links itself onto the shell's PATH; a packaged
-	// Linux Tern runs wherever its tarball was extracted; a packaged
-	// Windows Tern's updates skip the installer's registration.
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-	if integrate {
-		crate::firstrun::integrate(crate::firstrun::Integration::Refresh);
-	}
 	#[cfg(not(hosts))]
 	if !headless {
 		session.remote_only();
 	}
-	let mut app = Tern::new(session);
+	if !headless {
+		// Waits for the thread above, and picks the store if that never ran.
+		stencil_secrets::boot(mode);
+	}
+	let mut app = Tern::unrendered(session, installed);
+	if headless {
+		app.render();
+	}
 	// The view built: the kit, its fonts and the plugins loaded.
 	stencil_window::perf::launch_mark("ui");
 	// Offscreen frames have no desktop behind them to show through (nor do
@@ -2002,6 +2039,9 @@ pub fn boot(args: &[String], mode: Mode) -> Result<Tern, String> {
 		super::account::launch(&mut app);
 		// A desktop window manages omp once the user asks.
 		super::managed::launch(&mut app);
+		// Both start, with the updater, the report senders and the desktop
+		// integration, once the window takes input (`window::start_services`).
+		app.launch.services_due = true;
 	}
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	if recovery {
@@ -2019,7 +2059,7 @@ struct Launch {
 	/// `tern DIR`, or `tern FILE`'s directory.
 	target:  Option<PathBuf>,
 	/// `tern FILE[:LINE[:COL]]`: its directory, then the file in a tab.
-	file:    Option<(PathBuf, Option<u32>, Option<u32>)>,
+	file:    Option<(PathBuf, Option<stencil_code::LineRange>, Option<u32>)>,
 	/// `tern -e COMMAND…` ([`exec_argv`]): the launch's tab runs it.
 	command: Option<String>,
 }
@@ -2076,7 +2116,7 @@ impl Launch {
 /// Opens a launch's `tern FILE[:LINE[:COL]]` in a tab of its own.
 pub(super) fn open_file(
 	app: &mut Tern,
-	(path, line, col): (PathBuf, Option<u32>, Option<u32>),
+	(path, line, col): (PathBuf, Option<stencil_code::LineRange>, Option<u32>),
 ) -> Result<(), String> {
 	let path = dunce::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 	let file = super::file::FileRef::local(path);
@@ -2532,6 +2572,7 @@ impl Tern {
 			"palette_scope": palette::is_open(self).then(|| palette::scope(self).label()),
 			"sessions": s.spaces.iter().map(|x| json!({
 				"name": x.name,
+				"color": x.color.map(TabColor::key),
 				"tabs": s.space_tabs(x.id).len(),
 				"current": x.id == s.space,
 			})).collect::<Vec<_>>(),
@@ -2561,7 +2602,7 @@ impl Tern {
 			"pane_drag": self.pane_drag.dragging().map(|dragged| json!({
 				"pane": dragged.pane(),
 				"block": match dragged {
-					super::panedrag::Dragged::Block(command) => Some(command.id()),
+					super::panedrag::Dragged::Block(block) => Some(block.id()),
 					super::panedrag::Dragged::Pane(_) => None,
 				},
 				"over": self.pane_drag.hover().map(|h| format!("{} {:?}", h.pane, h.place)),
@@ -2684,7 +2725,7 @@ mod tests {
 		let launch = parse(&["project"]).expect("dir");
 		assert_eq!(launch.named_dir(), Some((project.clone(), true)), "a directory asks for a tab");
 		let launch = parse(&["project/notes.txt:3"]).expect("file");
-		assert_eq!(launch.file, Some((project.join("notes.txt"), Some(3), None)));
+		assert_eq!(launch.file, Some((project.join("notes.txt"), Some(3.into()), None)));
 		assert_eq!(launch.named_dir(), Some((project.clone(), false)), "the file has its own tab");
 		let launch = parse(&["--dir", "project"]).expect("--dir");
 		assert_eq!(launch.named_dir(), Some((project.clone(), false)));

@@ -5,7 +5,7 @@
 //! each subsystem ([`Subsystems`]), each domain behind one lock.
 
 use stencil_hash::HashMap;
-use stencil_thread::PriorityMutex;
+use stencil_thread::{PriorityMutex, PriorityMutexGuard};
 use web_time::Instant;
 
 use super::*;
@@ -266,10 +266,16 @@ pub(super) struct PaneState {
 	/// A restart retired a waiting screen: its successor still replaces
 	/// the window's mirror, even if the original program survived.
 	pub(super) resync:          bool,
+	/// The daemon runs it no more, which the session has yet to take
+	/// ([`Client::take_gone`]); a start or a new screen takes it back.
+	pub(super) gone:            bool,
 	/// Its program's exit status.
 	pub(super) exit:            Option<i32>,
 	/// Live PTY child as last confirmed on a local daemon connection.
 	pub(super) child_pid:       Option<u32>,
+	/// The program in front of its terminal, as the daemon last said
+	/// ([`Reply::Foreground`]).
+	pub(super) foreground:      Option<String>,
 	/// The last size it asked for: cols, rows, pixel width and height.
 	pub(super) size:            Option<(u16, u16, u16, u16)>,
 	/// The columns and rows the daemon has for it, as far as this window
@@ -287,8 +293,12 @@ pub(super) struct PaneState {
 	pub(super) prompt:          Option<PromptNews>,
 	/// It stays after its program exits.
 	pub(super) kept:            bool,
-	/// Its program waits for a password.
-	pub(super) password:        bool,
+	/// Whether its program waits for a password, as the daemon said on this
+	/// connection; `None` until it did.
+	pub(super) password:        Option<bool>,
+	/// What it said last on a connection that dropped since: still so when
+	/// the mirror resumes by a replay that brings no other word.
+	pub(super) password_before: bool,
 	/// Its recording as the daemon last said, and when that came
 	/// ([`Client::recording`]).
 	pub(super) record:          Option<(wire::RecordState, Instant)>,
@@ -432,6 +442,11 @@ pub(super) struct SessionState {
 }
 
 /// State shared by the client, its reader and every link.
+///
+/// Its locks inherit priority: the UI thread takes them as it polls, so it
+/// must lend its priority to a lower-QoS reader, parser or worker thread
+/// holding one. On a busy machine such a holder otherwise stays off-core
+/// while the UI waits, however short its critical section.
 pub(in crate::daemon) struct Shared {
 	/// Where requests go.
 	pub(super) transport:        Box<dyn Transport>,
@@ -444,19 +459,17 @@ pub(in crate::daemon) struct Shared {
 	#[cfg(target_os = "macos")]
 	pub(super) daemon_pid:       std::sync::OnceLock<u32>,
 	/// Consumer of replies from this connection.
-	pub(super) delivery:         Mutex<Delivery>,
+	pub(super) delivery:         PriorityMutex<Delivery>,
 	/// What any thread reads without a lock.
 	pub(super) meta:             ConnMeta,
-	/// What the connection keeps per pane. This lock inherits priority so
-	/// the UI thread, which takes it every frame, can lend priority to the
-	/// lower-QoS reader and parser threads that share it. Nothing slow runs
-	/// under it: a retired screen, inbox or checkpoint is moved out and freed
+	/// What the connection keeps per pane. Nothing slow runs under this
+	/// lock: a retired screen, inbox or checkpoint is moved out and freed
 	/// after the lock, and output is queued to an inbox cloned out of it.
 	pub(super) panes:            PriorityMutex<Panes>,
 	/// The session's queues, feeds and settings.
-	pub(super) session:          Mutex<SessionState>,
+	pub(super) session:          PriorityMutex<SessionState>,
 	/// Every session registry ([`Shared::subsystems`]).
-	subsystems:                  Mutex<Subsystems>,
+	subsystems:                  PriorityMutex<Subsystems>,
 	/// Its hellos ask to show every window's sessions at once
 	/// ([`Client::shows_every`]): a phone's link to its host.
 	pub(in crate::daemon) every: bool,
@@ -478,7 +491,7 @@ impl Shared {
 			transport: Box::new(transport),
 			#[cfg(target_os = "macos")]
 			daemon_pid: std::sync::OnceLock::new(),
-			delivery: Mutex::new(Delivery::Headless(stencil_thread::Wake::Noop)),
+			delivery: PriorityMutex::new(Delivery::Headless(stencil_thread::Wake::Noop)),
 			meta: ConnMeta {
 				conn: AtomicU64::new(0),
 				level: AtomicU32::new(0),
@@ -491,15 +504,15 @@ impl Shared {
 				pull_gen,
 			},
 			panes: PriorityMutex::new(panes),
-			session: Mutex::default(),
-			subsystems: Mutex::default(),
+			session: PriorityMutex::default(),
+			subsystems: PriorityMutex::default(),
 			every: false,
 		}
 	}
 
 	/// The connection's session registries, locked (never held while a
 	/// track acts, a request goes out or a callback runs).
-	pub(super) fn subsystems(&self) -> parking_lot::MutexGuard<'_, Subsystems> {
+	pub(super) fn subsystems(&self) -> PriorityMutexGuard<'_, Subsystems> {
 		self.subsystems.lock()
 	}
 
@@ -847,14 +860,14 @@ impl Shared {
 		self.panes.lock().inbox(pane)
 	}
 
-	/// Sets pane `pane`'s flag `flag` picks when `on`, else clears it
-	/// (clearing adds no entry for a pane the connection does not know).
-	fn set_flag(&self, pane: u64, on: bool, flag: impl FnOnce(&mut PaneState) -> &mut bool) {
+	/// Has `set` note in pane `pane`'s state that a flag of it is `on` or not
+	/// (off adds no entry for a pane the connection does not know).
+	fn set_flag(&self, pane: u64, on: bool, set: impl FnOnce(&mut PaneState, bool)) {
 		let mut panes = self.panes.lock();
 		if on {
-			*flag(panes.map.entry(pane).or_default()) = true;
+			set(panes.map.entry(pane).or_default(), true);
 		} else if let Some(state) = panes.map.get_mut(&pane) {
-			*flag(state) = false;
+			set(state, false);
 		}
 	}
 
@@ -891,11 +904,13 @@ impl Shared {
 			let known = previous.is_some() || state.resync;
 			let cold = state.cold_inbox.take();
 			state.resync = false;
+			state.gone = false;
 			state.told = Some((cols, rows));
 			state.strayed = false;
 			// The screen carries what the engine sent before it.
 			state.prompt = None;
 			state.child_pid = None;
+			state.foreground = None;
 			// One without a status runs: its last program's is no more.
 			state.exit = exited;
 			state.kept = keep_open;
@@ -1056,29 +1071,31 @@ impl Shared {
 					let state = panes.map.entry(pane).or_default();
 					state.exit = Some(status);
 					state.child_pid = None;
+					state.foreground = None;
 				}
 				self.notify(Capability::Session);
 			},
 			Reply::Layout { json, revision } => self.push(Update::Layout { json, revision }),
 			Reply::Failed { pane, error, terminal, restart_id } => {
-				if restart_id != 0
-					&& let Some(state) = self.panes.lock().map.get_mut(&pane)
-					&& state.pending_restart == Some(restart_id)
-				{
-					state.pending_restart = None;
-				}
-				if terminal {
-					// Failed and Snapshot share the pane stream. Discard earlier
-					// screens here, not when the window drains the failure: a
-					// newer instance may have started by then. The daemon
-					// already retired the old instance's credit account.
-					let mut retired = None;
-					self.schedule(|panes, out| {
+				let mut retired = None;
+				self.schedule(|panes, out| {
+					if restart_id != 0
+						&& let Some(state) = panes.map.get_mut(&pane)
+						&& state.pending_restart == Some(restart_id)
+					{
+						state.pending_restart = None;
+						panes.pull.restart_failed(pane);
+					}
+					if terminal {
+						// Failed and Snapshot share the pane stream. Discard earlier
+						// screens here, not when the window drains the failure: a
+						// newer instance may have started by then. The daemon
+						// already retired the old instance's credit account.
 						retired = Some(panes.forget(pane));
-						panes.pull.pump(out);
-					});
-					drop(retired);
-				}
+					}
+					panes.pull.pump(out);
+				});
+				drop(retired);
 				self.push(Update::Failed { pane, error, terminal, restart_id });
 			},
 			Reply::Dir { id, root, entries, done, error } => {
@@ -1092,12 +1109,18 @@ impl Shared {
 				}
 			},
 			Reply::KeepOpen { pane, on } => {
-				self.set_flag(pane, on, |state| &mut state.kept);
+				self.set_flag(pane, on, |state, on| state.kept = on);
 				self.notify(Capability::Session);
 			},
 			Reply::PasswordInput { pane, on } => {
-				self.set_flag(pane, on, |state| &mut state.password);
+				self.set_flag(pane, on, |state, on| state.password = Some(on));
 				self.notify(Capability::Session);
+			},
+			Reply::Foreground { pane, program } => {
+				// Only read when a plugin asks ([`Client::foreground`]): a script
+				// running short commands changes it several times a second, too
+				// often to draw a window for.
+				self.panes.lock().map.entry(pane).or_default().foreground = program;
 			},
 			Reply::Recording { pane, state } => {
 				let mut panes = self.panes.lock();
@@ -1164,6 +1187,7 @@ impl Shared {
 					}
 					state.screen_instance = instance;
 					state.child_pid = None;
+					state.foreground = None;
 					retired = Some((self.discard_inbox(panes, pane), panes.take_checkpoint(pane)));
 					panes.pull.hibernated(pane, out);
 				});
@@ -1298,14 +1322,42 @@ impl Shared {
 				self.notify(Capability::Session);
 			},
 			Reply::Synced { pane, seq, lines, replayed, gone, generation, child_pid } => {
+				let mut ended = false;
+				let mut restart = None;
+				let mut retired = None;
 				self.schedule(|panes, out| {
+					let stale = gone && !panes.pull.in_sync(pane);
 					if let Some(state) = panes.map.get_mut(&pane) {
 						state.child_pid = child_pid;
+						if stale {
+							// Its last screens came before this answer. An older
+							// daemon counts the programs started under this id from 1
+							// again, also that of a restart in flight.
+							state.last_instance = 0;
+						}
+						// A replay brings each change its mirror missed, a screen
+						// what holds now, both before this.
+						state
+							.password
+							.get_or_insert(replayed && state.password_before);
 					}
-					panes
+					ended = panes
 						.pull
 						.synced(pane, (seq, lines, generation), replayed, gone, out);
+					if ended && let Some(state) = panes.map.get_mut(&pane) {
+						state.gone = true;
+						// One asked for while the link was down never went out.
+						restart = state.pending_restart.take();
+						// A screen of the last connection that still waits must not
+						// bring the pane back; one that comes later does.
+						state.resync |= state.inbox.is_some();
+						retired = Some(self.discard_inbox(panes, pane));
+					}
 				});
+				drop(retired);
+				if ended {
+					self.push(Update::Gone { pane, restart });
+				}
 				self.notify(Capability::Session);
 			},
 			// A restart answers at once, then (as [`Reply::Error`]) when the
@@ -1484,17 +1536,20 @@ impl Shared {
 
 	/// Ends every listing and question in flight with `error` (the
 	/// connection dropped; the daemon forgot them), and forgets which panes
-	/// waited for a password or were recorded: that comes again with the
-	/// next welcome.
+	/// were recorded: that comes again with the next welcome. Which wait for
+	/// a password is unknown until each is in sync again.
 	pub(in crate::daemon) fn end_pending(&self, error: &str) {
 		let (failed_restarts, checkpoint) = {
 			let mut panes = self.panes.lock();
 			let checkpoint = panes.checkpoint.take();
 			let mut failed = Vec::new();
 			for (&pane, state) in &mut panes.map {
-				state.password = false;
+				if let Some(on) = state.password.take() {
+					state.password_before = on;
+				}
 				state.record = None;
 				state.child_pid = None;
+				state.foreground = None;
 				if let Some(restart_id) = state.pending_restart.take() {
 					failed.push((pane, restart_id));
 				}
@@ -1584,6 +1639,12 @@ impl Shared {
 	/// Whether the daemon names the remotes of checkouts.
 	pub(in crate::daemon) fn names_remotes(&self) -> bool {
 		self.level() >= wire::GIT_REMOTES_LEVEL
+	}
+
+	/// Whether the daemon runs the git jobs and operations of
+	/// [`wire::GIT_DESKTOP_LEVEL`].
+	pub(in crate::daemon) fn runs_git_desktop(&self) -> bool {
+		self.level() >= wire::GIT_DESKTOP_LEVEL
 	}
 
 	/// Ends the event feed (the connection is gone): git finds fail, but a
@@ -1823,7 +1884,7 @@ impl Link for PaneLink {
 			.lock()
 			.map
 			.get(&self.pane)
-			.is_some_and(|state| state.password)
+			.is_some_and(|state| state.password == Some(true))
 	}
 
 	/// Asks the daemon, which answers with [`Reply::Blob`]s; an older one

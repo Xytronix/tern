@@ -3,7 +3,8 @@
 //! default actions (focus, caret placement, selection), canceled presses
 //! and the cursor. Touch contacts neither hover nor move the cursor, and a
 //! touch press places a field's caret but starts no selection drag (see
-//! [`super::touch`] for what a finger does beyond that).
+//! [`super::touch`] for what a finger does beyond that). A pen that touches
+//! the screen hovers only until its contact ends ([`lifted`]).
 
 use super::{
 	ChainKind, Cursor, Drag, Event, EventKind, Modifiers, Pointer, PointerButton, PointerType,
@@ -17,6 +18,9 @@ use crate::{
 	css::{Keyword, Property},
 	gfx::Vec2,
 };
+
+/// Completion of a custom mouse drag, given the release hit inside its owner.
+pub(super) type MouseRelease = Box<dyn FnOnce(&mut Document, NodeId)>;
 
 /// Details of one pointer event.
 #[derive(Clone, Copy, Debug)]
@@ -132,14 +136,13 @@ pub(super) fn down(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput)
 		doc.input.pointer = Some(p.pos);
 		hover(doc, hit, &p)
 	};
-	// An earlier press of this button whose release never came (a native
-	// loop or another window took it) ends canceled before this one starts.
-	let lost = doc
-		.input
-		.press
-		.is_some_and(|press| press.pointer.id == p.pointer.id && press.button == p.button);
-	if lost {
-		ran |= cancel(doc, p.pointer.id);
+	// Cancel a release lost to another window or a native loop. A tracked
+	// release also ends if a different press replaces it in this lane.
+	if let Some(old) = doc.input.press.filter(|press| {
+		doc.input.mouse_release.is_some()
+			|| (press.pointer.id == p.pointer.id && press.button == p.button)
+	}) {
+		ran |= cancel(doc, old.pointer.id);
 	}
 	let target = hit.unwrap_or_else(|| doc.root());
 	doc.input.press = Some(Press {
@@ -198,8 +201,18 @@ pub(super) fn down(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput)
 	{
 		press.claimed = true;
 	}
-	if primary && !down.is_prevented() && doc.contains(target) {
+	if primary && !down.is_prevented() && doc.input.mouse_release.is_none() && doc.contains(target) {
 		ran |= default_down(doc, &down, &p);
+	}
+	if p.button == PointerButton::Auxiliary {
+		if !down.is_prevented() && doc.contains(target) {
+			doc.start_middle_scroll(target, [false; 2]);
+		}
+		// The scroll keeps the button: the pressed element sees no release.
+		if doc.middle_scrolling() {
+			cancel(doc, p.pointer.id);
+			ran = true;
+		}
 	}
 	if !touch {
 		update_cursor(doc, p.pos);
@@ -462,8 +475,15 @@ fn common_ancestor(doc: &Document, a: NodeId, b: NodeId) -> Option<NodeId> {
 /// (and `DblClick` on a second click) at the common ancestor of the press and
 /// release targets, unless the press started a drag out of the window or was
 /// denied its click (a prevented [`EventKind::ForceClick`], a touch that
-/// moved past the slop or long-pressed, [`Document::deny_click`]).
-pub(super) fn up(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput) -> bool {
+/// moved past the slop or long-pressed, [`Document::deny_click`]). A pen that
+/// touched the screen then stops hovering ([`lifted`]).
+pub(super) fn up(doc: &mut Document, hit: Option<NodeId>, p: PointerInput) -> bool {
+	let ran = release(doc, hit, p);
+	lifted(doc, &p) || ran
+}
+
+/// [`up`] before the pen leaves.
+fn release(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput) -> bool {
 	if covered_capture(doc, p.pointer.id) {
 		return cancel(doc, p.pointer.id);
 	}
@@ -497,11 +517,22 @@ pub(super) fn up(doc: &mut Document, hit: Option<NodeId>, mut p: PointerInput) -
 		.press
 		.filter(|press| press.button == p.button && press.pointer.id == p.pointer.id);
 	let target = capture.or(hit).unwrap_or_else(|| doc.root());
-	if press.is_some() {
+	if let Some(press) = press {
 		doc.input.press = None;
 		doc.input.drag = None;
-	}
-	if let Some(press) = press {
+		if let Some(release) = doc.input.mouse_release.take() {
+			// A layer may open under the pointer, so a click's jitter must not
+			// choose from it.
+			if p.pos.distance(press.origin) > doc.host.tuning.touch_slop
+				&& let Some(hit) = hit
+				&& doc.inclusive_ancestors(hit).any(|n| n == press.capture)
+			{
+				release(doc, hit);
+				crate::component::deliver_actions(doc);
+			}
+			update_cursor(doc, p.pos);
+			return true;
+		}
 		p.pointer.activating = press.pointer.activating;
 	}
 	let primary = p.button == PointerButton::Primary;
@@ -544,6 +575,7 @@ pub(super) fn cancel(doc: &mut Document, id: u32) -> bool {
 		return false;
 	};
 	doc.input.press = None;
+	doc.input.mouse_release = None;
 	if let Some(Drag::Thumb { .. }) = doc.input.drag.take() {
 		scrollbar::hold(doc, None);
 	}
@@ -566,7 +598,15 @@ pub(super) fn cancel(doc: &mut Document, id: u32) -> bool {
 	if !p.touch() {
 		update_cursor(doc, press.pos);
 	}
-	ran
+	lifted(doc, &p) || ran
+}
+
+/// The contact of `p` ended: a pen that touches the screen
+/// ([`crate::HostCaps::direct_pens`]) points at nothing any more, so content
+/// scrolled under its last position must not hover. A pen still in range
+/// hovers again with its next move. Returns whether a handler ran.
+fn lifted(doc: &mut Document, p: &PointerInput) -> bool {
+	p.pointer.kind == PointerType::Pen && doc.direct(p.pointer) && left(doc, p)
 }
 
 /// An ancestor won this contact. Only descendants that lost the press
@@ -652,9 +692,9 @@ pub(super) fn raw(doc: &mut Document, kind: EventKind, target: NodeId, p: Pointe
 	};
 	// A raw contact has implicit capture of its own. Its handlers cannot
 	// capture, deny the click of, or start a drag from an unrelated press.
-	let saved = (doc.input.press.take(), doc.input.drag.take());
+	let saved = (doc.input.press.take(), doc.input.drag.take(), doc.input.mouse_release.take());
 	let ran = dispatch(doc, &mut event(kind, target, &p));
-	(doc.input.press, doc.input.drag) = saved;
+	(doc.input.press, doc.input.drag, doc.input.mouse_release) = saved;
 	ran
 }
 
@@ -662,13 +702,18 @@ pub(super) fn raw(doc: &mut Document, kind: EventKind, target: NodeId, p: Pointe
 /// keeps its cursor (the drag goes on outside the window).
 pub(super) fn leave(doc: &mut Document) -> bool {
 	let pos = doc.input.pointer.unwrap_or(Vec2::ZERO);
-	let ran = hover(doc, None, &PointerInput::at(pos, Modifiers::default()));
+	left(doc, &PointerInput::at(pos, Modifiers::default()))
+}
+
+/// Pointer `p` points at nothing any more: [`leave`] with its details.
+fn left(doc: &mut Document, p: &PointerInput) -> bool {
+	let ran = hover(doc, None, p);
 	if !matches!(doc.input.drag, Some(Drag::Thumb { .. })) {
 		scrollbar::hold(doc, None);
 	}
 	doc.input.hovered_pseudo = None;
 	doc.input.cursor =
-		explicit_capture(doc).map_or(Cursor::Default, |n| cursor_for(doc, n, None, pos));
+		explicit_capture(doc).map_or(Cursor::Default, |n| cursor_for(doc, n, None, p.pos));
 	doc.input.pointer = None;
 	ran
 }
@@ -790,6 +835,27 @@ pub(super) fn update_cursor(doc: &mut Document, pos: Vec2) {
 }
 
 impl Document {
+	/// Hands the held primary or secondary mouse press to a new layer.
+	/// Cancels its old target and replaces its release and click with `choose`
+	/// only if the pointer releases inside `owner`, farther than
+	/// [`crate::InputTuning::touch_slop`] from the press point.
+	pub fn track_mouse_release(
+		&mut self,
+		owner: NodeId,
+		choose: impl FnOnce(&mut Document, NodeId) + 'static,
+	) {
+		let Some(press) = self.input.press.filter(|p| {
+			p.pointer.kind == PointerType::Mouse
+				&& matches!(p.button, PointerButton::Primary | PointerButton::Secondary)
+		}) else {
+			return;
+		};
+		cancel(self, press.pointer.id);
+		self.input.press =
+			Some(Press { capture: owner, explicit: true, no_click: true, lost: false, ..press });
+		self.input.mouse_release = Some(Box::new(choose));
+	}
+
 	/// Routes pointer moves and the release to `node` until the button is
 	/// released, and takes the cursor from it (DOM `setPointerCapture`).
 	/// Without it, the press target captures implicitly. No-op when no button

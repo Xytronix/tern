@@ -36,10 +36,12 @@
 			align-items: center;
 			gap: 4px;
 			padding: var(--tn-top, 0px) 4px 0 6px;
-			/* the pane's own surface (never darker than it), with iOS's
+			/* the pane's own surface (never darker than it), tinted softly while
+		   its session wears a color (html[data-sc], themes.css), with iOS's
 		   scroll-edge effect: a soft band under the bar fades in as content
 		   scrolls under it (the scroller names --ph-edge below) */
-			background: var(--bg-3);
+			background: var(--tn-sc-bar-solid, var(--bg-3));
+			transition: background-color 0.2s var(--ease);
 			&::after {
 				content: '';
 				position: absolute;
@@ -198,6 +200,8 @@
 			flex: 1000 1 120px;
 			min-width: 120px;
 			min-height: 44px;
+			max-height: 100%;
+			overflow: hidden;
 			display: flex;
 			flex-direction: column;
 			justify-content: center;
@@ -984,6 +988,17 @@
 		.dw-big .tn-dk {
 			--dk: 40px;
 		}
+		/* a muted tab's crossed bell, after its title */
+		.dw-mute {
+			flex: none;
+			display: grid;
+			place-items: center;
+			color: var(--t3);
+			.ico {
+				width: 16px;
+				height: 16px;
+			}
+		}
 		/* a split tab's pane count, at the caption's end */
 		.dw-np {
 			flex: none;
@@ -1120,22 +1135,53 @@
 			}
 		}
 		.dw-rg {
+			display: flex;
+			justify-content: space-between;
+			align-items: center;
 			margin: 10px 20px 4px;
 			font: 500 13px/16px var(--sans);
 			color: var(--t3);
+			h3 {
+				margin: 0;
+				font: inherit;
+			}
+		}
+		.dw-recent-clear {
+			min-height: 44px;
+			padding: 0 8px;
+			font: inherit;
+			color: var(--t2);
+		}
+		.dw-result {
+			display: flex;
+			align-items: center;
+			&.top {
+				background-color: var(--row-cur);
+			}
+		}
+		.dw-recent-remove {
+			display: grid;
+			flex: none;
+			place-items: center;
+			width: 44px;
+			height: 44px;
+			margin-right: 12px;
+			color: var(--t2);
+			.ico {
+				width: 16px;
+				height: 16px;
+			}
 		}
 		.dw-hit {
 			position: relative;
 			display: flex;
 			align-items: center;
 			gap: 14px;
-			width: 100%;
+			flex: 1;
+			min-width: 0;
 			min-height: 52px;
 			padding: 6px 16px 6px 20px;
 			text-align: left;
-			&.top {
-				background-color: var(--row-cur);
-			}
 			mark {
 				color: var(--accent-ink);
 				background: none;

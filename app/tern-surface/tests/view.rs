@@ -13,13 +13,17 @@ use stencil_markdown_view::{Answer, OnImage, Picture};
 use stencil_math::{Size, Vec2};
 use stencil_ui::{
 	Document, EditCommand, HostText, InputEvent, Modifiers, NodeId, Pointer, PointerButton,
-	ScrollBehavior, ScrollPhase, SvgElement, Tag, TextPos,
+	PointerType, ScrollBehavior, ScrollPhase, SvgElement, Tag, TextPos,
+	a11y::{
+		self,
+		accesskit::{Action, Role},
+	},
 	css::{self, FontFamily, GenericFamily, Keyword, Property},
 	gfx,
 };
 use tern_surface::{
 	Attachment, AttachmentKind, Chat, ChatWidth, Checkout, CommitCard, EditOp, EditSent, Edited,
-	Env, Intro, OMP_RICHTEXT_FLAVOR, Output, Place, Ran, RunId, Shell, Tags,
+	Env, Intro, MessageTimes, OMP_RICHTEXT_FLAVOR, Output, Place, Ran, RunId, Shell, Tags,
 	kinds::editing::{EXPECT_MS, HOLD_MS},
 	view::{DESIGN_FONT, TAB_WIDTH, View},
 };
@@ -40,7 +44,7 @@ fn phone_select_text_closes_on_the_first_outside_touch() {
 	pane.lift(at);
 	pane.sync();
 	pane.pass(600.0);
-	let row = all(&pane, ".sf-hold-row")[0];
+	let row = *all(&pane, ".sf-hold-row").last().expect("Select text…");
 	let at = pane.app.ui.rect(row).raw().center();
 	pane.tap_at(at);
 	pane.sync();
@@ -3117,6 +3121,73 @@ fn a_long_shell_command_copies_and_presses_lines_never_seen() {
 	);
 }
 
+#[test]
+fn a_shell_selection_outlives_the_command_growing_long() {
+	let mut pane = long_shell_pane(&long_shell(32).0);
+	let segment = all(&pane, "[data-row='visual/r3'] .sf-shell-segment")[0];
+	let rect = pane.app.ui.rect(segment).raw();
+	drag_select(
+		&mut pane,
+		Vec2::new(rect.x + 0.5, rect.center().y),
+		Vec2::new(rect.max().x - 0.5, rect.center().y),
+	);
+	assert_eq!(stencil_ui::input::selection_text(&pane.app.ui), "echo line 3");
+	pane.frame(json!([["set", "cmd", {"presentation": long_shell(33).0}]]));
+	pane.sync();
+	assert_eq!(with_class(&pane, "sf-shell-row").len(), 33);
+	assert_eq!(stencil_ui::input::selection_text(&pane.app.ui), "echo line 3");
+}
+
+#[test]
+fn a_shell_line_keeps_its_indentation_as_the_command_grows_long() {
+	let indented = |lines: usize| {
+		let mut presentation = long_shell(lines).0;
+		presentation["rows"][3]["depth"] = json!(2);
+		presentation
+	};
+	let mut pane = long_shell_pane(&indented(32));
+	let left = |pane: &mut Pane| {
+		let segment = all(pane, "[data-row='visual/r3'] .sf-shell-segment")[0];
+		pane.app.ui.rect(segment).raw().x
+	};
+	let short = left(&mut pane);
+	pane.frame(json!([["set", "cmd", {"presentation": indented(33)}]]));
+	pane.sync();
+	assert_eq!(left(&mut pane), short);
+}
+
+#[test]
+fn a_live_long_shell_command_trails_what_just_completed_in_view_alone() {
+	let mut presentation = long_shell(600).0;
+	presentation["timeline"]["elapsedNs"] = json!(1e9);
+	for i in [1, 500] {
+		let row = &mut presentation["rows"][i];
+		row["segments"][0]["tip"] = json!("a command");
+		row["executionSeq"] = json!(i);
+		row["executedAtNs"] = json!(1e9);
+	}
+	let mut pane = Pane::new();
+	pane.clip(600.0);
+	pane.main(&[json!({"id": "cmd", "k": "shell", "p": {
+		"presentation": presentation, "steps": true, "liveOrigin": true,
+	}})]);
+	pane.sync();
+	assert_eq!(all(&pane, "[data-row='visual/r1'] .sf-shell-trail").len(), 1);
+
+	// Drawn as it scrolls near, a line that completed before is no news.
+	elapse(&mut pane, 100.0);
+	let line = pane
+		.app
+		.ui
+		.rect(all(&pane, "[data-row='visual/r1']")[0])
+		.raw()
+		.h;
+	scroll_host(&mut pane, 500.0 * line - 200.0);
+	let far = "[data-row='visual/r500'] .sf-shell-segment";
+	assert_eq!(all(&pane, far).len(), 1, "drawn");
+	assert!(all(&pane, "[data-row='visual/r500'] .sf-shell-trail").is_empty());
+}
+
 /// What `el` looks like.
 fn pixels(pane: &mut Pane, el: NodeId) -> Vec<stencil_ui::color::Rgba8> {
 	let gpu = gfx::Gpu::new().expect("GPU");
@@ -5781,6 +5852,8 @@ fn a_running_reads_path_opens_the_file_without_its_question() {
 		("work/shot.png?q=Describe a/b, at 10:30", "work/shot.png"),
 		("data.json?q=.a[0]#L3", "data.json"),
 		("src/a.rs:3-9?q=why", "src/a.rs#L3-L9"),
+		("src/a.rs:5-16,90", "src/a.rs#L5-L16"),
+		("src/a.rs:19,59", "src/a.rs#L19"),
 	] {
 		assert_eq!(running("read", target), (target.to_owned(), file.to_owned()));
 	}
@@ -6343,7 +6416,9 @@ fn a_redraft_replaces_the_whole_draft_and_places_the_caret() {
 	);
 	let text = "📷 #1 look here\nand there";
 	let at = text.find("here").expect("in the text");
-	let ev = pane.view.redraft(&mut pane.app.ui, &draft.node, text, at);
+	let ev = pane
+		.view
+		.redraft(&mut pane.app.ui, &draft.node, text, 0, at);
 	assert_eq!(
 		ev,
 		Some(json!({
@@ -6351,6 +6426,27 @@ fn a_redraft_replaces_the_whole_draft_and_places_the_caret() {
 			"sf": "s1",
 		})),
 		"UTF-16 on the wire, the whole draft replaced"
+	);
+	let kept = " here\nand there".len();
+	let text = "\u{1f4f7} here\nand there";
+	let ev = pane
+		.view
+		.redraft(&mut pane.app.ui, &draft.node, text, kept, 0);
+	assert_eq!(
+		ev,
+		Some(json!({
+			"ev": "edit", "id": "ed", "from": 0, "to": 10, "text": "\u{1f4f7}", "cursor": 0,
+			"len": 25, "sf": "s1",
+		})),
+		"the edit stops ahead of what stays"
+	);
+	let ev = pane
+		.view
+		.redraft(&mut pane.app.ui, &draft.node, "all else", 4, 0);
+	assert_eq!(
+		ev.map(|ev| (ev["to"].clone(), ev["text"].clone())),
+		Some((json!(17), json!("all else"))),
+		"a draft that ends in something else is replaced whole"
 	);
 
 	let mut plain = Pane::for_program(&[]);
@@ -7147,6 +7243,79 @@ fn a_caret_after_a_wrapping_composition_draws_at_its_end() {
 		caret.y >= line.center().y,
 		"the caret ({caret:?}) draws below the draft's line ({line:?})"
 	);
+}
+
+#[test]
+fn a_composer_icon_replaces_one_scalar_without_moving_the_selection_or_copy() {
+	let mut pane = Pane::new();
+	pane.markdown = true;
+	// The preceding run has the same style, and the fallback takes two UTF-16
+	// units.
+	let text = "ask \u{1f7c0} GPT";
+	let decor = |icon: &str| {
+		json!([
+			{"from": 0, "to": 4, "s": "strong"},
+			{"from": 4, "to": 10, "s": "strong", "leadingIcon": icon, "atom": true,
+			 "richAtom": {"type": "model", "id": "gpt"}, "plain": "^gpt"},
+		])
+	};
+	pane.frame(json!([
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "composer", "k": "col", "p": {"role": "omp.editor"}, "c": [
+				{"id": "ed", "k": "editor", "p": {
+					"text": text, "cursor": 10, "decor": decor("provider:unknown")},
+				},
+			]},
+		]}],
+		["focus", "ed"],
+	]));
+	pane.sync();
+	assert!(all(&pane, ".sf-leading-icon").is_empty());
+	assert_eq!(only_text(&pane, ".sf-ed-text"), text);
+
+	let known = decor("provider:openai");
+	pane.frame(json!([["set", "ed", {"decor": known}]]));
+	pane.sync();
+	assert_eq!(all(&pane, ".sf-leading-icon > .ico").len(), 1);
+	assert_eq!(only_text(&pane, ".sf-leading-icon"), "\u{1f7c0}");
+	assert_eq!(only_text(&pane, ".sf-ed-text"), text);
+	let draft = pane.view.local_draft(&pane.app.ui).expect("composer draft");
+	assert_eq!(draft.cursor, text.len());
+	assert_eq!(draft.decor, Some(known));
+
+	pane
+		.view
+		.edit(&mut pane.app.ui, EditOp::Command(EditCommand::MoveLineStart { extend: true }))
+		.expect("select to start");
+	assert_eq!(pane.selected("ed"), text);
+	assert_eq!(all(&pane, ".sf-ed-sel .sf-leading-icon > .ico").len(), 1);
+	let copied = pane
+		.view
+		.edit(&mut pane.app.ui, EditOp::Command(EditCommand::Copy))
+		.and_then(|edit| edit.copy)
+		.expect("copy selection");
+	assert_eq!(copied.text, text);
+	let clip = pane.view.clipboard(copied, pane.screen.surfaces());
+	assert_eq!(clip.text.as_deref(), Some("ask ^gpt"));
+}
+
+#[test]
+fn a_selection_split_does_not_repeat_a_decorations_icon_on_the_label() {
+	let mut pane = Pane::new();
+	pane.frame(json!([
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "ed", "k": "editor", "p": {
+				"text": "◇ GPT", "anchor": 0, "cursor": 1,
+				"decor": [{"from": 0, "to": 5, "s": "strong", "leadingIcon": "provider:openai"}],
+			}},
+		]}],
+		["focus", "ed"],
+	]));
+	pane.sync();
+	assert_eq!(only_text(&pane, ".sf-leading-icon"), "◇");
+	assert_eq!(pane.selected("ed"), "◇");
+	assert_eq!(only_text(&pane, ".sf-ed-sel .sf-t-strong"), "◇");
+	assert_eq!(only_text(&pane, ".sf-ed-text"), "◇ GPT");
 }
 
 #[test]
@@ -9758,6 +9927,7 @@ fn sync_data_cold(pane: &mut Pane) {
 		sized_headings:    false,
 		theme_markdown:    false,
 		split_diffs:       false,
+		plain_ask:         false,
 		tab_width:         TAB_WIDTH,
 		fold_work:         false,
 		fold_finished:     false,
@@ -9775,6 +9945,7 @@ fn sync_data_cold(pane: &mut Pane) {
 		dir:               "",
 		tags:              Tags::default(),
 		chat_width:        ChatWidth::Standard,
+		times:             pane.times,
 		intro:             Intro::default(),
 		settings_window:   false,
 		native_editing:    true,
@@ -11226,6 +11397,48 @@ fn plain_links_open_inline_links_on_click_but_not_node_links_or_shift_clicks() {
 }
 
 #[test]
+fn leading_icons_open_single_character_mark_and_skill_links() {
+	let mut pane = Pane::new();
+	pane.plain = true;
+	let url = "https://example.org";
+	let path = "/skills/review/SKILL.md";
+	pane.frame(json!([
+		["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "msg", "k": "md", "p": {
+				"text": "✦", "marks": [{"t": "✦", "href": url, "leadingIcon": "provider:openai"}],
+			}},
+		]}],
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "ed", "k": "editor", "p": {
+				"text": "◇", "cursor": 1, "decor": [{
+					"from": 0, "to": 1, "s": "strong", "atom": true, "leadingIcon": "provider:openai",
+					"richAtom": {"type": "skill", "name": "review", "path": path},
+				}],
+			}},
+		]}],
+		["focus", "ed"],
+	]));
+	pane.sync();
+	pane.view.take();
+	for (label, target) in [("✦", url), ("◇", path)] {
+		let link = link_text(&pane, label);
+		assert_eq!(attr(&pane, link, "data-href").as_deref(), Some(target));
+		let icon = all(&pane, ".sf-link .sf-leading-icon")
+			.into_iter()
+			.find(|&el| pane.app.ui.text_content(el) == label)
+			.expect("the icon belongs to the link");
+		pane.click(icon);
+		pane.sync();
+		assert!(
+			pane
+				.view
+				.take()
+				.contains(&Output::Open { target: target.into(), mods: Modifiers::default() })
+		);
+	}
+}
+
+#[test]
 fn a_click_on_a_skill_chip_in_the_composer_opens_its_skill_file() {
 	let mut pane = Pane::new();
 	pane.plain = true;
@@ -11255,6 +11468,117 @@ fn a_click_on_a_skill_chip_in_the_composer_opens_its_skill_file() {
 		target: "/skills/review/SKILL.md".into(),
 		mods:   Modifiers::default(),
 	}]);
+}
+
+const KNOWN_CHAT: &str = "tern://omp?v=1&pane=7&session=%2Fs%2Fa.jsonl";
+const OTHER_CHAT: &str = "tern://omp?v=1&pane=8&session=%2Fs%2Fb.jsonl";
+
+fn composer_with_chats() -> Pane {
+	let mention = |label: &str, url: &str, link: Option<&str>| {
+		let mut atom = json!({"type": "mention", "url": url, "category": "chat", "label": label});
+		if let Some(link) = link {
+			atom["link"] = link.into();
+		}
+		atom
+	};
+	let mut pane = Pane::new();
+	pane.plain = true;
+	pane.frame(json!([
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "ed", "k": "editor", "p": {
+				"text": "knownother plain", "cursor": 16, "decor": [
+					{"from": 0, "to": 5, "s": "accent strong", "atom": true,
+					 "richAtom": mention("known", "session://a", Some(KNOWN_CHAT)), "plain": "session://a"},
+					{"from": 5, "to": 10, "s": "accent strong", "atom": true,
+					 "richAtom": mention("other", OTHER_CHAT, None), "plain": OTHER_CHAT},
+					{"from": 11, "to": 16, "s": "accent strong", "atom": true,
+					 "richAtom": mention("plain", "session://b", None), "plain": "session://b"},
+				],
+			}},
+		]}],
+		["focus", "ed"],
+	]));
+	pane.sync();
+	pane.view.take();
+	pane
+}
+
+fn chat_chip(pane: &Pane, label: &str) -> NodeId {
+	let ui = &pane.app.ui;
+	ui.query_all(".sf-ed-text span")
+		.expect("selector")
+		.into_iter()
+		.find(|&id| ui.text_content(id) == label)
+		.expect("visible label in the draft")
+}
+
+fn opened_chats(pane: &mut Pane) -> Vec<String> {
+	pane.sync();
+	pane
+		.view
+		.take()
+		.into_iter()
+		.filter_map(|out| match out {
+			Output::Open { target, .. } => Some(target),
+			_ => None,
+		})
+		.collect()
+}
+
+#[test]
+fn a_click_on_a_chat_chip_in_the_composer_opens_the_chat() {
+	let mut pane = composer_with_chats();
+	for (chip, chat) in [("known", KNOWN_CHAT), ("other", OTHER_CHAT)] {
+		let el = chat_chip(&pane, chip);
+		assert!(pane.app.ui.closest(el, "[title]").is_none());
+		pane.click(el);
+		assert_eq!(opened_chats(&mut pane), [chat], "{chip}");
+	}
+	pane.click(chat_chip(&pane, "plain"));
+	assert!(opened_chats(&mut pane).is_empty(), "a session:// mention opens nothing in Tern");
+}
+
+#[test]
+fn a_chat_chip_opens_from_the_keyboard_and_accessibility_tree() {
+	use stencil_ui::{
+		Key,
+		a11y::accesskit::{Action, ActionRequest, Role, TreeId},
+	};
+
+	let mut pane = composer_with_chats();
+	pane.plain = false;
+	pane.sync();
+	let known = chat_chip(&pane, "known");
+	assert!(pane.app.ui.tab_focus(true));
+	assert_eq!(pane.app.ui.focused(), Some(known));
+	pane.key(Key::Enter);
+	assert_eq!(opened_chats(&mut pane), [KNOWN_CHAT]);
+	let tree = pane.app.ui.accessibility_tree(None);
+	let (target, _) = tree
+		.nodes
+		.iter()
+		.find(|(_, n)| {
+			n.role() == Role::Link && n.label() == Some("other") && n.supports_action(Action::Click)
+		})
+		.expect("a named, actionable link");
+	assert!(pane.app.ui.accessibility_action(&ActionRequest {
+		action:      Action::Click,
+		target_tree: TreeId::ROOT,
+		target_node: *target,
+		data:        None,
+	}));
+	assert_eq!(opened_chats(&mut pane), [OTHER_CHAT]);
+}
+
+#[test]
+fn a_phone_tap_on_a_chat_chip_opens_the_chat() {
+	let mut pane = composer_with_chats();
+	pane.phone = true;
+	pane.app.ui.set_viewport(390.0, 844.0, 1.0);
+	pane.sync();
+	let at = pane.app.ui.rect(chat_chip(&pane, "known")).raw().center();
+	pane.tap_at(at);
+	assert_eq!(opened_chats(&mut pane), [KNOWN_CHAT]);
 }
 
 #[test]
@@ -12676,6 +13000,25 @@ mod find {
 		let marks = marks(&mut pane);
 		assert_eq!(marks.len(), 1, "one line");
 		assert!(text_at(&pane, marks[0]).starts_with("needle."), "the second occurrence");
+	}
+
+	/// The phone's text menu finds a selection by its Markdown source, so a
+	/// match crossing markup is marked over its text there; elsewhere its
+	/// node is ringed.
+	#[test]
+	fn a_match_crossing_markup_is_marked_on_the_phone_and_ringed_elsewhere() {
+		for phone in [false, true] {
+			let mut pane = Pane::new();
+			pane.phone = phone;
+			pane.main(&[json!({"id": "a", "k": "md", "p": {"text": "Run **both** jobs"}})]);
+			pane.sync();
+			pane
+				.view
+				.set_hit(&mut pane.app.ui, Some(hit("a", "**both** jobs", 0)));
+			pane.sync();
+			let ringed = !all(&pane, ".sf-hit").is_empty();
+			assert_eq!((ringed, marks(&mut pane).is_empty()), (!phone, !phone), "phone: {phone}");
+		}
 	}
 
 	#[test]
@@ -14693,6 +15036,83 @@ fn with_class(pane: &Pane, class: &str) -> Vec<NodeId> {
 		stack.extend(ui.children(nid).iter().rev());
 	}
 	found
+}
+
+/// The clocks and spinners of a program lost for good stand still, in what it
+/// had open and in what it had closed, and a redraw keeps the count.
+#[test]
+fn a_lost_programs_clocks_and_spinners_stand_still() {
+	for closed in [false, true] {
+		let mut pane = Pane::new();
+		pane.screen.set_surface_clock(0);
+		pane.frame(json!([
+			["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+				{"id": "call", "k": "tool", "p": {"name": "bash", "status": "running", "age": 5000}},
+				{"id": "time", "k": "elapsed", "p": {"age": 3400}},
+				{"id": "spin", "k": "spinner"}]}],
+			["add", "dock", "s1", null, {"id": "dock", "k": "row", "c": [
+				{"id": "docked", "k": "elapsed", "p": {"age": 1400}}]}],
+		]));
+		pane.sync();
+		if closed {
+			pane
+				.screen
+				.feed(&apc("x", &json!({"id": "s1", "keep": true})));
+		}
+		pane.screen.set_surface_clock(1000);
+		pane.pass(1000.0);
+		pane.screen.program_lost();
+		pane.sync();
+		let shown = |pane: &Pane| {
+			["call", "time", "docked"].map(|id| pane.el(id).map(|el| pane.app.ui.text_content(el)))
+		};
+		let lost = shown(&pane);
+		assert!(lost[0].as_deref().is_some_and(|t| t.contains("6.0s")), "{lost:?}");
+		assert_eq!(lost[1].as_deref(), Some("4.4s"));
+		assert_eq!(lost[2].as_deref(), (!closed).then_some("2.4s"));
+
+		pane.pass(60_000.0);
+		assert_eq!(shown(&pane), lost, "a minute later, closed={closed}");
+		assert_eq!(pane.view.tick(&mut pane.app.ui, pane.now), None, "no text is due to change");
+		pane.ui_font += 1.0;
+		pane.sync();
+		assert_eq!(shown(&pane), lost, "drawn again, closed={closed}");
+		let strip = all(&pane, "[data-id='spin'] .strip")[0];
+		let style = &pane.app.ui.node(strip).style().computed;
+		assert_eq!(style.get(Property::AnimationPlayState).to_string(), "paused");
+	}
+}
+
+/// A wide table a lost program left still follows its scroll: the first
+/// column covers what goes under it, and the edge fade ends with the columns.
+#[test]
+fn a_lost_programs_wide_table_follows_its_scroll() {
+	let mut pane = Pane::new();
+	let row = |cell: &str| format!("|{}\n", format!(" {cell} |").repeat(12));
+	let text = format!("{}{}{}", row(&"head".repeat(12)), row("---"), row(&"cell".repeat(12)));
+	pane.main(&[json!({"id": "m", "k": "md", "p": {"text": text}})]);
+	pane.sync();
+	pane.screen.program_lost();
+	pane.sync();
+	pane.pass(16.0);
+	let table = all(&pane, "[data-id='m'] .tbl")[0];
+	let cell = all(&pane, "[data-id='m'] .tbl td")[0];
+	let drawn = |pane: &Pane| {
+		let get = |el, property| {
+			let style = &pane.app.ui.node(el).style().computed;
+			style.get(property).to_string()
+		};
+		(get(cell, Property::BackdropFilter), get(table, Property::MaskImage))
+	};
+	let rest = drawn(&pane);
+	let ui = &mut pane.app.ui;
+	let end = ui.scroll_size(table).w - ui.client_size(table).w;
+	assert!(end > 100.0, "the table is wider than the pane");
+	ui.scroll_to(table, end, 0.0, stencil_ui::ScrollBehavior::Instant);
+	pane.pass(16.0);
+	let scrolled = drawn(&pane);
+	assert_ne!(scrolled.0, rest.0, "the pinned column covers the others");
+	assert_ne!(scrolled.1, rest.1, "the last column is not faded");
 }
 
 /// Lets document time run `ms` and the view tick, as a host's frames do.
@@ -16837,11 +17257,47 @@ fn a_partial_path_leads_to_the_file_an_edited_node_names() {
 }
 
 #[test]
+fn a_partial_path_in_a_paragraph_already_written_follows_the_history() {
+	let old = "file:///work/a/src/view/peek.rs";
+	let new = "file:///work/b/src/view/peek.rs";
+	let read = |href: &str| json!([{"t": "Read "}, {"t": "peek", "s": "path", "href": href}]);
+	let mut pane = Pane::new();
+	pane.main(&[
+		json!({"id": "t", "k": "text", "p": {"spans": read(old)}}),
+		json!({"id": "a", "k": "md", "p": {"text": "In `view/peek.rs:5`.\n\nNext"}}),
+	]);
+	let answer = |pane: &mut Pane| {
+		for (id, path) in stats(pane) {
+			let kind = if path.starts_with("file:") {
+				tern_surface::FileKind::File
+			} else {
+				tern_surface::FileKind::Missing
+			};
+			pane.view.file_stat(id, kind);
+		}
+		pane.sync();
+	};
+	answer(&mut pane);
+	let link = link_text(&pane, "view/peek.rs:5");
+	assert_eq!(attr(&pane, link, "data-href"), Some(format!("{old}#L5")));
+	pane.frame(json!([
+		["set", "t", {"spans": read(new)}],
+		["set", "a", {"text": "In `view/peek.rs:5`.\n\nNext word"}],
+	]));
+	pane.sync();
+	answer(&mut pane);
+	let link = link_text(&pane, "view/peek.rs:5");
+	assert_eq!(attr(&pane, link, "data-href"), Some(format!("{new}#L5")));
+}
+
+#[test]
 fn a_link_to_a_file_previews_its_lines_around_the_linked_one() {
 	let mut pane = Pane::new();
 	pane.main(&[
 		json!({"id": "far", "k": "text", "p": {"text": "elsewhere"}}),
-		json!({"id": "a", "k": "md", "p": {"text": "See [the parser](src/parse.rs#L20)."}}),
+		json!({"id": "a", "k": "md", "p": {
+			"text": "See [the parser](src/parse.rs#L20) and [its tests](src/parse.rs#L30-L32).",
+		}}),
 	]);
 	for (id, _) in stats(&mut pane) {
 		pane.view.file_stat(id, tern_surface::FileKind::File);
@@ -16882,14 +17338,25 @@ fn a_link_to_a_file_previews_its_lines_around_the_linked_one() {
 		.map(|&l| ui.text_content(ui.children(l)[0]))
 		.collect();
 	assert_eq!(numbers.first().map(String::as_str), Some("17"), "from a few lines before");
-	let on: Vec<String> = lines
-		.iter()
-		.filter(|&&l| ui.has_class(l, "on"))
-		.map(|&l| ui.text_content(l))
-		.collect();
-	assert_eq!(on, ["20fn f20() {}"], "the linked line marked");
+	let on = |pane: &Pane| -> Vec<String> {
+		let ui = &pane.app.ui;
+		with_class(pane, "sf-peek-ln")
+			.into_iter()
+			.filter(|&l| ui.has_class(l, "on"))
+			.map(|l| ui.text_content(l))
+			.collect()
+	};
+	assert_eq!(on(&pane), ["20fn f20() {}"], "the linked line marked");
 	let head = with_class(&pane, "sf-peek-head");
 	assert_eq!(pane.app.ui.text_content(head[0]), "src/parse.rs:20");
+
+	// A link to a range marks its lines.
+	let range = link_text(&pane, "its tests");
+	point_at_el(&mut pane, range);
+	wait(&mut pane, 400.0);
+	assert_eq!(on(&pane), ["30fn f30() {}", "31fn f31() {}", "32fn f32() {}"]);
+	let head = with_class(&pane, "sf-peek-head");
+	assert_eq!(pane.app.ui.text_content(head[0]), "src/parse.rs:30-32");
 
 	// Back on it later: the text read stays, nothing is asked again.
 	point_at(&mut pane, "far");
@@ -17192,6 +17659,47 @@ fn a_pasted_texts_label_shows_its_text_on_a_click() {
 		})
 		.collect();
 	assert_eq!(shown, ["line one\nline two"], "the click asks the host to show the text");
+}
+
+#[test]
+fn markdown_leading_icons_keep_the_text_and_fall_back_for_unknown_names() {
+	let mut pane = Pane::new();
+	let text = "Ask ✦ Astra, then ✦ Custom. Compare ✦ Pro and ✦ Pro.";
+	pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+		{"id": "say", "k": "md", "p": {
+			"text": text,
+			"marks": [
+				{"t": "✦ Astra", "leadingIcon": "provider:openai"},
+				{"t": "✦ Custom", "leadingIcon": "provider:not-installed"},
+				{"t": "✦ Pro", "leadingIcon": "provider:openai"},
+				{"t": "✦ Pro", "leadingIcon": "provider:gemini"},
+			],
+		}},
+	]}]]));
+	pane.sync();
+	let icons = with_class(&pane, "sf-leading-icon");
+	assert_eq!(icons.len(), 1);
+	assert_eq!(pane.app.ui.text_content(icons[0]), "✦");
+	let message = pane.el("say").expect("message drawn");
+	assert!(pane.app.ui.text_content(message).contains(text));
+}
+
+#[test]
+fn a_leading_icon_keeps_the_path_label_and_line_number_inside_the_link() {
+	let mut pane = Pane::new();
+	let path = "✦src/lib.rs:42";
+	pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+		{"id": "msg", "k": "md", "p": {
+			"text": path, "marks": [{
+				"t": path, "s": "path", "href": "file:///src/lib.rs:42", "leadingIcon": "provider:openai",
+			}],
+		}},
+	]}]]));
+	pane.sync();
+	assert_eq!(only_text(&pane, ".sf-link .sf-leading-icon"), "✦");
+	assert_eq!(only_text(&pane, ".sf-link .dir"), "src/");
+	assert_eq!(only_text(&pane, ".sf-link .ln"), ":42");
+	assert_eq!(only_text(&pane, ".sf-link"), path);
 }
 
 #[test]
@@ -17707,6 +18215,193 @@ fn a_prompts_hover_buttons_never_take_clicks_on_the_work_head_below() {
 			Some(head),
 			"{chat:?}: the head takes clicks from its top edge"
 		);
+	}
+}
+
+/// Two turns as an agent draws them, each message with the footer its time is
+/// in: prompts `p1` and `p2`, replies `a1` and `a2`.
+fn timed_turns() -> Vec<Value> {
+	let prompt = |id: &str| {
+		json!({"id": id, "k": "card", "p": {"role": "omp.user"}, "c": [
+			{"id": format!("{id}.foot"), "k": "row", "p": {"role": "omp.user.tools"}, "c": [
+				{"id": format!("{id}.time"), "k": "text", "p": {"role": "omp.user.time", "text": "09:45 PM"}},
+			]},
+			{"id": format!("{id}.md"), "k": "md", "p": {"text": "Build it"}},
+		]})
+	};
+	let reply = |id: &str| {
+		json!({"id": id, "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": format!("{id}.md"), "k": "md", "p": {"text": "Done."}},
+			{"id": format!("{id}.foot"), "k": "row", "p": {"role": "omp.turn.usage"}, "c": [
+				{"id": format!("{id}.text"), "k": "text", "p": {"text": "12.4s · 09:46 PM"}},
+			]},
+		]})
+	};
+	vec![prompt("p1"), reply("a1"), prompt("p2"), reply("a2")]
+}
+
+/// The messages of [`timed_turns`] whose footer shows once it faded in.
+fn timed(pane: &mut Pane) -> Vec<&'static str> {
+	pane.sync();
+	pane.pass(1000.0);
+	["p1", "a1", "p2", "a2", "p3"]
+		.into_iter()
+		.filter(|id| {
+			pane.el(&format!("{id}.foot")).is_some_and(|foot| {
+				let style = pane.app.ui.node(foot).style();
+				style.computed.number(Property::Opacity) == Some(1.0)
+			})
+		})
+		.collect()
+}
+
+#[test]
+fn a_fingers_tap_shows_one_messages_footer_until_the_next() {
+	for phone in [false, true] {
+		for chat in Chat::ALL {
+			let mut pane = Pane::new();
+			pane.chat = chat;
+			pane.phone = phone;
+			pane.main(&timed_turns());
+			assert!(timed(&mut pane).is_empty(), "{chat:?}: none at rest");
+			let tap = |pane: &mut Pane, id: &str| {
+				let el = pane.el(id).expect("drawn");
+				let at = pane.app.ui.rect(el).raw();
+				pane.tap_at(Vec2::new(at.x + 8.0, at.center().y));
+				timed(pane)
+			};
+			assert_eq!(tap(&mut pane, "a1.md"), ["a1"], "{chat:?}: a reply");
+			assert_eq!(tap(&mut pane, "p2.md"), ["p2"], "{chat:?}: a prompt instead");
+			assert_eq!(tap(&mut pane, "p2.md"), [""; 0], "{chat:?}: the same one again");
+		}
+	}
+}
+
+#[test]
+fn a_short_prompts_footer_stays_in_the_column() {
+	for chat in Chat::ALL {
+		let mut pane = Pane::new();
+		pane.chat = chat;
+		pane.times = MessageTimes::Always;
+		let mut main = timed_turns();
+		main[0]["c"][1]["p"]["text"] = json!("y");
+		pane.main(&main);
+		let [card, foot] = ["p1", "p1.foot"].map(|id| {
+			let el = pane.el(id).expect("drawn");
+			pane.app.ui.rect(el).raw()
+		});
+		assert!(foot.x >= card.x - 0.5, "{chat:?}: {foot:?} starts before {card:?}");
+		assert!(foot.right() <= card.right() + 0.5, "{chat:?}: {foot:?} runs off {card:?}");
+	}
+}
+
+#[test]
+fn a_mouse_click_keeps_no_footer_on_screen() {
+	let mut pane = Pane::new();
+	pane.main(&timed_turns());
+	let reply = pane.el("a1.md").expect("drawn");
+	pane.click(reply);
+	pane.move_to(Vec2::new(799.0, 599.0));
+	assert!(timed(&mut pane).is_empty());
+}
+
+#[test]
+fn message_times_keep_the_last_turns_or_every_footer_on_screen() {
+	let mut pane = Pane::new();
+	pane.main(&timed_turns());
+	pane.times = MessageTimes::Latest;
+	assert_eq!(timed(&mut pane), ["p2", "a2"]);
+	// A prompt not answered yet is the latest turn alone.
+	let mut next = timed_turns().swap_remove(0);
+	next["id"] = json!("p3");
+	next["c"][0]["id"] = json!("p3.foot");
+	next["c"][0]["c"][0]["id"] = json!("p3.time");
+	next["c"][1]["id"] = json!("p3.md");
+	pane.frame(json!([["add", "p3", "main", null, next]]));
+	assert_eq!(timed(&mut pane), ["p3"]);
+	pane.times = MessageTimes::Always;
+	assert_eq!(timed(&mut pane), ["p1", "a1", "p2", "a2", "p3"]);
+	pane.times = MessageTimes::OnDemand;
+	assert!(timed(&mut pane).is_empty());
+}
+
+#[test]
+fn a_long_press_tells_a_prompts_and_a_replys_time_in_the_same_place() {
+	for (message, foot) in [("p1.md", "09:45 PM"), ("a1.md", "12.4s · 09:46 PM")] {
+		let mut pane = Pane::new();
+		pane.phone = true;
+		let root = pane.app.ui.root();
+		pane.app.ui.add_class(root, "tn-phone");
+		pane.main(&timed_turns());
+		let el = pane.el(message).expect("drawn");
+		let at = pane.middle(el);
+		pane.hold_at(at);
+		pane.lift(at);
+		pane.sync();
+		assert_eq!(only_text(&pane, ".sf-hold-foot"), foot);
+		assert_eq!(only_text(&pane, ".sf-hold-head"), "Turn 1 of 2");
+	}
+}
+
+/// A pen's taps on a screen it touches show a reply's footer and hide it
+/// again; the finger scrolling next finds no pen resting on the rows it moves.
+#[test]
+fn a_pen_tap_leaves_no_reply_footer_to_scrolling() {
+	let mut pane = Pane::new();
+	let mut config = *pane.app.ui.host_config();
+	config.caps.direct_pens = true;
+	pane.app.ui.set_host_config(config);
+	let replies: Vec<Value> = (0..12)
+		.map(|i| {
+			json!({"id": format!("a{i}"), "k": "col", "p": {"role": "omp.assistant"}, "c": [
+				{"id": format!("a{i}.md"), "k": "md", "p": {"text": "Because.\n\n".repeat(4)}},
+				{"id": format!("a{i}.tu"), "k": "row", "p": {"role": "omp.turn.usage"}, "c": [
+					{"id": format!("a{i}.tu.t"), "k": "text", "p": {"text": "6.2s this turn"}},
+				]},
+			]})
+		})
+		.collect();
+	pane.main(&replies);
+	pane.sync_range(0.0, 400.0);
+	let revealed = |pane: &mut Pane| -> Vec<String> {
+		pane.app.ui.update_hover();
+		// Past the footer's rest delay and fade.
+		for _ in 0..10 {
+			pane.pass(100.0);
+		}
+		(0..12)
+			.map(|i| format!("a{i}.tu"))
+			.filter(|id| {
+				pane.el(id).is_some_and(|el| {
+					let style = &pane.app.ui.node(el).style().computed;
+					style.number(Property::Opacity).unwrap_or(1.0) > 0.0
+				})
+			})
+			.collect()
+	};
+	let reply = pane.el("a1").expect("drawn");
+	let at = pane.middle(reply);
+	let pen = Pointer { kind: PointerType::Pen, id: 7, pressure: 0.4, ..Pointer::MOUSE };
+	let (button, mods) = (PointerButton::Primary, Modifiers::default());
+	for shown in [&["a1.tu"][..], &[]] {
+		let ui = &mut pane.app.ui;
+		ui.handle_input(InputEvent::PointerDown {
+			x: at.x,
+			y: at.y,
+			button,
+			clicks: 1,
+			pointer: pen,
+			mods,
+		});
+		ui.handle_input(InputEvent::PointerUp { x: at.x, y: at.y, button, pointer: pen, mods });
+		assert_eq!(revealed(&mut pane), shown);
+	}
+	for _ in 0..6 {
+		pane.touch_down(Vec2::new(200.0, 350.0));
+		pane.drag_to(Vec2::new(200.0, 150.0));
+		pane.lift(Vec2::new(200.0, 150.0));
+		let shown = revealed(&mut pane);
+		assert!(shown.is_empty(), "scrolled to {}: {shown:?}", pane.scroll_top());
 	}
 }
 
@@ -20095,7 +20790,7 @@ fn the_work_heads_full_spotlight_total_changes_star_at_the_notice_threshold() {
 				note("n0", "muted", "held out · would save 374 toks"),
 				note("n1", "accent", "saved 1.8K toks"),
 			]),
-			1 => blocks.push(note("n2", "accent", "saved 441 toks")),
+			1 => blocks.push(note("n2", "accent", "saved 815 toks")),
 			2 => blocks.push(note("n3", "accent", "reshaped, +15 toks")),
 			3 => blocks.push(note("n4", "accent", "saved 7K toks")),
 			_ => {},
@@ -20109,7 +20804,8 @@ fn the_work_heads_full_spotlight_total_changes_star_at_the_notice_threshold() {
 	let head = with_class(&pane, "sf-work-head")[0];
 	let spot = pane.child(head, "sf-work-spot");
 	assert!(!pane.app.ui.has_class(spot, "sf-hidden"));
-	// 374 + 1.8k + 441 − 15 from folded steps, plus 7k from a visible step.
+	// 1.8k + 815 − 15 from folded steps, plus 7k from a visible step. The held
+	// out note saved nothing.
 	assert_eq!(pane.child_text(head, "sf-work-spot"), "\u{f005}9.6k");
 	assert_eq!(attr(&pane, spot, "data-tone").as_deref(), Some("accent"), "any applied");
 
@@ -20163,6 +20859,235 @@ fn a_click_on_a_spotlight_figure_runs_its_notes_action_and_keeps_the_step_open()
 	pane.pass(FOLDED_MS);
 	let ui = &pane.app.ui;
 	assert!(!ui.has_class(pane.el("t0").expect("drawn"), "sf-folded"), "the step stays open");
+}
+
+/// The role assistive technology can click `el` as, if any.
+fn clickable_as(pane: &Pane, el: NodeId) -> Option<Role> {
+	let id = a11y::node_id(el);
+	let tree = pane.app.ui.accessibility_tree(None);
+	let (_, node) = tree.nodes.iter().find(|(at, _)| *at == id)?;
+	node.supports_action(Action::Click).then(|| node.role())
+}
+
+/// Step `t{i}` with its Spotlight note, keyed `spotlight:c{i}`, saying `words`
+/// and offering `actions`.
+fn spotlit(i: usize, words: &str, actions: &Value) -> [Value; 2] {
+	[
+		ran(&format!("t{i}"), &format!("Step {i}"), "done"),
+		json!({"id": format!("n{i}"), "k": "text", "p": {"role": "omp.tool.spotlight",
+			"tone": "accent", "key": format!("spotlight:c{i}"), "actions": actions,
+			"spans": [{"t": "\u{f005}", "s": "icon"}, {"t": format!("spotlight: {words}")}]}}),
+	]
+}
+
+#[test]
+fn a_click_on_the_work_heads_spotlight_total_names_all_the_runs_notes() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let run = json!({"click": "spotlight", "run": "spotlight.run"});
+	let mut blocks = vec![json!({"id": "q", "k": "md", "p": {"text": "Why?"}})];
+	// The first note's original is gone, the last has no figure to add.
+	blocks.extend(spotlit(0, "saved 200 toks", &json!({"click": "spotlight"})));
+	blocks.extend(spotlit(1, "saved 500 toks", &run));
+	blocks.extend(spotlit(2, "reshaped, +100 toks", &run));
+	blocks.extend(spotlit(3, "held out · would save 900 toks", &run));
+	blocks.extend(spotlit(4, "held out", &run));
+	blocks.push(answer("a"));
+	pane.main(&blocks);
+	pane.pass(FOLDED_MS);
+	let head = with_class(&pane, "sf-work-head")[0];
+	let spot = pane.child(head, "sf-work-spot");
+	assert_eq!(pane.child_text(spot, "sf-work-spot-count"), "600", "what was held out is apart");
+	assert_eq!(attr(&pane, spot, "role").as_deref(), Some("button"));
+	assert_eq!(attr(&pane, spot, "aria-label").as_deref(), Some("Spotlight 600"));
+	let label = pane.child(head, "sf-work-label");
+	let name = attr(&pane, label, "aria-label").expect("named");
+	assert!(!name.contains("Spotlight"), "the button alone says the count: {name}");
+	let unfolded = |pane: &Pane| attr(pane, label, "aria-expanded");
+	assert_eq!(unfolded(&pane).as_deref(), Some("false"));
+	pane.events();
+
+	let opened = json!({"ev": "action", "id": "n1", "act": "spotlight.run", "sf": "s1", "value":
+		r#"["spotlight:c0","spotlight:c1","spotlight:c2","spotlight:c3","spotlight:c4"]"#});
+	pane.click(spot);
+	pane.sync();
+	assert_eq!(pane.events(), std::slice::from_ref(&opened));
+	pane.app.ui.focus(spot);
+	pane.key(stencil_ui::Key::Enter);
+	pane.sync();
+	assert_eq!(pane.events(), [opened]);
+	pane.pass(FOLDED_MS);
+	assert_eq!(unfolded(&pane).as_deref(), Some("false"), "the run stays folded");
+
+	pane.click(label);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(unfolded(&pane).as_deref(), Some("true"), "a click beside the star unfolds it");
+	assert_eq!(pane.events(), [] as [Value; 0]);
+}
+
+/// A grouped read held out whole says no count, yet its comparisons open.
+#[test]
+fn a_run_whose_spotlight_notes_have_no_count_still_opens_its_results() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let mut blocks = vec![json!({"id": "q", "k": "md", "p": {"text": "Why?"}})];
+	blocks.extend(spotlit(0, "held out", &json!({"run": "spotlight.run"})));
+	blocks.push(answer("a"));
+	pane.main(&blocks);
+	pane.pass(FOLDED_MS);
+	let head = with_class(&pane, "sf-work-head")[0];
+	let spot = pane.child(head, "sf-work-spot");
+	assert!(!pane.app.ui.has_class(spot, "sf-hidden"));
+	assert_eq!(pane.child_text(head, "sf-work-spot"), "\u{f005}", "a star without a number");
+	assert_eq!(attr(&pane, spot, "aria-label").as_deref(), Some("Spotlight"));
+	assert_eq!(clickable_as(&pane, spot), Some(Role::Button));
+	pane.events();
+	pane.click(spot);
+	pane.sync();
+	assert_eq!(pane.events(), [json!({"ev": "action", "id": "n0", "act": "spotlight.run",
+		"sf": "s1", "value": r#"["spotlight:c0"]"#})]);
+
+	pane.frame(json!([["set", "n0", {"actions": {}}]]));
+	pane.sync();
+	assert!(pane.app.ui.has_class(spot, "sf-hidden"), "nothing to say or open");
+	pane.frame(json!([["set", "n0", {"actions": {"run": "spotlight.run"}}]]));
+	pane.sync();
+	assert!(!pane.app.ui.has_class(spot, "sf-hidden"));
+	pane.events();
+	pane.click(spot);
+	pane.sync();
+	assert_eq!(pane.events().len(), 1, "offered again, it opens them once");
+}
+
+/// omp's held-out notes say a count but bring no star of their own.
+#[test]
+fn a_run_whose_spotlight_results_were_all_held_out_shows_a_star_by_its_count() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+		ran("t0", "Step 0", "done"),
+		json!({"id": "n0", "k": "text", "p": {"role": "omp.tool.spotlight", "tone": "muted",
+			"key": "spotlight:c0", "actions": {"click": "spotlight", "run": "spotlight.run"},
+			"spans": [{"t": "spotlight: held out · would save 300 toks"}]}}),
+		answer("a"),
+	]);
+	pane.pass(FOLDED_MS);
+	let head = with_class(&pane, "sf-work-head")[0];
+	let spot = pane.child(head, "sf-work-spot");
+	assert_eq!(clickable_as(&pane, spot), Some(Role::Button));
+	assert_eq!(pane.child_text(head, "sf-work-spot"), "\u{f005}300");
+	let icon = pane.child(spot, "sf-work-spot-icon");
+	assert!(!pane.app.ui.has_class(icon, "sf-hidden"), "the star shows");
+}
+
+/// A step can carry held-out and applied notes together: its line and the head
+/// of a run without others count them alike.
+#[test]
+fn a_steps_spotlight_figure_leaves_out_what_was_held_out_as_the_heads_does() {
+	for (second, figure) in [("saved 1.8K toks", "1.8k"), ("held out · would save 400 toks", "700")]
+	{
+		let mut pane = Pane::new();
+		pane.work = true;
+		let [step, held] = spotlit(0, "held out · would save 300 toks", &json!({}));
+		let [_, second] = spotlit(1, second, &json!({}));
+		pane.main(&[
+			json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+			step,
+			held,
+			second,
+			answer("a"),
+		]);
+		let head = with_class(&pane, "sf-work-head")[0];
+		let row = pane.child(work_line(&pane, "Step 0"), "sf-work-row");
+		for at in [head, row] {
+			let spot = pane.child(at, "sf-work-spot");
+			assert_eq!(pane.child_text(spot, "sf-work-spot-count"), figure);
+		}
+	}
+}
+
+#[test]
+fn the_spotlight_total_adds_up_exact_counts_when_the_notes_have_them() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let mut blocks = vec![json!({"id": "q", "k": "md", "p": {"text": "Why?"}})];
+	for i in 0..2 {
+		let [step, mut note] = spotlit(i, "saved 1.6K toks", &json!({}));
+		note["p"]["aria"] = json!("spotlight: saved 1,550 toks");
+		blocks.extend([step, note]);
+	}
+	blocks.push(answer("a"));
+	pane.main(&blocks);
+	let spot = pane.child(with_class(&pane, "sf-work-head")[0], "sf-work-spot");
+	assert_eq!(pane.child_text(spot, "sf-work-spot-count"), "3.1k", "not 3.2k");
+}
+
+#[test]
+fn the_spotlight_total_of_a_run_still_working_takes_clicks_as_notes_arrive() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let run = json!({"click": "spotlight", "run": "spotlight.run"});
+	let mut blocks = vec![json!({"id": "q", "k": "md", "p": {"text": "Why?"}})];
+	for i in 0..8 {
+		blocks.extend(spotlit(i, "saved 100 toks", &run));
+	}
+	blocks.push(bash("t8", "Step 8", "running"));
+	pane.main(&blocks);
+	let head = with_class(&pane, "sf-work-head")[0];
+	assert!(pane.app.ui.has_class(head, "working"));
+	let [_, late] = spotlit(8, "saved 50 toks", &run);
+	pane.frame(json!([["add", "n8", "main", null, late]]));
+	pane.sync();
+	pane.events();
+	pane.click(pane.child(head, "sf-work-spot"));
+	pane.sync();
+	let events = pane.events();
+	let keys: Vec<String> = (0..9).map(|i| format!("spotlight:c{i}")).collect();
+	assert_eq!(events.len(), 1);
+	assert_eq!(events[0]["value"], json!(json!(keys).to_string()), "held steps' notes too");
+}
+
+/// An omp that offers no results for the run (older, or their originals are
+/// gone) leaves the total a part of the head.
+#[test]
+fn a_spotlight_total_without_results_to_open_folds_with_the_head() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let run = json!({"click": "spotlight", "run": "spotlight.run"});
+	let mut blocks = vec![json!({"id": "q", "k": "md", "p": {"text": "Why?"}})];
+	blocks.extend(spotlit(0, "saved 200 toks", &run));
+	blocks.push(answer("a"));
+	pane.main(&blocks);
+	pane.pass(FOLDED_MS);
+	let head = with_class(&pane, "sf-work-head")[0];
+	let spot = pane.child(head, "sf-work-spot");
+	assert!(pane.app.ui.has_class(spot, "sf-act"));
+	assert_eq!(clickable_as(&pane, spot), Some(Role::Button));
+	let label = pane.child(head, "sf-work-label");
+	let named = |pane: &Pane| {
+		attr(pane, label, "aria-label")
+			.expect("named")
+			.ends_with("Spotlight 200")
+	};
+	assert!(!named(&pane), "the button says the count");
+
+	pane.frame(json!([["set", "n0", {"actions": {"click": "spotlight"}}]]));
+	pane.sync();
+	assert!(!pane.app.ui.has_class(spot, "sf-act"));
+	assert_eq!(attr(&pane, spot, "role"), None);
+	assert_eq!(clickable_as(&pane, spot), None, "no click target beside the head's");
+	assert_eq!(clickable_as(&pane, label), Some(Role::Button));
+	assert!(named(&pane), "the head says the same count now");
+	let unfolded = |pane: &Pane| attr(pane, label, "aria-expanded");
+	assert_eq!(unfolded(&pane).as_deref(), Some("false"));
+	pane.events();
+	pane.click(spot);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(unfolded(&pane).as_deref(), Some("true"), "the click unfolds the run");
+	assert_eq!(pane.events(), [] as [Value; 0]);
 }
 
 #[test]
@@ -22614,5 +23539,126 @@ fn offscreen_work_runs_materialize_head_dom_lazily_on_scroll() {
 	assert!(
 		pane.app.ui.has_class(visible_head, "open"),
 		"clicking a lazily materialized head toggles disclosure"
+	);
+}
+
+/// ⇧⏎ in a list item of the prompt composer goes to the program as one
+/// `edit`, measured against typing it has not shown yet; in any other field
+/// the key is the program's.
+#[test]
+fn a_line_break_continues_a_numbered_list_in_the_prompt_composer_only() {
+	let line_break = EditOp::Command(EditCommand::InsertNewline);
+	let field = |kind: &str, part: serde_json::Value| {
+		let mut pane = Pane::new();
+		pane.frame(json!([
+			["add", "dock", "s1", null, {"id": "dock", "k": "col", "p": part, "c": [
+				{"id": "ed", "k": kind, "p": {"text": "1. on", "cursor": 5}},
+			]}],
+			["focus", "ed"],
+		]));
+		pane.sync();
+		pane
+	};
+	let mut pane = field("editor", json!({"composerPart": "composer"}));
+	pane.view.sent(&mut pane.app.ui, EditSent::Text("e"));
+	let edited = pane
+		.view
+		.edit(&mut pane.app.ui, line_break)
+		.expect("continues the list");
+	assert_eq!(
+		edited.event,
+		Some(
+			json!({"ev": "edit", "sf": "s1", "id": "ed", "from": 6, "to": 6, "text": "\n2. ", "cursor": 10, "len": 6})
+		)
+	);
+	for (kind, part) in [("editor", json!({})), ("input", json!({"composerPart": "composer"}))] {
+		let pane = field(kind, part);
+		assert!(!pane.view.accepts(&pane.app.ui, line_break), "{kind}: the key is the program's");
+	}
+}
+
+/// omp's composer turned to bash, Python or an answer keeps its row and
+/// editor, and there a line break is omp's.
+#[test]
+fn a_line_break_is_omps_in_its_command_and_answer_editors() {
+	let line_break = EditOp::Command(EditCommand::InsertNewline);
+	let mut pane = Pane::new();
+	pane.frame(json!([
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "k", "k": "col", "p": {"role": "omp.editor"}, "c": [
+				{"id": "line", "k": "row", "p": {"role": "omp.composer.line"}, "c": [
+					{"id": "ed", "k": "editor", "p": {"text": "1. one", "cursor": 6}},
+				]},
+			]},
+		]}],
+		["focus", "ed"],
+	]));
+	pane.sync();
+	assert!(pane.view.accepts(&pane.app.ui, line_break));
+	for role in ["omp.editor.bash", "omp.editor.python", "omp.editor.ask"] {
+		pane.frame(json!([["set", "k", {"role": role}]]));
+		pane.sync();
+		assert!(!pane.view.accepts(&pane.app.ui, line_break), "{role}");
+	}
+}
+
+/// A program's composer holds code or an answer by its own props, with the
+/// same editor in it; back to a prompt, a line break continues the list again.
+#[test]
+fn a_line_break_is_the_programs_while_its_composer_holds_code_or_an_answer() {
+	let line_break = EditOp::Command(EditCommand::InsertNewline);
+	let mut pane = Pane::new();
+	pane.frame(json!([
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "c": [
+			{"id": "k", "k": "col", "p": {"composerPart": "composer"}, "c": [
+				{"id": "ed", "k": "editor", "p": {"text": "1. one", "cursor": 6}},
+			]},
+		]}],
+		["focus", "ed"],
+	]));
+	pane.sync();
+	assert!(pane.view.accepts(&pane.app.ui, line_break));
+	for (id, on, off) in [
+		("k", json!({"ask": true}), json!({"ask": false})),
+		("k", json!({"markdown": false}), json!({"markdown": true})),
+		("ed", json!({"lang": "sh"}), json!({"lang": ""})),
+	] {
+		pane.frame(json!([["set", id, on]]));
+		pane.sync();
+		assert!(!pane.view.accepts(&pane.app.ui, line_break), "{on}");
+		pane.frame(json!([["set", id, off]]));
+		pane.sync();
+		assert!(pane.view.accepts(&pane.app.ui, line_break), "{off}");
+	}
+}
+
+/// ⇧⏎ right after an arrow is the program's until its frame shows the caret
+/// the arrow moved; the list then continues from there.
+#[test]
+fn a_line_break_waits_for_the_caret_an_arrow_moves() {
+	let line_break = EditOp::Command(EditCommand::InsertNewline);
+	let mut pane = Pane::new();
+	pane.frame(json!([
+		["add", "dock", "s1", null, {"id": "dock", "k": "col", "p": {"composerPart": "composer"}, "c": [
+			{"id": "ed", "k": "editor", "p": {"text": "1. first", "cursor": 8}},
+		]}],
+		["focus", "ed"],
+	]));
+	pane.sync();
+	assert!(pane.view.accepts(&pane.app.ui, line_break));
+	pane.view.sent(&mut pane.app.ui, EditSent::Other);
+	assert!(!pane.view.accepts(&pane.app.ui, line_break));
+	assert!(pane.view.edit(&mut pane.app.ui, line_break).is_none());
+	pane.frame(json!([["set", "ed", {"cursor": 7}]]));
+	pane.sync();
+	let edited = pane
+		.view
+		.edit(&mut pane.app.ui, line_break)
+		.expect("continues the list");
+	assert_eq!(
+		edited.event,
+		Some(
+			json!({"ev": "edit", "sf": "s1", "id": "ed", "from": 7, "to": 7, "text": "\n2. ", "cursor": 11, "len": 8})
+		)
 	);
 }

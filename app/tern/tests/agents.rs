@@ -16,7 +16,11 @@ const AGENT: &str = "printf ready; sleep 600";
 
 /// A headless Tern, booted, writing its shots to `shots`.
 fn session(shots: &Path) -> Session<Tern> {
-	let args = vec![String::from("--dir"), checkout::crate_dir().display().to_string()];
+	session_in(shots, &checkout::crate_dir())
+}
+
+fn session_in(shots: &Path, cwd: &Path) -> Session<Tern> {
+	let args = vec![String::from("--dir"), cwd.display().to_string()];
 	let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
 	let viewport = Viewport { width: 900.0, height: 600.0, scale: 1.0 };
 	session
@@ -74,6 +78,71 @@ fn agents_commands_answer_the_window_s_agents_and_their_conversations() {
 
 	let (missing, _) = session.control("agents transcript 999999");
 	assert!(missing.is_err(), "no block has that id: {missing:?}");
+}
+
+/// Each agent reads one line. A submission would end its prompt, so typing
+/// one more character must still extend the same draft after the paste.
+#[test]
+fn files_menu_sends_the_mixed_selection_only_to_the_chosen_agent() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path();
+	std::fs::create_dir(root.join("src")).unwrap();
+	for path in ["src/x", "src/other", "a"] {
+		std::fs::write(root.join(path), "").unwrap();
+	}
+	let mut session = session_in(&root.join("shots"), root);
+	let prompt = if cfg!(windows) {
+		"cmd.exe /d /c set /p draft=Draft:"
+	} else {
+		"printf 'Draft:'; read -r draft"
+	};
+	for line in [
+		"size 1440 720",
+		"ready",
+		&format!("agent-command {prompt:?}"),
+		"block agent",
+		"expect Draft:",
+		"type A",
+		"expect Draft:A",
+		"block agent",
+		"expect Draft:",
+		"type B",
+		"expect Draft:B",
+		"files show",
+		"files wait",
+		"files expand src",
+		"files wait",
+		"files select src src/x a",
+		"files wait",
+		"click .ft-row.on right",
+		"wait 300",
+	] {
+		run(&mut session, line);
+	}
+	let ui = &mut session.app().ui;
+	let send = ui
+		.query_all(".pop .mi")
+		.unwrap()
+		.into_iter()
+		.find(|&node| ui.text_content(node).contains("Send to Agent"))
+		.expect("Send to Agent in the Files menu");
+	let at = ui.rect_now(send).raw().center();
+	run(&mut session, &format!("click {} {}", at.x, at.y));
+
+	// B is most recent. Pick A instead, then check both live prompts.
+	let child = if cfg!(windows) { r"src\x" } else { "src/x" };
+	let draft = format!("Draft:Asrc/ {child} a !");
+	for line in [
+		"picker down",
+		"picker enter",
+		"type !",
+		&format!("expect {draft:?}"),
+		"focus next",
+		"type ?",
+		"expect Draft:B?",
+	] {
+		run(&mut session, line);
+	}
 }
 
 #[test]
@@ -134,32 +203,44 @@ fn agents_transcript_returns_only_the_requested_tail_in_conversation_order() {
 	);
 }
 
-/// Run a real ACP client and a stand-in stdio agent through the pane's PTY.
-/// Headless Tern never runs omp, and this agent accepts no prompts.
+/// Launches an ACP agent that counts prompts and reports quota.
 #[cfg(unix)]
-#[test]
-fn a_custom_agents_quota_reaches_the_widget_without_omp() {
-	let dir = tempfile::tempdir().unwrap();
-	let agent = dir.path().join("agent");
-	std::fs::write(&agent,r#"#!/bin/sh
+fn custom_agent(dir: &Path) -> String {
+	let agent = dir.join("agent");
+	std::fs::write(
+		&agent,
+		r#"#!/bin/sh
+turn=0
 while IFS= read -r line; do
   case "$line" in
    *'"method":"initialize"'*) result='{"protocolVersion":1,"agentCapabilities":{"quota":{}}}' ;;
    *'"method":"session/new"'*) result='{"sessionId":"case-1"}' ;;
+   *'"method":"session/prompt"'*)
+      turn=$((turn+1))
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"case-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Atlas reply %s"}}}}\n' "$turn"
+      result='{"stopReason":"end_turn"}' ;;
    *'"method":"quota/status"'*) result='{"pools":[{"poolId":"plan","meters":[{"label":"Session","usedPercent":41,"window":"PT5H"},{"label":"Weekly","usedPercent":18,"window":"P7D"}]}]}' ;;
    *) continue ;;
   esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
 done
-"#).unwrap();
-	let settings = json!({"agents":{"custom":[{"id":"atlas","name":"Atlas","command":"/bin/sh","args":[agent]}]}});
-	std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
-	let command = format!(
-		"env TERN_CONFIG_DIR='{}' '{}' acp atlas",
-		dir.path().display(),
-		checkout::tern().display()
-	);
+"#,
+	)
+	.unwrap();
+	let settings = json!({"agents":{"custom":[{
+		"id":"atlas", "name":"Atlas", "command":"/bin/sh", "args":[agent]
+	}]}});
+	std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+	format!("env TERN_CONFIG_DIR='{}' '{}' acp atlas", dir.display(), checkout::tern().display())
+}
+
+/// Runs quota reporting over a real PTY without omp.
+#[cfg(unix)]
+#[test]
+fn a_custom_agents_quota_reaches_the_widget_without_omp() {
+	let dir = tempfile::tempdir().unwrap();
+	let command = custom_agent(dir.path());
 	let mut window = session(dir.path());
 	for line in [
 		"ready",
@@ -181,6 +262,105 @@ done
 	};
 	assert_eq!(text(".wgc-title"), ["Atlas"]);
 	assert_eq!(text(".wgc-usage-wp"), ["41%", "18%"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_acp_chat_keeps_its_conversation_and_draft_when_the_anchor_is_erased() {
+	use std::{
+		fs,
+		time::{Duration, Instant},
+	};
+
+	const EDITOR: &str = "[data-role='omp.editor']:not(.readonly)";
+	fn tap_composer(window: &mut Session<Tern>) {
+		run(window, &format!("expect-node {EDITOR}"));
+		let ui = &window.app().ui;
+		let composer = ui.query_all(EDITOR).unwrap()[0];
+		let at = ui.rect_now(composer).raw().center();
+		run(window, &format!("touch tap 1 {} {}", at.x, at.y));
+		run(window, r##"expect-node "#panel.ph-typing""##);
+	}
+	fn chat(app: &Tern) -> Option<&stencil_term::surface::Surface> {
+		app.session
+			.focused()?
+			.term
+			.as_ref()?
+			.screen()
+			.surfaces()
+			.iter()
+			.find(|sf| sf.is_open() && sf.role() == Some("omp.session"))
+	}
+	fn wait_for(
+		window: &mut Session<Tern>,
+		state: &str,
+		mut ready: impl FnMut(&mut Session<Tern>) -> bool,
+	) {
+		let start = Instant::now();
+		while !ready(window) {
+			assert!(start.elapsed() < Duration::from_secs(5), "did not reach {state}");
+			run(window, "wait 16");
+		}
+	}
+	fn expect_reply(window: &mut Session<Tern>, prompt: &str, reply: &str) {
+		wait_for(window, reply, |window| {
+			let log = answer(window, "agents transcript @focused 2");
+			log["messages"][0]["text"] == prompt
+				&& log["messages"][1]["text"]
+					.as_str()
+					.is_some_and(|text| text.starts_with(reply))
+		});
+	}
+
+	let dir = tempfile::tempdir().unwrap();
+	let tty = dir.path().join("tty");
+	let command = format!(
+		"tty > '{}'; printf 'launch-marker\\n'; exec {}",
+		tty.display(),
+		custom_agent(dir.path())
+	);
+	let mut window = session(dir.path());
+	for line in [
+		"size 390 844",
+		"phone",
+		"home-indicator 34",
+		"ready",
+		&format!("agent-command {command:?}"),
+		"block agent",
+	] {
+		run(&mut window, line);
+	}
+	tap_composer(&mut window);
+	run(&mut window, "type first");
+	run(&mut window, "key Enter");
+	expect_reply(&mut window, "first", "Atlas reply 1");
+
+	let tty = fs::read_to_string(tty).unwrap();
+	for (i, erase) in ["\x1b[2;1H\x1b[J", "\x1b[H\x1b[2J"].into_iter().enumerate() {
+		tap_composer(&mut window);
+		run(&mut window, "type kept");
+		wait_for(&mut window, "the draft before erasing", |window| {
+			let app = window.app();
+			// Takes the terminal back from the grid it is lent to between frames.
+			let pane = app.session.focus_id().expect("the chat");
+			app.paste_into(pane, "", Vec::new());
+			chat(app)
+				.and_then(|sf| sf.composer_draft())
+				.is_some_and(|draft| draft.text == "kept" && draft.focused)
+		});
+		fs::write(tty.trim(), format!("{erase}erase-{i}\r\n")).unwrap();
+		run(&mut window, &format!("expect erase-{i}"));
+		if i == 0 {
+			run(&mut window, "expect launch-marker");
+		}
+		run(&mut window, &format!("size 390 {}", [690, 844][i]));
+		tap_composer(&mut window);
+		let prompt = if i == 0 { "first" } else { "kept-going" };
+		expect_reply(&mut window, prompt, &format!("Atlas reply {}", i + 1));
+		run(&mut window, "type -going");
+		run(&mut window, "key Enter");
+		expect_reply(&mut window, "kept-going", &format!("Atlas reply {}", i + 2));
+	}
 }
 
 /// With `TERN_CONFIG_DIR` set, a chat installs its adapter and keeps its

@@ -1363,6 +1363,116 @@ fn images_naming_unheld_blobs_read_the_blob_cache_or_report_them_once() {
 	std::fs::remove_dir_all(&dir).expect("cleans up");
 }
 
+/// With [`Config::defer_blobs`], neither a restore nor a spliced chunk reads
+/// the cache: the terminal does once pumped, on either parser, says that there
+/// is something to draw and asks its far end for the rest.
+#[cfg(native)]
+#[test]
+fn a_mirror_deferring_blobs_looks_them_up_once_pumped() {
+	use std::time::{Duration, Instant};
+
+	use crate::{Inbox, Link, Terminal};
+
+	struct Wants(flume::Sender<Vec<String>>);
+	impl Link for Wants {
+		fn write(&mut self, _: &[u8]) {}
+
+		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+		fn exit_status(&mut self) -> Option<i32> {
+			None
+		}
+
+		fn clear(&mut self) {}
+
+		fn want_blobs(&mut self, ids: Vec<String>) {
+			self.0.send(ids).expect("the test listens");
+		}
+	}
+
+	let dir = std::env::temp_dir().join(format!("tern-blob-defer-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).expect("creates");
+	let cached = |bytes: &[u8]| {
+		let id = super::sha256_hex(bytes);
+		std::fs::write(dir.join(&id), bytes).expect("writes");
+		id
+	};
+	let above = cached(b"\x89PNG\r\n\x1a\n above the last prompt");
+	let below = cached(b"\x89PNG\r\n\x1a\n below the last prompt");
+	let missing = super::sha256_hex(b"never cached");
+	let mut s = Screen::with_config(20, 4, Config { surfaces: true, ..Config::default() });
+	s.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	s.feed(&msg("o", &json!({"id": "s1"})));
+	s.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 1, "ops": [
+			["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+				{"id": "above", "k": "image", "p": {"blob": above}},
+				{"id": "prompt", "k": "text", "p": {"chatPart": "prompt", "text": "Look"}},
+				{"id": "missing", "k": "image", "p": {"blob": missing}},
+				{"id": "below", "k": "image", "p": {"blob": below}},
+			]}],
+		]}),
+	));
+	let archive =
+		FrozenSurfaceArchive::from_surface(surface_s1(&s), &HashMap::<String, f32>::new(), 1)
+			.expect("freezes");
+	let chunk = |index| archive.decode_chunk(index).expect("decodes");
+	let config = Config {
+		surfaces: true,
+		blob_cache: Some(dir.clone()),
+		defer_blobs: true,
+		..Config::default()
+	};
+	let holds = |term: &Terminal, id: &str| term.screen().surfaces().blob(id).is_some();
+	// Pumps until blob `id` is there; whether that pump had the UI draw.
+	let found = |term: &mut Terminal, id: &str| {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			assert!(Instant::now() < deadline, "blob never read");
+			term.release();
+			let draw = term.pump();
+			if holds(term, id) {
+				return draw;
+			}
+			std::thread::yield_now();
+		}
+	};
+
+	for background in [false, true] {
+		let (sender, wanted) = flume::unbounded();
+		let term = |screen: Screen| {
+			let mut term = Terminal::remote(screen, Wants(sender.clone()), &Inbox::new());
+			assert!(term.backlogged(), "its owner pumps it for the blobs");
+			if background {
+				term.parse_in_background(stencil_thread::Wake::Noop);
+			}
+			term
+		};
+
+		let restored = Screen::restore(&s.save(), config.clone()).expect("restores");
+		assert!(restored.surfaces().blob(&above).is_none(), "restoring read the cache");
+		let mut mirror = term(restored);
+		assert!(found(&mut mirror, &below), "background: {background}");
+		assert!(holds(&mirror, &above));
+		mirror.pump();
+		assert_eq!(wanted.drain().collect::<Vec<_>>(), [[missing.clone()]]);
+
+		let mut paged = Screen::with_config(20, 4, config.clone());
+		let key = paged.load_hibernated_surface(&archive.header, &[chunk(1)]);
+		let mut paged = term(paged);
+		assert!(found(&mut paged, &below), "background: {background}");
+		assert!(paged.screen_mut().splice_surface_chunk(key, chunk(0)));
+		assert!(!holds(&paged, &above), "splicing read the cache");
+		assert!(found(&mut paged, &above), "background: {background}");
+		assert_eq!(wanted.drain().collect::<Vec<_>>(), [[missing.clone()]]);
+	}
+	std::fs::remove_dir_all(&dir).expect("cleans up");
+}
+
 #[test]
 fn every_kind_that_draws_blobs_has_them_sought_and_kept() {
 	use stencil_encoding::base64::{Engine as _, STANDARD};
@@ -2917,6 +3027,12 @@ fn a_hovercard_prop_becomes_a_card_kept_out_of_the_tree_and_diffed_on_replace() 
 	assert_eq!(meter.prop("value"), Some(&json!(55)));
 	assert!(doc.get("pill").expect("pill").subtree() >= meter.subtree());
 
+	// A child of another kind under an unchanged parent is counted as such.
+	let mut other = card(55);
+	other["c"][0] = json!({"k": "image", "p": {"alt": "bench"}});
+	s.feed(&msg("f", &json!({"sf": "s1", "s": 4, "ops": [["set", "pill", {"hovercard": other}]]})));
+	doc_of(&s).check();
+
 	// A snapshot rebuilds it.
 	let saved = s.save();
 	let copy = Screen::restore(&saved, Config::default()).expect("restores");
@@ -2931,16 +3047,16 @@ fn a_hovercard_prop_becomes_a_card_kept_out_of_the_tree_and_diffed_on_replace() 
 	);
 
 	// `null` takes it away, and so does deleting its host.
-	s.feed(&msg("f", &json!({"sf": "s1", "s": 4, "ops": [["set", "pill", {"hovercard": null}]]})));
+	s.feed(&msg("f", &json!({"sf": "s1", "s": 5, "ops": [["set", "pill", {"hovercard": null}]]})));
 	let doc = doc_of(&s);
 	doc.check();
 	assert_eq!(doc.get("pill").expect("pill").card(), None);
 	assert!(doc.get("pill::hovercard").is_none());
 	s.feed(&msg(
 		"f",
-		&json!({"sf": "s1", "s": 5, "ops": [["set", "pill", {"hovercard": card(1)}]]}),
+		&json!({"sf": "s1", "s": 6, "ops": [["set", "pill", {"hovercard": card(1)}]]}),
 	));
-	s.feed(&msg("f", &json!({"sf": "s1", "s": 6, "ops": [["del", "pill"]]})));
+	s.feed(&msg("f", &json!({"sf": "s1", "s": 7, "ops": [["del", "pill"]]})));
 	let doc = doc_of(&s);
 	doc.check();
 	assert!(doc.get("pill::hovercard/2").is_none());
@@ -3728,6 +3844,43 @@ fn local_navigation_suppresses_mouse_and_host_reports() {
 	assert!(s.mouse_reporting());
 }
 
+/// A composer drafts Markdown unless it asks or holds code; its own props
+/// come before what its omp role says.
+#[test]
+fn a_composers_props_decide_whether_it_drafts_markdown_before_its_role() {
+	use crate::surface::part;
+
+	for (props, markdown) in [
+		(json!({"role": "omp.editor"}), true),
+		(json!({"role": "omp.editor.bash"}), false),
+		(json!({"role": "omp.editor.python"}), false),
+		(json!({"role": "omp.editor.ask"}), false),
+		(json!({"role": "omp.editor.bash", "markdown": true}), true),
+		(json!({"role": "omp.editor.bash", "composerPart": "composer"}), true),
+		(json!({"composerPart": "composer"}), true),
+		(json!({"composerPart": "composer", "markdown": false}), false),
+		(json!({"composerPart": "composer", "ask": true}), false),
+		(json!({}), false),
+	] {
+		let mut s = screen(30, 6, 50, 1 << 16);
+		s.feed(&msg("o", &json!({"id": "s1"})));
+		s.feed(&msg("f", &regions()));
+		s.feed(&msg(
+			"f",
+			&json!({"sf": "s1", "s": 1, "ops": [
+				["add", "box", "dock", null, {"id": "box", "k": "col", "p": props, "c": [
+					{"id": "line", "k": "row", "p": {"role": "omp.composer.line"}, "c": [
+						{"id": "ed", "k": "editor", "p": {"text": ""}},
+					]},
+				]}],
+			]}),
+		));
+		let doc = doc_of(&s);
+		let field = doc.get("ed").expect("the field");
+		assert_eq!(part::in_markdown_composer(doc, field), markdown, "{props}");
+	}
+}
+
 #[test]
 fn node_prop_flags_subtree_counts_and_tools_epoch_stay_exact_across_all_ops() {
 	let mut doc = Document::new("s1");
@@ -4099,4 +4252,108 @@ fn off_lock_prepared_frame_matches_synchronous_surface_message() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(media_events(&mut sync_s), media_events(&mut prep_s));
+}
+
+/// Opens surface `id` in `mode` with a line in each region.
+fn three_regions(id: &str, mode: &str) -> String {
+	let open = json!({"id": id, "mode": mode});
+	let ops = json!([
+		["add", "main", id, null, {"id": "main", "k": "col", "c": [
+			{"id": "m", "k": "text", "p": {"text": format!("{mode} main")}}]}],
+		["add", "dock", id, null, {"id": "dock", "k": "col", "c": [
+			{"id": "d", "k": "text", "p": {"text": format!("{mode} dock")}},
+			{"id": "pw", "k": "input", "p": {"text": "hunter2", "secret": true}}]}],
+		["add", "layer", id, null, {"id": "layer", "k": "col", "c": [
+			{"id": "o", "k": "overlay", "p": {"head": "Sure?"}, "c": [
+				{"id": "ot", "k": "text", "p": {"text": format!("{mode} dialog")}}]},
+			{"id": "pk", "k": "picker", "p": {"title": "Models"}, "c": [
+				{"id": "pt", "k": "text", "p": {"text": "preview"}}]},
+			{"id": "pf", "k": "prefs", "p": {"title": "Settings"}},
+			{"id": "t", "k": "toast", "p": {"text": "saved"}}]}],
+	]);
+	let frame = json!({"sf": id, "s": 1, "ops": ops});
+	format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\")
+}
+
+/// A lost program's surfaces keep all they showed, in every mode and buffer,
+/// below the text that was there, and at smaller sizes.
+#[test]
+fn a_lost_programs_surfaces_keep_their_text() {
+	for (mode, alt) in [("inline", false), ("flow", false), ("screen", false), ("screen", true)] {
+		let mut s = screen(30, 4, 100, usize::MAX);
+		s.feed(b"one\r\ntwo\r\nthree\r\n$ app");
+		if alt {
+			s.feed(b"\x1b[?1049h");
+		}
+		s.feed(three_regions("a", mode).as_bytes());
+		s.program_lost();
+		for kept in s.surfaces().iter() {
+			kept.doc().check();
+			for covers in ["pk", "pf"] {
+				assert!(kept.doc().get(covers).is_none(), "{covers} would lie over the text");
+			}
+		}
+		for (cols, rows) in [(30, 4), (12, 2), (30, 6)] {
+			s.resize(cols, rows);
+			assert!(s.select_all());
+			let text = s.selection_text().expect("text");
+			let want = format!("{mode} main\n{mode} dock\n{mode} dialog");
+			assert!(text.starts_with("one\ntwo\nthree\n$ app\n"), "{mode} alt={alt}: {text}");
+			assert!(text.contains(&want), "{mode} alt={alt} at {cols}x{rows}: {text}");
+			assert!(!text.contains("hunter2") && !text.contains("saved"), "{text}");
+		}
+		assert!(!s.surfaces().listening() && s.surfaces().live().is_none());
+		assert!(!s.alt_screen());
+	}
+}
+
+/// A full row that scrolled off before its continuation was erased still
+/// counts as wrapped: the text of a lost program's page starts a line of its
+/// own below it.
+#[test]
+fn a_lost_programs_page_never_continues_the_shells_line() {
+	let mut s = screen(10, 1, 100, usize::MAX);
+	s.feed(b"1234567890 \r\x1b[K");
+	s.feed(three_regions("page", "screen").as_bytes());
+	s.program_lost();
+	assert!(s.select_all());
+	let text = s.selection_text().expect("text");
+	assert!(text.starts_with("1234567890\nscreen main\n"), "{text}");
+}
+
+/// A sleeping program's surface closes with the text it holds like a running
+/// one's: all of it is selected, and scrolling away drops none of it, for
+/// nothing would send it again.
+#[test]
+fn a_lost_programs_sleeping_surface_closes_with_its_text() {
+	let (_, archive) = ten_turn_archive();
+	let mut s = screen(80, 24, 100, 1 << 24);
+	s.feed(b"$ omp\r\n");
+	let key = s.load_hibernated_surface(
+		&archive.header,
+		&[3, 4].map(|at| archive.decode_chunk(at).unwrap()),
+	);
+	s.program_lost();
+	let kept = s.surfaces().get(key).expect("it stays");
+	assert_eq!(kept.state(), SurfaceState::Closed);
+	kept.doc().check();
+	assert!(!s.evict_surface_chunk(key, 3, Some(100.0)), "its text stays");
+	assert!(s.select_all());
+	let text = s.selection_text().expect("text");
+	assert!(text.starts_with("$ omp\nQuestion 6\n"), "{text}");
+	assert!(text.contains("Answer 9 part 2 Needle\ndraft"), "{text}");
+}
+
+/// A full-screen surface over a session's: both stay, the covering one last.
+#[test]
+fn a_lost_programs_page_goes_below_the_session_it_covered() {
+	let mut s = screen(30, 6, 100, usize::MAX);
+	s.feed(three_regions("chat", "inline").as_bytes());
+	s.feed(three_regions("page", "screen").as_bytes());
+	s.program_lost();
+	assert!(s.select_all());
+	let text = s.selection_text().expect("text");
+	let at = |t: &str| text.find(t).unwrap_or_else(|| panic!("{t} in {text}"));
+	assert!(at("inline dialog") < at("screen main"));
+	assert!(s.surfaces().page().is_none(), "nothing covers the pane");
 }

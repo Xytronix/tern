@@ -220,6 +220,8 @@ public final class ImeReplayTest {
 
     private static boolean lagged;
     private static boolean live;
+    // The program in the terminal reads prose.
+    private static boolean prose;
 
     private static void start(boolean field, String text) {
         start(field, text, false);
@@ -242,7 +244,7 @@ public final class ImeReplayTest {
         if (field) {
             activity.setTextField(session, 0, text, text.length(), text.length(), true, live);
         } else {
-            activity.setTextField(session, 0, null, 0, 0, false, false);
+            activity.setTextField(session, 0, null, 0, 0, prose, false);
         }
         activity.setTextInput(session, true, false, raw, secret);
     }
@@ -255,7 +257,8 @@ public final class ImeReplayTest {
         lag = false;
         settle();
         settle();
-        name = (sim.field ? "field" : "terminal") + (lagged ? ", late reports" : "") + ": " + name;
+        name = (sim.field ? "field" : prose ? "prose terminal" : "terminal")
+                + (lagged ? ", late reports" : "") + ": " + name;
         if (!sim.shown().equals(expected) || !sim.preedit.isEmpty()) {
             throw new AssertionError(name + ": native shows '" + sim.shown() + "' (composing '"
                     + sim.preedit + "'), not '" + expected + "'; edits " + sim.edits);
@@ -386,6 +389,56 @@ public final class ImeReplayTest {
         k.batch(() -> k.ic().finishComposingText());
         noDeletion(edits);
         check("swiftkey's foreign region replaces nothing", k, "hello world.so");
+    }
+
+    /** A key pressed and released through the input connection. */
+    private static void key(Keyboard k, int code, int meta) {
+        for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
+            k.call(() -> k.ic().sendKeyEvent(new KeyEvent(0, 0, action, code, 0, meta)));
+        }
+    }
+
+    /**
+     * Samsung Keyboard in Korean (calls rebuilt from issue #2407, not recorded): a
+     * syllable, Space or a symbol as a key event, then the text from that syllable on
+     * re-marked and composed over. Keys that type nothing leave no text to re-mark.
+     */
+    private static void samsungRemarksAfterKey() {
+        int shift = KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON;
+        int ctrl = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+        Object[][] typing = {
+            {"안", KeyEvent.KEYCODE_SPACE, 0, "안 녕"},
+            {"한", KeyEvent.KEYCODE_MINUS, 0, "한-둘"},
+            {"한", KeyEvent.KEYCODE_1, shift, "한!둘"},
+        };
+        for (Object[] t : typing) {
+            String composed = (String) t[3];
+            start(false, "");
+            Keyboard k = new Keyboard("samsung");
+            compose(k, (String) t[0]);
+            k.batch(() -> k.ic().finishComposingText());
+            key(k, (Integer) t[1], (Integer) t[2]);
+            int end = k.ic().getSurroundingText(0, 0, 0).getOffset();
+            k.batch(() -> {
+                k.ic().setComposingRegion(end - 2, end);
+                k.ic().setComposingText(composed, 1);
+            });
+            k.batch(() -> k.ic().finishComposingText());
+            check("samsung composes over '" + composed.substring(0, 2) + "'", k, composed);
+        }
+
+        int[][] others = {{KeyEvent.KEYCODE_DPAD_LEFT, 0}, {KeyEvent.KEYCODE_TAB, 0},
+            {KeyEvent.KEYCODE_A, ctrl}};
+        for (int[] other : others) {
+            start(false, "");
+            Keyboard k = new Keyboard("samsung");
+            k.call(() -> k.ic().commitText("한", 1));
+            key(k, other[0], other[1]);
+            int edits = sim.edits.size();
+            int end = k.ic().getSurroundingText(0, 0, 0).getOffset();
+            k.call(() -> k.ic().setComposingRegion(end - 1, end));
+            noDeletion(edits);
+        }
     }
 
     /** No edit since the first {@code from} deleted native text. */
@@ -606,6 +659,62 @@ public final class ImeReplayTest {
         check("command arguments", k, "/review draft");
     }
 
+    /**
+     * Gboard on Android 16 where the program reads prose: it commits each letter and,
+     * at the space, tidies the word and the made-up spaces it read before it (45 units)
+     * into " hello". The program's own text there stays; with nothing known left, a
+     * deletion is one Backspace in that text.
+     */
+    private static void gboardTidiesSpaces() {
+        start(false, "Say");
+        Keyboard k = new Keyboard("gboard prose");
+        for (char letter : "hello".toCharArray()) {
+            k.call(() -> k.ic().commitText(String.valueOf(letter), 1));
+        }
+        String before = k.ic().getTextBeforeCursor(45, 0).toString();
+        if (!before.equals(" hello")) {
+            throw new AssertionError("gboard prose: reads '" + before + "'");
+        }
+        k.batch(() -> {
+            k.ic().deleteSurroundingText(45, 0);
+            k.ic().commitText(" hello", 1);
+        });
+        check("a deletion of a known word ends where it starts", k, "Say hello");
+        k.call(() -> k.ic().deleteSurroundingText(6, 0));
+        k.call(() -> k.ic().deleteSurroundingText(1, 0));
+        check("a deletion of unknown text is a Backspace there", k, "Sa");
+    }
+
+    /**
+     * AnySoftKeyboard typing "the to " fast where the program reads prose: the late
+     * report of the space's cursor makes it finish the "t" already typed, and once it
+     * hears of the word it takes that up again, at the cursor the extracted text names
+     * (0 without one). The word replaces the letters typed, it doesn't follow them.
+     */
+    private static void anySoftKeyboardResumesWord() {
+        start(false, "");
+        Keyboard k = new Keyboard("anysoftkeyboard");
+        compose(k, "the");
+        k.call(() -> k.ic().commitText("the", 1));
+        k.call(() -> k.ic().commitText(" ", 1));
+        compose(k, "t");
+        k.call(() -> k.ic().finishComposingText());
+        k.batch(() -> {
+            k.ic().finishComposingText();
+            ExtractedText read = k.ic().getExtractedText(new ExtractedTextRequest(), 0);
+            int cursor = read == null ? 0 : read.startOffset + read.selectionEnd;
+            k.ic().setComposingRegion(cursor - 1, cursor);
+        });
+        k.call(() -> k.ic().setComposingText("to", 1));
+        k.call(() -> k.ic().commitText("to", 1));
+        k.call(() -> k.ic().commitText(" ", 1));
+        check("a word taken up again replaces its first letters", k, "the to ");
+        String read = k.ic().getExtractedText(new ExtractedTextRequest(), 0).text.toString();
+        if (!read.equals(" the to  ")) {
+            throw new AssertionError("anysoftkeyboard: reads '" + read + "'");
+        }
+    }
+
     /** Terminal and secret inputs where passwords open Xiaomi's Secure Keyboard, or not. */
     private static void inputModes(boolean secureKeyboard) {
         String system = secureKeyboard ? " (secure keyboard)" : "";
@@ -634,6 +743,19 @@ public final class ImeReplayTest {
         }
         composing.call(() -> composing.ic().commitText("你", 1));
         check("only the selected candidate reaches the terminal", composing, "你");
+        // The program's prompt starts, then stops, taking prose: no generation starts,
+        // but the keyboard reads each input type in a new connection.
+        for (boolean prose : new boolean[] {true, false}) {
+            InputConnection old = composing.ic();
+            composing.call(() -> activity.setTextField(session, 0, null, 0, 0, prose, false));
+            if (old.commitText("stale", 1)) {
+                throw new AssertionError("the connection of the other input type survived");
+            }
+            composing.connect();
+            composing.expectType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                    | (prose ? InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+                            : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
+        }
 
         for (boolean field : new boolean[] {false, true}) {
             start(field, "", true, true);
@@ -644,6 +766,25 @@ public final class ImeReplayTest {
                 throw new AssertionError("secret field allows personalized learning");
             }
         }
+    }
+
+    private static void webLayerTranslation() {
+        WebLayer layer = new WebLayer(activity);
+        View page = new View(activity);
+        layer.addView(page);
+        // A 100.5px box slides from x=.25 to x=.75. Its snapped width
+        // changes by one pixel, but its page-zoomed viewport stays 67px.
+        float[] look = {1, 1, 1, 1, 67, 40, 0, 0, 0, 0, 0, 0, 200, 200};
+        layer.place(0, 0, 101, 60, look);
+        if (page.getLayoutParams().width != 67 || page.getLayoutParams().height != 40) {
+            throw new AssertionError("Page zoom did not set the layout viewport");
+        }
+        layer.place(1, 0, 100, 60, null);
+        if (page.getLayoutParams().width != 67 || page.getScaleX() != 100f / 67
+                || page.getScaleY() != 1.5f) {
+            throw new AssertionError("Translation must scale the page without reflow");
+        }
+        layer.detach();
     }
 
     public static void main(String[] args) throws Exception {
@@ -673,6 +814,8 @@ public final class ImeReplayTest {
         Field theme = android.view.ContextThemeWrapper.class.getDeclaredField("mTheme");
         theme.setAccessible(true);
         theme.set(activity, system.getTheme());
+        activity.surfaceStack = new android.widget.FrameLayout(activity);
+        webLayerTranslation();
 
         // The editor view, focused in a focused window.
         Class<?> viewClass = Class.forName("so.stencil.platform.StencilActivity$EditorView");
@@ -709,9 +852,10 @@ public final class ImeReplayTest {
                 System.out.println("FAIL " + e.getMessage());
             }
         }
-        for (int mode = 0; mode < 4; mode++) {
-            boolean field = mode % 2 == 0;
-            lagged = mode >= 2;
+        for (int mode = 0; mode < 5; mode++) {
+            boolean field = mode % 2 == 0 && mode < 4;
+            lagged = mode == 2 || mode == 3;
+            prose = mode == 4;
             Runnable[] cases = {
                 () -> {
                     if (field) {
@@ -730,6 +874,13 @@ public final class ImeReplayTest {
                 () -> {
                     if (!field) {
                         swiftKeyForeignRegion();
+                        samsungRemarksAfterKey();
+                    }
+                },
+                () -> {
+                    if (prose) {
+                        gboardTidiesSpaces();
+                        anySoftKeyboardResumesWord();
                     }
                 },
             };

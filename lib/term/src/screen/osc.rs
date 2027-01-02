@@ -560,7 +560,7 @@ impl Screen {
 
 	/// OSC 133: shell integration marks. The marks and their options are
 	/// ASCII and matched as bytes; only a command line is decoded as text.
-	fn shell_mark(&mut self, payload: &[u8]) {
+	pub(super) fn shell_mark(&mut self, payload: &[u8]) {
 		let _span = tracing::trace_span!("shell_integration", bytes = payload.len()).entered();
 		if payload.is_empty() || self.cursor.row >= self.rows {
 			tracing::debug!(
@@ -584,6 +584,10 @@ impl Screen {
 					// A capture the shell never ended with `D` ends here,
 					// before the prompt's row is marked (an unwrapped one
 					// moves the cursor).
+					#[cfg(native)]
+					if self.lens_defers_end(0, payload) {
+						return;
+					}
 					self.lens_finish(0);
 					self.shell.finished_lens = None;
 					self.lens_clamp_before_prompt();
@@ -669,6 +673,10 @@ impl Screen {
 					.and_then(|params| std::str::from_utf8(params).ok())
 					.and_then(|params| params.parse::<i32>().ok())
 					.unwrap_or(0);
+				#[cfg(native)]
+				if self.lens_defers_end(status, payload) {
+					return;
+				}
 				self.lens_finish(status);
 				self.shell.ends_reported = true;
 				self.finish_command(status, true);
@@ -2091,5 +2099,48 @@ mod tests {
 		feed(&mut screen, b"\x1b]133;C\x07\x1b[>3u\x1b[0m");
 		assert_eq!(screen.key_flags(), 3);
 		assert_eq!(ctrl_c(&screen), b"\x1b[99;5u");
+	}
+
+	#[test]
+	fn a_prompt_for_a_line_ends_in_a_colon_right_before_the_cursor() {
+		let after = |output: &str| {
+			let mut screen = Screen::new(20, 4);
+			osc(&mut screen, output);
+			screen.after_prompt()
+		};
+		assert!(after("Password:"));
+		assert!(after("Password: "));
+		assert!(after("パスワード："), "a wide colon");
+		assert!(after("0123456789012345678:"), "in the last column");
+		assert!(after("0123456789012345678: "), "its blank wrapped to the next row");
+		assert!(after("012345678901234567: "), "its blank in the last column");
+		assert!(after("012345678901234567:  "), "a blank on either row");
+		for output in ["", "Password", "Password:   ", "Go? ", "a:\x1b[?25l", "\x1b[?1049ha:"] {
+			assert!(!after(output), "{output:?}");
+		}
+		for output in
+			["0123456789012345678:   ", "0123456789012345678:\r\n ", "0123456789012345678? "]
+		{
+			assert!(!after(output), "{output:?}");
+		}
+	}
+
+	#[test]
+	fn only_what_changes_the_text_counts_as_printed() {
+		let mut s = Screen::new(40, 6);
+		osc(&mut s, "Reading the list\r\nPassword: ");
+		let before = s.printed();
+		s.resize(7, 4);
+		s.resize(40, 6);
+		s.select((0, 0), (1, 1));
+		s.feed(b"\x1b]2;title\x07\x1b[31m");
+		assert_eq!(s.printed(), before);
+		for output in
+			["\rPassword: ", "\x1b[b", "\x1b]66;;:\x07", "\n", "\x1b[2K", "\x1b[2J", "\x1bc"]
+		{
+			let before = s.printed();
+			s.feed(output.as_bytes());
+			assert_ne!(s.printed(), before, "{output:?}");
+		}
 	}
 }

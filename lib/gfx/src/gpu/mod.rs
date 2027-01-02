@@ -904,9 +904,9 @@ impl<B: Backend> Device<B> {
 		self.0.raw.finish_background();
 	}
 
-	/// Whether the device is gone: its driver removed or reset it (a hang
-	/// past the system's watchdog, a driver update or crash, the GPU going
-	/// away). Nothing draws on it any more.
+	/// Whether the device is known to be gone: its driver removed or reset it
+	/// (a hang past the system's watchdog, a driver update or crash, the GPU
+	/// going away). Nothing draws on it any more. Never waits for the driver.
 	#[must_use]
 	pub fn lost(&self) -> bool {
 		self.0.raw.lost()
@@ -1403,9 +1403,13 @@ impl<B: Backend> Commands<B> {
 	}
 }
 
+/// Disjoint scissors for a retained drawable, bounded to the inline capacity.
+#[cfg(target_os = "macos")]
+pub(crate) type Repair = smallvec::SmallVec<[[u32; 4]; 8]>;
+
 /// The part of `rect` inside `bounds` (both `[x, y, width, height]`); zero
 /// width or height when none is.
-fn clip(rect: [u32; 4], bounds: [u32; 4]) -> [u32; 4] {
+pub(crate) fn clip(rect: [u32; 4], bounds: [u32; 4]) -> [u32; 4] {
 	let x0 = rect[0].max(bounds[0]);
 	let y0 = rect[1].max(bounds[1]);
 	let x1 = rect[0].saturating_add(rect[2]).min(bounds[0] + bounds[2]);
