@@ -221,7 +221,7 @@ back.
 | `agent` | `"omp" \| "acp"` | omp, or a `tern acp` chat |
 | `session` | `string` | omp's session file, or the `tern acp` chat's `<agent>:<session>` |
 | `how` | `"resume" \| "restore" \| "fork"` | The flag that follows the command: `--restore` for an omp that understands it, `--resume` otherwise, `--fork` in a fork |
-| `command` | `string` | What Tern runs before the flag: `omp` in a shell where it was typed, an agent pane's own command (an omp's without its first prompt), or `tern acp` |
+| `command` | `string` | What Tern runs before the flag: `omp` in a shell where it was typed, an agent pane's own command (an omp's without its first prompt), or the `tern acp` launcher with any saved server flags |
 | `line` | `string?` | The command line the pane's shell was running (`sandbox -k omp --model x`); `nil` when unknown, as in an agent pane |
 
 Return the command to run in place of `command`, or `nil` to keep it. Tern
@@ -231,8 +231,9 @@ it.
 
 - An agent pane keeps the command it ran: after a restart that ran your
   result, the next one hands you that result as `command`. Check whether
-  your wrapper is already there before adding it. A `tern acp` chat always
-  comes as `tern acp`.
+  your wrapper is already there before adding it. To wrap a `tern acp`
+  launcher, keep `ev.command` whole so its saved server flags survive.
+  Tern doesn't add those flags to a replacement command.
 - Only plugins that registered a `reopen` handler are asked, in id order,
   each seeing the command the previous one returned; one plugin's handlers
   run in registration order.
@@ -301,6 +302,8 @@ ends that happened meanwhile (at most 64 per plugin). The payload:
 | `focus` | `(ev, cx)` | `{pane: number, tab: number}` |
 | `pane_created` | `(ev, cx)` | `{pane: number}` |
 | `pane_closed` | `(ev, cx)` | `{pane: number}` |
+| `pane_exited` | `(ev, cx)` | `{pane: number, status: number}` |
+| `pane_alert_changed` | `(ev, cx)` | `{pane: number, alert: boolean}` |
 | `tab_created` | `(ev, cx)` | `{tab: number}` |
 | `tab_closed` | `(ev, cx)` | `{tab: number}` |
 | `command_started` | `(ev, cx)` | `{pane: number, line: string}` |
@@ -308,8 +311,10 @@ ends that happened meanwhile (at most 64 per plugin). The payload:
 | `cwd` | `(ev, cx)` | `{pane: number, path: string}` |
 | `title` | `(ev, cx)` | `{pane: number, title: string}` |
 | `agent_state` | `(ev, cx)` | `{pane: number, old: string?, new: string}` |
+| `status_changed` | `(ev, cx)` | `{pane: number, state: string, outcome: string?}` |
 | `review_changed` | `(ev, cx)` | `{pane: number}` |
 | `git_changed` | `(ev, cx)` | `{repo: string}` |
+| `settings_changed` | `(ev, cx)` | `{}` |
 | `agent_finished` | `(ev, cx)` | `{pane: number, result: "done" \| "failed" \| "exited" \| "closed"}` |
 | `float_moved` | `(ev, cx)` | `{pane: number, tab: number, over: number, corner: string?, stashed: string?, docked: string?}` |
 | `split_resized` | `(ev, cx)` | `{tab: number, split: number, ratio: number}` |
@@ -369,6 +374,31 @@ don't fire `pane_created` or `tab_created`.
 | --- | --- |
 | `pane` | The pane |
 
+### `pane_exited`
+
+The window saw a pane's program exit. As on the host, `pane` is its id and
+`status` the exit status. No shell integration is needed. This fires even
+when the pane stays open. If the exit closes the pane, `pane_exited` comes
+before `pane_closed`, but `cx.session:pane(ev.pane)` may already be `nil`.
+Closing a pane alone doesn't count as a program exit.
+
+Each window reports an exit when it first learns of it. A new window
+opening on an already exited pane gets one event. A window catching up
+on output or reconnecting after a program ended gets the event with the
+pane's screen if it hasn't already reported the exit. Seeing the same
+exit again doesn't fire another event. Restarting a program in the pane
+lets it report another exit, even with the same status.
+
+### `pane_alert_changed`
+
+A pane's unread mark changed. `pane` is its id and `alert` is `true` when
+the first unread alert arrived or `false` when the last one was cleared.
+Another bell or a different alert while the pane is already marked sends
+nothing. Closing the pane doesn't send a final `false`.
+
+Read `cx.session:pane(id).alert` for the current value. Loading or reloading
+a plugin doesn't replay existing marks.
+
 ### `tab_created`, `tab_closed`
 
 A tab opened or went away in this window, including a tab made by moving a
@@ -410,6 +440,42 @@ since the last look fires with `old` nil. A closed agent fires
 | `old` | Its state at the last look (`nil`: new since) |
 | `new` | Its state now |
 
+### `status_changed`
+
+What a pane's program reports it is doing changed: the state of its most
+urgent [program status](../scripts/terminal.md#status-changes-from-a-shell)
+record (OSC 7501, or `OSC 9;4` progress standing in for one). It fires for
+every pane in this window's sessions that runs a program, local or remote,
+whether or not Tern knows the program as an agent, with the names
+`tern events` uses:
+
+```lua
+tern.on("status_changed", function(ev, cx)
+	if ev.state == "waiting_input" then
+		cx:toast("info", string.format("Pane %d is waiting for you", ev.pane))
+	end
+end)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `pane` | The pane |
+| `state` | `working`, `waiting_input` or `idle` |
+| `outcome` | `done` or `error` when an `idle` program said how its work ended, else `nil` |
+
+`cx.session:panes()` gives the same as each pane's `status`. Read it first:
+loading or reloading a plugin replays nothing. Another record or message in
+the same state, such as a second question, fires nothing, nor do
+notifications and bells. `done` and `error` stay after you have seen the
+pane, until the program reports again or clears them; `alert` says whether
+something in it is unseen.
+
+A program that exits, or whose pane goes to sleep, while `working` or
+`waiting_input` turns `idle`. When the window attaches or reconnects to a
+host, a pane fires once if its status is not the one the window last had
+(`idle` for a pane new to it). While a host is disconnected its panes keep the
+status last heard, which may be out of date.
+
 ### `review_changed`
 
 A review opened, or what it shows changed: its source, its side of the
@@ -439,6 +505,34 @@ it starts to is not a change.
 | Field | Meaning |
 | --- | --- |
 | `pane` | The review's pane |
+
+### `settings_changed`
+
+A preference `cx.settings` reads changed in this window: in Settings, by a
+command, by a plugin, in a reloaded `settings.json`, or in another window once
+this one takes it on. The payload is empty; read the current values:
+
+```lua
+local function sync(cx)
+	tern.log.info("tabs", cx.settings:get("tabs"))
+end
+
+tern.timer(0, function(cx)
+	if cx then
+		sync(cx)
+	end
+end)
+tern.on("settings_changed", function(_, cx)
+	sync(cx)
+end)
+```
+
+Changes made together are one event, and a save that changes nothing fires
+none. A value previewed before it is saved, such as a color being dragged, can
+fire it too. A handler that changes a preference hears of its own change, so
+set a value only when it differs. Loading or reloading a plugin fires nothing:
+read what you need once at the start. What a plugin keeps in its own storage
+is not covered.
 
 ### `git_changed`
 

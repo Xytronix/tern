@@ -277,6 +277,52 @@ Segments render inside the `status` widget as
 tooltip. They show only while the user's bar holds the Plugin segments
 widget.
 
+## Tab menu items
+
+Offer an action only when the user right-clicks one of several picked tabs.
+The same item works in the horizontal strip and the vertical sidebar. Use
+`info.selection` rather than `cx.session:tabs()`, which lists the whole
+window. See [Window API](../reference/api-window.md#ternchrometab_item).
+
+```lua
+tern.chrome.tab_item({
+	id = "copy-names",
+	title = "Copy selected tab names",
+	icon = "copy",
+	available = function(info)
+		return #info.selection > 1
+	end,
+	run = function(info, cx)
+		local names = {}
+		for _, tab in info.selection do
+			table.insert(names, tab.name or tab.title)
+		end
+		cx:copy(table.concat(names, "\n"))
+	end,
+})
+```
+
+A toggle says which way it goes with a `title` function, asked each time the
+menu opens:
+
+```lua
+local pinned = {}
+
+tern.chrome.tab_item({
+	id = "pin",
+	title = function(info)
+		return if pinned[info.tab.id] then "Unpin tab" else "Pin tab"
+	end,
+	run = function(info, cx)
+		pinned[info.tab.id] = not pinned[info.tab.id]
+	end,
+})
+```
+
+`tern.chrome.session_item` does the same for a session's menu, with the
+session as `info.session`. See
+[Window API](../reference/api-window.md#ternchromesession_item).
+
 ## Files pane buttons
 
 `tern.files.button` adds a button to the Files pane's header, beside its own
@@ -406,7 +452,7 @@ Two sources install style sheets into every window on the machine:
 | Source | Sheet name | When |
 | --- | --- | --- |
 | Manifest `styles` | `plugin:local:<id>:styles` | At load, before the window entry runs. The files are concatenated in order (at most 256 KiB in total). Works without a window entry, and stays when the window entry fails to load. |
-| `tern.css(name, source)` | `plugin:local:<id>:<name>` | When the call that made it returns: after the entry finishes loading, or after the handler that called it. |
+| `tern.css(name, source)` | `plugin:local:<id>:<name>` | When the call that made it returns: after the entry finishes loading, or after the handler that called it. One that names files waits for them ([Images](#images-url)). |
 
 `name` is ASCII letters, digits, `_` and `-`, and not `styles`; anything else
 raises `tern.css: bad name`. Calling `tern.css` again with the same name
@@ -423,6 +469,33 @@ The web tab runs no Lua, so `tern.css` sheets never reach it. It installs
 the manifest `styles` of the Ready plugins of the daemon that served it, as
 `plugin:0:<id>:styles`, and re-installs them when that daemon's plugins
 reload.
+
+### Widget styles
+
+Use `widget_styles = ["widget.css"]` in `plugin.toml` for rules that belong
+to a widget's renderer rather than the whole window. Each copy of a plugin
+styles only the widgets it currently renders. A same-ID widget can switch
+between attached hosts without picking up declarations from the other
+copy; a window-half widget keeps its own styles when the focus moves.
+Remote-only widgets get their styles too.
+
+Tern scopes these files to the widget element (`:scope`) and everything
+inside it. Use `:scope` for the widget itself or its pseudo-elements, and
+its normal selectors for descendants:
+
+```css
+:scope[data-style="text"] .wg-v {
+  color: var(--accent);
+}
+```
+
+The files are applied in manifest order and share the 256 KiB manifest
+stylesheet budget. They cannot declare global `@font-face`, `@keyframes`
+or `@layer` rules. Keep intentional window-wide rules in `styles` or
+`tern.css`. To isolate existing widget rules, move them out of `styles`
+in every installed copy; leaving a rule there still applies it globally.
+Hosts loading this manifest need a Tern version that recognizes
+`widget_styles`; older viewers ignore these sheets.
 
 ### The cascade
 
@@ -471,6 +544,9 @@ the rule is in), such as `url(icons/ts.svg)` or `url('./icons/ts.svg')`.
 Tern resolves it when it installs the sheet, in manifest `styles` and
 `tern.css` sheets alike, and loads it once per image however many rules and
 rows use it, off the UI thread: the rows paint it once it has loaded.
+The files a `tern.css` sheet names are looked up off the UI thread too. Until
+they are found, a new sheet applies without them, and a replaced one stays as
+it was.
 
 - `background-image` paints SVG, PNG, JPEG, GIF, WebP, BMP, ICO and TIFF
   files (an animation's first frame), up to 4096 px a side. A raster's

@@ -15,8 +15,9 @@
 //! A field's [`FieldBehavior`] ([`Document::set_field_behavior`]) shapes its
 //! editing where an app needs more than plain text: where the caret lands,
 //! how far an edit reaches, what typing replaces, state an undo step
-//! restores, and ranges painted in a custom highlight (the field's
-//! `::highlight(name)` rules). Fields without one edit plain text.
+//! restores, ranges painted in a custom highlight (the field's
+//! `::highlight(name)` rules), and ranges set in bold. Fields without one
+//! edit plain text.
 //!
 //! The `dir` attribute (`rtl`, `ltr`, `auto`) sets the base direction. A
 //! bidirectional value (right-to-left base or right-to-left text) lays out
@@ -67,6 +68,12 @@ pub trait FieldBehavior: Any + Send + Sync {
 
 	/// Ranges of the value painted in custom highlights, in value order.
 	fn highlights(&self) -> &[TextHighlight] {
+		&[]
+	}
+
+	/// Bytes of the value set in bold, in value order, apart and on char
+	/// boundaries. Text being composed takes the weight before it.
+	fn bold(&self) -> &[Range<usize>] {
 		&[]
 	}
 
@@ -291,7 +298,7 @@ fn request_reveal(doc: &mut Document, node: NodeId) {
 	}
 }
 
-pub(super) fn flush_reveal(doc: &mut Document) {
+pub fn flush_reveal(doc: &mut Document) {
 	if let Some(node) = doc.input.reveal.take()
 		&& doc.focused() == Some(node)
 	{
@@ -999,20 +1006,23 @@ pub(super) fn select_word(doc: &mut Document, node: NodeId, pos: gfx::Vec2) -> O
 /// Pointer moved to `pos` while selecting in field `node` from `origin`, a
 /// range of the captured value. A value changed since (typing, an
 /// app setting it, undo) ends the drag: `origin` indexes text that is gone.
-pub(super) fn drag(doc: &mut Document, unit: Unit, origin: FieldSpan, pos: gfx::Vec2) {
+pub(super) fn drag(
+	doc: &mut Document,
+	unit: Unit,
+	origin: FieldSpan,
+	pos: gfx::Vec2,
+) -> Option<NodeId> {
 	let node = origin.node;
 	let Some(Range { start, end }) = origin.range(doc, node) else {
 		doc.input.drag = None;
-		return;
+		return None;
 	};
 	let origin = (start, end);
-	let Some(offset) = offset_at(doc, node, pos) else {
-		return;
-	};
+	let offset = offset_at(doc, node, pos)?;
 	let (caret, anchor) = match unit {
 		Unit::Char => (offset, origin.0),
 		// An input's paragraph is its whole value: nothing to extend.
-		Unit::Paragraph if !is_textarea(doc, node) => return,
+		Unit::Paragraph if !is_textarea(doc, node) => return None,
 		Unit::Word | Unit::Paragraph => {
 			let (a, b) = unit_at(doc, node, unit, offset);
 			if a < origin.0 {
@@ -1023,6 +1033,7 @@ pub(super) fn drag(doc: &mut Document, unit: Unit, origin: FieldSpan, pos: gfx::
 		},
 	};
 	select(doc, node, caret, anchor);
+	Some(node)
 }
 
 /// Field `node` gained focus (it is spell-checked from now on).
@@ -1384,13 +1395,44 @@ impl Document {
 		true
 	}
 
+	/// Has the host's input method start afresh, forgetting the text it typed
+	/// ([`HostRequest::EndComposition`](crate::HostRequest::EndComposition)):
+	/// the app moved the caret or changed the text of an input whose text it
+	/// owns, so a correction would replace the wrong word.
+	pub const fn restart_input_method(&mut self) {
+		self.input.end_composition = true;
+	}
+
 	/// Gives text field `node` `behavior` (its editing beyond plain text;
 	/// [`FieldBehavior`]), replacing any it had, or plain text editing
 	/// again (`None`).
 	pub fn set_field_behavior(&mut self, node: NodeId, behavior: Option<Box<dyn FieldBehavior>>) {
 		let input = self.node_mut(node).input.field_mut();
 		input.behavior = behavior;
-		self.mark_paint(node);
+		self.mark_layout(node);
+	}
+
+	/// Changes text field `node`'s behavior when it is a `B`, as an edit of
+	/// the field that leaves its text as it is (making words bold): one undo
+	/// step ([`FieldBehavior::save`]), and an `Input` event fires. Like
+	/// typing, it leaves a `readonly` field alone. Whether it changed it.
+	pub fn edit_field_behavior<B: FieldBehavior>(
+		&mut self,
+		node: NodeId,
+		change: impl FnOnce(&mut B),
+	) -> bool {
+		if !writable(self, node) || self.field_behavior::<B>(node).is_none() {
+			return false;
+		}
+		let limit = self.host.tuning.undo_limit;
+		record(self.node_mut(node).input.field_mut(), Group::None, limit);
+		if let Some(behavior) = self.field_behavior_mut(node) {
+			change(behavior);
+		}
+		self.mark_layout(node);
+		queue(self, EventKind::Input, node);
+		request_reveal(self, node);
+		true
 	}
 
 	/// Text field `node`'s behavior when it is a `B`

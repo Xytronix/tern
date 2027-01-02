@@ -220,8 +220,14 @@ pub fn units(
 
 #[cfg(native)]
 /// The head of an untracked file as text (`…` marks a longer file);
-/// `None` when it is binary (a NUL) or unreadable.
+/// `None` when it is binary (a NUL) or unreadable. A symlink reads as its
+/// target path, like git stores it, so no content from outside the
+/// repository gets in.
 pub fn read_head(path: &Path) -> Option<String> {
+	if std::fs::symlink_metadata(path).ok()?.is_symlink() {
+		let target = std::fs::read_link(path).ok()?;
+		return Some(bound(&target.to_string_lossy(), UNIT_CHARS));
+	}
 	let mut file = std::fs::File::open(path).ok()?;
 	let size = file.metadata().ok()?.len();
 	let mut bytes = Vec::new();
@@ -780,7 +786,10 @@ mod tests {
 	use crate::model::HunkLines;
 
 	fn hunk(change: &str, new: u32) -> HunkLines {
-		HunkLines { lines: vec![LineSel { old: None, new: Some(new) }], change: change.to_owned() }
+		HunkLines {
+			lines:  vec![LineSel { old: None, new: Some(new), text: None }],
+			change: change.to_owned(),
+		}
 	}
 
 	fn tree() -> (Vec<Unit>, Vec<String>) {
@@ -802,7 +811,7 @@ mod tests {
 				binary:  false,
 				deleted: true,
 				hunks:   vec![HunkLines {
-					lines:  vec![LineSel { old: Some(1), new: None }],
+					lines:  vec![LineSel { old: Some(1), new: None, text: None }],
 					change: String::from("-fn old() {}"),
 				}],
 			},
@@ -867,7 +876,11 @@ mod tests {
 		assert_eq!(
 			plan.op,
 			Some(Op::StageSelection {
-				lines: vec![(String::from("src/login.rs"), vec![LineSel { old: None, new: Some(3) }])],
+				lines: vec![(String::from("src/login.rs"), vec![LineSel {
+					old:  None,
+					new:  Some(3),
+					text: None,
+				}])],
 				files: vec![String::from("logo.png"), String::from("notes.md")],
 			})
 		);
@@ -962,8 +975,8 @@ mod tests {
 			plan.op,
 			Some(Op::StageSelection {
 				lines: vec![(String::from("src/login.rs"), vec![
-					LineSel { old: None, new: Some(3) },
-					LineSel { old: None, new: Some(40) },
+					LineSel { old: None, new: Some(3), text: None },
+					LineSel { old: None, new: Some(40), text: None },
 				])],
 				files: vec![String::from("notes.md")],
 			})

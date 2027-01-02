@@ -67,8 +67,13 @@ fn exceeded(what: &str, budget: Option<Duration>) -> String {
 	format!("UI {what} exceeded {}ms", budget.map_or(0, |b| b.as_millis()))
 }
 
+enum Driver {
+	Window,
+	Hosted,
+}
+
 impl Script {
-	/// Evaluate the restricted entry under its memory and execution budgets,
+	/// Evaluate a hosted replica's entry under its memory and execution budgets,
 	/// without capabilities.
 	pub fn new(source: impl Into<Source>) -> Result<Self, String> {
 		Self::with_caps(source, super::cap::Caps::default())
@@ -76,16 +81,19 @@ impl Script {
 
 	/// [`Self::new`] reaching exactly the capabilities granted in `caps`.
 	pub fn with_caps(source: impl Into<Source>, caps: super::cap::Caps) -> Result<Self, String> {
-		Self::load(&source.into(), caps).map_err(|e| e.to_string())
+		Self::load(&source.into(), caps, Driver::Hosted).map_err(|e| e.to_string())
 	}
 
-	fn load(source: &Source, caps: super::cap::Caps) -> mlua::Result<Self> {
+	fn load(source: &Source, caps: super::cap::Caps, driver: Driver) -> mlua::Result<Self> {
 		source.check()?;
 		let lua = Lua::new();
+		// Native compilation blocks the caller before any Luau interrupt can run.
+		#[cfg(feature = "luau-jit")]
+		lua.enable_jit(cfg!(hosts) && matches!(driver, Driver::Hosted));
+		#[cfg(not(feature = "luau-jit"))]
+		let _ = driver;
 		lua.set_memory_limit(MEMORY_LIMIT)?;
 		lua.sandbox(true)?;
-		#[cfg(all(feature = "luau-jit", hosts))]
-		lua.enable_jit(true);
 		let env = lua.create_table()?;
 		for k in [
 			"assert", "error", "pcall", "ipairs", "pairs", "next", "select", "tonumber", "tostring",
@@ -165,7 +173,28 @@ impl Script {
 		op!("classes", (k, v), (String, String), k.len() + v.len(), UiOp::Classes(k, v));
 		op!("field", (k, v), (String, String), k.len() + v.len(), UiOp::Field(k, v));
 		op!("debounce", (k, ms), (String, u16), k.len(), UiOp::Debounce(k, ms));
-		op!("bind", (k, v), (String, String), k.len() + v.len(), UiOp::Bind(k, v));
+		let sink = batch.clone();
+		api.raw_set(
+			"bind",
+			lua.create_function(move |_, (k, name, cadence): (String, String, Option<String>)| {
+				use super::events::FRAME_SCROLL;
+				let mut sink = sink.borrow_mut();
+				if cadence.is_some() && !(name == "scroll" && cadence.as_deref() == Some("frame")) {
+					return Err(mlua::Error::runtime("only scroll supports the 'frame' cadence"));
+				}
+				if name == "scroll" {
+					sink.charge(k.len() + FRAME_SCROLL.len())?;
+					sink.ops.push(if cadence.is_some() {
+						UiOp::Attr(k.clone(), FRAME_SCROLL.into(), String::new())
+					} else {
+						UiOp::Unset(k.clone(), FRAME_SCROLL.into())
+					});
+				}
+				sink.charge(k.len() + name.len())?;
+				sink.ops.push(UiOp::Bind(k, name));
+				Ok(())
+			})?,
+		)?;
 		op!("scroll", (k, x, y), (String, i32, i32), k.len(), UiOp::Scroll(k, x, y));
 		op!("follow", (k, on), (String, Option<bool>), k.len(), UiOp::Follow(k, on.unwrap_or(true)));
 		op!(
@@ -539,7 +568,8 @@ impl Instance {
 			let mut state = s.borrow_mut();
 			state.tear_down();
 			state.tree.surface(doc, Some(Surface::Script));
-			let script = Script::with_caps(&state.source, state.caps.clone())?;
+			let script = Script::load(&state.source, state.caps.clone(), Driver::Window)
+				.map_err(|e| e.to_string())?;
 			if let Some(wake) = &state.wake {
 				script.listen(wake.clone());
 			}
@@ -685,6 +715,44 @@ mod tests {
 	use stencil_ui::{Document, InputEvent};
 
 	use super::*;
+
+	#[cfg(all(feature = "luau-jit", hosts))]
+	#[test]
+	fn native_replicas_interpret_entry_and_required_module() {
+		// SAFETY: this query does not touch Lua state.
+		if unsafe { mlua::ffi::luau_codegen_supported() } == 0 {
+			return;
+		}
+
+		let mut source = Source::from(
+			r#"local module = require("module")
+			return {
+				mount = function(ui) ui.el("ready", "", "div") end,
+				inspect = function(probe) return probe(), module(probe) end,
+			}"#,
+		);
+		source
+			.modules
+			.insert("module".into(), "return function(probe) return probe() end".into());
+		let mut doc = Document::new();
+		let body = doc.body();
+		let instance = Instance::mount(source, &mut doc, body, Json::Null).unwrap();
+		let state = instance.state.borrow();
+		assert!(state.tree.node("ready").is_some());
+		let script = state.script.as_ref().unwrap();
+		let probe = script
+			.lua
+			.create_function(|lua, ()| {
+				let thread = lua.current_thread();
+				// SAFETY: frame 1 is the caller on this running Lua thread.
+				Ok(unsafe { mlua::ffi::lua_hascustomexecution(thread.state(), 1) != 0 })
+			})
+			.unwrap();
+		let inspect: Function = script.hooks.get("inspect").unwrap();
+		arm(&script.deadline, script.budget);
+		let native: (bool, bool) = inspect.call(probe).unwrap();
+		assert_eq!(native, (false, false), "replica entry or module ran as native code");
+	}
 
 	#[test]
 	fn model_publications_are_host_bound_and_do_not_grant_event_sends() {
@@ -1395,6 +1463,121 @@ return {
 		to(&mut doc, 130.0, 60.0);
 		frame(&mut doc, 180.0);
 		assert_eq!(names(&heard), [pair("hover", "bg")]);
+	}
+
+	#[test]
+	fn frame_scroll_reports_the_latest_offset_before_the_burst_ends() {
+		let mut doc = Document::new();
+		doc.set_viewport(400.0, 300.0, 1.0);
+		doc.add_sheet(
+			"test",
+			".box{display:block;height:100px;overflow:auto}
+			 .page{display:block;height:800px;position:relative}
+			 .row{position:absolute;top:var(--top,0px);height:20px}",
+		);
+		let body = doc.body();
+		let a = Instance::mount(
+			r#"local calls = {live=0, default=0}
+			return {mount=function(ui)
+				for _,k in {"live","default"} do
+					ui.el(k,"","div");ui.classes(k,"box")
+					ui.el(k.."p",k,"div");ui.classes(k.."p","page")
+					ui.el(k.."r",k.."p","div");ui.classes(k.."r","row")
+					ui.bind(k,"scroll")
+				end
+				ui.bind("live","scroll","frame")
+			end, event=function(ui,ev)
+				assert(ev.ev=="scroll" and ev.clientHeight==100 and ev.scrollHeight==800)
+				local k=ev.key
+				calls[k]+=1
+				ui.attr(k.."r","--top",ev.scrollTop.."px")
+				ui.text(k.."r",calls[k]..":"..(1+ev.scrollTop//20))
+			end}"#,
+			&mut doc,
+			body,
+			Json::Null,
+		)
+		.unwrap();
+		frame(&mut doc, 0.0);
+		let node = |key: &str| a.state.borrow().tree.node(key).unwrap();
+		let wheel = |doc: &mut Document, dy| {
+			for key in ["live", "default"] {
+				let r = doc.rect(node(key)).raw();
+				doc.handle_input(InputEvent::Wheel {
+					x: r.x + 10.0,
+					y: r.y + 10.0,
+					dx: 0.0,
+					dy,
+					precise: true,
+					phase: stencil_ui::ScrollPhase::None,
+					momentum: stencil_ui::ScrollPhase::None,
+					mods: Modifiers::default(),
+				});
+			}
+		};
+		wheel(&mut doc, 20.0);
+		frame(&mut doc, 16.0);
+		wheel(&mut doc, 160.0);
+		wheel(&mut doc, 160.0);
+		frame(&mut doc, 32.0);
+		assert_eq!(doc.text_content(node("liver")), "2:18");
+		assert_eq!(doc.text_content(node("defaultr")), "1:2");
+		assert_eq!(doc.rect(node("liver")).raw().y, doc.rect(node("live")).raw().y);
+		frame(&mut doc, 160.0);
+		assert_eq!(doc.text_content(node("liver")), "2:18");
+		assert_eq!(doc.text_content(node("defaultr")), "2:18");
+	}
+
+	#[test]
+	fn returning_to_burst_keeps_the_pending_frame_report() {
+		let mut doc = Document::new();
+		doc.set_viewport(400.0, 300.0, 1.0);
+		doc.add_sheet(
+			"test",
+			".box{display:block;height:100px;overflow:auto}.page{display:block;height:800px}",
+		);
+		let body = doc.body();
+		let a = Instance::mount(
+			r#"return {mount=function(ui)
+				ui.el("box","","div");ui.classes("box","box")
+				ui.el("page","box","div");ui.classes("page","page")
+				ui.bind("box","scroll","frame")
+			end, update=function(ui) ui.bind("box","scroll") end}"#,
+			&mut doc,
+			body,
+			Json::Null,
+		)
+		.unwrap();
+		let heard = hear(|sink| a.set_service_sink(sink));
+		let n = a.state.borrow().tree.node("box").unwrap();
+		let offsets = || heard.borrow().iter().map(|ev| ev.dy).collect::<Vec<_>>();
+		frame(&mut doc, 0.0);
+		doc.scroll_to(n, 0.0, 20.0, stencil_ui::ScrollBehavior::Auto);
+		assert!(doc.dispatch_pending());
+		assert!(heard.borrow().is_empty());
+		a.update(&mut doc, true.into()).unwrap();
+		frame(&mut doc, 16.0);
+		assert_eq!(offsets(), [20]);
+		doc.scroll_to(n, 0.0, 40.0, stencil_ui::ScrollBehavior::Auto);
+		frame(&mut doc, 32.0);
+		doc.scroll_to(n, 0.0, 60.0, stencil_ui::ScrollBehavior::Auto);
+		frame(&mut doc, 48.0);
+		assert_eq!(offsets(), [20, 40]);
+		frame(&mut doc, 160.0);
+		assert_eq!(offsets(), [20, 40, 60]);
+	}
+
+	#[test]
+	fn only_scroll_accepts_frame_cadence() {
+		let script = Script::new(
+			r#"return {mount=function(ui,args) ui.bind("box",args.event,args.cadence) end}"#,
+		)
+		.unwrap();
+		for (event, cadence) in [("wheel", "frame"), ("scroll", "unknown")] {
+			let args = serde_json::json!({"event": event, "cadence": cadence});
+			let error = script.model(true, &args).unwrap_err();
+			assert!(error.contains("only scroll supports the 'frame' cadence"), "{error}");
+		}
 	}
 
 	#[test]

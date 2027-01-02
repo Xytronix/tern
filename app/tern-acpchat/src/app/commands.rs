@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use stencil_acp::{acp, traffic};
 use tern_sdk::wire;
 
-use super::{App, CLAUDE, LogView, Ui};
+use super::{App, CLAUDE, LogView, Ui, session::By};
 use crate::{
 	Exit,
 	config::{choices, select_of},
@@ -17,32 +17,36 @@ use crate::{
 	overlay::{self, Feed},
 	overlays::{
 		auth::SignOut,
+		completion::Command,
 		help::Help,
-		picker::{Level, Picker},
+		picker::{self, Level, Picker},
 		roster::Roster,
 		traffic::Traffic,
 	},
 	view,
 };
 
-/// The chat's own slash commands: `(name, description)`.
-const COMMANDS: &[(&str, &str)] = &[
-	("agent", "commands.agent"),
-	("model", "commands.model"),
-	("mode", "commands.mode"),
-	("config", "commands.config"),
-	("sessions", "commands.sessions"),
-	("new", "commands.new"),
-	("fork", "commands.fork"),
-	("rewind", "commands.rewind"),
-	("agents", "commands.agents"),
-	("copy", "commands.copy"),
-	("log", "commands.log"),
-	("changelog", "commands.changelog"),
-	("logout", "commands.logout"),
-	("help", "commands.help"),
-	("quit", "commands.quit"),
-	("exit", "commands.quit"),
+/// The chat's own slash commands: `(name, description, icon)`.
+const COMMANDS: &[(&str, &str, &str)] = &[
+	("agent", "commands.agent", "agent"),
+	("model", "commands.model", "model"),
+	("mode", "commands.mode", "swap"),
+	("config", "commands.config", "settings"),
+	("sessions", "commands.sessions", "history"),
+	("resume", "commands.sessions", "history"),
+	("new", "commands.new", "plus"),
+	("clear", "commands.new", "plus"),
+	("fork", "commands.fork", "branch"),
+	("btw", "commands.btw", "message"),
+	("rewind", "commands.rewind", "revert"),
+	("agents", "commands.agents", "users"),
+	("copy", "commands.copy", "copy"),
+	("log", "commands.log", "list"),
+	("changelog", "commands.changelog", "news"),
+	("logout", "commands.logout", "signOut"),
+	("help", "commands.help", "help"),
+	("quit", "commands.quit", "power"),
+	("exit", "commands.quit", "power"),
 ];
 
 /// The exported log's file name: `<agent>-<UTC yyyymmdd-hhmmss>.jsonl`.
@@ -110,7 +114,9 @@ impl App {
 		match name {
 			"agent" => self.overlays.open(Picker::agents(&self.launch)),
 			"model" if arg.is_empty() => self.open_model(),
-			"model" => self.apply_model(arg),
+			"model" => {
+				self.apply_model(arg, None, By::User);
+			},
 			"mode" if arg.is_empty() => self.open_mode(),
 			"mode" => self.apply_mode(arg),
 			"config" => {
@@ -126,7 +132,8 @@ impl App {
 						.open(Picker::config(config, self.thinking_slider().as_ref()));
 				}
 			},
-			"sessions" if self.agent.can_list() || self.session.index.is_some() => {
+			"resume" if !arg.is_empty() || !self.resume_alias() => return false,
+			"sessions" | "resume" if self.agent.can_list() || self.session.index.is_some() => {
 				let current = self.session.id.as_ref().map(|s| s.0.to_string());
 				let picker = Picker::sessions(current.as_deref())
 					.scoped(overlay::Scope::Here)
@@ -136,7 +143,7 @@ impl App {
 				self.session.scope = overlay::Scope::Here;
 				self.fetch_sessions(None);
 			},
-			"new" => {
+			"new" | "clear" if name == "new" || arg.is_empty() && !self.advertises("clear") => {
 				if self.prompts.turn.is_some() {
 					self.cancel_turn(ui);
 				}
@@ -149,6 +156,7 @@ impl App {
 				);
 			},
 			"fork" => self.fork(),
+			"btw" if self.antigravity() => self.ask_aside(arg),
 			"rewind" => self.open_rewind(),
 			"log" => {
 				let (messages, log_view) = match (&self.agent.client, &self.agent.last_run) {
@@ -208,56 +216,75 @@ impl App {
 	}
 
 	/// The local commands this agent supports.
-	fn local_commands(&self) -> Vec<(String, String)> {
+	fn local_commands(&self) -> Vec<Command> {
 		let list = self.agent.can_list() || self.session.index.is_some();
 		let fork = self.agent.can_fork() && self.launch.fork.is_some();
 		let logout = self.agent.can_logout();
 		let news = self.has_news();
+		let btw = self.antigravity() && self.agent.can_fork();
 		COMMANDS
 			.iter()
-			.filter(|(name, _)| match *name {
+			.filter(|(name, ..)| match *name {
 				"sessions" => list,
+				"resume" => list && self.resume_alias(),
 				"fork" => fork,
+				"btw" => btw,
 				"logout" => logout,
 				"changelog" => news,
+				"clear" => !self.advertises("clear"),
 				_ => true,
 			})
-			.map(|(n, d)| ((*n).to_owned(), stencil_i18n::tr!(d).into_owned()))
+			.map(|(name, about, icon)| Command {
+				name: (*name).to_owned(),
+				about: stencil_i18n::tr!(about).into_owned(),
+				icon,
+			})
 			.collect()
 	}
 
-	/// Whether `/changelog` is the chat's: the agent publishes release notes
-	/// and has no command of that name itself.
-	fn has_news(&self) -> bool {
-		self.launch.agent.news().is_some()
-			&& !self
-				.transcript
-				.session
-				.commands
-				.iter()
-				.any(|c| c.name == "changelog")
-	}
-
-	/// The agent's commands a typed `/name` reaches: those named like one of
-	/// the chat's own run the chat's, except `/changelog`
-	/// ([`App::has_news`]).
-	fn agent_commands(&self) -> Vec<(String, String)> {
+	/// Whether the agent advertises `name`.
+	fn advertises(&self, name: &str) -> bool {
 		self
 			.transcript
 			.session
 			.commands
 			.iter()
-			.filter(|c| {
-				!COMMANDS
-					.iter()
-					.any(|(name, _)| *name == c.name && *name != "changelog")
+			.any(|c| c.name == name)
+	}
+
+	/// Claude Code rejects a bare `/resume`. Offer the picker only for
+	/// that adapter and only while it has no command of its own.
+	fn resume_alias(&self) -> bool {
+		self.launch.agent.id == CLAUDE && !self.advertises("resume")
+	}
+
+	/// Whether `/changelog` is the chat's: the agent publishes release notes
+	/// and has no command of that name itself.
+	fn has_news(&self) -> bool {
+		self.launch.agent.news().is_some() && !self.advertises("changelog")
+	}
+
+	/// The agent's commands a typed `/name` reaches: those named like one of
+	/// the chat's own run the chat's, except `/changelog`, an agent's own
+	/// `/clear` or `/resume` ([`App::has_news`], [`App::advertises`]) and, but
+	/// for Antigravity, `/btw`.
+	fn agent_commands(&self) -> Vec<Command> {
+		self
+			.transcript
+			.session
+			.commands
+			.iter()
+			.filter(|c| match c.name.as_str() {
+				"changelog" | "clear" | "resume" => true,
+				"btw" => !self.antigravity(),
+				theirs => !COMMANDS.iter().any(|(name, ..)| *name == theirs),
 			})
-			.map(|c| (c.name.clone(), c.description.clone()))
+			.map(|c| Command { name: c.name.clone(), about: c.description.clone(), icon: "action" })
 			.collect()
 	}
 
 	/// Local and agent commands, for completion.
-	pub(super) fn all_commands(&self) -> Vec<(String, String)> {
+	pub(super) fn all_commands(&self) -> Vec<Command> {
 		let mut commands = self.local_commands();
 		commands.extend(self.agent_commands());
 		commands
@@ -366,6 +393,19 @@ impl App {
 		effort.and_then(Level::of)
 	}
 
+	/// Feeds updated config options to an open `/config` picker so its rows
+	/// and sub-pickers stay current.
+	pub(super) fn refresh_config_overlay(&mut self) {
+		if !self.overlays.contains(picker::CONFIG) {
+			return;
+		}
+		let options = self.transcript.session.config.clone();
+		let level = self.thinking_slider();
+		self
+			.overlays
+			.feed(picker::CONFIG, Feed::Config { options, level });
+	}
+
 	/// The model switcher over the `category: model` option's values, else
 	/// the legacy `models` state's, with its thinking slider.
 	pub(super) fn open_model(&mut self) {
@@ -439,7 +479,7 @@ impl App {
 	/// Steps the select option of `category` to its next value.
 	fn cycle_option(&mut self, category: &acp::SessionConfigOptionCategory) {
 		if let Some((id, value)) = next_value(&self.transcript.session.config, category) {
-			self.set_config(id, acp::SessionConfigOptionValue::value_id(value));
+			self.set_config(id, acp::SessionConfigOptionValue::value_id(value), By::User);
 		}
 	}
 }

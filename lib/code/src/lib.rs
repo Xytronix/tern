@@ -157,7 +157,7 @@ use stencil_ui::{
 	Atom as ClassAtom, EditCommand, EditContext, Modifiers, NodeId, PointerButton, ScrollGlide,
 	Sheet, TimerId, WheelScroll, css::Value, gfx, sheet, ui,
 };
-pub use stencil_vim::{ExCommand as VimExCommand, VimMode, VimStatus};
+pub use stencil_vim::{ExCommand as VimExCommand, VimMode, VimStatus, vimrc::Vimrc};
 
 pub use self::{
 	atom::{Atom, AtomKind},
@@ -168,7 +168,7 @@ pub use self::{
 	find::{FindAction, FindBar},
 	ghost::{Advance as GhostAdvance, GhostText},
 	host::{
-		AtomHover, CodeAction, CodeData, CodeHandle, CodePolicy, CodeSource, DocMut, Feel,
+		AtomHover, CodeAction, CodeData, CodeHandle, CodePolicy, CodeSource, DocMut, Feel, LineRange,
 		MenuContext, OpenTarget, Undoable, chord_keys,
 	},
 	inlay::{CodeHover, InlayHint, InlayKind, InlayTooltip},
@@ -177,7 +177,7 @@ pub use self::{
 	paint::{COPIED_MS, FLASH_MS, Metrics},
 	settings::{LineNumberMode, WhitespaceMode},
 	snippet::{DateVars, SnippetDef, SnippetEnv, SnippetSession},
-	wrap::WrapMode,
+	wrap::{WrapIndent, WrapMode},
 };
 
 /// Runs text-system editing command `cmd` in code view `code`.
@@ -344,19 +344,19 @@ enum DragMode {
 /// Background wrap measurement: row counts for unmeasured lines.
 struct Measure {
 	/// The text.
-	text:  Rope,
+	text:   Rope,
 	/// Lines to measure, in order.
-	lines: Range<usize>,
+	lines:  Range<usize>,
 	/// The next line.
-	next:  usize,
+	next:   usize,
 	/// Wrap width (cells).
-	width: u32,
+	width:  u32,
 	/// Tab width.
-	tab:   u32,
-	/// `key: value` rows hang under the value.
-	hang:  bool,
+	tab:    u32,
+	/// Where continuation rows start on the grid.
+	indent: WrapIndent,
 	/// Where rows may break.
-	mode:  WrapMode,
+	mode:   WrapMode,
 }
 
 impl Task for Measure {
@@ -368,7 +368,7 @@ impl Task for Measure {
 			// Long lines too: their row starts come from `LongRows` once shown,
 			// but their counts make the height wherever they are.
 			let line = self.text.line(self.next);
-			let n = wrap::rows(&line, self.width, self.tab, self.hang, self.mode, |_| {});
+			let n = wrap::rows(&line, self.width, self.tab, self.indent, self.mode, |_| {});
 			batch.push(n);
 			self.next += 1;
 			if batch.len() == 64 {
@@ -388,17 +388,17 @@ impl Task for Measure {
 /// Background row starts of one long wrapped line.
 struct LongRows {
 	/// The line's text.
-	text:  Rope,
+	text:   Rope,
 	/// The line.
-	line:  usize,
+	line:   usize,
 	/// Wrap width (cells).
-	width: u32,
+	width:  u32,
 	/// Tab width.
-	tab:   u32,
-	/// `key: value` rows hang under the value.
-	hang:  bool,
+	tab:    u32,
+	/// Where continuation rows start on the grid.
+	indent: WrapIndent,
 	/// Where rows may break.
-	mode:  WrapMode,
+	mode:   WrapMode,
 }
 
 impl Task for LongRows {
@@ -408,7 +408,7 @@ impl Task for LongRows {
 		let s = self.text.line(self.line);
 		let _span = tracing::trace_span!("wrap_long_line", bytes = s.len()).entered();
 		let mut starts = Vec::new();
-		wrap::rows(&s, self.width, self.tab, self.hang, self.mode, |r| starts.push(r));
+		wrap::rows(&s, self.width, self.tab, self.indent, self.mode, |r| starts.push(r));
 		out.push((self.line, starts));
 		true
 	}
@@ -625,8 +625,8 @@ struct Scroll {
 	glide:          ScrollGlide,
 	/// The byte the glide centers.
 	glide_at:       usize,
-	/// A caret reveal asked before the cell was measured (a goto with the
-	/// open): the primary caret is revealed at the first layout (true:
+	/// A caret reveal asked before the first layout (a goto with the open):
+	/// the primary caret is revealed once the view has its box (true:
 	/// centered).
 	reveal_due:     Option<bool>,
 	/// A [`CodeView::place`] asked before the cell was measured (a restored
@@ -1075,7 +1075,7 @@ fn language_name(grammar: &Grammar) -> Option<String> {
 /// Applies `changes` to the document of the code view at `root` as one undo
 /// group (e.g. hunk revert, formatting): the view's selections map through it,
 /// the view follows, and [`CodeAction::Edited`] /
-/// [`CodeAction::SelectionChanged`] emit from `root`.
+/// [`CodeAction::SelectionSynced`] emit from `root`.
 pub fn apply_changes(
 	doc: &mut stencil_ui::Document,
 	root: NodeId,
@@ -1089,6 +1089,6 @@ pub fn apply_changes(
 		let tx = Transaction { changes, before, after, kind, at_ms: now };
 		view.apply(ui, data, &tx);
 		out.push(CodeAction::Edited(tx));
-		out.push(CodeAction::SelectionChanged);
+		out.push(CodeAction::SelectionSynced);
 	});
 }

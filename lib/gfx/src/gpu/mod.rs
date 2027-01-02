@@ -71,6 +71,14 @@ pub mod cache;
 #[cfg(any(target_os = "linux", target_os = "android", windows, test))]
 mod either;
 mod faults;
+#[cfg(any(
+	target_os = "linux",
+	target_os = "android",
+	windows,
+	target_os = "macos",
+	target_os = "ios"
+))]
+mod kept;
 #[cfg(any(target_os = "linux", test))]
 mod present_watch;
 #[cfg(target_os = "linux")]
@@ -213,6 +221,28 @@ impl<B: Backend> Adapter<B> {
 	}
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl Device {
+	/// [`vulkan::Device::stall_frees`]; `None` on OpenGL.
+	pub(crate) fn stall_frees(&self) -> Option<flume::Sender<()>> {
+		match self.0.raw.either() {
+			Either::A(device) => Some(device.stall_frees()),
+			Either::B(_) => None,
+		}
+	}
+
+	/// [`vulkan::Device::stall`]; whether the device is a Vulkan one.
+	pub(crate) fn stall(&self, stalled: bool) -> bool {
+		match self.0.raw.either() {
+			Either::A(device) => {
+				device.stall(stalled);
+				true
+			},
+			Either::B(_) => false,
+		}
+	}
+}
+
 #[cfg(target_os = "linux")]
 impl Adapter {
 	/// The Vulkan adapters [`Self::list`] lists first.
@@ -297,17 +327,26 @@ impl Device<Native> {
 		};
 		Texture { raw, format: Format::Bgra8, size, layers: None, samples: 1, uses: Uses::SAMPLED }
 	}
+}
 
-	/// The serial of the last command buffer committed, counting from 1 in
-	/// the order they were (0: none yet).
-	pub(crate) fn committed(&self) -> u64 {
-		self.0.raw.committed()
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl Texture {
+	/// Lets the system take its memory whenever it runs short (`volatile`),
+	/// or keeps it from then on; no GPU work uses it meanwhile. Whether its
+	/// texels are still there.
+	pub(crate) fn set_volatile(&self, volatile: bool) -> bool {
+		self
+			.raw
+			.as_ref()
+			.is_none_or(|raw| metal::Device::set_volatile(raw, volatile))
 	}
 
-	/// The highest serial ([`Self::committed`]) up to which every command
-	/// buffer completed: the GPU runs nothing committed by then any more.
-	pub(crate) fn completed(&self) -> u64 {
-		self.0.raw.completed()
+	/// Takes its memory as the system does from a volatile one.
+	#[cfg(test)]
+	pub(crate) fn purge(&self) {
+		if let Some(raw) = &self.raw {
+			metal::Device::purge(raw);
+		}
 	}
 }
 
@@ -315,8 +354,39 @@ impl Device<Native> {
 const fn readback_len<B: Backend>(texture: &Texture<B>, rect: [u32; 4]) -> usize {
 	rect[2] as usize * rect[3] as usize * texture.format.texel_bytes() as usize
 }
+#[cfg(windows)]
+impl Device<Native> {
+	/// Wakes an idle window when Direct3D reports device removal. `wake`
+	/// must only post to the host. Dropping it unsubscribes the window.
+	pub fn on_d3d11_loss(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
+		if let Some(device) = self.0.raw.a() {
+			device.on_loss(wake);
+		}
+	}
+
+	/// Whether Direct3D stopped accepting work, without calling the driver.
+	/// Its removal report is complete only once [`Self::lost_reason`] is set.
+	#[must_use]
+	pub fn d3d11_stopped(&self) -> bool {
+		self.0.raw.a().is_some_and(d3d11::Device::gone)
+	}
+}
 
 impl<B: Backend> Device<B> {
+	/// The serial of the last submission, counting from 1 in the order they
+	/// were made (0: none yet, or the backend counts none because no write
+	/// waits for the GPU).
+	pub(crate) fn committed(&self) -> u64 {
+		self.0.raw.committed()
+	}
+
+	/// The highest serial ([`Self::committed`]) up to which every submission
+	/// completed: the GPU runs nothing submitted by then any more. Never
+	/// blocks.
+	pub(crate) fn completed(&self) -> u64 {
+		self.0.raw.completed()
+	}
+
 	/// Whether these handles share resources, even on different queues.
 	pub(crate) fn same_device(&self, other: &Self) -> bool {
 		Arc::ptr_eq(self.faults(), other.faults())
@@ -602,12 +672,21 @@ impl<B: Backend> Device<B> {
 	/// where building at once would only make them wait for each other.
 	#[must_use]
 	pub fn pipelines<const N: usize>(&self, descs: [PipelineDesc<'_, B>; N]) -> [Pipeline<B>; N] {
+		let mut built = [const { None }; N];
+		self.pipelines_into(&descs, &mut built);
+		built.map(|built| built.expect("a pipeline per description"))
+	}
+
+	/// [`Self::pipelines`] of a number known only at run time, each into its
+	/// slot of `built`.
+	pub fn pipelines_into(&self, descs: &[PipelineDesc<'_, B>], built: &mut [Option<Pipeline<B>>]) {
+		debug_assert_eq!(descs.len(), built.len());
 		#[cfg(native)]
 		{
 			use stencil_thread::Qos;
 
-			let parallel = self.0.caps.parallel_pipelines && N > 1;
-			if <B::Device as backend::Device<B>>::PREFETCHES && N > 1 {
+			let parallel = self.0.caps.parallel_pipelines && descs.len() > 1;
+			if <B::Device as backend::Device<B>>::PREFETCHES && descs.len() > 1 {
 				let prefetch = |desc: &PipelineDesc<'_, B>| {
 					if desc.buffers.len() <= MAX_VERTEX_BUFFERS
 						&& let Some(raw) = Self::raw_pipeline(desc)
@@ -616,24 +695,25 @@ impl<B: Backend> Device<B> {
 					}
 				};
 				if parallel {
-					stencil_thread::fan_out(Qos::Interactive, &descs, prefetch);
+					stencil_thread::fan_out(Qos::Interactive, descs, prefetch);
 				} else {
 					descs.iter().for_each(prefetch);
 				}
 			}
 			if parallel {
-				let mut built: [Option<Pipeline<B>>; N] = [const { None }; N];
 				stencil_thread::fan_out(
 					Qos::Interactive,
-					built.iter_mut().zip(&descs),
+					built.iter_mut().zip(descs),
 					|(slot, desc)| {
 						*slot = Some(self.pipeline(desc));
 					},
 				);
-				return built.map(|built| built.expect("fan_out builds every pipeline"));
+				return;
 			}
 		}
-		descs.map(|desc| self.pipeline(&desc))
+		for (slot, desc) in built.iter_mut().zip(descs) {
+			*slot = Some(self.pipeline(desc));
+		}
 	}
 
 	/// The resources of `layout`'s group `group`: one of `binds` per entry,
@@ -824,9 +904,9 @@ impl<B: Backend> Device<B> {
 		self.0.raw.finish_background();
 	}
 
-	/// Whether the device is gone: its driver removed or reset it (a hang
-	/// past the system's watchdog, a driver update or crash, the GPU going
-	/// away). Nothing draws on it any more.
+	/// Whether the device is known to be gone: its driver removed or reset it
+	/// (a hang past the system's watchdog, a driver update or crash, the GPU
+	/// going away). Nothing draws on it any more. Never waits for the driver.
 	#[must_use]
 	pub fn lost(&self) -> bool {
 		self.0.raw.lost()
@@ -1323,9 +1403,13 @@ impl<B: Backend> Commands<B> {
 	}
 }
 
+/// Disjoint scissors for a retained drawable, bounded to the inline capacity.
+#[cfg(target_os = "macos")]
+pub(crate) type Repair = smallvec::SmallVec<[[u32; 4]; 8]>;
+
 /// The part of `rect` inside `bounds` (both `[x, y, width, height]`); zero
 /// width or height when none is.
-fn clip(rect: [u32; 4], bounds: [u32; 4]) -> [u32; 4] {
+pub(crate) fn clip(rect: [u32; 4], bounds: [u32; 4]) -> [u32; 4] {
 	let x0 = rect[0].max(bounds[0]);
 	let y0 = rect[1].max(bounds[1]);
 	let x1 = rect[0].saturating_add(rect[2]).min(bounds[0] + bounds[2]);

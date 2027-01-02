@@ -1,5 +1,268 @@
+use std::path::PathBuf;
+
+use tern_plugins::manifest;
+
 use super::*;
-use crate::{session::Session, settings::Settings};
+use crate::{
+	attention::AttentionState,
+	session::Session,
+	settings::{Settings, TabOrientation},
+};
+
+#[test]
+fn tab_items_keep_the_pressed_hosts_ids_and_retire_with_the_registration() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = Tern::new(Session::new(Settings::default(), dir.path().into(), true));
+	let local = app.session.space;
+	let host = app.session.stage_host("me@devbox").expect("host");
+	let space = app.session.new_space_on(host, Some(String::from("remote")));
+	let tab = app.session.tab().expect("remote tab");
+	let (id, pane) = (tab.id, tab.focus);
+	app.session.new_tab();
+	let second = app.session.tab().expect("second remote tab").id;
+	app.session.switch_space(local);
+	let entry = r#"
+		local tern = require("tern")
+		heard = {}
+		local function hear(info, cx)
+			local tab = info.tab
+			assert(cx.session:focused() ~= tab.pane)
+			assert(tab == info.selection[1])
+			table.insert(heard, `{info.host}|{tab.session}|{tab.id}|{tab.pane}`)
+			if #info.selection > 1 then
+				table.insert(heard, tostring(info.selection[2].id))
+			end
+		end
+		local add = tern.chrome.tab_item
+		assert(not pcall(add, { id = "bad id", title = "Invalid", run = hear }))
+		add({ id = "test", title = "Old", run = error })
+		add({ id = "hidden", title = "Broken", available = function() error("no") end, run = hear })
+		add({ id = "fail", title = "Fail", run = function() error("failed") end })
+		add({ id = "test", title = "New", run = hear })
+	"#;
+	load_entry(&mut app, dir.path(), "probe", entry);
+	let items = app.plugins.tab_items(&app.session, id, &[second, id]);
+	assert_eq!(items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["New", "Fail"]);
+	items[1].action.run(&mut app);
+	items[0].action.run(&mut app);
+	let name = &app.session.host(host).expect("remote").name;
+	assert_eq!(plugin_strings(&app, "heard"), [
+		format!("{name}|{}|{}|{}", lua_id(space), lua_id(id), lua_id(pane)),
+		lua_id(second).to_string()
+	]);
+	assert_eq!(app.session.space, local);
+
+	app.plugins = Window::default();
+	assert!(app.plugins.tab_items(&app.session, id, &[]).is_empty());
+	items[0].action.run(&mut app);
+	load_entry(&mut app, dir.path(), "probe", entry);
+	items[0].action.run(&mut app);
+	assert!(plugin_strings(&app, "heard").is_empty(), "old click after reload");
+	let fresh = app.plugins.tab_items(&app.session, id, &[]);
+	fresh[0].action.run(&mut app);
+	assert_eq!(plugin_strings(&app, "heard").len(), 1);
+}
+
+#[test]
+fn a_slow_tab_item_check_toasts_and_reports_its_pause_in_an_idle_window() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("budget", function(ev) table.insert(heard, ev.hook .. ":" .. ev.state) end)
+		tern.chrome.tab_item({ id = "slow", title = "Slow", run = function() end,
+			available = function() while true do end end })
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	let id = app.session.tab().expect("tab").id;
+	let frame = |app: &mut Tern, now| {
+		let _ = stencil_window::Doc::tick(app, now);
+		stencil_window::update(app, now);
+	};
+	frame(&mut app, 0.0);
+	frame(&mut app, 16.0);
+	assert!(app.plugins.tab_items(&app.session, id, &[]).is_empty());
+	frame(&mut app, 32.0);
+	assert_eq!(plugin_strings(&app, "heard"), ["available chrome.tab_item slow:paused"]);
+	assert!(
+		app.ui
+			.query_all(".toast")
+			.expect("selector")
+			.iter()
+			.any(|&n| {
+				app.ui
+					.text_content(n)
+					.contains("available chrome.tab_item slow")
+			})
+	);
+}
+
+#[test]
+fn tab_items_with_the_same_id_in_different_plugins_are_independent() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let alpha = start(
+		dir.path(),
+		"alpha",
+		r#"
+		local tern = require("tern")
+		tern.chrome.tab_item({ id = "say", title = "Alpha", run = function() error("failed") end })
+	"#,
+	);
+	let beta = start(
+		dir.path(),
+		"beta",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.chrome.tab_item({ id = "say", title = "Beta", run = function(info)
+			table.insert(heard, tostring(info.tab.id))
+		end })
+	"#,
+	);
+	let mut app = event_app(vec![alpha, beta]);
+	let id = app.session.tab().expect("tab").id;
+	let items = app.plugins.tab_items(&app.session, id, &[]);
+	assert_eq!(items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta"]);
+	items[0].action.run(&mut app);
+	items[1].action.run(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[1]), [lua_id(id).to_string()]);
+}
+
+#[test]
+fn tab_items_never_retarget_a_closed_selection_or_a_replaced_item() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = Tern::new(Session::new(Settings::default(), dir.path().into(), true));
+	app.session.new_tab();
+	let (a, b) = (app.session.tabs[0].id, app.session.tabs[1].id);
+	load_entry(
+		&mut app,
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		local function register(title)
+			tern.chrome.tab_item({ id = "say", title = title, run = function(info)
+				table.insert(heard, title .. ":" .. tostring(info.tab.id))
+			end })
+		end
+		register("Old")
+		tern.command({ id = "change", title = "Change", run = function() register("New") end })
+	"#,
+	);
+	let items = app.plugins.tab_items(&app.session, a, &[]);
+	assert!(run_action(&mut app, "plugin.probe.change"));
+	items[0].action.run(&mut app);
+	let one = app.plugins.tab_items(&app.session, a, &[]);
+	let many = app.plugins.tab_items(&app.session, b, &[a, b]);
+	app.session.move_tab_to(a, 1);
+	one[0].action.run(&mut app);
+	app.session.close_tab(1);
+	one[0].action.run(&mut app);
+	many[0].action.run(&mut app);
+
+	let before_split = app.plugins.tab_items(&app.session, b, &[]);
+	app.session.split(crate::layout::Axis::Row);
+	before_split[0].action.run(&mut app);
+	let before_move = app.plugins.tab_items(&app.session, b, &[]);
+	let other = app.session.new_space(Some(String::from("other")));
+	assert!(app.session.move_tab_to_space(b, other));
+	before_move[0].action.run(&mut app);
+	assert_eq!(plugin_strings(&app, "heard"), [format!("New:{}", lua_id(a))]);
+}
+
+/// A title function labels the row by what was pressed, as one toggle for
+/// pinning and unpinning needs; one that fails hides only its own row.
+#[test]
+fn a_menu_items_title_function_reads_what_was_pressed() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = Tern::new(Session::new(Settings::default(), dir.path().into(), true));
+	app.session.new_tab();
+	let (a, b) = (app.session.tabs[0].id, app.session.tabs[1].id);
+	load_entry(
+		&mut app,
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		local pinned = {}
+		local function noop() end
+		assert(not pcall(tern.chrome.tab_item, { id = "none", run = noop }))
+		tern.chrome.tab_item({ id = "raises", title = function() error("no") end, run = noop })
+		tern.chrome.tab_item({ id = "nil", title = noop, run = noop })
+		tern.chrome.tab_item({
+			id = "pin",
+			title = function(info) return pinned[info.tab.id] and "Unpin tab" or "Pin tab" end,
+			run = function(info) pinned[info.tab.id] = not pinned[info.tab.id] end,
+		})
+	"#,
+	);
+	let titles = |app: &Tern, id| {
+		let items = app.plugins.tab_items(&app.session, id, &[]);
+		items.into_iter().map(|i| i.title).collect::<Vec<_>>()
+	};
+	assert_eq!(titles(&app, a), ["Pin tab"]);
+	app.plugins.tab_items(&app.session, a, &[])[0]
+		.action
+		.run(&mut app);
+	assert_eq!(titles(&app, a), ["Unpin tab"]);
+	assert_eq!(titles(&app, b), ["Pin tab"]);
+}
+
+/// A session's item gets the session pressed, not the current one, and a
+/// click after that session closed does nothing.
+#[test]
+fn session_items_keep_the_pressed_session_until_it_closes() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = Tern::new(Session::new(Settings::default(), dir.path().into(), true));
+	let first = app.session.space;
+	let tab = app.session.tab().expect("tab").id;
+	let host = app.session.host(hosts::host_of(first)).expect("host");
+	let host = host.name.clone();
+	app.session.rename_space(first, "work".into());
+	app.session.set_locked(first, true);
+	let second = app.session.new_space(Some(String::from("other")));
+	load_entry(
+		&mut app,
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.chrome.tab_item({ id = "say", title = "Tab", run = error })
+		tern.chrome.session_item({
+			id = "say",
+			title = function(info) return "Say " .. info.session.name end,
+			available = function(info) return not info.session.current end,
+			run = function(info, cx)
+				local s = info.session
+				assert(cx ~= nil)
+				table.insert(heard, `{info.host}|{s.id}|{s.name}|{s.locked}|{table.concat(s.tabs, ",")}`)
+			end,
+		})
+	"#,
+	);
+	assert!(
+		app.plugins.session_items(&app.session, second).is_empty(),
+		"the current session is filtered out"
+	);
+	let items = app.plugins.session_items(&app.session, first);
+	assert_eq!(items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["Say work"]);
+	items[0].action.run(&mut app);
+	let expected = [format!("{host}|{}|work|true|{}", lua_id(first), lua_id(tab))];
+	assert_eq!(plugin_strings(&app, "heard"), expected);
+	assert_eq!(app.session.space, second);
+
+	app.session.set_locked(first, false);
+	app.session.close_space(first);
+	assert!(app.session.space_of(first).is_none());
+	items[0].action.run(&mut app);
+	assert_eq!(plugin_strings(&app, "heard"), expected, "a click after the session closed");
+}
 
 /// A Files pane button registered again under its id keeps its place
 /// with the new title and run; an unknown icon reads as `puzzle`; a
@@ -47,7 +310,7 @@ fn files_buttons_replace_by_id_and_run_with_the_panes_folder_and_selection() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -181,7 +444,7 @@ fn the_tab_title_formatter_titles_the_vertical_sidebar() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -230,7 +493,7 @@ fn start(dir: &std::path::Path, id: &str, entry: &str) -> WindowPlugin {
 	let paths = Paths { plugins: dir.to_path_buf(), data: root.join("data") };
 	WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -437,6 +700,7 @@ fn event_pressure_keeps_the_latest_state_per_pane_in_place() {
 		heard = {}
 		tern.on("title", function(ev) table.insert(heard, ev.title) end)
 		tern.on("cwd", function(ev) table.insert(heard, ev.path) end)
+		tern.on("status_changed", function(ev) table.insert(heard, ev.state) end)
 		tern.on("focus", function() table.insert(heard, "focus") end)
 		tern.on("pane_closed", function() table.insert(heard, "closed") end)
 	"#,
@@ -446,13 +710,78 @@ fn event_pressure_keeps_the_latest_state_per_pane_in_place() {
 	app.session.plugin.events.extend([
 		Event::Cwd { pane: 1, path: "old".into() },
 		Event::Title { pane: 2, title: "other".into() },
+		Event::StatusChanged { pane: 1, state: AttentionState::Working },
 		Event::Focus { pane: 1, tab: 1 },
+		Event::StatusChanged { pane: 1, state: AttentionState::Waiting },
 		Event::Cwd { pane: 1, path: "new".into() },
 		Event::Title { pane: 1, title: "last".into() },
 		Event::PaneClosed { pane: 1 },
 	]);
 	let _ = poll(&mut app);
-	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["other", "focus", "new", "last", "closed"]);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), [
+		"other",
+		"focus",
+		"waiting_input",
+		"new",
+		"last",
+		"closed"
+	]);
+}
+
+/// A plugin that reads the panes, then follows `status_changed`, hears
+/// every state a program goes through, and the panes read the same after.
+#[test]
+fn a_panes_status_reads_as_status_changed_told_it() {
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		local function name(s) return if s then s.state .. ":" .. tostring(s.outcome) else "none" end
+		tern.on("status_changed", function(ev, cx)
+			table.insert(heard, name(ev) .. " " .. name(cx.session:pane(ev.pane).status))
+		end)
+		tern.on("focus", function(_, cx)
+			for _, p in cx.session:panes() do table.insert(heard, p.kind .. " " .. name(p.status)) end
+		end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	let pane = app.session.focus_id().expect("a pane");
+	let feed = stencil_term::Inbox::new();
+	let screen = stencil_term::Screen::new(80, 24);
+	app.session.pane_mut(pane).expect("the pane").term =
+		Some(stencil_term::Terminal::remote(screen, crate::session::tests::Played, &feed));
+	let mut told = |output: &str| {
+		feed.push(output.as_bytes());
+		app.session.poll();
+		app.session
+			.plugin
+			.events
+			.retain(|event| matches!(event, Event::StatusChanged { .. }));
+		app.session
+			.plugin
+			.events
+			.push(Event::Focus { pane, tab: 1 });
+		let _ = poll(&mut app);
+		let plugin = &app.plugins.registry.plugins[0];
+		let all = heard(plugin);
+		plugin.vm.lua().load("heard = {}").exec().unwrap();
+		all
+	};
+	assert_eq!(told(""), ["terminal idle:nil"]);
+	assert_eq!(told("\x1b]7501;state=blocked\x07"), [
+		"waiting_input:nil waiting_input:nil",
+		"terminal waiting_input:nil"
+	]);
+	assert_eq!(told("\x1b]7501;state=working\x07\x1b]7501;state=done\x07"), [
+		"working:nil idle:done",
+		"idle:done idle:done",
+		"terminal idle:done"
+	]);
+	assert_eq!(told("\x1b]7501;state=error\x07"), ["idle:error idle:error", "terminal idle:error"]);
 }
 
 #[test]
@@ -718,7 +1047,7 @@ fn a_canvas_split_let_go_of_keeps_its_shares_and_tells_its_owner() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -1088,7 +1417,7 @@ fn editor_hover_reports_the_word_and_takes_one_reply_until_the_text_changes() {
 	let paths = Paths { plugins: dir.path().to_path_buf(), data: dir.path().join("data") };
 	let plugin = WindowPlugin::start(
 		&package,
-		"window.luau",
+		Sources::read(&package, "window.luau", &paths).expect("the entry reads"),
 		&paths,
 		"test",
 		stencil_thread::Wake::Noop,
@@ -1133,7 +1462,7 @@ fn editor_hover_reports_the_word_and_takes_one_reply_until_the_text_changes() {
 		host: String::from("local"),
 		path: String::from("/src/main.rs"),
 		uri: String::from("file:///src/main.rs"),
-		language: Some("rust"),
+		language: Some("rust".to_owned()),
 		revision: text.borrow().version,
 		byte: 11 + 4 + 1 + 2,
 		position: (1, 5),
@@ -1196,9 +1525,8 @@ fn ui_entry_styles_install_with_the_package_sheet() {
 		&mut app,
 		&mut window,
 		&package,
+		Some(Half::read(&package, &paths)),
 		&paths,
-		&manifest::Switches::default(),
-		&stencil_thread::Wake::Noop,
 		&mut toasts,
 	);
 	let sheets = app.ui.sheets();
@@ -1272,6 +1600,71 @@ fn idle_layout_events(action: &str, timer: bool) -> Vec<String> {
 	assert!(plugin.vm.lua().globals().get::<bool>("ran").unwrap());
 	assert!(app.wakes.plugin_wake.is_none(), "the window should be idle again");
 	heard(plugin)
+}
+
+#[test]
+fn listing_panes_does_not_stall_remote_prompt_updates() {
+	use std::time::Duration;
+
+	use bytes::Bytes;
+	use stencil_term::{Config, Inbox, Screen, Terminal};
+	use stencil_thread::Wake;
+
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		tern.command({id = "inspect", title = "Inspect", run = function(cx)
+			at_prompt = cx.session:panes()[1].at_prompt
+		end})
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+
+	let (sent, received) = flume::bounded(1);
+	let inbox = Inbox::with_on_consumed(move |bytes, _| {
+		if bytes != 0 {
+			let _ = sent.try_send(bytes);
+		}
+	});
+	let screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+	let mut term = Terminal::remote(screen, crate::session::tests::Played, &inbox);
+	term.parse_in_background(Wake::Noop);
+	let id = app.session.focus_id().unwrap();
+	app.session.pane_mut(id).unwrap().term = Some(term);
+
+	let inspect = |app: &mut Tern| {
+		assert!(run_action(app, "plugin.probe.inspect"));
+		app.plugins.registry.plugins[0]
+			.vm
+			.lua()
+			.globals()
+			.get::<bool>("at_prompt")
+			.unwrap()
+	};
+	assert!(!inspect(&mut app));
+	for (output, ready) in [
+		(&b"$ "[..], true),
+		(&b"\r"[..], false),
+		(&b"\x1b[3G"[..], true),
+		(&b"\x1b[?25l"[..], false),
+		(&b"\x1b[?25h"[..], true),
+		(&b"\x1b[2;5H"[..], false),
+		(&b"\x1b_tsp;o;{\"id\":\"app\",\"mode\":\"screen\"}\x1b\\"[..], true),
+		(&b"\x1b_tsp;x;{\"id\":\"app\"}\x1b\\"[..], false),
+	] {
+		// Don't release screens between queries: a plugin listing panes must
+		// leave the parser free to consume and publish the very next update.
+		inbox.push_output(Bytes::from_static(output), 1);
+		assert_eq!(
+			received.recv_timeout(Duration::from_secs(2)),
+			Ok(1),
+			"listing panes prevented the remote parser from consuming output",
+		);
+		assert_eq!(inspect(&mut app), ready, "after {output:?}");
+	}
 }
 
 #[test]
@@ -1391,6 +1784,165 @@ fn a_queued_event_drains_and_returns_to_idle_without_listeners() {
 		frames.frame(&mut app);
 		assert!(app.wakes.plugin_wake.is_none(), "an idle window stays idle (live={live})");
 	}
+}
+
+/// `window_start` may message a host half (`cx.hosts:send`), so it waits for
+/// the ones this window is still loading.
+#[test]
+fn window_start_waits_for_the_host_halves_loading_here() {
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("window_start", function() table.insert(heard, "started") end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	app.plugins.registry.settled = false;
+	let loading = app.session.hold_local_plugins();
+	app.session.set_wake(stencil_thread::Wake::Noop);
+	let frame = |app: &mut Tern, t| {
+		app.session.waker().wake();
+		let _ = stencil_window::Doc::tick(app, t);
+		stencil_window::update(app, t);
+	};
+	frame(&mut app, 16.0);
+	assert!(heard(&app.plugins.registry.plugins[0]).is_empty(), "started before the host halves");
+	drop(loading);
+	frame(&mut app, 32.0);
+	frame(&mut app, 48.0);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["started"]);
+}
+
+/// A program that exits without a final shell integration mark.
+struct Exited(i32);
+
+impl stencil_term::Link for Exited {
+	fn write(&mut self, _: &[u8]) {}
+
+	fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+	fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+	fn exit_status(&mut self) -> Option<i32> {
+		Some(self.0)
+	}
+
+	fn clear(&mut self) {}
+}
+
+#[test]
+fn pane_exited_reaches_an_idle_window_once_before_any_close() {
+	use stencil_term::{Inbox, Screen, Terminal};
+
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("pane_exited", function(ev)
+			table.insert(heard, string.format("%d exited %d", ev.pane, ev.status))
+		end)
+		tern.on("pane_closed", function(ev)
+			table.insert(heard, string.format("%d closed", ev.pane))
+		end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	let kept = app.session.focus_id().unwrap();
+	app.session.new_tab();
+	let closed = app.session.focus_id().unwrap();
+	let frame = |app: &mut Tern, t| {
+		let _ = stencil_window::Doc::tick(app, t);
+		stencil_window::update(app, t);
+	};
+	frame(&mut app, 16.0);
+	let exit = |app: &mut Tern, pane, status, t| {
+		app.session.pane_mut(pane).unwrap().term =
+			Some(Terminal::remote(Screen::new(80, 24), Exited(status), &Inbox::new()));
+		// A terminal wakes the session, not the plugin runtime.
+		app.session.waker().wake();
+		frame(app, t);
+	};
+	exit(&mut app, kept, 7, 32.0);
+	assert_eq!(app.session.pane(kept).unwrap().exited, Some(7));
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), [format!("{kept} exited 7")]);
+	exit(&mut app, closed, 0, 48.0);
+	app.session.waker().wake();
+	frame(&mut app, 64.0);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), [
+		format!("{kept} exited 7"),
+		format!("{closed} exited 0"),
+		format!("{closed} closed"),
+	]);
+}
+
+#[test]
+fn pane_alert_changed_tells_an_idle_window_only_when_the_mark_changes() {
+	use crate::session::Alert;
+
+	let dir = tempfile::tempdir().unwrap();
+	let probe = start(
+		dir.path(),
+		"probe",
+		r#"
+		local tern = require("tern")
+		heard = {}
+		tern.on("pane_alert_changed", function(ev, cx)
+			local pane = cx.session:pane(ev.pane)
+			table.insert(heard, string.format("%d %s %s", ev.pane, tostring(ev.alert), tostring(pane.alert)))
+		end)
+	"#,
+	);
+	let mut app = event_app(vec![probe]);
+	let id = app.session.focus_id().unwrap();
+	app.session.new_tab();
+	let mut t = 0.0;
+	let mut frame = |app: &mut Tern| {
+		t += 16.0;
+		let _ = stencil_window::Doc::tick(app, t);
+		stencil_window::update(app, t);
+		let plugin = &app.plugins.registry.plugins[0];
+		let events = heard(plugin);
+		plugin
+			.vm
+			.lua()
+			.globals()
+			.get::<Table>("heard")
+			.unwrap()
+			.clear()
+			.unwrap();
+		events
+	};
+	let on = format!("{id} true true");
+	let off = format!("{id} false false");
+	assert!(frame(&mut app).is_empty());
+	app.session.record(id, Alert::Bell, String::new());
+	assert_eq!(frame(&mut app), [on.as_str()]);
+	app.session.record(id, Alert::Bell, String::new());
+	app.session.record(id, Alert::Done(0), String::new());
+	let done = app.session.inbox.entries()[0].seq;
+	app.session.dismiss_entry(done);
+	assert!(frame(&mut app).is_empty(), "the bell is still unread");
+
+	let bell = app.session.inbox.entries()[0].seq;
+	let taken = app.session.take_entries(&[bell]);
+	assert_eq!(frame(&mut app), [off.as_str()]);
+	app.session.restore_entries(taken);
+	assert_eq!(frame(&mut app), [on.as_str()]);
+	app.session.clear_inbox();
+	app.session.clear_inbox();
+	assert_eq!(frame(&mut app), [off.as_str()]);
+
+	app.session.record(id, Alert::Bell, String::new());
+	assert_eq!(frame(&mut app), [on]);
+	assert!(app.session.clear_alert(id));
+	assert_eq!(frame(&mut app), [off]);
 }
 
 /// Zoom on, then off, tells `zoom_changed` each time with the tab; a
@@ -1831,6 +2383,94 @@ fn refresh(app: &mut Tern, root: &Place) {
 	app.poll();
 }
 
+/// A plugin noting where the tabs are at every `settings_changed`.
+const SETTINGS_PROBE: &str = r#"
+	heard = {}
+	tern.on("settings_changed", function(ev, cx)
+		assert(next(ev) == nil)
+		table.insert(heard, cx.settings:get("tabs"))
+	end)
+"#;
+
+/// Renders, then hands out what that queued.
+fn show(app: &mut Tern) {
+	app.render();
+	poll(app);
+}
+
+#[test]
+fn settings_tell_plugins_once_per_batch_of_changes() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = event_app(vec![start(dir.path(), "probe", SETTINGS_PROBE)]);
+	app.session.settings.tabs = TabOrientation::Horizontal;
+	show(&mut app);
+	show(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), [""; 0], "the start is no change");
+
+	app.session.set_tab_orientation(TabOrientation::Vertical);
+	app.session.toggle_copy_on_select();
+	show(&mut app);
+	show(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["Vertical"]);
+
+	app.session.save_settings();
+	show(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["Vertical"], "a save of the same");
+
+	app.session.set_tab_orientation(TabOrientation::Horizontal);
+	app.session.set_tab_orientation(TabOrientation::Vertical);
+	show(&mut app);
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["Vertical"], "changed and put back");
+}
+
+/// A handler that saves a preference hears of it once more, then rests.
+#[test]
+fn a_plugin_hears_the_settings_it_saves() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let entry = r#"
+		heard = {}
+		tern.on("settings_changed", function(_, cx)
+			table.insert(heard, cx.settings:get("tabs"))
+			cx.settings:set("tabs", "Horizontal")
+		end)
+	"#;
+	let mut app = event_app(vec![start(dir.path(), "probe", entry)]);
+	app.session.settings.tabs = TabOrientation::Horizontal;
+	show(&mut app);
+	app.session.set_tab_orientation(TabOrientation::Vertical);
+	for _ in 0..4 {
+		show(&mut app);
+	}
+	assert_eq!(heard(&app.plugins.registry.plugins[0]), ["Vertical", "Horizontal"]);
+}
+
+/// Saving a preference renders without a session wake: the render itself
+/// has to bring the next poll.
+#[test]
+fn a_render_wakes_the_plugins_for_changed_settings_only() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let mut app = event_app(vec![start(dir.path(), "probe", SETTINGS_PROBE)]);
+	poll(&mut app);
+	app.render();
+	app.ui.drain_work();
+	app.drain_deferred();
+	let before = heard(&app.plugins.registry.plugins[0]).len();
+	app.render();
+	app.ui.drain_work();
+	app.drain_deferred();
+	assert_eq!(heard(&app.plugins.registry.plugins[0]).len(), before, "nothing changed");
+
+	let next = match app.session.settings.tabs {
+		TabOrientation::Horizontal => TabOrientation::Vertical,
+		TabOrientation::Vertical => TabOrientation::Horizontal,
+	};
+	app.session.settings.tabs = next;
+	app.render();
+	app.ui.drain_work();
+	app.drain_deferred();
+	assert_eq!(heard(&app.plugins.registry.plugins[0]).len(), before + 1);
+}
+
 /// A plugin noting the root of every `git_changed`.
 const GIT_PROBE: &str = r#"
 	heard = {}
@@ -1960,4 +2600,47 @@ fn repositories_are_not_compared_while_no_plugin_listens() {
 	std::fs::write(work.path().join("a.txt"), "two\n").expect("write");
 	refresh(&mut app, &place);
 	assert!(app.plugins.repos.is_none());
+}
+
+/// A plugin edited after the launch read it, before the window watched it.
+#[test]
+fn a_launch_picks_up_an_edit_made_before_its_watch() {
+	let dir = tempfile::tempdir().expect("tmp");
+	// SAFETY: nextest runs each test in a process of its own; nothing else
+	// reads the environment here.
+	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, dir.path()) };
+	let plugins = dir.path().join("plugins");
+	let package = plugins.join("probe");
+	std::fs::create_dir_all(&package).expect("a package");
+	std::fs::write(
+		package.join("plugin.toml"),
+		"schema = 1\nid = \"probe\"\nname = \"Probe\"\nversion = \"1\"\nwindow = \
+		 \"window.luau\"\nstyles = [\"probe.css\"]\n",
+	)
+	.expect("a manifest");
+	std::fs::write(package.join("window.luau"), "").expect("an entry");
+	let style = |color: &str| {
+		std::fs::write(package.join("probe.css"), format!("html {{ --probe: {color} }}"))
+			.expect("a sheet");
+	};
+	style("red");
+	let read = manifest::load(&plugins);
+	assert_eq!(read.packages.len(), 1, "{:?}", read.problems);
+	style("blue");
+
+	let session = Session::new(Settings::default(), dir.path().into(), false);
+	let mut app = Tern::unrendered(session, Some(read));
+	let blue = Some(stencil_color::Rgba::from_u32(0x0000ff));
+	let deadline = Instant::now() + std::time::Duration::from_secs(5);
+	loop {
+		poll(&mut app);
+		stencil_window::update(&mut app, 0.0);
+		let root = app.ui.node(app.ui.root());
+		let color = root.style().computed.var_color("--probe");
+		if color == blue {
+			break;
+		}
+		assert!(Instant::now() < deadline, "still {color:?}");
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
 }

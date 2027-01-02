@@ -75,6 +75,8 @@ use self::env::Env;
 use self::unix::Local;
 #[cfg(windows)]
 use self::windows::Local;
+#[cfg(windows)]
+pub use self::windows::front_paths;
 use crate::{
 	CellSize, Event, Key, KeyAction, KeyEvent, Mods, MouseButton, MouseEvent, RelayedBlob,
 	RelayedImage, Screen,
@@ -272,7 +274,7 @@ pub trait Link: Send {
 	fn password_input(&self) -> bool {
 		false
 	}
-	/// Asks the far end for blobs `ids` this mirror's `image` nodes name
+	/// Asks the far end for blobs `ids` this mirror's nodes name
 	/// but neither its store nor its blob cache holds
 	/// ([`Screen::take_missing_blobs`]); the far end sends those it has
 	/// ([`Inbox::push_blob`]). A link with no far end to ask ignores it.
@@ -404,6 +406,9 @@ enum Output {
 	Blob(RelayedBlob),
 	Image(RelayedImage),
 	SurfaceFrame(crate::surface::Frame),
+	/// Blobs the screen's own nodes name, to look up in the blob cache
+	/// ([`Screen::take_unread_blobs`]).
+	Unread(Vec<String>),
 }
 
 impl Inbox {
@@ -643,39 +648,48 @@ impl SurfaceClock {
 }
 
 /// The surface and status facts a window can inspect without taking a
-/// background parser's screen. `S` holds shared string fields (`app`,
-/// `live_title`).
+/// background parser's screen. `S` holds its shared string fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScreenSummary<S> {
 	/// The program named by a listening surface.
-	pub app:          Option<S>,
+	pub app:             Option<S>,
 	/// Some open surface's program listens for host events.
-	pub listening:    bool,
+	pub listening:       bool,
+	/// A listening surface or a visible cursor past column 0 on a drawn row.
+	pub at_prompt:       bool,
 	/// The active buffer has a live surface.
-	pub live:         bool,
+	pub live:            bool,
 	/// That live surface is a chat (not just one kept in history).
-	pub live_chat:    bool,
+	pub live_chat:       bool,
+	/// That live surface speaks omp's dialect ([`crate::Surface::speaks_omp`]).
+	pub live_omp:        bool,
 	/// The handle of the live surface, if any.
-	pub live_id:      Option<crate::SurfaceId>,
+	pub live_id:         Option<crate::SurfaceId>,
 	/// The title `o` gave the live surface, if any.
-	pub live_title:   Option<S>,
+	pub live_title:      Option<S>,
 	/// Whether the live surface flows inline (inline mode, or a stand-in
 	/// screen surface) and is not suspended.
-	pub live_flows:   bool,
+	pub live_flows:      bool,
 	/// The surface currently taking edits: the live surface, or the active
 	/// inline surface when hibernated with no live surface.
-	pub editing_id:   Option<crate::SurfaceId>,
+	pub editing_id:      Option<crate::SurfaceId>,
 	/// Whether the program requested paste events (`Screen::paste_events`).
-	pub paste_events: bool,
+	pub paste_events:    bool,
 	/// Only an outline of its program's screen ([`Screen::outline`]).
-	pub outline:      bool,
+	pub outline:         bool,
 	/// The running command draws its frames in the cells
 	/// ([`Screen::command_drew`]).
-	pub drew:         bool,
+	pub drew:            bool,
 	/// The newest chat, including a closed transcript, and its document epoch.
-	pub chat_doc:     Option<(crate::SurfaceId, crate::surface::EpochId)>,
+	pub chat_doc:        Option<(crate::SurfaceId, crate::surface::EpochId)>,
 	/// The state and blocker of the current status record.
-	pub status:       Option<(crate::status::State, Option<crate::status::Blocker>)>,
+	pub status:          Option<(crate::status::State, Option<crate::status::Blocker>)>,
+	/// The program reported status since the last prompt, rather than borrowing
+	/// it from progress.
+	pub status_reported: bool,
+	/// The current program report's app, inherited from an ancestor when
+	/// omitted.
+	pub status_app:      Option<S>,
 }
 
 impl<'a> ScreenSummary<&'a str> {
@@ -692,11 +706,17 @@ impl<'a> ScreenSummary<&'a str> {
 		} else {
 			live_id
 		};
+		let records = screen.status();
+		let current = records.current();
+		let status_reported = records.reported();
+		let listening = surfaces.listening();
 		Self {
 			app: surfaces.app(),
-			listening: surfaces.listening(),
+			listening,
+			at_prompt: listening || screen.cursor_on_content(),
 			live: live.is_some(),
 			live_chat: live.is_some_and(crate::Surface::chat),
+			live_omp: live.is_some_and(crate::Surface::speaks_omp),
 			live_id,
 			live_title: live.and_then(crate::Surface::title),
 			live_flows,
@@ -708,19 +728,30 @@ impl<'a> ScreenSummary<&'a str> {
 				.iter()
 				.rfind(|s| s.chat())
 				.map(|s| (s.key(), s.doc().epoch())),
-			status: screen.status().current().map(|r| (r.state, r.blocker)),
+			status: current.map(|r| (r.state, r.blocker)),
+			status_reported,
+			status_app: current
+				.filter(|_| status_reported)
+				.and_then(|r| records.app(r)),
 		}
 	}
 }
 
 #[cfg(native)]
 impl<S> ScreenSummary<S> {
-	const fn with_strings<T>(&self, app: Option<T>, live_title: Option<T>) -> ScreenSummary<T> {
+	const fn with_strings<T>(
+		&self,
+		app: Option<T>,
+		live_title: Option<T>,
+		status_app: Option<T>,
+	) -> ScreenSummary<T> {
 		ScreenSummary {
 			app,
 			listening: self.listening,
+			at_prompt: self.at_prompt,
 			live: self.live,
 			live_chat: self.live_chat,
+			live_omp: self.live_omp,
 			live_id: self.live_id,
 			live_title,
 			live_flows: self.live_flows,
@@ -730,7 +761,16 @@ impl<S> ScreenSummary<S> {
 			drew: self.drew,
 			chat_doc: self.chat_doc,
 			status: self.status,
+			status_reported: self.status_reported,
+			status_app,
 		}
+	}
+}
+
+#[cfg(native)]
+impl ScreenSummary<Arc<str>> {
+	fn borrowed(&self) -> ScreenSummary<&str> {
+		self.with_strings(self.app.as_deref(), self.live_title.as_deref(), self.status_app.as_deref())
 	}
 }
 
@@ -1295,7 +1335,13 @@ impl Terminal {
 				}
 				n != 0
 			},
-			Backend::Remote { inbox, .. } => self.state.pump(inbox, tee),
+			Backend::Remote { inbox, .. } => {
+				let unread = self.state.screen_mut().take_unread_blobs();
+				if !unread.is_empty() {
+					inbox.enqueue(Output::Unread(unread));
+				}
+				self.state.pump(inbox, tee)
+			},
 		};
 		let missing = self.state.screen_mut().take_missing_blobs();
 		if !missing.is_empty()
@@ -1310,7 +1356,7 @@ impl Terminal {
 		}
 		self.poll_history();
 		// A lens view the tick held back shows though no more output comes.
-		changed |= self.state.screen_mut().lens_fed();
+		changed |= self.state.lens_fed();
 		self.lens_at = self
 			.screen()
 			.lens_wait()
@@ -1511,14 +1557,29 @@ impl Terminal {
 		{
 			return true;
 		}
+		// A key coming up, a bare modifier or a lock types nothing: the view
+		// stays where it was scrolled to, and a question on the screen, or
+		// input held for a program to start, never hears of them.
+		if event.action == crate::KeyAction::Release || event.key.is_silent() {
+			if let Some(input) = &mut self.deferred {
+				input.write(&bytes);
+				return true;
+			}
+			if asking || self.held.is_some() {
+				return false;
+			}
+			self.send(&bytes);
+			return true;
+		}
 		self.write(&bytes);
 		true
 	}
 
 	/// Types `key` with `mods` as a press (`tern send BLOCK keys`, Carly's
 	/// keys), encoded like [`Self::key`]; a character key carries its text
-	/// unless a modifier other than Shift turns it into a shortcut. False
-	/// when it sends nothing.
+	/// unless a modifier other than Shift turns it into a shortcut. No key is
+	/// down, so a program that hears releases is told it came up at once.
+	/// False when it sends nothing.
 	pub fn press(&mut self, key: Key, mods: Mods) -> bool {
 		let shift = mods.contains(Mods::SHIFT);
 		let plain = mods
@@ -1539,14 +1600,19 @@ impl Terminal {
 			Key::Char(ch) if plain => (ch.to_string(), None),
 			_ => (String::new(), None),
 		};
-		self.key(&KeyEvent {
+		let event = KeyEvent {
 			key,
 			mods,
 			action: KeyAction::Press,
 			shifted_key,
 			base_layout_key: None,
 			text: &text,
-		})
+		};
+		if !self.key(&event) {
+			return false;
+		}
+		let _ = self.key(&KeyEvent { action: KeyAction::Release, text: "", ..event });
+		true
 	}
 
 	/// Reports `event` to the program if its mouse modes ask for it, and says
@@ -1619,6 +1685,13 @@ impl Terminal {
 		}
 		self.send(crate::mouse::encode_focus(focused));
 		true
+	}
+
+	/// Whether the program last heard, or would have, that it has the focus
+	/// ([`Self::focus`]).
+	#[must_use]
+	pub const fn focused(&self) -> bool {
+		matches!(self.focus, Some(true))
 	}
 
 	/// Reports the window's visibility to the program when it asked for
@@ -2250,7 +2323,7 @@ fn child_env(
 		env.set("TERM_PROGRAM", &program.name);
 		env.set("TERM_PROGRAM_VERSION", &program.version);
 	}
-	if cwd.is_dir() {
+	if stencil_os::path::enterable_dir(cwd) {
 		env.set("PWD", cwd);
 	}
 	#[cfg(unix)]

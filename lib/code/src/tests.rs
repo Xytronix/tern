@@ -23,8 +23,10 @@ use stencil_ui::{
 	css::{Keyword as K, Property as P},
 };
 
-use super::{CodeView, Layout, WrapMode};
-use crate::{CodeAction, CodeHandle, Document, FileMeta, Kind, limits};
+use super::{CodeView, Layout, WrapIndent, WrapMode};
+use crate::{
+	CodeAction, CodeHandle, Document, FileMeta, Kind, LineRange, limits, sticky::MAX_STICKY_LINES,
+};
 
 /// The host requests the view made since the last call.
 fn requests(app: &mut App) -> Vec<HostRequest> {
@@ -361,6 +363,111 @@ fn a_minimap_stands_between_the_text_and_the_scrollbar() {
 	}
 }
 
+/// A range of lines is selected whole, the caret at its start: centered when
+/// it fits, asked before the first layout or after, else from its first line,
+/// clear of the scopes pinned over the top. What is past the end stops at it.
+#[test]
+fn a_range_of_lines_is_selected_and_shown() {
+	range_is_shown(WrapMode::Never);
+}
+
+/// As one whose lines, and the lines over it, wrap: none is measured when it
+/// is asked for.
+#[test]
+fn a_range_of_wrapped_lines_is_selected_and_shown() {
+	range_is_shown(WrapMode::Whitespace);
+}
+
+fn range_is_shown(wrap: WrapMode) {
+	let mut text = String::new();
+	for n in 1..=200 {
+		let _ = writeln!(text, "line {n} {}", "word ".repeat(n % 30));
+	}
+	let (mut app, _) = app(&text, Layout::Block, 320.0, 600.0);
+	app.code
+		.with(&mut app.ui, |ui, view, doc| view.set_wrap(ui, doc, wrap));
+	// What is selected, and the px over it and under it in the view.
+	let mut shown = |first: u32, last: u32| {
+		app.code.with(&mut app.ui, |ui, view, doc| {
+			view.goto_lines(ui, doc, LineRange::new(first, last));
+		});
+		for _ in 0..2 {
+			let now = app.ui.now + 16.0;
+			frame(&mut app, now);
+		}
+		app.code
+			.with(&mut app.ui, |ui, view, doc| {
+				let sel = view.sels.primary();
+				assert_eq!(sel.head, sel.start(), "the caret is at its start");
+				let port = ui.rect(view.nodes.text).raw();
+				let end = doc.text.byte_to_line(sel.end().saturating_sub(1));
+				let end = doc.text.line_range(end).end;
+				let over = view.row_viewport(ui, doc, sel.start());
+				let under = view.row_viewport(ui, doc, end);
+				(
+					doc.text.text(sel.range()).into_owned(),
+					over.map(|(top, _)| top - port.y),
+					under.map(|(_, bottom)| port.y + port.h - bottom),
+				)
+			})
+			.expect("mounted")
+	};
+	let lines = |first: usize, last: usize| -> String {
+		text
+			.split_inclusive('\n')
+			.skip(first - 1)
+			.take(last - first + 1)
+			.collect()
+	};
+	for (first, last) in [(50, 52), (120, 121)] {
+		let (selected, over, under) = shown(first, last);
+		assert_eq!(selected, lines(first as usize, last as usize));
+		let (over, under) = (over.expect("its start shows"), under.expect("its end shows"));
+		assert!((over - under).abs() < 1.0, "{over} over it, {under} under it");
+	}
+	let (selected, over, under) = shown(40, 150);
+	assert_eq!(selected, lines(40, 150));
+	assert_eq!(under, None, "too tall to fit");
+	let over = over.expect("its start shows");
+	assert_eq!(shown(195, 900).0, lines(195, 200));
+	assert_eq!(shown(900, 950).0, "", "a caret at the end");
+	let row = app.code.view(&app.ui).expect("mounted").row_h() as f32;
+	let pinned = MAX_STICKY_LINES as f32 * row;
+	assert!((over - pinned).abs() < 1.0, "{over} over it, {pinned} for the pinned scopes");
+}
+
+/// A goto with the open centers its line though the view ticks ahead of its
+/// first layout, with no height yet to center in. A place asked after it is
+/// where the view opens instead.
+#[test]
+fn a_goto_ticked_ahead_of_the_first_layout_waits_for_it() {
+	let shown = |place: Option<(usize, f32)>, line: usize| {
+		let (mut app, _) = app(&"line\n".repeat(200), Layout::Block, 320.0, 600.0);
+		app.code
+			.with(&mut app.ui, |ui, view, doc| view.goto(ui, doc, 100, None));
+		app.code.tick(&mut app.ui, 0.0, true);
+		app.code.with(&mut app.ui, |ui, view, doc| {
+			if let Some((line, y)) = place {
+				view.place(ui, doc, doc.text.line_to_byte(line - 1), y);
+			}
+		});
+		frame(&mut app, 0.0);
+		frame(&mut app, 16.0);
+		app.code
+			.with(&mut app.ui, |ui, view, doc| {
+				let port = ui.rect(view.nodes.text).raw();
+				let at = doc.text.line_to_byte(line - 1);
+				let (top, bottom) = view.row_viewport(ui, doc, at).expect("the line shows");
+				(top - port.y, port.y + port.h - bottom)
+			})
+			.expect("mounted")
+	};
+	let (over, under) = shown(None, 100);
+	assert!((over - under).abs() < 1.0, "{over} over it, {under} under it");
+	let (over, _) = shown(Some((150, 40.0)), 150);
+	assert!((over - 40.0).abs() < 1.0, "{over} over it");
+}
+
 /// Every text row in the frame holds what the display map says that row
 /// holds (its bytes, first column and indent), and a caret inside it
 /// lands on it and hits back to itself.
@@ -439,6 +546,14 @@ fn rows_shown_follow_their_line_as_its_rows_are_measured() {
 		assert!(view.text.map.touch_rows(0), "the worker's row starts");
 		assert_eq!(view.text.map.line_rows(0), n, "the count held");
 		assert_rows_agree(view, doc, "measured");
+
+		view.set_wrap_indent(ui, doc, WrapIndent::None);
+		view.schedule_measure(doc);
+		pull_until(view, doc, |v| v.work.measuring.is_none() && v.work.long_rows.is_empty());
+		view.layout(ui, doc);
+		assert!(view.text.map.touch_rows(0), "continuation starts were remeasured");
+		assert_rows_agree(view, doc, "flat");
+		assert_eq!(view.text.map.row(&doc.text, 0, 1).0.indent, 0);
 	});
 }
 
@@ -493,6 +608,29 @@ fn a_view_handed_a_document_changed_since_its_last_tick_follows_it_first() {
 		view.place(ui, doc, 2, 0.0);
 		assert_eq!(view.offset(), 0.0);
 	});
+}
+
+#[test]
+fn a_held_place_follows_every_edit_of_its_document() {
+	let (app, _) = app("one two three", Layout::Block, 320.0, 200.0);
+	let doc = &mut *app.doc.borrow_mut();
+	let (caret, word) = (doc.hold(4..4), doc.hold(4..7));
+	let at = |doc: &Document, spot: &crate::document::Spot| {
+		doc.text.text(spot.range().expect("held")).into_owned()
+	};
+	// More edits than the log keeps, before the place and right at it.
+	for _ in 0..100 {
+		doc.apply_remote(&ChangeSet::insert(doc.text.len(), 0, "0"));
+	}
+	assert_eq!((caret.range(), at(doc, &word)), (Some(104..104), String::from("two")));
+	doc.apply_remote(&ChangeSet::insert(doc.text.len(), 107, "!"));
+	assert_eq!(at(doc, &word), "two");
+	doc.apply_remote(&ChangeSet::insert(doc.text.len(), 104, "x"));
+	assert_eq!(caret.range(), Some(104..104), "what is typed at a caret comes after it");
+	doc.apply_remote(&ChangeSet::delete(doc.text.len(), 50..doc.text.len()));
+	assert_eq!((caret.range(), word.range()), (Some(50..50), Some(50..50)));
+	doc.reset(Rope::from("new"));
+	assert_eq!((caret.range(), word.range()), (None, None));
 }
 
 #[test]
@@ -560,7 +698,7 @@ fn an_inline_view_of_many_long_lines_goes_idle() {
 		let (mut app, wakes) = app(&text, Layout::Inline, w, h);
 		app.code.with(&mut app.ui, |ui, view, doc| {
 			view.set_range(ui, doc, 0..doc.text.len() - 1);
-			view.set_hang(ui, doc, true);
+			view.set_wrap_indent(ui, doc, WrapIndent::Hanging);
 			view.set_wrap(ui, doc, WrapMode::Whitespace);
 			view.show(ui, doc);
 		});
@@ -751,6 +889,22 @@ mod pointer {
 		up(app, at, PointerButton::Primary, mods);
 	}
 
+	#[test]
+	fn vimrc_click_cancels_the_put_and_keeps_buffered_typing_at_the_old_caret() {
+		let mut app = vim_editor("abcd", "set clipboard=unnamedplus\ninoremap jk <Esc>");
+		let reads = vim_clipboard(&mut app);
+		frame(&mut app, 16.0);
+		vim_keys(&mut app, "p");
+		click(&mut app, (0, 2), 1, Modifiers::default());
+		assert_eq!(primary(&app), (2, 2));
+		crate::vim::clipboard_ready(&mut app.ui, reads.borrow()[0], Some("STALE".into()));
+		assert_eq!(text(&app), "abcd");
+		vim_keys(&mut app, "pij");
+		click(&mut app, (0, 0), 1, Modifiers::default());
+		assert_eq!(text(&app), "abjcd");
+		assert_eq!(primary(&app), (0, 0));
+	}
+
 	fn select(app: &mut App, anchor: usize, head: usize) {
 		app.code.with(&mut app.ui, |ui, view, doc| {
 			view.set_selections(ui, doc, Selections::single(Selection::new(anchor, head)));
@@ -853,6 +1007,78 @@ mod pointer {
 	}
 
 	#[test]
+	fn vim_insert_ctrl_c_copies_mouse_selection_on_pc_and_cancels_without_one() {
+		use stencil_ui::{Key, Keymap};
+
+		use crate::VimMode;
+
+		let mut app = mounted("alpha beta gamma\n");
+		app.code.with(&mut app.ui, |ui, view, _| {
+			view.focus(ui);
+			view.set_vim_mode(ui, true);
+		});
+		let key = |app: &mut App, c, mods| {
+			app.ui.handle_input(InputEvent::KeyDown {
+				key: Key::Char(c),
+				mods,
+				repeat: false,
+				physical: Default::default(),
+			});
+		};
+		let mode = |app: &App| app.code.view(&app.ui).unwrap().vim_status().unwrap().mode;
+		let copied = |app: &mut App| {
+			requests(app).into_iter().find_map(|request| match request {
+				HostRequest::Clipboard { text, .. } => Some(text),
+				_ => None,
+			})
+		};
+		let none = Modifiers::default();
+		let pc = Keymap::HOST == Keymap::Pc;
+		let ctrl = Modifiers { primary: pc, secondary: !pc, ..none };
+
+		click(&mut app, (0, 6), 1, none);
+		key(&mut app, 'i', none);
+		assert_eq!(mode(&app), VimMode::Insert);
+		key(&mut app, 'c', ctrl);
+		assert_eq!(mode(&app), VimMode::Normal);
+		assert_eq!(primary(&app), (5, 5), "the caret moves back on leaving Insert");
+		assert_eq!(copied(&mut app), None, "no selection must not copy the line");
+
+		key(&mut app, 'i', none);
+		down(&mut app, (0, 6), PointerButton::Primary, 1, none);
+		drag(&mut app, (0, 16));
+		up(&mut app, (0, 16), PointerButton::Primary, none);
+		assert_eq!(primary(&app), (6, 16));
+		assert_eq!(mode(&app), VimMode::Insert);
+
+		// Use the context menu's command as the baseline.
+		app.code.command(&mut app.ui, EditCommand::Copy);
+		let menu_copy = copied(&mut app);
+		assert_eq!(menu_copy.as_deref(), Some("beta gamma"));
+
+		key(&mut app, 'c', ctrl);
+		if pc {
+			assert_eq!(copied(&mut app), menu_copy, "Ctrl+C should match menu Copy");
+			assert_eq!(mode(&app), VimMode::Insert);
+			assert_eq!(primary(&app), (6, 16), "copy keeps the selection");
+
+			// Copy breaks a mapping sequence without dropping its typed prefix.
+			app.code.with_view(&mut app.ui, |ui, view| {
+				view.set_vimrc(ui, Some(Arc::new(crate::Vimrc::parse("inoremap jk <Esc>"))));
+			});
+			vim_keys(&mut app, "j");
+			key(&mut app, 'c', ctrl);
+			assert_eq!(copied(&mut app), menu_copy);
+			vim_keys(&mut app, "k");
+			assert_eq!(text(&app), "alpha jk\n");
+			assert_eq!(mode(&app), VimMode::Insert);
+		} else {
+			assert_eq!(copied(&mut app), None, "Apple uses Command+C for copy");
+			assert_eq!(mode(&app), VimMode::Normal);
+		}
+	}
+
+	#[test]
 	fn dragging_the_selection_moves_its_text() {
 		let mut app = mounted("alpha beta gamma\n");
 		let none = Modifiers::default();
@@ -940,6 +1166,31 @@ mod pointer {
 		let boxed: Vec<_> = sels.iter().map(|s| (s.anchor, s.head)).collect();
 		assert_eq!(boxed, [(1, 4), (8, 11), (15, 18)]);
 		assert!(!requests(&mut app).contains(&HostRequest::PastePrimary), "a drag pastes nothing");
+	}
+
+	#[test]
+	fn a_middle_click_scrolls_where_the_host_has_the_gesture_and_a_drag_still_boxes() {
+		let mut app = mounted(&"abcdef\n".repeat(200));
+		let mut config = *app.ui.host_config();
+		config.caps.middle_scroll = true;
+		app.ui.set_host_config(config);
+		let none = Modifiers::default();
+		down(&mut app, (0, 1), PointerButton::Auxiliary, 1, none);
+		drag(&mut app, (2, 4));
+		up(&mut app, (2, 4), PointerButton::Auxiliary, none);
+		assert!(!app.ui.middle_scrolling());
+		assert_eq!(app.code.view(&app.ui).expect("mounted").sels.iter().count(), 3);
+
+		down(&mut app, (1, 2), PointerButton::Auxiliary, 1, none);
+		up(&mut app, (1, 2), PointerButton::Auxiliary, none);
+		assert!(app.ui.middle_scrolling());
+		assert!(!requests(&mut app).contains(&HostRequest::PastePrimary));
+		drag(&mut app, (7, 2));
+		for i in 1..30 {
+			frame(&mut app, 16.0 + f64::from(i) * 16.0);
+			app.ui.run_callbacks();
+		}
+		assert!(app.code.view(&app.ui).expect("mounted").offset() > 0.0, "toward the pointer");
 	}
 
 	/// Atoms: labels edited and drawn whole.
@@ -1147,6 +1398,22 @@ mod folding {
 	}
 
 	#[test]
+	fn a_range_unfolds_what_hides_its_ends() {
+		let (mut app, _) = app(SRC, Layout::Block, 320.0, 200.0);
+		frame(&mut app, 0.0);
+		frame(&mut app, 16.0);
+		app.code.with(&mut app.ui, |ui, view, doc| {
+			view.fold_chord(ui, doc, Chord::FoldAll);
+			view.goto_lines(ui, doc, LineRange::new(3, 6));
+			assert!(view.text.map.folds().is_empty(), "each end was in a fold");
+			view.fold_chord(ui, doc, Chord::FoldAll);
+			view.goto_lines(ui, doc, LineRange::new(1, 6));
+			assert_eq!(view.text.map.folds(), [(0, 3)], "one inside the range stays");
+			assert_eq!(view.sels.primary().range(), 0..doc.text.line_to_byte(6));
+		});
+	}
+
+	#[test]
 	fn a_folded_bracket_shows_its_closer_after_the_chip_and_both_unfold() {
 		let (mut app, _) = app(SRC, Layout::Block, 320.0, 200.0);
 		frame(&mut app, 0.0);
@@ -1193,6 +1460,35 @@ fn replace_selects_the_next_match_once() {
 }
 
 #[test]
+fn the_find_bar_offers_replace_only_where_text_can_change() {
+	let (mut app, _) = app("foo foo", Layout::Block, 320.0, 200.0);
+	let (more, row) = app
+		.code
+		.with(&mut app.ui, |ui, view, doc| {
+			view.open_find(ui, doc, crate::find::Mode::Find, false);
+			let row = view.search.find.nodes().replace_row;
+			(ui.query_all(".find-more").expect("selector")[0], row)
+		})
+		.expect("mounted");
+	frame(&mut app, 16.0);
+	assert!(app.ui.rect(more).raw().w > 0.0, "the chevron shows");
+	for shown in [true, false] {
+		app.ui.click(more);
+		frame(&mut app, 16.0);
+		assert_eq!(app.ui.rect(row).raw().h > 0.0, shown);
+	}
+	app.code
+		.with(&mut app.ui, |ui, view, doc| {
+			doc.meta.read_only = Some("locked".to_owned());
+			view.open_find(ui, doc, crate::find::Mode::Find, true);
+		})
+		.expect("mounted");
+	frame(&mut app, 16.0);
+	assert_eq!(app.ui.rect(more).raw().w, 0.0, "nothing to replace in read-only text");
+	assert_eq!(app.ui.rect(row).raw().h, 0.0);
+}
+
+#[test]
 fn replace_stays_in_the_selection_as_it_shrinks() {
 	let (mut app, _) = app("foofoofoo", Layout::Block, 320.0, 200.0);
 	app.code
@@ -1209,6 +1505,162 @@ fn replace_stays_in_the_selection_as_it_shrinks() {
 			assert_eq!(view.selections().primary().range(), 0..3, "3..6 was never selected");
 		})
 		.expect("mounted");
+}
+
+/// The selection find was opened on, while its matches take its place.
+mod find_scope {
+	use super::*;
+	use crate::{
+		find::{FindOption, Mode},
+		keys::Chord,
+	};
+
+	/// Per row (first column, last column) of the tinted selection.
+	fn tinted(app: &App) -> Vec<(usize, u32, u32)> {
+		let frame = app.code.view(&app.ui).expect("mounted").rows.frame.borrow();
+		let rows = frame.rows.iter().filter(|r| r.line != usize::MAX);
+		rows
+			.flat_map(|r| r.scope.iter().map(|&(a, b)| (r.line, a, b)))
+			.collect()
+	}
+
+	/// `what` on six lines, the second to fourth selected, ⌘F pressed and
+	/// `what` typed.
+	fn finding() -> App {
+		let (mut app, _) = app(&"what\n".repeat(6), Layout::Block, 600.0, 300.0);
+		frame(&mut app, 0.0);
+		select_ranges(&mut app, &[(5, 19)]);
+		app.code.run_chord(&mut app.ui, Chord::Find(false));
+		frame(&mut app, 16.0);
+		assert!(tinted(&app).is_empty(), "the selection itself still shows");
+		app.ui.handle_input(InputEvent::Text("what".into()));
+		frame(&mut app, 32.0);
+		app
+	}
+
+	fn selected(app: &App) -> std::ops::Range<usize> {
+		let view = app.code.view(&app.ui).expect("mounted");
+		view.selections().primary().range()
+	}
+
+	#[test]
+	fn a_match_takes_the_selection_and_its_text_stays_tinted() {
+		let mut app = finding();
+		assert_eq!(selected(&app), 5..9);
+		assert_eq!(tinted(&app), [(1, 0, 4), (2, 0, 4), (3, 0, 4)]);
+		app.code
+			.with(&mut app.ui, |ui, view, doc| view.close_find(ui, doc));
+		frame(&mut app, 48.0);
+		assert!(tinted(&app).is_empty(), "gone with the bar");
+	}
+
+	#[test]
+	fn the_scope_tints_spaces_but_not_newline_markers() {
+		let (mut app, _) = app("what\n\nwhat \nwhat\n", Layout::Block, 600.0, 300.0);
+		frame(&mut app, 0.0);
+		select_ranges(&mut app, &[(0, 11)]);
+		app.code.run_chord(&mut app.ui, Chord::Find(false));
+		frame(&mut app, 16.0);
+		app.ui.handle_input(InputEvent::Text("what".into()));
+		frame(&mut app, 32.0);
+		assert_eq!(tinted(&app), [(0, 0, 4), (2, 0, 5)]);
+	}
+
+	#[test]
+	fn the_replace_row_opens_without_narrowing_it_to_the_match() {
+		let mut app = finding();
+		app.code
+			.with(&mut app.ui, |ui, view, doc| view.open_find(ui, doc, Mode::Find, true));
+		frame(&mut app, 48.0);
+		assert_eq!(tinted(&app), [(1, 0, 4), (2, 0, 4), (3, 0, 4)]);
+		app.code.with(&mut app.ui, |ui, view, doc| {
+			view.search.find.flip(ui, FindOption::Within);
+			view.find_changed(ui, doc);
+			view.find_step(ui, doc, true);
+		});
+		assert_eq!(selected(&app), 15..19, "back from its first match to its last");
+	}
+
+	#[test]
+	fn an_edit_above_moves_it_along() {
+		let mut app = finding();
+		{
+			let mut doc = app.doc.borrow_mut();
+			let len = doc.text.len();
+			doc.apply_remote(&ChangeSet::insert(len, 0, "new\n"));
+		}
+		frame(&mut app, 48.0);
+		assert_eq!(tinted(&app), [(2, 0, 4), (3, 0, 4), (4, 0, 4)]);
+	}
+
+	#[test]
+	fn a_selected_word_is_tinted_only_once_the_search_keeps_to_it() {
+		let (mut app, _) = app("what what what", Layout::Block, 600.0, 300.0);
+		frame(&mut app, 0.0);
+		select_ranges(&mut app, &[(5, 9)]);
+		app.code.run_chord(&mut app.ui, Chord::Find(false));
+		app.code.run_chord(&mut app.ui, Chord::FindStep(false));
+		frame(&mut app, 16.0);
+		assert_eq!(selected(&app), 10..14);
+		assert!(tinted(&app).is_empty(), "the word is the query, not a place to search");
+	}
+}
+
+/// The clear button takes its room from the query's text: the bar and its
+/// other controls stand where they stood while the field was empty.
+#[test]
+fn typing_a_query_moves_nothing_in_the_find_bar() {
+	let (mut app, _) = app("what\nwhat\n", Layout::Block, 700.0, 300.0);
+	frame(&mut app, 0.0);
+	app.code
+		.run_chord(&mut app.ui, crate::keys::Chord::Find(false));
+	let places = |app: &mut App, now: f64| {
+		frame(app, now);
+		app.ui
+			.query_all(".find-bar, .find-search, .find-toggle, .find-button")
+			.expect("selector")
+			.into_iter()
+			.map(|n| app.ui.rect(n).raw())
+			.collect::<Vec<_>>()
+	};
+	// Past its entrance.
+	frame(&mut app, 16.0);
+	frame(&mut app, 500.0);
+	let empty = places(&mut app, 1_000.0);
+	app.ui.handle_input(InputEvent::Text("what".into()));
+	let typed = places(&mut app, 1_500.0);
+	assert!(empty.len() > 8);
+	assert_eq!(typed, empty);
+}
+
+#[test]
+fn find_keeps_the_query_and_controls_in_view_when_a_split_narrows() {
+	let (mut app, _) = app("what\nwhat\n", Layout::Block, 700.0, 300.0);
+	frame(&mut app, 0.0);
+	app.code
+		.run_chord(&mut app.ui, crate::keys::Chord::Find(true));
+	app.ui.handle_input(InputEvent::Text("what".into()));
+	frame(&mut app, 16.0);
+	let nodes = app.code.view(&app.ui).unwrap().search.find.nodes();
+	let controls = app
+		.ui
+		.query_all(".find-in, .find-button, .find-toggle, .find-count, .find-replace-button, .fld-x")
+		.expect("selector");
+	let mut now = 16.0;
+	for width in [311.0, 231.0, 180.0, 700.0] {
+		app.ui.set_viewport(width, 300.0, 1.0);
+		now += 500.0;
+		frame(&mut app, now);
+		let bar = app.ui.rect(nodes.root).raw();
+		let query = app.ui.rect(nodes.query).raw();
+		assert_eq!(app.ui.focused(), Some(nodes.query));
+		assert!(query.w >= 40.0, "{width}px split leaves only {}px for the query", query.w);
+		assert!(app.ui.rect(nodes.replace).raw().w >= 40.0, "Replace is clipped at {width}px");
+		for &control in &controls {
+			let rect = app.ui.rect(control).raw();
+			assert!(rect.w > 0.0 && bar.contains_rect(&rect), "{width}px: {rect:?} outside {bar:?}");
+		}
+	}
 }
 
 #[test]
@@ -1430,6 +1882,129 @@ fn a_hunk_bar_makes_blank_room_in_flow_under_its_hunks_first_line() {
 	assert!(!opened, "a second tap folds it");
 	frame(&mut app, 48.0);
 	assert_eq!(rows_of(&app), before, "the room is gone with the bar");
+}
+
+/// A view of `a B c` against `a b x y c`, "b" modified and "x y" deleted, its
+/// changes in the gutter lane alone; `numbers`: with line numbers.
+fn lane_only_app(numbers: crate::LineNumberMode) -> App {
+	let (mut app, _) = app("a\nB\nc\nd\n", Layout::Block, 320.0, 400.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		view.set_line_number_mode(ui, numbers);
+		view.set_git_inline(ui, doc, false);
+		view.set_git_bases(
+			ui,
+			doc,
+			Some(crate::git::Bases {
+				index: Some(Rope::from("a\nb\nc\nx\ny\nd\n")),
+				head:  None,
+				stage: true,
+			}),
+		);
+	});
+	let mut now = 0.0;
+	loop {
+		frame(&mut app, now);
+		let view = app.code.view(&app.ui).expect("mounted");
+		if view.changes().settled(&app.doc.borrow()) && view.hunks().len() == 2 {
+			break;
+		}
+		now += 16.0;
+		assert!(now < 60_000.0, "the diff never landed");
+		std::thread::yield_now();
+	}
+	frame(&mut app, now + 16.0);
+	app
+}
+
+/// Where row `row`'s git marker is, in window px.
+fn marker(app: &mut App, row: f32) -> stencil_math::Vec2 {
+	let view = app.code.view(&app.ui).expect("mounted");
+	let m = view.font.metrics.expect("measured");
+	let lane = crate::paint::git_lane_x(view.gutter_cols(&app.doc.borrow()), m.w);
+	let text = view.nodes.text;
+	let text = app.ui.rect(text).raw();
+	stencil_math::Vec2::new(text.x + lane + 1.0, (row + 0.5).mul_add(m.h, text.y))
+}
+
+#[test]
+fn changes_in_the_gutter_alone_mark_lines_without_touching_the_text() {
+	use crate::{LineNumberMode, paint};
+
+	for numbers in [LineNumberMode::Absolute, LineNumberMode::Off] {
+		let app = lane_only_app(numbers);
+		let view = app.code.view(&app.ui).expect("mounted");
+		let frame = view.rows.frame.borrow();
+		let rows: Vec<_> = frame
+			.rows
+			.iter()
+			.filter(|r| r.line != usize::MAX)
+			.map(|r| (r.text.as_str(), r.ghost, r.git))
+			.collect();
+		assert_eq!(
+			rows,
+			[
+				("a", None, 0),
+				("B", None, paint::GIT_MOD),
+				("c", None, 0),
+				("d", None, paint::GIT_DEL),
+				("", None, 0),
+			],
+			"{numbers:?}: the file's own rows, the deletion marked where it was"
+		);
+		assert!(frame.rows.iter().all(|r| r.tint == 0 && r.words.is_empty()));
+		assert!(frame.gutter > paint::GUTTER_PAD, "{numbers:?}: the lane has room to paint");
+	}
+}
+
+#[test]
+fn a_gutter_marker_opens_its_change_and_the_text_stays_quiet() {
+	let mut app = lane_only_app(crate::LineNumberMode::Off);
+	let at = marker(&mut app, 3.0);
+	let (pointer, mods) = (Pointer::MOUSE, stencil_ui::Modifiers::default());
+	app.ui
+		.handle_input(InputEvent::PointerMove { x: at.x + 60.0, y: at.y, pointer, mods });
+	frame(&mut app, 70_000.0);
+	assert!(app.ui.query_all(".ed-hunk").expect("a selector").is_empty());
+
+	app.ui.handle_input(InputEvent::PointerDown {
+		x: at.x,
+		y: at.y,
+		button: PointerButton::Primary,
+		clicks: 1,
+		pointer,
+		mods,
+	});
+	app.ui.handle_input(InputEvent::PointerUp {
+		x: at.x,
+		y: at.y,
+		button: PointerButton::Primary,
+		pointer,
+		mods,
+	});
+	frame(&mut app, 70_016.0);
+	let old: Vec<_> = app
+		.ui
+		.query_all(".ed-peek-l")
+		.expect("a selector")
+		.into_iter()
+		.map(|n| app.ui.text_content(n))
+		.collect();
+	assert_eq!(old, ["x", "y"], "the peek shows the deleted lines");
+
+	let staged = Rc::new(RefCell::new(Vec::new()));
+	let out = Rc::clone(&staged);
+	app.ui
+		.on_action::<CodeAction>(app.code.root(), move |_, action| {
+			if let CodeAction::Stage(patch) = action {
+				out.borrow_mut().push(patch.clone());
+			}
+			true
+		});
+	let stage = app.ui.query_all(".ed-peek .ed-hb").expect("a selector")[0];
+	app.ui.click(stage);
+	assert_eq!(staged.borrow().len(), 1, "the peek stages its change");
+	assert!(staged.borrow()[0].contains("-x\n-y\n"));
+	assert!(app.ui.query_all(".ed-peek").expect("a selector").is_empty());
 }
 
 #[test]
@@ -1856,6 +2431,30 @@ fn inlay_reveal_reaches_the_last_glyph_even_on_wrapped_and_windowed_rows() {
 }
 
 #[test]
+fn preedit_caret_follows_complete_characters_before_commit() {
+	let (mut app, _) = app("ab", Layout::Block, 480.0, 200.0);
+	frame(&mut app, 0.0);
+	app.code.focus(&mut app.ui);
+	app.code
+		.with(&mut app.ui, |ui, view, doc| view.set_caret(ui, doc, 1));
+	for (now, byte, col) in [(16.0, 1, 1), (32.0, 3, 3), (48.0, 5, 3), (64.0, 8, 5)] {
+		app.ui
+			.handle_input(InputEvent::Preedit { text: "にほ".into(), cursor: Some((byte, byte)) });
+		frame(&mut app, now);
+		let view = app.code.view(&app.ui).unwrap();
+		let painted = view.rows.frame.borrow();
+		assert_eq!(painted.rows[0].text, "aにほb");
+		assert_eq!(painted.carets[0].col, col);
+	}
+	assert_eq!(app.doc.borrow().text.to_string(), "ab");
+	app.ui.handle_input(InputEvent::Text("日本".into()));
+	frame(&mut app, 80.0);
+	assert_eq!(app.doc.borrow().text.to_string(), "a日本b");
+	let view = app.code.view(&app.ui).unwrap();
+	assert_eq!(view.rows.frame.borrow().rows[0].text, "a日本b");
+}
+
+#[test]
 fn ghost_text_single_line_pushes_trailing_chars_without_mutating_doc() {
 	let (mut app, _) = app("fn foo() {}\n", Layout::Block, 480.0, 200.0);
 	frame(&mut app, 0.0);
@@ -2206,6 +2805,227 @@ fn vim_mode_updates_caret_shape_facts_and_edits() {
 	assert_eq!(app.code.view(&app.ui).unwrap().effective_cursor_shape(), Some(CaretShape::Block));
 }
 
+fn vim_editor(text: &str, config: &str) -> App {
+	let (mut app, _) = app(text, Layout::Block, 480.0, 200.0);
+	frame(&mut app, 0.0);
+	app.code.with(&mut app.ui, |ui, view, _| {
+		view.focus(ui);
+		view.set_vim_mode(ui, true);
+		view.set_vimrc(ui, Some(Arc::new(crate::Vimrc::parse(config))));
+	});
+	app
+}
+
+/// The window only commits text for keys the view didn't take.
+fn vim_keys(app: &mut App, keys: &str) {
+	use stencil_ui::{Key, Modifiers};
+
+	for c in keys.chars() {
+		let key = match c {
+			' ' => Key::Space,
+			'\x1b' => Key::Escape,
+			_ => Key::Char(c.to_ascii_lowercase()),
+		};
+		if !app.ui.handle_input(InputEvent::KeyDown {
+			key,
+			mods: Modifiers { shift: c.is_ascii_uppercase(), ..Default::default() },
+			repeat: false,
+			physical: Default::default(),
+		}) && !c.is_control()
+		{
+			app.ui.handle_input(InputEvent::Text(c.to_string()));
+		}
+	}
+}
+
+#[test]
+fn vimrc_insert_mapping_releases_unmatched_keys_and_preserves_pastes() {
+	let mut app = vim_editor("end", "inoremap jk <Esc>");
+	vim_keys(&mut app, "ijxj");
+	assert_eq!(app.doc.borrow().text.to_string(), "jxend");
+	frame(&mut app, 1_100.0);
+	app.ui.run_callbacks();
+	assert_eq!(app.doc.borrow().text.to_string(), "jxjend");
+	vim_keys(&mut app, "j");
+	app.ui.handle_input(InputEvent::Paste("jk".into()));
+	assert_eq!(app.doc.borrow().text.to_string(), "jxjjjkend");
+	vim_keys(&mut app, "jjk");
+	frame(&mut app, 2_300.0);
+	app.ui.run_callbacks();
+	assert_eq!(app.doc.borrow().text.to_string(), "jxjjjkjend");
+	assert_eq!(app.code.view(&app.ui).unwrap().vim_status().unwrap().mode, crate::VimMode::Normal);
+}
+
+#[test]
+fn vimrc_mode_specific_mappings_are_nonrecursive_and_respect_literal_arguments() {
+	let mut app = vim_editor(
+		"  abcd",
+		r#"
+let mapleader = " "
+nnoremap x l
+nnoremap l iZ<Esc>
+vnoremap H ^
+xnoremap <Leader>d "_d
+set clipboard=unnamedplus
+"#,
+	);
+	vim_keys(&mut app, "xx");
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 2);
+	vim_keys(&mut app, "rx");
+	assert_eq!(app.doc.borrow().text.to_string(), "  xbcd");
+	vim_keys(&mut app, "$vH d");
+	assert_eq!(app.doc.borrow().text.to_string(), "  ");
+	assert!(
+		!requests(&mut app)
+			.iter()
+			.any(|r| matches!(r, HostRequest::Clipboard { .. }))
+	);
+	vim_keys(&mut app, "0l");
+	assert_eq!(app.doc.borrow().text.to_string(), "Z  ");
+}
+
+#[test]
+fn vimrc_longest_match_wins_and_a_shorter_match_runs_on_timeout() {
+	let mut app = vim_editor("abcd", "nnoremap m l\nnnoremap mm $");
+	vim_keys(&mut app, "m");
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 0);
+	frame(&mut app, 1_100.0);
+	app.ui.run_callbacks();
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 1);
+	vim_keys(&mut app, "mm");
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 3);
+	vim_keys(&mut app, "0mh");
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 0);
+}
+
+#[test]
+fn vimrc_mappings_survive_the_shift_press_before_a_capital() {
+	use stencil_ui::{Code, Key, Modifiers};
+
+	let mut app = vim_editor("abcd", "nnoremap mM $");
+	vim_keys(&mut app, "m");
+	app.ui.handle_input(InputEvent::KeyDown {
+		key:      Key::Other(Code::ShiftLeft),
+		mods:     Modifiers { shift: true, ..Default::default() },
+		repeat:   false,
+		physical: Default::default(),
+	});
+	vim_keys(&mut app, "M");
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 3);
+}
+
+#[test]
+fn vimrc_a_mapped_zero_still_extends_a_count() {
+	let mut app = vim_editor("  abcdefghijkl", "nnoremap 0 ^");
+	vim_keys(&mut app, "10l");
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 10);
+	vim_keys(&mut app, "0");
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 2);
+}
+
+/// Hold requests until the test chooses to answer them, if ever.
+fn vim_clipboard(app: &mut App) -> Rc<RefCell<Vec<crate::vim::ClipboardRead>>> {
+	let requests = Rc::new(RefCell::new(Vec::new()));
+	let reads = Rc::clone(&requests);
+	app.ui.provide(app.code.root(), crate::CodePolicy {
+		clipboard_text: Some(Rc::new(move |_, read| reads.borrow_mut().push(read))),
+		..Default::default()
+	});
+	requests
+}
+
+#[test]
+fn vimrc_only_reads_on_put_and_resumes_the_rest_of_the_mapping() {
+	let mut app = vim_editor("ab", "set clipboard=unnamedplus\nnnoremap z pA!<Esc>\nnnoremap A x");
+	let reads = vim_clipboard(&mut app);
+	vim_keys(&mut app, "lyyh");
+	assert!(reads.borrow().is_empty());
+	vim_keys(&mut app, "z");
+	assert_eq!(reads.borrow().len(), 1);
+	assert_eq!(app.doc.borrow().text.to_string(), "ab");
+	crate::vim::clipboard_ready(&mut app.ui, reads.borrow()[0], Some("OTHER".into()));
+	assert_eq!(app.doc.borrow().text.to_string(), "aOTHERb!");
+	assert_eq!(app.code.view(&app.ui).unwrap().vim_status().unwrap().mode, crate::VimMode::Normal);
+	vim_keys(&mut app, "0p");
+	app.code
+		.with_view(&mut app.ui, |ui, view| view.set_vimrc(ui, None));
+	crate::vim::clipboard_ready(&mut app.ui, reads.borrow()[1], Some("STALE".into()));
+	assert_eq!(app.doc.borrow().text.to_string(), "aOTHERb!");
+	vim_keys(&mut app, "yyp");
+	assert_eq!(reads.borrow().len(), 2);
+	assert_eq!(app.doc.borrow().text.to_string(), "aOTHERb!\naOTHERb!");
+}
+
+#[test]
+fn vimrc_typing_and_mappings_do_not_wait_for_a_clipboard_reply() {
+	let mut app = vim_editor(
+		"end",
+		"set clipboard=unnamedplus\ninoremap jk <Esc>\nnnoremap z pA!<Esc>\nnnoremap zz $",
+	);
+	let reads = vim_clipboard(&mut app);
+	vim_keys(&mut app, "piabc");
+	assert_eq!(app.doc.borrow().text.to_string(), "abcend");
+	assert_eq!(app.code.view(&app.ui).unwrap().vim_status().unwrap().mode, crate::VimMode::Insert);
+	vim_keys(&mut app, "jk");
+	assert_eq!(app.code.view(&app.ui).unwrap().vim_status().unwrap().mode, crate::VimMode::Normal);
+	// `i` rules out `zz`, starting the shorter mapping's put in the same event.
+	vim_keys(&mut app, "0ziXYZ");
+	assert_eq!(reads.borrow().len(), 2);
+	assert_eq!(app.doc.borrow().text.to_string(), "XYZabcend");
+	crate::vim::clipboard_ready(&mut app.ui, reads.borrow()[1], Some("STALE".into()));
+	assert_eq!(app.doc.borrow().text.to_string(), "XYZabcend");
+}
+
+#[test]
+fn vimrc_escape_cancels_a_put_and_a_late_reply_cannot_take_a_newer_put() {
+	let mut app = vim_editor("abc", "set clipboard=unnamedplus");
+	let reads = vim_clipboard(&mut app);
+	vim_keys(&mut app, "vlp\x1b");
+	assert_eq!(app.code.view(&app.ui).unwrap().vim_status().unwrap().mode, crate::VimMode::Normal);
+	assert_eq!(app.code.view(&app.ui).unwrap().primary_head(), 1);
+	vim_keys(&mut app, "0p");
+	assert_eq!(reads.borrow().len(), 2);
+	crate::vim::clipboard_ready(&mut app.ui, reads.borrow()[0], Some("OLD".into()));
+	assert_eq!(app.doc.borrow().text.to_string(), "abc");
+	crate::vim::clipboard_ready(&mut app.ui, reads.borrow()[1], Some("NEW".into()));
+	assert_eq!(app.doc.borrow().text.to_string(), "aNEWbc");
+}
+
+#[test]
+fn vimrc_blur_interrupts_a_put_and_preserves_subsequent_typing_without_a_reply() {
+	let mut app = vim_editor("end", "set clipboard=unnamedplus\ninoremap jk <Esc>");
+	let reads = vim_clipboard(&mut app);
+	vim_keys(&mut app, "p");
+	app.ui.blur();
+	app.ui.run_callbacks();
+	app.code.focus(&mut app.ui);
+	crate::vim::clipboard_ready(&mut app.ui, reads.borrow()[0], Some("STALE".into()));
+	assert_eq!(app.doc.borrow().text.to_string(), "end");
+	vim_keys(&mut app, "pitypej");
+	app.ui.blur();
+	app.ui.run_callbacks();
+	assert_eq!(app.doc.borrow().text.to_string(), "typejend");
+}
+
+#[test]
+fn vimrc_a_refused_edit_does_not_copy_but_a_read_only_yank_does() {
+	let mut app = vim_editor("one\ntwo\n", "set clipboard=unnamedplus");
+	app.doc.borrow_mut().meta.read_only = Some("locked".into());
+	vim_keys(&mut app, "dd");
+	assert_eq!(app.doc.borrow().text.to_string(), "one\ntwo\n");
+	assert!(
+		!requests(&mut app)
+			.iter()
+			.any(|r| matches!(r, HostRequest::Clipboard { .. }))
+	);
+	vim_keys(&mut app, "yy");
+	assert!(
+		requests(&mut app)
+			.iter()
+			.any(|r| { matches!(r, HostRequest::Clipboard { text, .. } if text == "one\n") })
+	);
+}
+
 #[test]
 fn a_pending_vim_block_surround_follows_edits_from_elsewhere() {
 	use stencil_ui::{Key, KeyPress, Modifiers};
@@ -2313,6 +3133,25 @@ fn completion_applies_import_and_snippet_as_one_undo_step() {
 		let undo = doc.undo().expect("undo");
 		assert_eq!(doc.text.text(0..doc.text.len()), "fn é() {\n  pr\n}\n");
 		assert_eq!(undo.after.primary().head, start + 2);
+	});
+}
+
+#[test]
+fn adjacent_choice_mirrors_stay_separate_across_cycles() {
+	let (mut app, _) = app("", Layout::Block, 320.0, 200.0);
+	frame(&mut app, 0.0);
+	app.code.with(&mut app.ui, |ui, view, doc| {
+		view
+			.insert_snippet(ui, doc, "${1|a,bee,|}$1", &crate::SnippetEnv::default())
+			.expect("snippet");
+		for (expected, selections) in [("beebee", 2), ("", 1), ("aa", 2)] {
+			view.snippet_cycle_choice(ui, doc).expect("choice");
+			assert_eq!(doc.text.text(0..doc.text.len()), expected);
+			assert_eq!(view.selections().len(), selections);
+		}
+		assert!(view.snippet_step(ui, doc, false));
+		assert_eq!(view.primary_head(), 2);
+		assert!(!view.snippet_active());
 	});
 }
 

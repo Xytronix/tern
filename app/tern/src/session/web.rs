@@ -14,21 +14,64 @@
 //! another attached window opens and closes the tabs another did, and
 //! loads a tab's address only when it was sent somewhere since.
 
+#[cfg(desktop)]
+use std::io;
+#[cfg(native)]
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use stencil_filetype::FileType;
 use stencil_kit::browser::{Page, TabEdit, Tabs};
 use stencil_math::Size;
-#[cfg(native)]
-use stencil_webview::WebProxy;
 use stencil_webview::{WebEvent, WebProfile};
+#[cfg(native)]
+use stencil_webview::{WebProxy, WebProxyProtocol};
 
 use super::{
 	Pane, Session,
-	file::Where,
-	hosts::{HostId, LOCAL},
+	file::{FileRef, Where},
+	hosts::{HostId, LOCAL, host_of},
 };
+#[cfg(desktop)]
+use crate::daemon::remote::{ForwardedPort, LocalPage};
 use crate::{
 	daemon::client::Client,
 	layout::{Corner, Dir},
 };
+
+/// The path of the file of `host` that address `url` loads (`file:`).
+pub fn page_path(url: &str, host: HostId) -> Option<PathBuf> {
+	// A query is the page's own; a `?` in the name is written `%3F`.
+	let address = url.split_once('?').map_or(url, |(address, _)| address);
+	let (path, ..) = crate::view::file::file_url(address, host, Path::new(""))?;
+	Some(path)
+}
+
+/// Sends the pages in `tabs` of file `from`, or of files below it, to `to`,
+/// where it was moved; whether any went.
+pub(super) fn move_pages(tabs: &mut Tabs, from: &FileRef, to: &FileRef) -> bool {
+	let moved: Vec<(u64, String)> = tabs
+		.iter()
+		.filter_map(|(key, page)| {
+			let path = page_path(&page.url, from.host)?;
+			let rest = path.strip_prefix(&from.path).ok()?;
+			let path = if rest.as_os_str().is_empty() {
+				to.path.clone()
+			} else {
+				to.path.join(rest)
+			};
+			let within = page.url.find(['?', '#']).map_or("", |at| &page.url[at..]);
+			let url = crate::view::file::page_url(&FileRef { host: to.host, path })?;
+			Some((key, url + within))
+		})
+		.collect();
+	for (key, url) in &moved {
+		if let Some(page) = tabs.get_mut(*key) {
+			page.navigate(url);
+		}
+	}
+	!moved.is_empty()
+}
 
 /// Whether this build's windows run browser ops.
 ///
@@ -38,6 +81,12 @@ use crate::{
 /// ([`offer_browsers`]), so scripts get that answer rather than
 /// `no_window`.
 pub const DRIVES_PAGES: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
+
+/// Whether this build's browser blocks show pages: Android's web view is a
+/// stub (`stencil_platform`'s Android host), so an HTML file opens as its
+/// source there. So it does in the web client, a browser tab whose frame
+/// cannot load a host's `file:` address.
+pub const SHOWS_PAGES: bool = !cfg!(any(target_os = "android", wasm));
 
 /// Where [`Session::open_browser_by`] puts a browser block by another block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +276,15 @@ impl Session {
 		})
 	}
 
+	/// The HTML file of its host browser block `id` shows the page of; `None`
+	/// for a web page and any other file.
+	pub fn page_file(&self, id: u64) -> Option<FileRef> {
+		let host = host_of(id);
+		let path = page_path(&self.pane(id)?.page()?.url, host)?;
+		matches!(FileType::from_path(&path), Some(FileType::Html | FileType::Xhtml))
+			.then(|| FileRef { host, path })
+	}
+
 	/// Opens a browser block on `url` (blank while empty) floating over the
 	/// focused pane (a focused `PiP`'s owner) in the bottom-right corner, or
 	/// hanging off the focused sheet of a Workplane ([`Tab::float_owner`]),
@@ -289,9 +347,52 @@ impl Session {
 			.client
 			.as_ref()?
 			.page_proxy(self.settings.remote_localhost)?;
-		let realm = host.address().to_owned();
-		let proxy = WebProxy { realm, port: proxy.port, user: proxy.user, password: proxy.password };
+		let proxy = WebProxy {
+			realm:    Some(host.address().to_owned()),
+			protocol: WebProxyProtocol::Http,
+			host:     Ipv4Addr::LOCALHOST.to_string(),
+			port:     proxy.port,
+			user:     proxy.user,
+			password: proxy.password,
+		};
 		Some((host.name.clone(), proxy))
+	}
+
+	/// Whether `url`, a link in a pane on host `host`, is a page of that
+	/// host's `localhost` this machine's default browser can open through it
+	/// ([`Session::forward_page`]): the host's service forwards connections
+	/// for this login.
+	#[cfg(desktop)]
+	pub fn forwards_page(&self, host: HostId, url: &str) -> bool {
+		crate::daemon::remote::forwardable(url)
+			&& !super::hosts::on_this_machine(host)
+			&& self
+				.host(host)
+				.and_then(super::hosts::Host::service)
+				.is_some_and(|service| service.forward)
+	}
+
+	/// Readies `url`, a page of host `host`'s `localhost`, for this machine's
+	/// default browser ([`Client::forward_page`]).
+	///
+	/// # Errors
+	/// The host is not attached, or the page cannot be forwarded.
+	#[cfg(desktop)]
+	pub fn forward_page(&self, host: HostId, url: &str) -> io::Result<LocalPage> {
+		self
+			.host(host)
+			.and_then(|host| host.link.client())
+			.ok_or(io::ErrorKind::NotConnected)?
+			.forward_page(url)
+	}
+
+	/// Stops forwarding `port` of host `host`'s `localhost`
+	/// ([`Client::stop_forward`]).
+	#[cfg(desktop)]
+	pub fn stop_forward(&self, host: HostId, port: &ForwardedPort) {
+		if let Some(client) = self.host(host).and_then(|host| host.link.client()) {
+			client.stop_forward(port);
+		}
 	}
 
 	/// Points browser block `id`'s shown tab at `url`: every window's web

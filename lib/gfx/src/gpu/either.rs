@@ -154,6 +154,16 @@ pub struct EitherDevice<A, B> {
 	faults: Arc<Faults>,
 }
 
+#[cfg(windows)]
+impl<A, B> EitherDevice<A, B> {
+	pub(in crate::gpu) fn a(&self) -> Option<&A> {
+		match &self.raw {
+			Either::A(device) => Some(device),
+			Either::B(_) => None,
+		}
+	}
+}
+
 /// A command recorder of either backend, skipping passes or draws handed a
 /// resource from the other backend.
 #[derive(Debug)]
@@ -351,6 +361,14 @@ macro_rules! each {
 	};
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl<A, B> EitherDevice<A, B> {
+	/// The device that opened.
+	pub(super) const fn either(&self) -> &Either<A, B> {
+		&self.raw
+	}
+}
+
 impl<A: Pairable, B: Pairable> Device<Either<A, B>> for EitherDevice<A::Device, B::Device> {
 	const PREFETCHES: bool =
 		<A::Device as Device<A>>::PREFETCHES || <B::Device as Device<B>>::PREFETCHES;
@@ -542,6 +560,14 @@ impl<A: Pairable, B: Pairable> Device<Either<A, B>> for EitherDevice<A::Device, 
 	#[cfg(native)]
 	fn retire_completed(&self) {
 		each!(&self.raw, device => device.retire_completed(), device.retire_completed());
+	}
+
+	fn committed(&self) -> u64 {
+		each!(&self.raw, device => device.committed(), device.committed())
+	}
+
+	fn completed(&self) -> u64 {
+		each!(&self.raw, device => device.completed(), device.completed())
 	}
 
 	#[cfg(native)]

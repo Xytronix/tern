@@ -10,11 +10,11 @@
 //!
 //! [`Screen::save`] covers everything on screen: both grids (main and, while
 //! a full-screen program runs, alternate), whether the main one was cleared
-//! since it last scrolled, the cursor and its saved copies,
-//! the scroll region, modes, keyboard flags, character sets, tab stops,
-//! titles, the working directory, OSC 1337 user variables, shell-integration
-//! state (the current and next prompt bars included), hyperlinks, the
-//! program's progress report
+//! since it last scrolled, the cursor, the colors its program gave it, its
+//! saved copies, the scroll region, modes, keyboard flags, character sets, tab
+//! stops, titles, the working directory, OSC 1337 user variables,
+//! shell-integration state (the current and next prompt bars included),
+//! hyperlinks, the program's progress report
 //! (`OSC 9;4`, [`Screen::progress`]), its status records (OSC 7501,
 //! [`Screen::status`]) and, while a synchronized update holds, the frame it
 //! holds ([`Screen::shown`]), so a mirror restored mid-update draws that
@@ -34,8 +34,9 @@
 //! for [`Screen::restore_history`] to bring its row. Lens blocks ride along
 //! the same way (`o` with `mode:"block"`); one still running reopens its lens
 //! and captures on (`screen/lens.rs`). Their blobs do not: the replayed
-//! frames read them back from [`Config::blob_cache`], and a mirror asks its
-//! host for the rest ([`Screen::take_missing_blobs`]).
+//! frames read them back from [`Config::blob_cache`] (a mirror's terminal
+//! does it later with [`Config::defer_blobs`]), and a mirror asks its host
+//! for the rest ([`Screen::take_missing_blobs`]).
 //!
 //! A store keeping snapshots one after another takes a scrollback apart
 //! ([`split_history`]): each cold page keeps its bytes from one snapshot to
@@ -66,6 +67,7 @@ use super::{
 use crate::{
 	Config,
 	cell::{Attrs, Color, Line, Pen, Style, Underline},
+	colors::{CursorColors, ProgramColor},
 	keys::KeyFlagStack,
 	mouse::{MouseEncoding, MouseTracking},
 	notify::ProgressState,
@@ -376,6 +378,8 @@ impl Screen {
 		s.vt.key_flags = [key_flags_of(&m.key_flags_main)?, key_flags_of(&m.key_flags_alt)?];
 		s.look.cursor_shape = shape_of(m.cursor_shape)?;
 		s.look.cursor_shape_set = m.cursor_shape_set;
+		s.palette
+			.restore_cursor_colors(cursor_colors_of(m.cursor_colors));
 		s.shell.last_exit_status = m.last_exit_status;
 		s.shell.command_running = m.command_running;
 		s.shell.command_line = m.command_line;
@@ -572,6 +576,7 @@ fn message(s: &Screen, surfaces: bool, live: bool) -> pb::Screen {
 		cell_width: if live { s.cell_px.width } else { 0 },
 		cell_height: if live { s.cell_px.height } else { 0 },
 		held: s.held().map(pb::HeldFrame::from),
+		cursor_colors: cursor_colors_code(s.palette.cursor_colors()),
 	}
 }
 
@@ -587,6 +592,7 @@ impl From<&Frame> for pb::HeldFrame {
 			cursor_shape_set: f.shape_set,
 			cursor_blink:     f.blink,
 			alt_screen:       Some(f.alt_screen),
+			cursor_colors:    cursor_colors_code(f.cursor_colors),
 		}
 	}
 }
@@ -618,6 +624,7 @@ fn frame_of(
 		shape_set: h.cursor_shape_set,
 		blink: h.cursor_blink,
 		alt_screen: h.alt_screen.unwrap_or(alt_screen),
+		cursor_colors: cursor_colors_of(h.cursor_colors),
 	})
 }
 
@@ -695,7 +702,7 @@ fn grid_of(
 	rows: usize,
 	cols: usize,
 ) -> Result<VecDeque<Line>, Corrupt> {
-	let mut lines = pack::decode_lines(packed)?;
+	let mut lines = pack::decode_untrusted(packed)?;
 	if lines.len() != rows {
 		return Err(Corrupt);
 	}
@@ -880,14 +887,44 @@ impl TryFrom<pb::Pen> for Pen {
 	}
 }
 
+/// `colors` on the wire: no message when the program set neither.
+fn cursor_colors_code(colors: CursorColors) -> Option<pb::CursorColors> {
+	let code = |color| match color {
+		ProgramColor::NotSet => None,
+		ProgramColor::Special => Some(pb::CursorColor { rgb: None }),
+		ProgramColor::Rgb(rgb) => Some(pb::CursorColor { rgb: Some(rgb_code(rgb)) }),
+	};
+	(colors != CursorColors::default())
+		.then(|| pb::CursorColors { fill: code(colors.fill), text: code(colors.text) })
+}
+
+/// The colors [`cursor_colors_code`] wrote.
+fn cursor_colors_of(colors: Option<pb::CursorColors>) -> CursorColors {
+	let of = |color: Option<pb::CursorColor>| match color {
+		None => ProgramColor::NotSet,
+		Some(pb::CursorColor { rgb: None }) => ProgramColor::Special,
+		Some(pb::CursorColor { rgb: Some(rgb) }) => ProgramColor::Rgb(rgb_of(rgb)),
+	};
+	colors.map_or_default(|colors| CursorColors { fill: of(colors.fill), text: of(colors.text) })
+}
+
+/// `rgb` on the wire: `0x00RRGGBB`.
+const fn rgb_code(Rgb8([r, g, b]): Rgb8) -> u32 {
+	u32::from_be_bytes([0, r, g, b])
+}
+
+/// The color [`rgb_code`] wrote.
+const fn rgb_of(rgb: u32) -> Rgb8 {
+	let [_, r, g, b] = rgb.to_be_bytes();
+	Rgb8([r, g, b])
+}
+
 /// `color` on the wire: no message for the default.
 fn color_code(color: Color) -> Option<pb::Color> {
 	let kind = match color {
 		Color::Default => return None,
 		Color::Indexed(i) => pb::color::Kind::Indexed(u32::from(i)),
-		Color::Rgb(Rgb8([r, g, b])) => {
-			pb::color::Kind::Rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
-		},
+		Color::Rgb(rgb) => pb::color::Kind::Rgb(rgb_code(rgb)),
 	};
 	Some(pb::Color { kind: Some(kind) })
 }
@@ -897,10 +934,7 @@ fn color_of(color: Option<pb::Color>) -> Result<Color, Corrupt> {
 	Ok(match color.and_then(|c| c.kind) {
 		None => Color::Default,
 		Some(pb::color::Kind::Indexed(i)) => Color::Indexed(u8::try_from(i).map_err(|_| Corrupt)?),
-		Some(pb::color::Kind::Rgb(rgb)) => {
-			let [_, r, g, b] = rgb.to_be_bytes();
-			Color::Rgb(Rgb8([r, g, b]))
-		},
+		Some(pb::color::Kind::Rgb(rgb)) => Color::Rgb(rgb_of(rgb)),
 	})
 }
 
@@ -1189,6 +1223,7 @@ mod tests {
 
 	/// Neither a large frame that reaches an outline nor one put off as the
 	/// screen became it is prepared for it.
+	#[cfg(native)]
 	#[test]
 	fn an_outline_puts_no_frame_off_for_a_worker() {
 		let config = Config { surfaces: true, ..Config::default() };
@@ -1201,13 +1236,13 @@ mod tests {
 			 k\":\"text\",\"p\":{{\"text\":\"{text}\"}}}}]]}}\x1b\\"
 		);
 		s.feed_yielding(frame.as_bytes());
-		assert!(s.has_deferred_frame());
+		assert!(s.has_deferred_surface());
 		let before = s.surface_generation();
 		s.outline();
-		assert!(!s.has_deferred_frame());
+		assert!(!s.has_deferred_surface());
 		assert_ne!(s.surface_generation(), before, "one on a worker is of the screen it was");
 		s.feed_yielding(frame.as_bytes());
-		assert!(!s.has_deferred_frame());
+		assert!(!s.has_deferred_surface());
 	}
 
 	#[test]
@@ -1300,6 +1335,24 @@ mod tests {
 		s.feed(b"\x1b[?1049l");
 		copy.feed(b"\x1b[?1049l");
 		assert_eq!(seen(&copy), seen(&s));
+	}
+
+	/// A window attaching to a pane whose program colored the cursor draws it
+	/// so, mid-update in the colors the update began on.
+	#[test]
+	fn a_snapshot_keeps_the_cursors_colors() {
+		let mut s = Screen::new(10, 2);
+		s.feed(b"\x1b]12;#ff0000\x07\x1b[?2026h\x1b]21;cursor=;cursor_text=#010203\x07");
+		let copy = round_trip(&s);
+		let red = ProgramColor::Rgb(Rgb8::new(0xff, 0, 0));
+		assert_eq!(copy.shown().cursor_colors(), CursorColors {
+			fill: red,
+			text: ProgramColor::NotSet,
+		});
+		assert_eq!(copy.palette().cursor_colors(), CursorColors {
+			fill: ProgramColor::Special,
+			text: ProgramColor::Rgb(Rgb8::new(1, 2, 3)),
+		});
 	}
 
 	#[test]
