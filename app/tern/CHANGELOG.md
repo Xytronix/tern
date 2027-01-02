@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - **Topics on the scrollbar**: long omp chats show one mark per topic instead of one per message, named when you point at it (needs an omp that names topics)
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
