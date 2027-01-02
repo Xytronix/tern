@@ -8,7 +8,7 @@ use std::{
 };
 
 use smallvec::SmallVec;
-use stencil_hash::HashMap;
+use stencil_hash::{HashMap, HashSet};
 
 use super::{
 	Longhands, Styles,
@@ -609,8 +609,6 @@ pub(crate) struct SheetKeyframes {
 
 /// An author sheet's registration: the rules it filed and the `@keyframes`
 /// names it was the first to define, so `css` can drop or replace it.
-///
-/// The `Rc`s are the ones in the index, so removal finds entries by pointer.
 #[derive(Debug)]
 pub(super) struct SheetRecord {
 	/// File name, as passed to [`Document::add_sheet`].
@@ -967,6 +965,12 @@ impl SelectorIndex {
 	}
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Identity checks made during stylesheet removal on this thread.
+	pub(super) static SHEET_REMOVAL_CHECKS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl RuleIndex {
 	fn add(&mut self, rule: &Rc<Rule>, values: &mut BloomValues) {
 		self.selectors.add(rule, values);
@@ -978,9 +982,19 @@ impl RuleIndex {
 		}
 	}
 
-	/// Drops the entries whose rule is in `rules`, and any bucket left empty.
-	pub(super) fn remove_rules(&mut self, rules: &[Rc<Rule>]) {
-		let retained = |r: &Rc<Rule>| !rules.iter().any(|rule| Rc::ptr_eq(rule, r));
+	/// Drops rules from `removed` sheets, and any bucket left empty.
+	pub(super) fn remove_sheets(&mut self, removed: &[SheetRecord]) {
+		let rules = removed.iter().flat_map(|sheet| &sheet.rules);
+		// The sheet records keep these allocations alive through the sweep.
+		let discarded: HashSet<_> = rules.clone().map(Rc::as_ptr).collect();
+		if discarded.is_empty() {
+			return;
+		}
+		let retained = |rule: &Rc<Rule>| {
+			#[cfg(test)]
+			SHEET_REMOVAL_CHECKS.update(|count| count + 1);
+			!discarded.contains(&Rc::as_ptr(rule))
+		};
 		self.viewport.retain(retained);
 		let mut keep = |entry: &Entry| retained(&entry.rule);
 		self.selectors.own.retain(&mut keep);
