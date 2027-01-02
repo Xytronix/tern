@@ -149,6 +149,7 @@ versions (`src/changelog.rs`).
 - **App icon**: Tern has a new default icon, Stencil Minimal (black with cyan wings and a pink bar), plus 10 alternates such as Obsidian, Paper and Aurora Indigo in Settings › Appearance › App icon
 - On desktop, Tern's window opens faster, most of all in dark mode or with many plugins installed
 - Command palette search lists exact names first, then names with a word that starts with your text, and finds panes by their tab's name and folder too
+- Files search highlights matches in the current folder and opens pasted paths, including escaped spaces; remove individual entries from Recent or clear its 10-file history
 - Open scrollback in editor opens a Tern editor block by default on desktop, with an External editor choice in Settings › Terminal › Scrolling
 - Links to a range of lines (`src/app.rs:10-20`, `src/app.rs#L10-L20`) open the file with those lines selected, and link previews mark them all
 - In dark themes, picture-in-picture and other floating blocks stand out with a lighter edge, as do windows with Tern's own title bar on Linux
