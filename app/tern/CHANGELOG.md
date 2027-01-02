@@ -17,6 +17,10 @@ versions (`src/changelog.rs`).
 
 - Reload notebook from disk could empty a notebook that was never saved; it is now unavailable until the first save
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
