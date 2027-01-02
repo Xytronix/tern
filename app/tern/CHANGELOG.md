@@ -159,6 +159,7 @@ versions (`src/changelog.rs`).
 - Windows open with less graphics memory and fewer threads, and parts of a window that fade or slide take less work to repaint
 - Terminal notifications sent in many pieces use less memory, especially when they include a large icon
 - Colored terminal output, accented, Greek and Cyrillic text, and programs that redraw the whole screen take less CPU
+- The hex view uses matching colors for bytes in the hex and decoded columns, so null bytes, control characters, and bytes outside ASCII are easier to tell apart
 
 #### omp & agent chats
 
@@ -210,6 +211,9 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Long paths and other details stay inside the binary file preview instead of spilling past its edges
+- On desktop, the hex view gives offsets room at the left edge and shows the full last row when scrolled to the end
+- Hovering or selecting a program in Files shows the same details as opening it, including its size, date and architecture
 - Connections to remote hosts stayed on the relay when one side used IPv6 or sat behind a strict router, or the computer had just woken or changed networks
 - Blank screenshot tiles in agent chats when a picture's middle is empty, and dark transparent pictures vanishing on dark themes
 - The window could freeze shortly after launch or while Carly saved task history on a slow disk, or when a window plugin listed panes as a remote pane processed output
