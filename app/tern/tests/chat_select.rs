@@ -51,7 +51,8 @@ impl Link for Sent {
 }
 
 struct Chat {
-	session: Session<Tern>,
+	/// Boxed: a test holding several chats would overflow its stack.
+	session: Box<Session<Tern>>,
 	dir:     tempfile::TempDir,
 }
 
@@ -170,7 +171,7 @@ impl Chat {
 	fn new() -> Self {
 		let dir = tempfile::tempdir().expect("shots");
 		let args = vec![String::from("--dir"), dir.path().to_string_lossy().into_owned()];
-		let mut session = Session::<Tern>::new(args).expect("a GPU and a boot");
+		let mut session = Box::new(Session::<Tern>::new(args).expect("a GPU and a boot"));
 		let viewport = Viewport { width: 390.0, height: 844.0, scale: 3.0 };
 		session
 			.open("chat-select", dir.path().to_path_buf(), viewport, false, "")
