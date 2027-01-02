@@ -73,6 +73,11 @@ impl FileRef {
 			.unwrap_or_default()
 	}
 
+	/// The icon the Files pane gives the file, by its [`Self::name`].
+	pub fn icon(&self) -> stencil_icons::Icon {
+		stencil_icons::Icon::for_path(self.name().as_ref())
+	}
+
 	/// The directory holding the file (none for a note): a Windows host's
 	/// by Windows' rules on any machine, where [`Path::parent`] on a Mac
 	/// finds none in `E:\x\y.rs` and the Files pane would follow nothing.
@@ -585,7 +590,7 @@ impl FileBlock {
 		if self.is_note() {
 			tern_icons::Icon::Note
 		} else {
-			stencil_icons::Icon::for_path(&self.file.path).into()
+			self.file.icon().into()
 		}
 	}
 

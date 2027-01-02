@@ -3188,11 +3188,12 @@ fn choose_action(app: &mut Tern, action: Action, how: Option<Where>) {
 /// The host and directory the focused pane is working in.
 fn files_root(app: &Tern) -> Option<FileRef> {
 	let pane = app.session.focused()?;
-	if let Some(block) = pane.file() {
+	// A note has no directory of its own, only the one it was opened from.
+	if let Some(block) = pane.file().filter(|block| !block.is_note()) {
 		return Some(FileRef { host: block.file.host, path: block.file.dir() });
 	}
 	let host = super::git::pane_host(app, pane).ok()?;
-	Some(FileRef { host, path: pane.dir.path.clone() })
+	(!pane.dir.path.is_empty()).then(|| FileRef { host, path: pane.dir.path.clone() })
 }
 
 /// Starts the Files walk when its host or directory changed.
@@ -3323,7 +3324,7 @@ fn ranked_files(app: &Tern, query: &str) -> Vec<Ranked> {
 		let item = Item {
 			action: Action::OpenFile(n, false),
 			group:  Cow::Borrowed(group),
-			icon:   stencil_icons::Icon::for_path(&file.path).any(),
+			icon:   file.icon().any(),
 			label:  name.to_owned(),
 			sub:    prefix.to_owned(),
 			keys:   Vec::new(),
@@ -3432,7 +3433,16 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	};
 	let path = stencil_termview::pathlink::unescape_path(path);
 	let mut full = PathBuf::new();
-	crate::pathlink::resolve_in(&mut full, host, &path, &root, &home);
+	if local
+		&& Path::new(&*path)
+			.components()
+			.any(|c| c == std::path::Component::ParentDir)
+	{
+		// A symlink before `..` is followed before folding.
+		full = super::file::resolve_at(host, Path::new(&*path), || root);
+	} else {
+		crate::pathlink::resolve_in(&mut full, host, &path, &root, &home);
+	}
 	let exists = if local {
 		std::fs::metadata(&full).is_ok_and(|m| m.is_file())
 	} else {
@@ -3444,7 +3454,7 @@ fn path_items(app: &Tern, query: &str) -> Vec<Item> {
 	}
 	let file = FileRef { host, path: full };
 	let name = file.name().to_owned();
-	let icon = stencil_icons::Icon::for_path(&file.path).any();
+	let icon = file.icon().any();
 	let at = line.map_or_default(|l| format!(":{l}"));
 	set_targets(app, vec![(file, line, col)]);
 	let split_key: Shortcut = "cmd+enter".parse().expect("palette chords parse");

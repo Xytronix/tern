@@ -470,7 +470,7 @@ pub fn open(app: &mut Tern, owner: u64, target: &OpenTarget, at: Rect) -> bool {
 				(Some(l), None) => format!(":{l}"),
 				_ => String::new(),
 			};
-			(Icon::for_path(&file.path), dir, name, at_text, Kind::guess(&file.path))
+			(file.icon(), dir, name, at_text, Kind::guess(&file.path))
 		},
 		Target::Url(url) => {
 			let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
@@ -762,7 +762,7 @@ fn show_row(
 		None => (mount_frame(ui, &label), None),
 	};
 	let head = child(ui, root, "tn-ql-head");
-	let stat = fill_head(ui, head, full, dir, name, Icon::for_path(&file.path));
+	let stat = fill_head(ui, head, full, dir, name, file.icon());
 	ui.toggle_class(root, "warm", warm);
 	// Transpose the stage to clamp the vertical position of this side-opening
 	// card with the same fixed-box placement used by the anchored card.

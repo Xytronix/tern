@@ -2592,7 +2592,7 @@ impl Window {
 					ItemTitle::Fixed(title) => title.clone(),
 					ItemTitle::Computed(func) => {
 						let hook = format!("title chrome.{} {}", spot.name(), def.id);
-						let title = self.format(p, &hook, func, input, |lua, v| String::from_lua(v, lua));
+						let title = self.format(p, &hook, func, input, title).flatten();
 						let Some(title) = title else {
 							continue;
 						};

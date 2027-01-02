@@ -457,7 +457,7 @@ fn head(target: &Target) -> Head {
 			let icon = if *dir {
 				stencil_icons::Icon::for_entry(file.name(), Entry::Folder { open: false })
 			} else {
-				stencil_icons::Icon::for_path(&file.path)
+				file.icon()
 			};
 			Head {
 				icon: icon.into(),

@@ -175,6 +175,13 @@ pub fn sync(session: &mut Session) -> bool {
 		let Some((repo, place)) = &lend.to else {
 			return changed;
 		};
+		if changed && repo != &place.root {
+			// Found late, by another spelling: the files may have changed since
+			// the Git view's last read, so only its next one counts.
+			lend.supplied = session.repos.get(place).map(|r| r.status_read().count);
+			session.repos.refresh(place);
+			return true;
+		}
 		let asks = engine.status_asks();
 		if asks != lend.asks {
 			lend.asks = asks;
