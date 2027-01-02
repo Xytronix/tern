@@ -3,17 +3,34 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use stencil_git::worker::{Event, Job};
+use stencil_git::{
+	avatars::Avatar,
+	model::{PullMode, Record},
+	ops::Op,
+	worker::{Event, Job},
+};
 use stencil_hash::{HashMap, HashSet};
+use stencil_i18n::tr;
 
 use super::*;
-use crate::daemon::git::{GitReply, GitRequest};
+use crate::{
+	daemon::git::{GitReply, GitRequest},
+	github::Repo,
+};
 
 /// Why a git session's operation or find ended without an answer.
 pub(super) const GIT_LOST: &str = "lost the connection to the host";
 
 /// What a git find ([`GitLink`]'s `find`) calls with the root or why not.
 pub(super) type GitFound = Box<dyn FnOnce(Result<std::path::PathBuf, String>) + Send>;
+
+/// What a [`GitLink::github`] ask calls with the checkout's github.com
+/// repository (`None`: it has none) or why the host did not say.
+pub type GitHubFound = Box<dyn FnOnce(Result<Option<Repo>, String>) + Send>;
+
+/// Hears each directory's remote ([`GitLink::remotes`]), or `None` when the
+/// link dropped first.
+pub type RemotesFound = Box<dyn FnOnce(Option<Vec<Option<String>>>) + Send>;
 
 /// The git id avatar asks go under (the daemon answers each there).
 pub(super) const GIT_AVATARS_ID: u64 = 0;
@@ -26,8 +43,6 @@ struct AvatarAsks {
 	asked:    HashSet<(String, Option<(String, String)>)>,
 	/// Emails whose picture arrived.
 	answered: HashSet<String>,
-	/// Pictures not taken yet, by email as asked.
-	arrived:  Vec<(String, stencil_git::avatars::Avatar)>,
 	/// A daemon too old to fetch them was noted in the log.
 	noted:    bool,
 }
@@ -36,6 +51,130 @@ struct AvatarAsks {
 fn git_too_old(host: &str, to: &str) -> String {
 	let old = crate::view::hosts::too_old(host, to);
 	format!("{}. {}", old.title, old.detail)
+}
+
+/// Whether daemons below [`crate::daemon::wire::GIT_DESKTOP_LEVEL`] run `op`
+/// as asked.
+///
+/// Names the operations they know: they drop any other unanswered, so one
+/// not named here is refused in their place.
+fn early_op(op: &Op) -> bool {
+	match op {
+		// They would run the hooks, or sign as the repository is configured.
+		Op::Commit { no_verify, gpg_sign, .. } => !no_verify && gpg_sign.is_none(),
+		Op::Pull(mode) => *mode != PullMode::Merge,
+		Op::Undo(record) | Op::Redo(record) => !matches!(record, Record::Discard { .. }),
+		Op::Stage(_)
+		| Op::Unstage(_)
+		| Op::StageAll
+		| Op::UnstageAll
+		| Op::StageLines { .. }
+		| Op::UnstageLines { .. }
+		| Op::StageHunk { .. }
+		| Op::DiscardLines { .. }
+		| Op::StageSelection { .. }
+		| Op::Discard(_)
+		| Op::DeleteFile(_)
+		| Op::StashFile(_)
+		| Op::Ignore(_)
+		| Op::Reword { .. }
+		| Op::Checkout(_)
+		| Op::CheckoutDetached(_)
+		| Op::CreateBranch { .. }
+		| Op::RenameBranch { .. }
+		| Op::DeleteBranches(_)
+		| Op::DeleteRemoteBranch { .. }
+		| Op::FastForward(_)
+		| Op::FastForwardTo { .. }
+		| Op::Merge(_)
+		| Op::Rebase(_)
+		| Op::RebaseOnto { .. }
+		| Op::CherryPick(_)
+		| Op::Revert(_)
+		| Op::Reset { .. }
+		| Op::CreateTag { .. }
+		| Op::DeleteTag(_)
+		| Op::PushTag { .. }
+		| Op::Stash(_)
+		| Op::StashPop(_)
+		| Op::StashApply(_)
+		| Op::StashDrop(_)
+		| Op::StashEntry { .. }
+		| Op::Fetch { .. }
+		| Op::Push { .. }
+		| Op::AddRemote { .. }
+		| Op::RemoveRemote(_)
+		| Op::SavePatch { .. }
+		| Op::SaveChanges { .. }
+		| Op::Continue
+		| Op::Abort
+		| Op::Lfs(_)
+		| Op::LfsTrack(_)
+		| Op::LfsUntrack(_)
+		| Op::Untrack(_)
+		| Op::SparseSet(_)
+		| Op::SparseDisable => true,
+		_ => false,
+	}
+}
+
+/// The answer to `job` of a daemon below
+/// [`crate::daemon::wire::GIT_DESKTOP_LEVEL`] on `host`, which would drop it
+/// unanswered (`None`: such a daemon runs it).
+fn early_refusal(host: &str, job: &Job) -> Option<Event> {
+	let failed = |what: &'static str, to: &str| Event::Failed {
+		what:  what.into(),
+		error: git_too_old(host, to),
+	};
+	Some(match job {
+		Job::Op(op) if early_op(op) => return None,
+		Job::Op(op) | Job::OpWithAuth { op, .. } => {
+			let to = match op {
+				_ if matches!(job, Job::OpWithAuth { .. }) && early_op(op) => {
+					tr!("daemon.client_git_link.retry_with_a_password_there")
+				},
+				Op::RewordCommit { .. }
+				| Op::InteractiveRebase { .. }
+				| Op::InteractiveCherryPick { .. } => {
+					tr!("daemon.client_git_link.use_interactive_rebase_there")
+				},
+				Op::Skip
+				| Op::SaveConflictResolution { .. }
+				| Op::TakeConflictSide { .. }
+				| Op::MarkAllResolved
+				| Op::MarkConflicted(_) => {
+					tr!("daemon.client_git_link.resolve_conflicts_there")
+				},
+				_ => tr!("daemon.client_git_link.use_this_action_there"),
+			};
+			Event::Done { op: op.clone(), result: Err(git_too_old(host, &to)) }
+		},
+		Job::RebasePlan { .. } => {
+			let to = tr!("daemon.client_git_link.use_interactive_rebase_there");
+			Event::RebasePlan(Err(git_too_old(host, &to)))
+		},
+		Job::VerifySignature { id } => Event::Signature { id: id.clone(), signature: None },
+		// Read for every commit in view: the changes column stays empty.
+		Job::CommitStats { .. } => {
+			Event::Failed { what: "commit stats".into(), error: String::from("unsupported") }
+		},
+		Job::SetVisibility(_) => {
+			failed("visibility", &tr!("daemon.client_git_link.filter_the_graph_there"))
+		},
+		Job::MergeConflict { .. } => {
+			failed("merge conflict", &tr!("daemon.client_git_link.resolve_conflicts_there"))
+		},
+		Job::Blame { .. } => {
+			failed("blame unsupported", &tr!("daemon.client_git_link.show_blame_there"))
+		},
+		Job::Batch { .. } => {
+			failed("range", &tr!("daemon.client_git_link.show_picked_commits_there"))
+		},
+		Job::SetFileEncoding { .. } => {
+			failed("file encoding", &tr!("daemon.client_git_link.choose_a_file_encoding_there"))
+		},
+		_ => return None,
+	})
 }
 
 /// What a [`GitSession`] shares with the reader.
@@ -56,6 +195,8 @@ pub(super) struct GitTrackState {
 	events:           VecDeque<(u64, Event)>,
 	/// Its call settings (the last `Job::Configure` since the open).
 	config:           stencil_git::GitConfig,
+	/// Its graph ref visibility (initial or last `Job::SetVisibility`).
+	visibility:       stencil_git::model::RefVisibility,
 	/// Commits its snapshots read (the last `Job::Snapshot`'s limit): a
 	/// reopened engine starts there, so history paged in stays.
 	limit:            usize,
@@ -63,7 +204,11 @@ pub(super) struct GitTrackState {
 	/// reconnect).
 	opened:           Option<u64>,
 	/// Mutations in flight by ticket.
-	ops:              HashMap<u64, stencil_git::ops::Op>,
+	ops:              HashMap<u64, Op>,
+	/// Per-file text encoding overrides applied on this engine (re-sent on
+	/// reopen; `Job::SetFileEncoding` produces no reply event so it must not
+	/// accumulate in `reads`).
+	file_encodings:   BTreeMap<String, stencil_git::Encoding>,
 	/// Reads in flight by ticket (answered once their last event came),
 	/// asked again after a reconnect but snapshots and refreshes (the
 	/// reopen reads a snapshot).
@@ -79,14 +224,15 @@ impl GitTrack {
 			config: state.config.clone(),
 			ticket,
 			limit: state.limit,
+			visibility: state.visibility.clone(),
 		})
 	}
 
 	/// The answer to `job` when the daemon runs it not (`runs` tells whether
 	/// the daemon passes a [`Shared`] level check): staging units, stored
-	/// files and review sources are "too old" (it would drop them
-	/// unanswered), diff previews unsupported (the asker shows what it
-	/// knows, with no error).
+	/// files, review sources and what [`early_refusal`] names are "too old"
+	/// (it would drop them unanswered), diff previews unsupported (the asker
+	/// shows what it knows, with no error).
 	fn refusal(&self, job: &Job, runs: impl Fn(fn(&Shared) -> bool) -> bool) -> Option<Event> {
 		match job {
 			Job::StageUnits { .. } if !runs(Shared::runs_git_host) => {
@@ -106,6 +252,7 @@ impl GitTrack {
 				let what = std::borrow::Cow::Borrowed("review");
 				Some(Event::Failed { what, error })
 			},
+			job if !runs(Shared::runs_git_desktop) => early_refusal(&self.host, job),
 			_ => None,
 		}
 	}
@@ -123,13 +270,21 @@ impl GitTrack {
 
 impl GitTrackState {
 	/// Notes read `job` in flight under `ticket`; a newer diff, detail,
-	/// file or whole-sides read replaces the older one (the engine drops it
-	/// unanswered), and a newer refresh the older ones (the engine answers
+	/// file, whole-sides or blame read replaces the older one (the engine drops
+	/// it unanswered), and a newer refresh the older ones (the engine answers
 	/// only the newest of those queued together, and the newest reads what
 	/// an older one would).
 	fn read(&mut self, ticket: u64, job: &Job) {
 		match job {
-			Job::Diff(_) | Job::Detail { .. } | Job::File(_) | Job::WholeSides(_) | Job::Refresh => {
+			Job::Diff(_)
+			| Job::Detail { .. }
+			| Job::File(_)
+			| Job::WholeSides(_)
+			| Job::Blame { .. }
+			| Job::MergeConflict { .. }
+			| Job::VerifySignature { .. }
+			| Job::Refresh
+			| Job::SetVisibility(_) => {
 				let kind = std::mem::discriminant(job);
 				self
 					.reads
@@ -142,12 +297,13 @@ impl GitTrackState {
 	}
 
 	/// The reads to ask again of its reopened engine, oldest first: the
-	/// reopen reads a whole snapshot at the history limit, which answers
-	/// every snapshot and refresh in flight, so those are retired.
+	/// reopen reads a whole snapshot at the history limit and current
+	/// visibility, which answers every snapshot, refresh and visibility
+	/// change in flight, so those are retired.
 	fn replay(&mut self) -> Vec<(u64, Job)> {
-		self
-			.reads
-			.retain(|_, job| !matches!(job, Job::Snapshot { .. } | Job::Refresh));
+		self.reads.retain(|_, job| {
+			!matches!(job, Job::Snapshot { .. } | Job::Refresh | Job::SetVisibility(_))
+		});
 		self
 			.reads
 			.iter()
@@ -162,6 +318,8 @@ pub(super) struct GitLine {
 	/// Its connection, sessions and asks in flight (held while sending, so
 	/// none overtakes a reopen).
 	pub(super) state: Mutex<LineState>,
+	/// Pictures not taken yet. Window polls must not wait for request replay.
+	arrived:          Mutex<Vec<(String, Avatar)>>,
 	/// How many times the link dropped: git requests carry it, so a link
 	/// that queues across an outage drops the ones from before
 	/// ([`Shared::send_git`]).
@@ -182,6 +340,11 @@ pub(super) struct LineState {
 	/// Clones and inits in flight by git id (never asked again: one may
 	/// have run).
 	creates:           HashMap<u64, GitFound>,
+	/// GitHub repository asks in flight by git id (never asked again: the
+	/// user who waits for one hears that the link dropped).
+	githubs:           HashMap<u64, GitHubFound>,
+	/// Remote asks in flight by git id (never asked again: who asked does).
+	remotes:           HashMap<u64, RemotesFound>,
 	/// Only the latest set of visible directories survives a reconnect or
 	/// accepts a reply. The slot holds the newest unread snapshot.
 	watch:             Option<(u64, GitRequest)>,
@@ -206,18 +369,21 @@ impl GitLine {
 	/// A line with no session, on no connection yet.
 	pub(super) fn new() -> Self {
 		Self {
-			state: Mutex::new(LineState {
+			state:   Mutex::new(LineState {
 				conn:      Weak::new(),
 				tracks:    HashMap::default(),
 				finds:     HashMap::default(),
 				creates:   HashMap::default(),
+				githubs:   HashMap::default(),
+				remotes:   HashMap::default(),
 				watch:     None,
 				summaries: None,
 				avatars:   AvatarAsks::default(),
 				down:      false,
 			}),
-			epoch: AtomicU64::new(0),
-			next:  AtomicU64::new(1),
+			arrived: Mutex::default(),
+			epoch:   AtomicU64::new(0),
+			next:    AtomicU64::new(1),
 		}
 	}
 
@@ -233,7 +399,12 @@ impl GitLine {
 		let Some(shared) = state.conn.upgrade() else {
 			return;
 		};
-		match serde_json::to_string(request) {
+		let early = if shared.runs_git_desktop() {
+			None
+		} else {
+			request.for_early()
+		};
+		match serde_json::to_string(early.as_ref().unwrap_or(request)) {
 			Ok(json) => {
 				let epoch = self.epoch.load(Ordering::Relaxed);
 				shared.send_git(&Request::Git { id, json }, epoch);
@@ -261,12 +432,18 @@ impl GitLine {
 					done(found.map(std::path::PathBuf::from));
 				}
 			},
-			Ok(GitReply::Event { ticket, event }) => {
+			Ok(GitReply::Event { ticket, mut event }) => {
 				let track = self.state.lock().tracks.get(&id).cloned();
 				if let Some(track) = track {
 					let mut state = track.state.lock();
-					match event {
-						Event::Done { .. } => drop(state.ops.remove(&ticket)),
+					match &mut event {
+						// An older daemon ran it in its own terms
+						// ([`GitRequest::for_early`]).
+						Event::Done { op, .. } => {
+							if let Some(asked) = state.ops.remove(&ticket) {
+								*op = asked;
+							}
+						},
 						// More of the diff follows.
 						Event::DiffStream(_) => {},
 						_ => drop(state.reads.remove(&ticket)),
@@ -280,15 +457,26 @@ impl GitLine {
 					done(created.map(std::path::PathBuf::from));
 				}
 			},
+			Ok(GitReply::GitHub(found)) => {
+				let done = self.state.lock().githubs.remove(&id);
+				if let Some(done) = done {
+					done(found);
+				}
+			},
+			Ok(GitReply::Remotes(remotes)) => {
+				let done = self.state.lock().remotes.remove(&id);
+				if let Some(done) = done {
+					done(Some(remotes));
+				}
+			},
 			Ok(GitReply::Avatar { email, avatar }) => {
 				let whole = u64::from(avatar.width) * u64::from(avatar.height);
 				if whole != avatar.pixels.len() as u64 {
 					tracing::warn!(id, "an avatar of the wrong size");
 					return;
 				}
-				let mut state = self.state.lock();
-				state.avatars.answered.insert(email.clone());
-				state.avatars.arrived.push((email, avatar));
+				self.state.lock().avatars.answered.insert(email.clone());
+				self.arrived.lock().push((email, avatar));
 			},
 			Err(error) => tracing::warn!(id, %error, "malformed git reply"),
 		}
@@ -297,19 +485,30 @@ impl GitLine {
 	/// The connection dropped: git requests wait for the reopen, those
 	/// still queued on the link are dropped (a new epoch), and every
 	/// operation in flight gets a failed `Event::Done` (whether it ran is
-	/// unknown; it never runs on the next connection), as does every create.
-	/// Finds and reads are asked again after the reconnect.
+	/// unknown; it never runs on the next connection), as does every create
+	/// and GitHub repository or remote ask. Finds and reads are asked again
+	/// after the reconnect.
 	pub(super) fn end(&self) {
-		let creates = {
+		let (creates, githubs, remotes) = {
 			let mut state = self.state.lock();
 			state.down = true;
 			self.epoch.fetch_add(1, Ordering::Relaxed);
 			for track in state.tracks.values() {
 				track.end_ops();
 			}
-			std::mem::take(&mut state.creates)
+			(
+				std::mem::take(&mut state.creates),
+				std::mem::take(&mut state.githubs),
+				std::mem::take(&mut state.remotes),
+			)
 		};
+		for (_, done) in remotes {
+			done(None);
+		}
 		for (_, done) in creates {
+			done(Err(GIT_LOST.to_owned()));
+		}
+		for (_, done) in githubs {
 			done(Err(GIT_LOST.to_owned()));
 		}
 	}
@@ -352,6 +551,14 @@ impl GitLine {
 				continue;
 			};
 			self.send(&state, id, &open);
+			if shared.runs_git_desktop() {
+				for (path, &encoding) in &kept.file_encodings {
+					self.send(&state, id, &GitRequest::Job {
+						ticket: 0,
+						job:    Job::SetFileEncoding { path: path.clone(), encoding: Some(encoding) },
+					});
+				}
+			}
 			for (ticket, job) in kept.replay() {
 				// A daemon of an older build now may read no staging units,
 				// stored files, diff previews or review sources.
@@ -487,6 +694,68 @@ impl GitLink {
 		true
 	}
 
+	/// Asks the host for the github.com repository of the checkout holding
+	/// `dir` there; `done` hears it on any thread.
+	///
+	/// Fails at once, sending nothing, while the link is down or when the
+	/// daemon is below [`wire::GITHUB_REPO_LEVEL`]; an ask in flight fails
+	/// when the link drops.
+	pub fn github(&self, dir: &Path, done: GitHubFound) {
+		let mut state = self.line.state.lock();
+		if state.down {
+			drop(state);
+			done(Err(GIT_LOST.to_owned()));
+			return;
+		}
+		if !state
+			.conn
+			.upgrade()
+			.is_some_and(|shared| shared.names_github_repos())
+		{
+			drop(state);
+			done(Err(git_too_old(&self.host, &tr!("github.open_its_lists_here"))));
+			return;
+		}
+		let id = self.line.id();
+		let request = GitRequest::GitHub { dir: stencil_files::proto::path_string(dir) };
+		self.line.send(&state, id, &request);
+		state.githubs.insert(id, done);
+	}
+
+	/// Whether [`Self::remotes`] can ask now: the link is up, to a daemon of
+	/// level [`wire::GIT_REMOTES_LEVEL`] or later.
+	pub fn names_remotes(&self) -> bool {
+		let state = self.line.state.lock();
+		!state.down
+			&& state
+				.conn
+				.upgrade()
+				.is_some_and(|shared| shared.names_remotes())
+	}
+
+	/// Asks the host which repositories `dirs` there are checkouts of; `done`
+	/// hears it on any thread, at once when it cannot ask
+	/// ([`Self::names_remotes`]).
+	pub fn remotes(&self, dirs: &[PathBuf], done: RemotesFound) {
+		if !self.names_remotes() {
+			done(None);
+			return;
+		}
+		let id = self.line.id();
+		let dirs = dirs
+			.iter()
+			.map(|dir| stencil_files::proto::path_string(dir))
+			.collect();
+		let mut state = self.line.state.lock();
+		if state.down {
+			drop(state);
+			done(None);
+			return;
+		}
+		self.line.send(&state, id, &GitRequest::Remotes(dirs));
+		state.remotes.insert(id, done);
+	}
+
 	/// Host's omp as an AI gateway; `Err` when its daemon is too old to run
 	/// omp sessions.
 	pub fn gateway(&self) -> Result<Box<dyn stencil_git::ai::Gateway>, String> {
@@ -514,6 +783,7 @@ impl stencil_git::repos::Link for GitLink {
 		&self,
 		root: &Path,
 		config: stencil_git::GitConfig,
+		visibility: stencil_git::model::RefVisibility,
 	) -> Box<dyn stencil_git::worker::Engine> {
 		let id = self.line.id();
 		let track = Arc::new(GitTrack {
@@ -522,9 +792,11 @@ impl stencil_git::repos::Link for GitLink {
 			state: Mutex::new(GitTrackState {
 				events: VecDeque::new(),
 				config,
+				visibility,
 				limit: stencil_git::worker::DEFAULT_LIMIT,
 				opened: None,
 				ops: HashMap::default(),
+				file_encodings: BTreeMap::new(),
 				reads: BTreeMap::new(),
 			}),
 		});
@@ -554,6 +826,19 @@ impl stencil_git::repos::Link for GitLink {
 		{
 			drop(state);
 			done(Err(git_too_old(&self.host, "create repositories there")));
+			return;
+		}
+		if matches!(how, stencil_git::repos::Create::Clone { depth: Some(_), .. })
+			&& !state
+				.conn
+				.upgrade()
+				.is_some_and(|shared| shared.runs_git_desktop())
+		{
+			drop(state);
+			done(Err(git_too_old(
+				&self.host,
+				&tr!("daemon.client_git_link.create_shallow_clones_there"),
+			)));
 			return;
 		}
 		let id = self.line.id();
@@ -595,8 +880,8 @@ impl stencil_git::repos::Link for GitLink {
 		}
 	}
 
-	fn avatars(&self) -> Vec<(String, stencil_git::avatars::Avatar)> {
-		std::mem::take(&mut self.line.state.lock().avatars.arrived)
+	fn avatars(&self) -> Vec<(String, Avatar)> {
+		std::mem::take(&mut *self.line.arrived.lock())
 	}
 }
 
@@ -623,7 +908,7 @@ impl stencil_git::ai::Gateway for OmpGateway {
 			.into_iter()
 			.map(|(ticket, answer)| {
 				let answer = answer.map_err(|failure| match failure {
-					OmpFailure::Missing => stencil_i18n::tr!(
+					OmpFailure::Missing => tr!(
 						"daemon.client_git_link.omp_found_ai_help_runs_through",
 						host = stencil_i18n::Arg::display(&self.host),
 					),
@@ -670,8 +955,9 @@ impl stencil_git::worker::Engine for GitSession {
 				},
 				job => {
 					// A daemon of an older build reads no staging units,
-					// stored files, diff previews or review sources (the
-					// reopen asks one reached meanwhile).
+					// stored files, diff previews, review sources or
+					// visibility filters (the reopen asks one reached
+					// meanwhile).
 					let runs = |check: fn(&Shared) -> bool| {
 						line.conn.upgrade().is_some_and(|shared| check(&shared))
 					};
@@ -683,15 +969,23 @@ impl stencil_git::worker::Engine for GitSession {
 					}
 					match &job {
 						// Its answer could never come while the link is down.
-						Job::Op(op) if line.down => {
+						Job::Op(op) | Job::OpWithAuth { op, .. } if line.down => {
 							let (op, result) = (op.clone(), Err(GIT_LOST.to_owned()));
 							track.events.push_back((ticket, Event::Done { op, result }));
 							return ticket;
 						},
-						Job::Op(op) => {
+						Job::Op(op) | Job::OpWithAuth { op, .. } => {
 							track.ops.insert(ticket, op.clone());
 						},
 						Job::Configure(config) => track.config = config.clone(),
+						Job::SetVisibility(vis) => track.visibility = (**vis).clone(),
+						Job::SetFileEncoding { path, encoding } => {
+							if let Some(encoding) = encoding {
+								track.file_encodings.insert(path.clone(), *encoding);
+							} else {
+								track.file_encodings.remove(path);
+							}
+						},
 						read => track.read(ticket, read),
 					}
 					GitRequest::Job { ticket, job }

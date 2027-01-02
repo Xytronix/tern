@@ -3,8 +3,8 @@
 //! the element's), where the document draws the page: the latest frame of a
 //! page that shows in the document ([`WebSlot::in_scene`], [`WebSlot::frame`],
 //! stretched over the element's box), else, while the page is covered
-//! ([`WebSlot::covered`]), its still, blurred by its veil (`div.web-veil`, its
-//! one child: a backdrop blur over what it draws). Being last in the element,
+//! ([`WebSlot::covered`]), its still, blurred by its veil (`div.web-veil`)
+//! unless a scrim supplies the backdrop effect. Being last in the element,
 //! it draws over the element's own content (a placeholder card, the still the
 //! app draws for a frozen page), and under whatever the document paints
 //! above the element, as the page would show there.
@@ -35,12 +35,13 @@ const VEILED: &str = "position:absolute;inset:0;pointer-events:none;transition:b
 /// Brings element `node`'s screen in step with its slot: made when the page
 /// first shows in the document or is covered, kept the element's last child
 /// (an app appending content after it would draw over the page), blurred
-/// while covered.
-pub fn sync(doc: &mut Document, node: NodeId) {
+/// while covered unless the cover is itself a scrim.
+pub fn sync(doc: &mut Document, node: NodeId, scrim: bool) {
 	let Some(slot) = doc.web_slot(node) else {
 		return;
 	};
-	let (covered, needed) = (slot.covered && !slot.in_scene, slot.covered || slot.in_scene);
+	let veil = slot.covered && !slot.in_scene && !scrim;
+	let needed = slot.covered || slot.in_scene;
 	let (screen, blurred) = match slot.screen.filter(|&(s, _)| doc.parent(s) == Some(node)) {
 		Some(screen) => screen,
 		None if needed => (make(doc, node), false),
@@ -49,12 +50,12 @@ pub fn sync(doc: &mut Document, node: NodeId) {
 	if doc.children(node).last() != Some(&screen) {
 		doc.append(node, screen);
 	}
-	if blurred != covered {
-		if let Some(&veil) = doc.children(screen).first() {
-			doc.set_style(veil, if covered { VEILED } else { VEIL });
+	if blurred != veil {
+		if let Some(&child) = doc.children(screen).first() {
+			doc.set_style(child, if veil { VEILED } else { VEIL });
 		}
 		if let Some(slot) = slot_mut(doc, node) {
-			slot.screen = Some((screen, covered));
+			slot.screen = Some((screen, veil));
 		}
 	}
 }
@@ -78,9 +79,57 @@ pub fn show(doc: &mut Document, node: NodeId, pixels: WebPixels) {
 	}
 	#[cfg(target_os = "macos")]
 	let external = matches!(pixels, WebPixels::Surface { .. });
+	// Fast path: rewrite dirty regions (or a same-size still) in place on the
+	// existing GPU texture instead of reallocating and re-uploading unchanged
+	// texels. An engine's own buffer is never written, nor is a frame retired by
+	// `Clear`: the slot has none then.
+	let existing_mutable = doc.web_slot(node).and_then(|s| {
+		#[cfg(target_os = "macos")]
+		if s.external_frame {
+			return None;
+		}
+		s.frame
+	});
 	let (key, size) = match pixels {
+		#[cfg(target_os = "macos")]
+		WebPixels::Clear => {
+			if let Some((key, _)) = slot_mut(doc, node).and_then(|s| {
+				s.external_frame = false;
+				s.frame.take()
+			}) {
+				doc.remove_image(key);
+				repaint(doc, node);
+			}
+			return;
+		},
+		WebPixels::Patch(patch) => {
+			let Some((key, size)) = existing_mutable else {
+				return;
+			};
+			if size != [patch.width, patch.height] || patch.regions.is_empty() {
+				return;
+			}
+			for (rect, bytes) in patch.regions {
+				let region = gfx::ImageRegion {
+					x:      rect.x,
+					y:      rect.y,
+					width:  rect.width,
+					height: rect.height,
+				};
+				doc.update_image(key, region, &bytes, rect.width as usize * 4);
+			}
+			replaced(doc, node);
+			return;
+		},
 		WebPixels::Still(still) => {
 			let size = [still.width, still.height];
+			if let Some((key, _)) = existing_mutable.filter(|&(_, old)| old == size) {
+				let region =
+					gfx::ImageRegion { x: 0, y: 0, width: still.width, height: still.height };
+				doc.update_image(key, region, &still.rgba, still.width as usize * 4);
+				replaced(doc, node);
+				return;
+			}
 			let image = ImageData {
 				width:  still.width,
 				height: still.height,
@@ -105,13 +154,20 @@ pub fn show(doc: &mut Document, node: NodeId, pixels: WebPixels) {
 	});
 	if let Some((old, _)) = old {
 		doc.remove_image(old);
+		replaced(doc, node);
+	} else {
+		sync(doc, node, false);
+		repaint(doc, node);
 	}
-	sync(doc, node);
-	// A replacement frame stretches over the same box. It changes no
-	// geometry or accessible content; sync records any tree or style edits.
-	// Keep normal invalidation for a first frame or an app-exposed screen.
-	if old.is_some()
-		&& let Some((screen, _)) = doc.web_slot(node).and_then(|s| s.screen)
+}
+
+/// Repaints element `node`'s screen, whose frame another took the place of:
+/// it stretches over the same box and changes no geometry or accessible
+/// content ([`sync`] records any tree or style edits). Keeps normal
+/// invalidation for a screen the app exposed.
+fn replaced(doc: &mut Document, node: NodeId) {
+	sync(doc, node, false);
+	if let Some((screen, _)) = doc.web_slot(node).and_then(|s| s.screen)
 		&& matches!(doc.attr(screen, "aria-hidden"), Some(AttrValue::Str(v)) if v == "true")
 	{
 		doc.mark_repaint(screen);
@@ -193,4 +249,45 @@ impl Painted for Screen {
 		cx.scene
 			.image(rect, gfx::Radii::ZERO, image, 1.0, gfx::Sampling::Linear);
 	}
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn retiring_the_screen_drops_its_frame_and_allows_a_fresh_one() {
+	let mut doc = Document::new();
+	let node = doc.create(Tag::Div);
+	doc.append(doc.body(), node);
+	doc.embed_web(node, "https://example.com/");
+	doc.set_web_in_scene(node, true);
+	let frame = || {
+		WebPixels::Still(stencil_platform::WebViewSnapshot {
+			width:  1,
+			height: 1,
+			rgba:   vec![255; 4],
+		})
+	};
+	show(&mut doc, node, frame());
+	let old = doc.web_slot(node).unwrap().frame.unwrap().0;
+	show(&mut doc, node, WebPixels::Clear);
+	assert!(doc.web_slot(node).unwrap().frame.is_none());
+	assert!(
+		doc.images
+			.get(&old)
+			.is_none_or(|image| image.size == [0, 0])
+	);
+	// A patch of the retired frame that comes late has nothing to go into.
+	let patch = stencil_platform::WebPatch {
+		width:   1,
+		height:  1,
+		regions: vec![(stencil_platform::WebRect { x: 0, y: 0, width: 1, height: 1 }, vec![9; 4])],
+	};
+	show(&mut doc, node, WebPixels::Patch(patch));
+	assert!(doc.web_slot(node).unwrap().frame.is_none());
+	assert!(
+		doc.images
+			.get(&old)
+			.is_none_or(|image| image.size == [0, 0])
+	);
+	show(&mut doc, node, frame());
+	assert_ne!(doc.web_slot(node).unwrap().frame.unwrap().0, old);
 }

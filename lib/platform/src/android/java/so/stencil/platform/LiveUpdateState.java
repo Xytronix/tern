@@ -269,7 +269,7 @@ final class LiveUpdateState {
         if (answers.isEmpty()) {
             answers.put("allow-once", labels.get("allow", 0));
             if (askInfo.scopes) {
-                answers.put("allow-session", "Allow session");
+                answers.put("allow-session", labels.get("allow_session", 0));
             }
             answers.put("deny", labels.get("deny", 0));
         }

@@ -136,16 +136,7 @@ fn transcript(pane: &Pane, last: usize) -> Vec<Json> {
 }
 
 fn last_reply(pane: &Pane) -> Option<&Node> {
-	let doc = chat(pane)?.doc();
-	fn last<'a>(doc: &'a Document, node: &'a Node) -> Option<&'a Node> {
-		for child in node.children().iter().rev().filter_map(|id| doc.get(id)) {
-			if let Some(reply) = last(doc, child) {
-				return Some(reply);
-			}
-		}
-		(part::chat(node) == Some(Chat::Reply)).then_some(node)
-	}
-	last(doc, doc.get("main")?)
+	chat(pane)?.doc().chat_last_reply()
 }
 
 fn last_message(pane: &Pane) -> Option<String> {
@@ -268,6 +259,7 @@ fn row_with_message(app: &Tern, pane: &Pane, message: Option<String>) -> Json {
 	value["delivery_error"] = json!(pane.agent.error);
 	value["last_message"] = message.into();
 	value["omp_session_file"] = json!(pane.omp_session());
+	value["acp_session"] = json!(pane.acp_session());
 	value
 }
 
@@ -519,7 +511,7 @@ fn wait_idle(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use std::path::PathBuf;
 
 	use tern_plugins::{
@@ -534,6 +526,58 @@ mod tests {
 		settings::Settings,
 		view::read::Caps,
 	};
+
+	#[test]
+	fn late_chat_identifies_a_shell_but_not_a_command_terminal() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let lua = mlua::Lua::new();
+		let plugin = Caller::Plugin("test".into());
+		agent_lua(
+			&lua,
+			&mut app,
+			&plugin,
+			"
+			shell = assert(cx.layout:new_tab())
+			tui = assert(cx.layout:new_tab({command='omp', agent=false}))
+			assert(#cx.agents:list() == 0)
+		",
+		);
+		for name in ["shell", "tui"] {
+			let id = lua.globals().get::<u64>(name).unwrap();
+			fixture(&mut app.session, id);
+		}
+		agent_lua(
+			&lua,
+			&mut app,
+			&plugin,
+			"
+			local agents = cx.agents:list()
+			assert(#agents == 1 and agents[1].pane == shell)
+			assert(cx.session:pane(shell).kind == 'agent')
+			assert(cx.session:pane(tui).kind == 'terminal')
+			assert(not pcall(function() cx.agents:ask(tui, 'hello') end))
+		",
+		);
+	}
+
+	#[test]
+	fn command_terminals_are_neither_listed_nor_prompted() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		agent_lua(
+			&mlua::Lua::new(),
+			&mut app,
+			&Caller::Plugin("test".into()),
+			"
+			local agent = assert(cx.layout:new_tab({command='custom-agent'}))
+			local tui = assert(cx.layout:split(agent, 'right', {command='htop', agent=false}))
+			local agents = cx.agents:list()
+			assert(#agents == 1 and agents[1].pane == agent)
+			assert(cx.session:pane(agent).kind == 'agent')
+			assert(cx.session:pane(tui).kind == 'terminal')
+			assert(not pcall(function() cx.agents:ask(tui, 'hello') end))
+			",
+		);
+	}
 
 	#[test]
 	fn agents_scope_never_includes_shells() {
@@ -581,7 +625,10 @@ mod tests {
 		fn clear(&mut self) {}
 	}
 
-	fn fixture(session: &mut Session, id: u64) -> std::sync::Arc<parking_lot::Mutex<Vec<u8>>> {
+	pub(crate) fn fixture(
+		session: &mut Session,
+		id: u64,
+	) -> std::sync::Arc<parking_lot::Mutex<Vec<u8>>> {
 		fixture_features(session, id, &["edit", "undo", "send"], true)
 	}
 
@@ -620,7 +667,7 @@ mod tests {
 
 	/// Gives agent `id` a terminal showing `screen`; what Tern sends it lands
 	/// in the returned buffer.
-	fn attach(
+	pub(crate) fn attach(
 		session: &mut Session,
 		id: u64,
 		screen: stencil_term::Screen,
@@ -661,6 +708,57 @@ mod tests {
 		assert_eq!(transcript(pane, 1).len(), 1);
 		assert!(transcript(pane, 0).is_empty());
 		assert!(!messages[0]["text"].as_str().expect("user").contains("Copy"));
+	}
+
+	#[test]
+	fn agent_list_reads_the_latest_reply_after_rewind_and_reorder() {
+		use stencil_term::{Config, Screen};
+
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let id = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), "omp".into(), None);
+		let mut screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+		let open = json!({"id": "s:1", "mode": "screen", "chat": true});
+		screen.feed(format!("\x1b_tsp;o;{open}\x1b\\").as_bytes());
+		attach(&mut app.session, id, screen);
+
+		let frame = |app: &mut Tern, seq, ops| {
+			let frame = json!({"sf": "s:1", "s": seq, "ops": ops});
+			feed(&mut app.session, id, format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		};
+		let work: Vec<_> = (0..4096)
+			.map(|i| json!({"id": format!("work-{i}"), "k": "text", "p": {"text": "old work"}}))
+			.collect();
+		frame(
+			&mut app,
+			1,
+			json!([
+				["add", "main", "s:1", null, {"id": "main", "k": "col", "c": [
+					{"id": "first", "k": "text", "p": {"role": "omp.assistant", "text": "First"}},
+					{"id": "group", "k": "col", "c": [
+						{"id": "second", "k": "text", "p": {"chatPart": "reply", "text": "Second"}}
+					]},
+					{"id": "rewound", "k": "col", "p": {"role": "omp.assistant.rewound"}, "c": work}
+				]}],
+				["add", "outside", "s:1", null,
+					{"id": "outside", "k": "text", "p": {"chatPart": "reply", "text": "Not a turn"}}]
+			]),
+		);
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+
+		frame(&mut app, 2, json!([["move", "first", "main", null]]));
+		assert_eq!(rows(&app)[0]["last_message"], "First");
+		frame(&mut app, 3, json!([["set", "first", {"role": "omp.assistant.rewound"}]]));
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+		frame(&mut app, 4, json!([["move", "group", "outside", null]]));
+		assert!(rows(&app)[0]["last_message"].is_null());
+		frame(&mut app, 5, json!([["move", "group", "main", null]]));
+		assert_eq!(rows(&app)[0]["last_message"], "Second");
+		frame(&mut app, 6, json!([["del", "group"]]));
+		assert!(rows(&app)[0]["last_message"].is_null());
+		frame(&mut app, 7, json!([["set", "first", {"role": "omp.assistant"}]]));
+		assert_eq!(rows(&app)[0]["last_message"], "First");
 	}
 
 	/// `props` with omp's roles said by the public props, every role gone.
@@ -895,7 +993,7 @@ mod tests {
 		.into_bytes()
 	}
 
-	fn feed(session: &mut Session, id: u64, bytes: &[u8]) {
+	pub(crate) fn feed(session: &mut Session, id: u64, bytes: &[u8]) {
 		session
 			.pane_mut(id)
 			.expect("agent")
@@ -1644,6 +1742,45 @@ mod tests {
 			format!("\x1b]1337;SetUserVar=omp_session_file={reported}\x07").as_bytes(),
 		);
 		assert_eq!(files(&mut app), (Some(path.to_owned()), None));
+	}
+
+	#[test]
+	fn agents_list_names_the_session_an_acp_chat_reported() {
+		let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+		let chat = app
+			.session
+			.new_agent(PathBuf::from("/tmp"), String::from("neutral-agent"), None);
+		neutral_fixture(&mut app.session, chat);
+		let session = |app: &mut Tern| {
+			let lua = mlua::Lua::new();
+			super::super::scoped(&lua, app, &Caller::Plugin("test".into()), |cx| {
+				lua.globals().set("cx", cx)?;
+				lua.globals().set("chat", lua_id(chat))?;
+				lua.load(
+					"for _, agent in ipairs(cx.agents:list()) do
+						if agent.pane == chat then
+							assert(agent.omp_session_file == nil)
+							return agent.acp_session
+						end
+					end
+					error('the chat is not listed')",
+				)
+				.eval::<Option<String>>()
+			})
+			.expect("list")
+		};
+		assert_eq!(session(&mut app), None);
+		// What the daemon listed stands in until the chat reports.
+		let pane = app.session.pane_mut(chat).expect("chat");
+		pane.agent.listed_acp_session = Some(String::from("agy:listed"));
+		assert_eq!(session(&mut app).as_deref(), Some("agy:listed"));
+		feed(&mut app.session, chat, b"\x1b]1337;SetUserVar=tern_acp_session=YWd5OmFiYw==\x07");
+		app.session.poll();
+		assert_eq!(session(&mut app).as_deref(), Some("agy:abc"));
+		// A chat that ends takes both back.
+		feed(&mut app.session, chat, b"\x1b]1337;SetUserVar=tern_acp_session\x07");
+		app.session.poll();
+		assert_eq!(session(&mut app), None);
 	}
 
 	#[test]

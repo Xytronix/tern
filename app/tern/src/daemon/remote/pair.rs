@@ -10,14 +10,16 @@
 //! [`MAX_OFFERS`] live. The window shows the secret in a
 //! [`Link`] as a QR code; the phone's camera opens it in Tern, which pins
 //! the host key the link names (no trust-on-first-use question) for its
-//! endpoint id and for the host's address on each private network it is on
-//! ([`network_addrs`]), saves the host by its endpoint id and connects with
-//! the secret in its hello, by whichever of those ways answers first. The
+//! endpoint id and for the host's direct addresses — either its address on
+//! each private network it is on ([`network_addrs`]) or explicit addresses
+//! given with `--addr` in the order given — saves the host by its endpoint
+//! id and connects with the secret in its hello, by whichever of those ways
+//! answers first. The
 //! user's own service ([`admit`]) takes the offer off the file — once, and
-//! only before it expires — and appends the first offered key, which must
-//! be an Ed25519 one, to the user's `authorized_keys` ([`authorize`]); the
-//! usual challenge follows, so the phone still proves it holds that key,
-//! and later connections need no secret.
+//! only before it expires — and adds the first offered key, which must be
+//! an Ed25519 one, to the service's paired keys ([`UserKeys::pair`]), which
+//! an SSH server does not read; the usual challenge follows, so the phone
+//! still proves it holds that key, and later connections need no secret.
 
 use std::net::SocketAddr;
 #[cfg(desktop)]
@@ -36,7 +38,9 @@ use stencil_net::{Interfaces, Network, NodeKey};
 use stencil_sshkey::{self as sshkey, PublicKey};
 
 #[cfg(desktop)]
-use super::HOST_KEYS;
+use super::relay;
+#[cfg(desktop)]
+use super::{HOST_KEYS, user_keys::UserKeys};
 use super::{HostSpec, spec};
 
 /// The link's scheme (declared in the app's `Info.plist`s).
@@ -89,9 +93,10 @@ pub struct Link {
 	/// When the code stops working (Unix seconds), when the link says; an
 	/// unreadable `exp` reads as absent (it only informs the phone).
 	pub expires:     Option<i64>,
-	/// Where else the host is reached: its address and service port on each
-	/// private network it is on, best first (the first in `addr`, the rest
-	/// in [`ALT`]).
+	/// Where else the host is reached: either its address and service port on
+	/// each private network it is on, best first ([`network_addrs`]), or
+	/// explicit addresses given with `--addr`, kept in the order given (the
+	/// first in `addr`, the rest in [`ALT`]).
 	pub addrs:       Vec<SocketAddr>,
 }
 
@@ -384,8 +389,8 @@ fn private(file: &std::fs::File) -> io::Result<bool> {
 	Ok(file.metadata()?.is_file() && stencil_os::fs::owned_by_me(file)?)
 }
 
-/// How long [`rewrite`] waits for another holder of the offers lock
-/// (briefly in tests, which hold it on purpose).
+/// How long [`lock`] waits for another holder (briefly in tests, which hold
+/// a lock on purpose).
 #[cfg(desktop)]
 const LOCK_WAIT: std::time::Duration = if cfg!(test) {
 	std::time::Duration::from_millis(200)
@@ -393,14 +398,17 @@ const LOCK_WAIT: std::time::Duration = if cfg!(test) {
 	std::time::Duration::from_secs(2)
 };
 
-/// Rewrites the offers file in `dir` with what `change` makes of its
-/// live offers (expired ones dropped first), holding the lock beside it
-/// throughout; returns what `change` returned.
+/// Locks the file `name` in `dir` (made if missing) for a change to it,
+/// against other threads and processes, until the returned file is dropped.
+/// The lock is on a file beside it, so readers never wait.
+///
+/// # Errors
+/// When another holder keeps it for [`LOCK_WAIT`], or it cannot be made.
 #[cfg(desktop)]
-fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -> io::Result<T> {
+pub(super) fn lock(dir: &Path, name: &str) -> io::Result<std::fs::File> {
 	use stencil_os::fs::{open_no_follow, private_files};
 	stencil_os::fs::private_dirs().recursive(true).create(dir)?;
-	let path = dir.join(format!(".{OFFERS}.lock"));
+	let path = dir.join(format!(".{name}.lock"));
 	let lock = open_no_follow(
 		&path,
 		private_files()
@@ -412,7 +420,7 @@ fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -
 	let deadline = std::time::Instant::now() + LOCK_WAIT;
 	loop {
 		match lock.try_lock() {
-			Ok(()) => break,
+			Ok(()) => return Ok(lock),
 			Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
 				std::thread::sleep(std::time::Duration::from_millis(20));
 			},
@@ -430,6 +438,15 @@ fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -
 			},
 		}
 	}
+}
+
+/// Rewrites the offers file in `dir` with what `change` makes of its
+/// live offers (expired ones dropped first), holding its lock throughout;
+/// returns what `change` returned.
+#[cfg(desktop)]
+fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -> io::Result<T> {
+	use stencil_os::fs::{open_no_follow, private_files};
+	let _held = lock(dir, OFFERS)?;
 	let mut live: Vec<Entry> = read(dir).into_iter().filter(|e| e.expires > now).collect();
 	let out = change(&mut live);
 	let text = live.iter().fold(String::new(), |mut text, e| {
@@ -448,7 +465,6 @@ fn rewrite<T>(dir: &Path, now: i64, change: impl FnOnce(&mut Vec<Entry>) -> T) -
 	if written.is_err() {
 		let _ = std::fs::remove_file(&tmp);
 	}
-	drop(lock);
 	written.map(|()| out)
 }
 
@@ -535,16 +551,16 @@ pub(super) enum PairError {
 	/// No live offer has that secret: expired, used, revoked or never made.
 	#[error("{}", stencil_i18n::tr!("daemon.remote_pair.no_live_pairing_offer_has_code"))]
 	NoOffer,
-	/// The offers file or `authorized_keys` could not be written.
+	/// The offers file or the paired keys could not be written.
 	#[error("{0}")]
 	Io(#[from] io::Error),
 }
 
 /// A pairing hello's secret and keys, at a user's own service whose state
 /// is in `dir`: consumes the offer, then authorizes `key` (the first
-/// offered, an Ed25519 one) in `authorized`, commented with the day
-/// `today`. Returns the key now authorized and whether it was added (it
-/// may have been listed already). Blocks.
+/// offered, an Ed25519 one) in `keys`, commented with the day `today`.
+/// Returns the key and whether it was added (it may have been listed
+/// already). Blocks.
 ///
 /// # Errors
 /// [`PairError`].
@@ -553,7 +569,7 @@ pub(super) fn admit(
 	dir: &Path,
 	secret: &str,
 	key: Option<&str>,
-	authorized: &Path,
+	keys: &UserKeys,
 	now: i64,
 	today: &str,
 ) -> Result<(PublicKey, bool), PairError> {
@@ -565,50 +581,8 @@ pub(super) fn admit(
 	if !consume(dir, secret, now)? {
 		return Err(PairError::NoOffer);
 	}
-	let added = authorize(authorized, &key, today)?;
+	let added = keys.pair(&key, today)?;
 	Ok((key, added))
-}
-
-/// Appends `key` to the `authorized_keys` at `path` as `ssh-ed25519 …
-/// tern-paired <today>` unless it lists that key already (whatever the
-/// comment or options); returns whether it appended. Creates the file
-/// (0600 on Unix) and its directory (0700) when missing.
-///
-/// # Errors
-/// Not an Ed25519 key ([`io::ErrorKind::InvalidInput`]), or the file
-/// cannot be read or written.
-#[cfg(desktop)]
-pub(super) fn authorize(path: &Path, key: &PublicKey, today: &str) -> io::Result<bool> {
-	use stencil_os::fs::{open_no_follow, private_files};
-	if !matches!(key.key(), sshkey::Key::Ed25519(_)) {
-		return Err(io::Error::new(
-			io::ErrorKind::InvalidInput,
-			format!("{} is not an ssh-ed25519 key", key.algorithm()),
-		));
-	}
-	let existing = match std::fs::read_to_string(path) {
-		Ok(text) => text,
-		Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-		Err(error) => return Err(error),
-	};
-	if sshkey::authorized_keys(&existing).any(|entry| entry.key.blob() == key.blob()) {
-		return Ok(false);
-	}
-	if let Some(dir) = path.parent().filter(|d| !d.is_empty()) {
-		stencil_os::fs::private_dirs().recursive(true).create(dir)?;
-	}
-	let mut line = String::new();
-	if !existing.is_empty() && !existing.ends_with('\n') {
-		line.push('\n');
-	}
-	let mut entry = key.clone();
-	entry.set_comment(format!("tern-paired {today}"));
-	line.push_str(&entry.to_openssh());
-	line.push('\n');
-	let mut file = open_no_follow(path, private_files().append(true).create(true))?;
-	file.write_all(line.as_bytes())?;
-	file.sync_all()?;
-	Ok(true)
 }
 
 /// The directory this user's own service keeps its state in (the host key,
@@ -650,6 +624,50 @@ pub fn network_addrs() -> Vec<SocketAddr> {
 		.collect()
 }
 
+/// The addresses a pairing link carries: `network`'s when the relay reaches
+/// this computer too (`relayed`), else `direct`'s, the only way in: `None`, no
+/// code, when there are none.
+#[cfg(desktop)]
+fn offered(
+	relayed: bool,
+	network: impl FnOnce() -> Vec<SocketAddr>,
+	direct: impl FnOnce() -> Vec<SocketAddr>,
+) -> Option<Vec<SocketAddr>> {
+	if relayed {
+		return Some(network());
+	}
+	Some(direct()).filter(|addrs| !addrs.is_empty())
+}
+
+/// Where a phone reaches a host that uses no relay: the one address the
+/// service was told to listen on (`listen` with a specific IP; none when
+/// that is loopback, which only this computer reaches), else this
+/// computer's private addresses among `listed` ([`Interfaces::reachable`],
+/// `primary` the default route's interface) at the service's port, IPv4
+/// ones alone for a service listening on `0.0.0.0`.
+#[cfg(desktop)]
+fn direct_addrs(
+	listen: Option<SocketAddr>,
+	listed: &[stencil_os::net::Address],
+	primary: Option<&str>,
+) -> Vec<SocketAddr> {
+	if let Some(addr) = listen.filter(|addr| !addr.ip().is_unspecified()) {
+		return if addr.ip().is_loopback() {
+			Vec::new()
+		} else {
+			vec![addr]
+		};
+	}
+	let port = listen.map_or(spec::DEFAULT_PORT, |addr| addr.port());
+	let v4_only = listen.is_some_and(|addr| addr.is_ipv4());
+	Interfaces::reachable(listed, primary)
+		.into_iter()
+		.filter(|ip| !v4_only || ip.is_ipv4())
+		.take(MAX_ADDRS)
+		.map(|ip| SocketAddr::new(ip, port))
+		.collect()
+}
+
 /// Whether this user's own service is installed and running (and sharing
 /// sessions is on), so a code can be scanned now. Blocks (asks the
 /// service manager).
@@ -686,15 +704,39 @@ pub fn restart_replaced_service() {
 	}
 }
 
+/// The direct addresses a code carries unless some are named: those of
+/// private networks beside the relay ([`network_addrs`]) or, with the relay
+/// setting off, every one a phone could reach ([`direct_addrs`]). Blocks.
+///
+/// # Errors
+/// The relay is off and there is no such address: no code could work; for
+/// people.
+#[cfg(desktop)]
+pub fn own_addrs() -> Result<Vec<SocketAddr>, String> {
+	// The user's own service goes by their setting.
+	let direct = || {
+		let service = super::install::installed(true).unwrap_or_default();
+		let listed = stencil_os::net::addresses().unwrap_or_default();
+		let primary = stencil_os::net::primary();
+		let primary = primary.as_ref().map(|p| p.interface.as_str());
+		direct_addrs(service.listen, &listed, primary)
+	};
+	offered(relay::allowed(), network_addrs, direct)
+		.ok_or_else(|| stencil_i18n::tr!("daemon.remote_pair.no_address").into_owned())
+}
+
 /// A fresh offer in `dir`, minted at `now` (Unix seconds), and the link
-/// that carries it: the code "Connect from mobile" and `tern remote pair`
-/// show. Blocks.
+/// that carries it. Blocks.
+///
+/// The link advertises `addrs` as direct addresses in order ([`own_addrs`]
+/// or explicit `--addr` values), beside the host's endpoint id, which
+/// reaches it through the relay.
 ///
 /// # Errors
 /// The host key or the offers file cannot be read or written, or this
 /// user has no name; for people.
 #[cfg(desktop)]
-pub fn code(dir: &Path, now: i64) -> Result<(Link, Offer), String> {
+pub fn code(dir: &Path, now: i64, addrs: Vec<SocketAddr>) -> Result<(Link, Offer), String> {
 	let (id, fingerprint) = host_key(dir).map_err(|e| {
 		stencil_i18n::tr!("files_carly.pair_sheet.the_host_key_e", e = stencil_i18n::Arg::display(&e))
 	})?;
@@ -719,25 +761,105 @@ pub fn code(dir: &Path, now: i64) -> Result<(Link, Offer), String> {
 		user,
 		secret: offer.secret.clone(),
 		expires: Some(offer.expires),
-		addrs: network_addrs(),
+		addrs,
 	};
 	Ok((link, offer))
 }
 
-/// `tern remote pair`: "Connect from mobile" for a computer without a
-/// window (a server reached over SSH, a host serving `tern web serve`).
-/// Prints a fresh code's link, after its QR code when standard output is a
-/// terminal, for the phone's camera or **Scan the code**. This user's own
-/// service admits the phone, so it must run and share sessions.
+/// Parsed arguments of `tern remote pair`.
+#[cfg(desktop)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Args {
+	/// Explicit direct addresses from `--addr IP:PORT`, in order (`None`
+	/// keeps automatic discovery, [`own_addrs`]).
+	addrs: Option<Vec<SocketAddr>>,
+}
+
+/// Parses one explicit `--addr` value: must be a dialable `IP:PORT`
+/// (`192.0.2.10:8376` or `[2001:db8::10]:8376`, with a non-zero port, a
+/// specified canonical IP, and no IPv6 scope id). Loopback is none: it
+/// would name the phone itself.
+#[cfg(desktop)]
+fn parse_addr(raw: &str) -> Result<SocketAddr, String> {
+	let bad = || stencil_i18n::tr!("daemon.remote_pair.bad_addr", addr = format!("{raw:?}"));
+	let addr: SocketAddr = raw.parse().map_err(|_| bad())?;
+	if matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0) {
+		return Err(bad());
+	}
+	let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+	if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_loopback() {
+		return Err(bad());
+	}
+	Ok(addr)
+}
+
+/// Parses `tern remote pair [--addr IP:PORT]...`.
+#[cfg(desktop)]
+fn parse(args: &[String]) -> Result<Args, String> {
+	let mut count = 0usize;
+	let mut addrs = Vec::new();
+	let mut it = args.iter();
+	while let Some(arg) = it.next() {
+		let value = if arg == "--addr" {
+			it.next().map(String::as_str).ok_or_else(|| {
+				stencil_i18n::tr!(
+					"daemon.remote_pair.needs_value",
+					arg = stencil_i18n::Arg::display(&arg),
+				)
+			})?
+		} else if let Some(value) = arg.strip_prefix("--addr=") {
+			value
+		} else {
+			return Err(stencil_i18n::tr!(
+				"daemon.remote_pair.unknown_argument",
+				other = stencil_i18n::Arg::display(&arg),
+			));
+		};
+		let addr = parse_addr(value)?;
+		count += 1;
+		if count > MAX_ADDRS {
+			return Err(stencil_i18n::tr!(
+				"daemon.remote_pair.too_many_addrs",
+				max = stencil_i18n::Arg::display(&MAX_ADDRS),
+			));
+		}
+		if !addrs.contains(&addr) {
+			addrs.push(addr);
+		}
+	}
+	if addrs.is_empty() {
+		return Ok(Args { addrs: None });
+	}
+	Ok(Args { addrs: Some(addrs) })
+}
+
+/// `tern remote pair [--addr IP:PORT]...`: "Connect from mobile" for a
+/// computer without a window (a server reached over SSH, a host serving
+/// `tern web serve`). Prints a fresh code's link, after its QR code when
+/// standard output is a terminal, for the phone's camera or **Scan the
+/// code**. When `--addr` is passed, up to four explicit `IP:PORT` addresses
+/// replace automatic private-network discovery in order while keeping relay
+/// fallback. This user's own service admits the phone, so it must run and
+/// share sessions.
 #[cfg(desktop)]
 pub(super) fn main(args: &[String]) -> std::process::ExitCode {
 	use std::process::ExitCode;
 
 	use stencil_trace::{errln, outln};
-	if !args.is_empty() {
-		errln!("{}", stencil_i18n::tr!("daemon.remote_pair.usage"));
-		return ExitCode::from(2);
-	}
+	let args = match parse(args) {
+		Ok(args) => args,
+		Err(error) => {
+			errln!(
+				"{}",
+				stencil_i18n::tr!(
+					"daemon.remote_pair.pair_usage",
+					error = stencil_i18n::Arg::display(&error),
+					usage = stencil_i18n::tr!("daemon.remote_pair.usage"),
+				)
+			);
+			return ExitCode::from(2);
+		},
+	};
 	if !crate::settings::Settings::load().share_sessions {
 		errln!("{}", stencil_i18n::tr!("daemon.remote_pair.sharing_off"));
 		return ExitCode::FAILURE;
@@ -754,7 +876,13 @@ pub(super) fn main(args: &[String]) -> std::process::ExitCode {
 		);
 		return ExitCode::FAILURE;
 	};
-	let (link, _) = match code(&dir, jiff::Timestamp::now().as_second()) {
+	// Addresses the user names are theirs to choose, relay or not.
+	let named = args.addrs.is_some();
+	let made = args
+		.addrs
+		.map_or_else(own_addrs, Ok)
+		.and_then(|addrs| code(&dir, jiff::Timestamp::now().as_second(), addrs));
+	let (link, _) = match made {
 		Ok(code) => code,
 		Err(why) => {
 			errln!("{why}");
@@ -778,6 +906,9 @@ pub(super) fn main(args: &[String]) -> std::process::ExitCode {
 			minutes = LIFETIME / 60,
 		)
 	);
+	if !named && !relay::allowed() {
+		outln!("{}", stencil_i18n::tr!("daemon.remote_pair.relay_off"));
+	}
 	ExitCode::SUCCESS
 }
 
@@ -828,6 +959,132 @@ mod tests {
 				SocketAddr::from(([100, 96, 3, 4], 8376)),
 			],
 		}
+	}
+
+	/// A host that uses no relay is offered where a phone can reach it:
+	/// Tailscale, the default route's interface, then the other private
+	/// addresses of interfaces that are up, each IPv4 first; never loopback,
+	/// link-local, unspecified or public ones.
+	#[cfg(desktop)]
+	#[test]
+	fn a_host_with_no_relay_is_offered_at_its_private_addresses() {
+		use stencil_os::net::Link;
+
+		let on = |interface: &str, ip: &str, up: bool| stencil_os::net::Address {
+			interface: interface.to_owned(),
+			ip: ip.parse().expect("address"),
+			up,
+			link: if interface.starts_with("wg") {
+				Link::Tunnel
+			} else {
+				Link::Other
+			},
+		};
+		let listed = [
+			on("lo0", "127.0.0.1", true),
+			on("wg0", "10.8.0.2", true),
+			on("en0", "fe80::1", true),
+			on("en0", "fd12::5", true),
+			on("en0", "203.0.113.4", true),
+			on("en0", "169.254.3.3", true),
+			on("en0", "192.168.1.20", true),
+			on("en1", "192.168.9.9", false),
+			on("tailscale0", "100.101.102.103", true),
+			on("zt0", "0.0.0.0", true),
+			on("en0", "192.168.1.20", true),
+		];
+		let at = |listen: Option<&str>, listed: &[stencil_os::net::Address]| {
+			direct_addrs(listen.map(|a| a.parse().expect("address")), listed, Some("en0"))
+				.iter()
+				.map(ToString::to_string)
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(at(None, &listed), [
+			"100.101.102.103:8376",
+			"192.168.1.20:8376",
+			"10.8.0.2:8376",
+			"[fd12::5]:8376",
+		]);
+		assert_eq!(at(Some("0.0.0.0:9000"), &listed), [
+			"100.101.102.103:9000",
+			"192.168.1.20:9000",
+			"10.8.0.2:9000",
+		]);
+		assert_eq!(at(Some("192.168.7.7:9001"), &listed), ["192.168.7.7:9001"]);
+		assert!(at(Some("127.0.0.1:9001"), &listed).is_empty());
+		assert!(at(Some("[::1]:9001"), &listed).is_empty());
+		assert!(at(None, &listed[..1]).is_empty());
+
+		// Privacy addresses and aliases do not crowd the VPN out.
+		let crowded = [
+			on("en0", "192.168.1.20", true),
+			on("en0", "192.168.1.21", true),
+			on("en0", "fd12::5", true),
+			on("en0", "fd12::6", true),
+			on("en1", "10.1.0.2", true),
+			on("wg0", "10.8.0.2", true),
+		];
+		assert_eq!(at(None, &crowded), [
+			"192.168.1.20:8376",
+			"10.8.0.2:8376",
+			"10.1.0.2:8376",
+			"[fd12::5]:8376",
+		]);
+	}
+
+	/// Container and VM networks never take a VPN's place in a code, and the
+	/// default route's address is never pushed out by either.
+	#[cfg(desktop)]
+	#[test]
+	fn a_vpn_address_is_offered_before_virtual_machines_and_containers() {
+		use stencil_os::net::Link::{self, Other, Tunnel, VirtualBridge};
+
+		let on = |interface: &str, ip: &str, link: Link| stencil_os::net::Address {
+			interface: interface.to_owned(),
+			ip: ip.parse().expect("address"),
+			up: true,
+			link,
+		};
+		let offered = |listed: &[stencil_os::net::Address], primary| {
+			direct_addrs(None, listed, Some(primary))
+				.iter()
+				.map(|addr| addr.ip().to_string())
+				.collect::<Vec<_>>()
+		};
+		let linux = [
+			on("eth0", "192.168.1.20", Other),
+			on("docker0", "172.17.0.1", VirtualBridge),
+			on("br-a", "172.18.0.1", VirtualBridge),
+			on("br-b", "172.19.0.1", VirtualBridge),
+			on("wg0", "10.8.0.2", Tunnel),
+		];
+		assert_eq!(offered(&linux, "eth0"), ["192.168.1.20", "10.8.0.2", "172.17.0.1", "172.18.0.1"]);
+		// A LAN bridge holding the default route leads, whatever it is.
+		let proxmox = [on("vmnet8", "172.16.9.1", Other), on("br0", "192.168.1.2", VirtualBridge)];
+		assert_eq!(offered(&proxmox, "br0"), ["192.168.1.2", "172.16.9.1"]);
+		// macOS: most `utun`s hold a link-local address alone and take no room.
+		let mac = [
+			on("bridge100", "192.168.64.1", Other),
+			on("vmnet1", "172.16.40.1", Other),
+			on("vmnet8", "172.16.41.1", Other),
+			on("utun0", "fe80::1", Tunnel),
+			on("utun1", "fe80::2", Tunnel),
+			on("utun2", "fe80::3", Tunnel),
+			on("utun3", "10.8.0.2", Tunnel),
+			on("en1", "192.168.2.2", Other),
+			on("feth12", "10.147.17.5", Other),
+			on("en0", "fd12::5", Other),
+		];
+		assert_eq!(offered(&mac, "en0"), ["fd12::5", "10.8.0.2", "10.147.17.5", "192.168.2.2"]);
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_code_without_the_relay_needs_an_address() {
+		let at = |port| vec![SocketAddr::from(([192, 168, 1, 20], port))];
+		assert_eq!(offered(true, Vec::new, || at(2)), Some(Vec::new()));
+		assert_eq!(offered(false, || at(1), || at(2)), Some(at(2)));
+		assert_eq!(offered(false, || at(1), Vec::new), None, "no way in, no code");
 	}
 
 	#[test]
@@ -975,49 +1232,156 @@ mod tests {
 
 	#[cfg(desktop)]
 	#[test]
-	fn authorizing_appends_an_ed25519_key_once_and_refuses_others() {
+	fn an_offer_admits_one_ed25519_key_and_no_other_kind_spends_it() {
 		let dir = tempfile::tempdir().expect("tmp");
-		let path = dir.path().join(".ssh/authorized_keys");
-		let phone = stencil_sshkey::PrivateKey::ed25519("tern@iphone").expect("key");
-		assert!(authorize(&path, phone.public(), "2026-10-12").expect("first"));
-		assert!(!authorize(&path, phone.public(), "2026-10-13").expect("again"), "idempotent");
-		let text = std::fs::read_to_string(&path).expect("read");
-		assert_eq!(text.lines().count(), 1);
-		assert!(text.ends_with(" tern-paired 2026-10-12\n"), "{text}");
-		assert!(
-			stencil_sshkey::authorized_keys(&text).any(|e| e.key.blob() == phone.public().blob())
-		);
-		// A file without a final newline keeps its last line whole.
-		let laptop = stencil_sshkey::PrivateKey::ed25519("me@laptop").expect("key");
-		std::fs::write(&path, laptop.public().to_openssh()).expect("write");
-		assert!(authorize(&path, phone.public(), "2026-10-12").expect("append"));
-		assert_eq!(
-			std::fs::read_to_string(&path)
-				.expect("read")
-				.lines()
-				.count(),
-			2
-		);
-		// Not Ed25519: refused, at the service too (before the offer is
-		// spent).
+		let offers = dir.path().join("state");
+		let keys = UserKeys::new(None, dir.path(), Some(&offers));
 		let mut blob = Vec::new();
 		stencil_sshkey::put_string(&mut blob, b"ssh-dss");
 		stencil_sshkey::put_string(&mut blob, b"not a key Tern takes");
 		let dsa = PublicKey::from_blob(&blob).expect("key");
-		assert!(authorize(&path, &dsa, "2026-10-12").is_err());
-		let offers = dir.path().join("state");
+		assert!(keys.pair(&dsa, "2026-10-12").is_err());
 		let offer = mint(&offers, 100).expect("mint");
-		let refused = admit(&offers, &offer.secret, Some(&dsa.to_openssh()), &path, 100, "d");
+		let refused = admit(&offers, &offer.secret, Some(&dsa.to_openssh()), &keys, 100, "d");
 		assert!(matches!(refused, Err(PairError::NotEd25519(_))), "{refused:?}");
 		assert!(pending(&offers, &offer.id, 100), "the code is still good");
 		let other = stencil_sshkey::PrivateKey::ed25519("").expect("key");
 		let line = other.public().to_openssh();
 		let (key, added) =
-			admit(&offers, &offer.secret, Some(&line), &path, 101, "2026-10-12").expect("admit");
+			admit(&offers, &offer.secret, Some(&line), &keys, 101, "2026-10-12").expect("admit");
 		assert!(added && key.blob() == other.public().blob());
 		assert!(matches!(
-			admit(&offers, &offer.secret, Some(&line), &path, 102, "2026-10-12"),
+			admit(&offers, &offer.secret, Some(&line), &keys, 102, "2026-10-12"),
 			Err(PairError::NoOffer)
 		));
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn parse_accepts_up_to_four_explicit_addrs_in_order_and_rejects_invalid_forms() {
+		let argv = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+		// Omitted --addr keeps automatic discovery (`None`).
+		assert_eq!(parse(&[]), Ok(Args { addrs: None }));
+
+		// Both `--addr VALUE` and `--addr=VALUE`, IPv4 and bracketed IPv6, up
+		// to MAX_ADDRS, preserving supplied order.
+		let a1: SocketAddr = "192.0.2.10:8376".parse().unwrap();
+		let a2: SocketAddr = "[2001:db8::10]:8376".parse().unwrap();
+		let a3: SocketAddr = "10.20.30.40:9443".parse().unwrap();
+		let a4: SocketAddr = "[fd00::1]:12345".parse().unwrap();
+		assert_eq!(
+			parse(&argv(&[
+				"--addr",
+				"192.0.2.10:8376",
+				"--addr=[2001:db8::10]:8376",
+				"--addr",
+				"10.20.30.40:9443",
+				"--addr=[fd00::1]:12345",
+			])),
+			Ok(Args { addrs: Some(vec![a1, a2, a3, a4]) })
+		);
+
+		// Duplicate addresses (including IPv4-mapped IPv6 equivalents) are
+		// canonicalized and deduplicated in order.
+		assert_eq!(
+			parse(&argv(&[
+				"--addr",
+				"[::ffff:192.0.2.10]:8376",
+				"--addr",
+				"[2001:db8::10]:8376",
+				"--addr",
+				"192.0.2.10:8376",
+			])),
+			Ok(Args { addrs: Some(vec![a1, a2]) })
+		);
+
+		// More than MAX_ADDRS flags are rejected (distinct or repeated).
+		assert!(
+			parse(&argv(&[
+				"--addr",
+				"192.0.2.1:8376",
+				"--addr",
+				"192.0.2.2:8376",
+				"--addr",
+				"192.0.2.3:8376",
+				"--addr",
+				"192.0.2.4:8376",
+				"--addr",
+				"192.0.2.5:8376",
+			]))
+			.is_err()
+		);
+		assert!(
+			parse(&argv(&[
+				"--addr",
+				"192.0.2.1:8376",
+				"--addr",
+				"192.0.2.1:8376",
+				"--addr",
+				"192.0.2.1:8376",
+				"--addr",
+				"192.0.2.1:8376",
+				"--addr",
+				"192.0.2.1:8376",
+			]))
+			.is_err()
+		);
+
+		// Reject bare IPs, hostnames, port 0, unspecified IPs (including
+		// IPv4-mapped), scoped IPv6 addresses, missing values, and unknown
+		// flags or positional arguments.
+		for bad in [
+			&["--addr"][..],
+			&["--addr="][..],
+			&["--addr", "192.0.2.10"][..],
+			&["--addr", "2001:db8::10"][..],
+			&["--addr", "[2001:db8::10]"][..],
+			&["--addr", "example.com:8376"][..],
+			&["--addr", "192.0.2.10:"][..],
+			&["--addr", "192.0.2.10:0"][..],
+			&["--addr", "[2001:db8::10]:0"][..],
+			&["--addr", "0.0.0.0:8376"][..],
+			&["--addr", "[::]:8376"][..],
+			&["--addr", "[::ffff:0.0.0.0]:8376"][..],
+			&["--addr", "127.0.0.1:8376"][..],
+			&["--addr", "[::1]:8376"][..],
+			&["--addr", "[fe80::1%3]:8376"][..],
+			&["--addr", "192.0.2.10:70000"][..],
+			&["--bogus"][..],
+			&["192.0.2.10:8376"][..],
+		] {
+			assert!(parse(&argv(bad)).is_err(), "{bad:?} should be rejected");
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn code_uses_supplied_addrs_in_order_keeps_relay_and_encodes_qr() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let explicit: Vec<SocketAddr> = vec![
+			"[2001:db8::10]:9443".parse().unwrap(),
+			"192.0.2.10:8376".parse().unwrap(),
+			"[2001:0db8:85a3::8a2e:0370:7334]:8376".parse().unwrap(),
+			"[fd00::42]:65535".parse().unwrap(),
+		];
+		let (link, offer) = code(dir.path(), 1_800_000_000, explicit.clone()).expect("code");
+		assert_eq!(link.addrs, explicit);
+		assert!(pending(dir.path(), &offer.id, 1_800_000_000));
+
+		let url = link.to_url();
+		assert!(url.contains("&addr=%5B2001%3Adb8%3A%3A10%5D%3A9443"), "{url}");
+		assert!(url.contains("&alt=192.0.2.10%3A8376"), "{url}");
+		assert_eq!(url.matches("addr=").count(), 1, "{url}");
+		assert_eq!(url.matches("alt=").count(), 3, "{url}");
+		assert_eq!(Link::parse(&url), Ok(link.clone()));
+		assert!(link.spec().endpoint_id().is_some(), "relay endpoint id stays available");
+		qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Medium)
+			.expect("four IPv6/IPv4 addresses fit in a Medium QR code");
+
+		// Passing `network_addrs()` keeps automatic discovery unchanged.
+		let (auto, _) = code(dir.path(), 1_800_000_000, network_addrs()).expect("auto");
+		assert_eq!(auto.addrs, network_addrs());
+		assert_eq!(Link::parse(&auto.to_url()), Ok(auto));
 	}
 }

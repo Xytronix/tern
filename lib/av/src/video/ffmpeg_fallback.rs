@@ -1,4 +1,5 @@
-//! Optional ABI-safe runtime fallback to `ffprobe` / `ffmpeg` on `PATH`.
+//! Optional ABI-safe runtime fallback to `ffprobe` / `ffmpeg` on `PATH` or in
+//! standard install locations.
 //!
 //! Only attempted when both OS-native (`AVFoundation` / Media Foundation) and
 //! pure-Rust portable (AV1 / MJPEG / AVI) backends cannot decode a container or
@@ -30,7 +31,7 @@ use super::{
 	VideoBackend, VideoFrame, VideoInfo, VideoState, materialize_path, notify_wake,
 	premul_rgba_bytes_to_bitmap,
 };
-use crate::{AvError, MediaSource, Result};
+use crate::{AvError, MediaSource, Result, ffmpeg::program};
 
 /// Maximum frame dimension accepted from `ffprobe`.
 const MAX_VIDEO_DIM: u32 = 8192;
@@ -265,7 +266,7 @@ impl Drop for Decoder {
 }
 
 fn ffmpeg(path: &Path, start_secs: f64) -> Command {
-	let mut command = Command::new("ffmpeg");
+	let mut command = Command::new(program("ffmpeg"));
 	command
 		.args(["-v", "error", "-nostdin", "-ss"])
 		.arg(format!("{:.3}", start_secs.max(0.0)))
@@ -655,9 +656,9 @@ fn publish_frame(shared: &Arc<Mutex<SharedState>>, frame: RgbaFrame, wake: Optio
 	notify_wake(wake);
 }
 
-/// Probes stream dimensions, FPS, duration, and codecs via `ffprobe` on `PATH`.
+/// Probes stream dimensions, FPS, duration, and codecs via `ffprobe`.
 fn probe_with_ffprobe(path: &Path, stopping: &flume::Receiver<()>) -> Result<ProbedStream> {
-	let mut command = Command::new("ffprobe");
+	let mut command = Command::new(program("ffprobe"));
 	command
 		.args([
 			"-v",
@@ -854,13 +855,14 @@ fn format_ffmpeg_codec(name: &str) -> String {
 #[cfg(all(test, unix))]
 mod tests {
 	use super::*;
+	use crate::test_support::assert_closes_without_worker;
 
 	const TIMEOUT: Duration = Duration::from_secs(3);
 
 	#[test]
 	fn closing_does_not_wait_for_the_controller() {
-		for program in ["ffprobe", "ffmpeg"] {
-			if std::process::Command::new(program)
+		for name in ["ffprobe", "ffmpeg"] {
+			if std::process::Command::new(program(name))
 				.arg("-version")
 				.stdout(Stdio::null())
 				.stderr(Stdio::null())
@@ -871,27 +873,14 @@ mod tests {
 			}
 		}
 
-		// Hold the controller inside its wake callback until after drop returns.
-		let (entered, busy) = flume::bounded(1);
-		let (release, gate) = flume::bounded::<()>(0);
-		let wake = Wake::new(move || {
-			let _ = entered.try_send(());
-			let _ = gate.recv_timeout(Duration::from_secs(10));
-		});
 		let source = MediaSource::bytes(&b"P6\n2 2\n255\nabcdefghijkl"[..], Some("ppm".into()));
-		let player = FfmpegVideoBackend::open(&source, true, Some(wake)).unwrap();
-		busy.recv_timeout(TIMEOUT).unwrap();
-		let (closed, done) = flume::bounded(1);
-		let closer = Builder::new("av-test-close", Qos::User)
-			.spawn(move || {
-				drop(player);
-				let _ = closed.send(());
-			})
-			.unwrap();
-		let result = done.recv_timeout(TIMEOUT);
-		drop(release);
-		closer.join().unwrap();
-		result.expect("closing waited for the video controller");
+		assert_closes_without_worker(
+			|wake| FfmpegVideoBackend::open(&source, true, Some(wake)).unwrap(),
+			|player| {
+				player.set_volume(0.5);
+				player.seek(0.0);
+			},
+		);
 	}
 
 	#[test]

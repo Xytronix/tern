@@ -14,7 +14,7 @@ use stencil_ui::{
 };
 use tern_icons::Icon;
 use tern_surface::{
-	Chat, ChatWidth, Checkout, Env, Hosts, Intro, Output, Place, Pull, Tags, View,
+	Chat, ChatWidth, Checkout, Env, Hosts, Intro, MessageTimes, Output, Place, Pull, Tags, View,
 	view::{DESIGN_FONT, TAB_WIDTH},
 };
 
@@ -48,14 +48,20 @@ pub struct Pane {
 	pub seq:             u64,
 	/// The chat style synced with.
 	pub chat:            Chat,
+	/// Which messages show their footer unhovered (Tern's "Message times").
+	pub times:           MessageTimes,
 	/// The interface font size synced with (px; drives region CSS `zoom`).
 	pub ui_font:         f32,
+	/// The terminal's font size synced with (px).
+	pub font:            f32,
 	/// The grid cell synced with (px).
 	pub cell:            Size,
 	/// Columns per tab stop in native output.
 	pub tab_width:       u8,
 	/// Tern's Edits setting on Split ([`tern_surface::Env::split_diffs`]).
 	pub split_diffs:     bool,
+	/// Draw swipe-card asks as plain forms.
+	pub plain_ask:       bool,
 	/// Animation clock in milliseconds.
 	pub now:             f64,
 	/// Thoughts stay open (Tern's thinking "Inline"): with [`Self::work`],
@@ -155,11 +161,14 @@ impl Pane {
 			beside: None,
 			seq: 0,
 			chat: Chat::Reader,
+			times: MessageTimes::OnDemand,
 			// The sheets' own size: no zoom by default, so their px are window px.
 			ui_font: DESIGN_FONT,
+			font: DESIGN_FONT,
 			cell: Size::new(7.2, 17.0),
 			tab_width: TAB_WIDTH,
 			split_diffs: false,
+			plain_ask: false,
 			now: 0.0,
 			thoughts: false,
 			thought_lines: 1,
@@ -311,8 +320,8 @@ impl Pane {
 		let env = Env {
 			surfaces:          self.screen.surfaces(),
 			dark:              false,
-			reduce_motion:     false,
-			font:              DESIGN_FONT,
+			reduce_motion:     self.app.ui.reduced_motion,
+			font:              self.font,
 			ui_font:           self.ui_font,
 			cell:              self.cell,
 			advance:           self.cell.w,
@@ -321,6 +330,7 @@ impl Pane {
 			sized_headings:    false,
 			theme_markdown:    false,
 			split_diffs:       self.split_diffs,
+			plain_ask:         self.plain_ask,
 			tab_width:         self.tab_width,
 			fold_work:         self.work,
 			fold_finished:     self.finished,
@@ -350,6 +360,7 @@ impl Pane {
 				git:     self.git.as_ref(),
 			},
 			chat_width:        ChatWidth::Standard,
+			times:             self.times,
 			intro:             Intro::default(),
 			settings_window:   self.window_settings,
 			native_editing:    true,
@@ -652,4 +663,19 @@ impl Pane {
 
 pub fn apc(verb: &str, body: &Value) -> Vec<u8> {
 	format!("\x1b_tsp;{verb};{body}\x1b\\").into_bytes()
+}
+
+/// Real bytes sent through the protocol's blob verb, and the id (their
+/// sha256) Tern names them by.
+pub fn image_blob(bytes: &[u8], mime: &str) -> (String, Vec<u8>) {
+	use sha2::{Digest as _, Sha256};
+	use stencil_encoding::{
+		base64::{Engine as _, STANDARD},
+		hex,
+	};
+
+	let id = hex::encode(&Sha256::digest(bytes));
+	let data = STANDARD.encode(bytes);
+	let wire = format!("\x1b_tsp;b;mime={mime};{data}\x1b\\").into_bytes();
+	(id, wire)
 }

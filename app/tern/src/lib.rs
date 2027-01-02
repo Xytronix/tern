@@ -25,6 +25,7 @@
 //! them on `PATH` (ABKit where omp and Tern look for it) once the user asks
 //! (`view::managed` shows them), and `omp` runs omp for Tern's programs;
 //! `acp` is `tern acp`, the native chat with an ACP agent in a pane;
+//! `mcp` is `tern mcp`, the tool those agents draft feedback to Tern with;
 //! `firstrun` moves a downloaded macOS bundle to Applications
 //! (`view::relocate` asks) and integrates a Linux tarball with the desktop;
 //! `crashlog` writes a Windows panic where the user can find it;
@@ -83,12 +84,15 @@ pub mod device;
 pub mod docs;
 #[cfg(desktop)]
 mod exec;
+#[cfg(native)]
+pub(crate) mod facts;
 pub mod files;
 pub mod filetree;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod firstrun;
 pub mod github;
 pub mod gitinfo;
+pub mod gitremotes;
 #[cfg(native)]
 pub mod gitwatch;
 #[cfg(native)]
@@ -101,10 +105,13 @@ pub mod layout;
 pub mod limits;
 #[cfg(desktop)]
 pub mod live_audio;
+pub mod loopback;
 #[cfg(desktop)]
 pub mod managed;
 #[cfg(desktop)]
 pub mod manual;
+#[cfg(desktop)]
+pub mod mcp;
 pub mod needs;
 pub mod notebook;
 #[cfg(desktop)]
@@ -122,13 +129,15 @@ pub mod pulls;
 #[cfg(native)]
 pub mod push;
 pub mod record;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod report;
 pub mod reviews;
 #[cfg(desktop)]
 pub mod sandbox;
 #[cfg(native)]
 pub mod sealed;
+#[cfg(native)]
+pub mod service;
 pub mod session;
 pub mod settings;
 #[cfg(desktop)]

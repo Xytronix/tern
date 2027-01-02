@@ -244,27 +244,31 @@
 	font: 500 var(--fs-cap)/1 var(--sans);
 	color: var(--t4);
 }
-/* buttons (Button: .sm, .quiet, .on, .accent; IconButton). One feel for both: the hover lands with the pointer and eases
-   out behind it, a press dips on the pointerdown frame and lets go slowly; a button its row reveals fades with the row */
+/* Hover tint lands with the pointer and eases out. A pressed glyph dips without
+   moving the button's hit area under the pointer. */
 .btn,
 .icon-btn {
 	transition:
 		background 0.15s var(--ease),
 		color 0.15s var(--ease),
 		box-shadow 0.15s var(--ease),
-		opacity 0.15s var(--ease),
-		transform 0.3s var(--out);
+		opacity 0.15s var(--ease);
+	> :where(.ico) {
+		transition: scale 0.3s var(--out);
+	}
 	&:hover {
 		transition:
 			background 0s,
 			color 0s,
 			box-shadow 0s,
-			opacity 0.15s var(--ease),
-			transform 0.3s var(--out);
+			opacity 0.15s var(--ease);
 	}
 	&:active {
-		transform: scale(0.97);
 		transition: none;
+		> :where(.ico) {
+			scale: 0.97;
+			transition: none;
+		}
 	}
 }
 /* a text button is a small flat chip: an ink-alpha fill (--fill-2), never a rim, a shadow or a capsule, tinted by its
@@ -336,7 +340,7 @@
 			background: var(--accent-tint-strong);
 		}
 		&:active {
-			background: var(--accent-tint-strong);
+			background: var(--fill-4);
 		}
 	}
 	&.bad {
@@ -346,7 +350,7 @@
 			background: var(--bad-tint-strong);
 		}
 		&:active {
-			background: var(--bad-tint-strong);
+			background: var(--fill-4);
 		}
 	}
 	/* the one primary action: solid, white ink; it darkens (light) or lightens (dark) a step under the pointer */
@@ -480,20 +484,6 @@ body > .pop.closing {
 		&:hover {
 			background: var(--fill-2);
 		}
-		/* one leading slot: a check, an icon or an avatar all center in 20px, so labels share one column */
-		> .mi-ck,
-		> .mi-lead {
-			width: 20px;
-			height: 20px;
-			flex: none;
-			display: grid;
-			place-items: center;
-			margin-left: -4px;
-		}
-		> .mi-lead > :is(.ico, svg) {
-			width: 16px;
-			height: 16px;
-		}
 		> .ico,
 		> svg {
 			width: 16px;
@@ -541,6 +531,23 @@ body > .pop.closing {
 			> .sub .kbd {
 				color: var(--t2);
 			}
+		}
+	}
+	/* one leading slot: a check, an icon or an avatar all center in 20px, so the labels of items and control rows
+	   share one column */
+	:is(.mi, .mi-row) {
+		> .mi-ck,
+		> .mi-lead {
+			width: 20px;
+			height: 20px;
+			flex: none;
+			display: grid;
+			place-items: center;
+			margin-left: -4px;
+		}
+		> .mi-lead > :is(.ico, svg) {
+			width: 16px;
+			height: 16px;
 		}
 	}
 	.mi.rich {
@@ -623,6 +630,11 @@ body > .pop.closing {
 			transform 0.3s var(--out),
 			opacity 0.15s var(--ease);
 		opacity: 0.6;
+	}
+	> .ico {
+		width: 13px;
+		height: 13px;
+		flex: none;
 	}
 	/* a long name ends in an ellipsis so the count and action keep their place */
 	.lbl {

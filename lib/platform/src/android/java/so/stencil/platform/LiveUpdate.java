@@ -222,6 +222,7 @@ final class LiveUpdate {
         switch (key) {
             case "channel": return context.getString(R.string.live_channel);
             case "allow": return context.getString(R.string.live_allow);
+            case "allow_session": return context.getString(R.string.live_allow_session);
             case "deny": return context.getString(R.string.live_deny);
             case "ask": return context.getString(R.string.live_ask);
             case "working_title": return context.getString(R.string.live_working_title);

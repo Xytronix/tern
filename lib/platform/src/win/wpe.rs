@@ -453,34 +453,116 @@ impl Presenter {
 	pub fn frame(&mut self, frame: Frame<'_>) -> Effects {
 		let _span = tracing::trace_span!("web_present").entered();
 		let done = Effects { frame_done: true, ..Effects::default() };
-		let Frame::Shm(shm) = frame else {
+		match frame {
+			Frame::Shm(shm) => {
+				if let Some(aspect) = self.grab {
+					let fits = (f64::from(shm.width) - aspect * f64::from(shm.height)).abs() <= 2.0;
+					return Effects { grabbed: fits.then(|| shm.still()), ..done };
+				}
+				let row = shm.width as usize * 4;
+				let mut shown = self.state.frame.borrow_mut();
+				let mut pixels = shown.take().map_or_default(|bitmap| bitmap.pixels);
+				pixels.clear();
+				if shm.format == Format::Rgba8888 {
+					for line in shm
+						.data
+						.chunks(shm.stride as usize)
+						.take(shm.height as usize)
+					{
+						let Some(line) = line.get(..row) else {
+							return done;
+						};
+						for px in line.as_chunks::<4>().0 {
+							pixels.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+						}
+					}
+					*shown = Some(Bitmap {
+						width: shm.width,
+						height: shm.height,
+						format: Format::Argb8888,
+						pixels,
+					});
+				} else {
+					for line in shm
+						.data
+						.chunks(shm.stride as usize)
+						.take(shm.height as usize)
+					{
+						let Some(line) = line.get(..row) else {
+							return done;
+						};
+						pixels.extend_from_slice(line);
+					}
+					*shown =
+						Some(Bitmap { width: shm.width, height: shm.height, format: shm.format, pixels });
+				}
+				drop(shown);
+				// SAFETY: this thread's own child window; it repaints from the
+				// frame just kept.
+				unsafe { InvalidateRect(self.window, std::ptr::null(), 0) };
+				done
+			},
+			Frame::Patch(patch) => {
+				let mut shown = self.state.frame.borrow_mut();
+				let Some(bitmap) = shown.as_mut() else {
+					return done;
+				};
+				if bitmap.width != patch.width || bitmap.height != patch.height {
+					return done;
+				}
+				let stride = bitmap.width as usize * 4;
+				for (rect, bytes) in &patch.regions {
+					let row_bytes = rect.width as usize * 4;
+					for r in 0..rect.height as usize {
+						let dst_off = (rect.y as usize + r) * stride + rect.x as usize * 4;
+						let src_off = r * row_bytes;
+						if let (Some(dst), Some(src)) = (
+							bitmap.pixels.get_mut(dst_off..dst_off + row_bytes),
+							bytes.get(src_off..src_off + row_bytes),
+						) {
+							for (d, s) in dst
+								.as_chunks_mut::<4>()
+								.0
+								.iter_mut()
+								.zip(src.as_chunks::<4>().0)
+							{
+								*d = [s[2], s[1], s[0], s[3]];
+							}
+						}
+					}
+				}
+				if let Some(aspect) = self.grab {
+					let fits =
+						(f64::from(bitmap.width) - aspect * f64::from(bitmap.height)).abs() <= 2.0;
+					let grabbed = fits.then(|| {
+						Shm {
+							width:  bitmap.width,
+							height: bitmap.height,
+							stride: bitmap.width * 4,
+							format: bitmap.format,
+							data:   &bitmap.pixels,
+						}
+						.still()
+					});
+					return Effects { grabbed, ..done };
+				}
+				drop(shown);
+				for (rect, _) in &patch.regions {
+					let dirty = RECT {
+						left:   rect.x as i32,
+						top:    rect.y as i32,
+						right:  (rect.x + rect.width) as i32,
+						bottom: (rect.y + rect.height) as i32,
+					};
+					// SAFETY: this thread's own child window; invalidate only the
+					// changed sub-rect.
+					unsafe { InvalidateRect(self.window, &raw const dirty, 0) };
+				}
+				done
+			},
 			// No GPU buffers were offered, so the engine sends none.
-			return done;
-		};
-		if let Some(aspect) = self.grab {
-			let fits = (f64::from(shm.width) - aspect * f64::from(shm.height)).abs() <= 2.0;
-			return Effects { grabbed: fits.then(|| shm.still()), ..done };
+			Frame::Dmabuf(_) => done,
 		}
-		let row = shm.width as usize * 4;
-		let mut shown = self.state.frame.borrow_mut();
-		let mut pixels = shown.take().map_or_default(|bitmap| bitmap.pixels);
-		pixels.clear();
-		for line in shm
-			.data
-			.chunks(shm.stride as usize)
-			.take(shm.height as usize)
-		{
-			let Some(line) = line.get(..row) else {
-				return done;
-			};
-			pixels.extend_from_slice(line);
-		}
-		*shown = Some(Bitmap { width: shm.width, height: shm.height, format: shm.format, pixels });
-		drop(shown);
-		// SAFETY: this thread's own child window; it repaints from the frame
-		// just kept.
-		unsafe { InvalidateRect(self.window, std::ptr::null(), 0) };
-		done
 	}
 
 	/// A still of the frame shown; `None` before the first.
@@ -734,7 +816,12 @@ impl PageState {
 				if let Some(web) = self.web() {
 					web.set_focused(focused);
 				}
-				report(&self.shared, self.id, WebViewEvent::Focus(focused));
+				let event = if focused && self.buttons.get() != 0 {
+					WebViewEvent::PointerFocus
+				} else {
+					WebViewEvent::Focus(focused)
+				};
+				report(&self.shared, self.id, event);
 				Some(0)
 			},
 			_ => None,
@@ -1171,6 +1258,9 @@ struct Entry {
 	store:   KeptStore,
 	/// The proxy its page loads through.
 	proxy:   Option<KeptProxy>,
+	/// Its page may open popups, once `WebView2` draws it
+	/// ([`Views::set_popups`]).
+	popups:  bool,
 }
 
 /// What became of a web view whose engine failed its page
@@ -1196,6 +1286,8 @@ pub struct Moved {
 	pub visible: bool,
 	/// It had the keyboard.
 	pub focused: bool,
+	/// Its page may open popups.
+	pub popups:  bool,
 	/// The sibling window right above its container (null: it was on top),
 	/// to stack the new one where it stood.
 	pub above:   HWND,
@@ -1320,6 +1412,14 @@ impl Views {
 		self.0.borrow().iter().any(|entry| entry.web.id == id)
 	}
 
+	/// Keeps whether web view `id`'s page may open popups for `WebView2`, if
+	/// the view moves there ([`Self::recover`]): WPE WebKit reports them all.
+	pub fn set_popups(&self, id: WebViewId, on: bool) {
+		if let Some(entry) = self.0.borrow_mut().iter_mut().find(|e| e.web.id == id) {
+			entry.popups = on;
+		}
+	}
+
 	/// Embeds web view `id` loading `url` at `rect` in `shared`'s window,
 	/// in front of the others, its data kept in `store` (through `proxy`:
 	/// in the store of the proxy's realm beside it); a page that cannot
@@ -1384,6 +1484,7 @@ impl Views {
 			address: Rc::clone(&address),
 			store: KeptStore::of(store),
 			proxy: proxy.map(KeptProxy::of),
+			popups: false,
 		};
 		Entry::arrange(&entry.placement(scale), entry.page);
 		show(entry.frame, entry.shown());
@@ -1442,6 +1543,7 @@ impl Views {
 			look: entry.look,
 			visible: entry.web.visible.get(),
 			focused,
+			popups: entry.popups,
 			above,
 		})))
 	}

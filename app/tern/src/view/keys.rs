@@ -46,7 +46,7 @@
 //! | ⌘K | palette |
 //! | ⌘ ⌘ (⌘ tapped twice) | ask Carly; again while she has the keys: close her |
 //! | ⇧⌘P | the palette's commands alone (its Commands scope; `>` in the palette lists them too, ⌫ on the empty query goes to Files) |
-//! | ⌘T | new tab (in the focused pane's directory; a shell or an agent, per Preferences › General) |
+//! | ⌘T | new browser tab in a focused browser block (PCs: Ctrl+T); otherwise a new Tern tab in the focused pane's directory (a shell or an agent, per Settings › General) |
 //! | ⇧⌘T / ⇧⌘A | new shell block / agent block (a split of the focused pane) |
 //! | ⇧⌘B | new browser block (a split of the focused pane, its address field focused); ⌥⌘-click on a link opens it in one |
 //! | ⌘L | a browser block's address field (↵ loads an address or searches, Esc restores) |
@@ -90,7 +90,7 @@
 //! | ⌃⇧↓ (PCs: Ctrl+Shift+↓) | park the focused pane in the session's deck (`park`; text views and notebooks keep the chord: the palette's Park pane) |
 //! | ⌃⇧↑ (PCs: Ctrl+Shift+↑) | the parked panes' hand, its first card lifted; again: deal the lifted card into the current tab (open: ←→ pick, ↵ deal, ⌫ close the pane, Esc or ⌃⇧↓ back) |
 //! | ⇧⌘S | horizontal ↔ vertical tabs |
-//! | ⌘B (PCs: Ctrl+Alt+Shift+\\) | hide the vertical tab column to a strip at the window's edge, or show it again (`sidebar`; ⌘B is a new branch in a git block, bold in a Markdown view or a SQLite sheet) |
+//! | ⌘B (PCs: Ctrl+Alt+Shift+\\) | hide the vertical tab column to a strip at the window's edge, or show it again (`sidebar`; ⌘B is a new branch in a git block, bold in a Markdown view or a SQLite sheet). A two-finger swipe left hides it and a swipe right shows it, when nothing under the pointer scrolled |
 //! | ⌃⇧⇥ | show the previous tab (the last one shown; again: back). ⌃⇥ and ⌃⇧⇥ recorded for next / previous tab step through the session's tabs, wrapping, a browser block's own tabs first (`keymap::bind`) |
 //! | ⇧⌘G | go to directory (a new tab there; ⌘↵ a split), or the newer find match while the find bar is open (in a code or hex view, its previous match) |
 //! | ⌥⌘P | insert a path at the cursor |
@@ -464,6 +464,12 @@ pub(super) fn unbound(press: &KeyPress) -> bool {
 	chords(press).any(|chord| keymap.unbinds(&[chord]))
 }
 
+/// Whether the keymap runs an action for `press` alone where focus is.
+pub(super) fn bound(app: &Tern, press: &KeyPress) -> bool {
+	let keymap = keymap::current();
+	chords(press).any(|chord| keymap.get(&[chord]).iter().any(|a| applies(app, a)))
+}
+
 /// Whether a sequence's last key repeats `action` on its own for
 /// [`REPEAT_MS`] (tmux binds its pane keys `-r`).
 const fn repeats(action: &Action) -> bool {
@@ -613,6 +619,15 @@ pub(super) fn binding_wins(doc: &Document, mode: Mode, keys: &[Shortcut], action
 	})
 }
 
+/// Whether `keys` switch a Markdown file between its views, ahead of any
+/// editor chord they also name. Keyboard settings read this for their hints.
+pub(super) fn switches_markdown_view(keys: &[Shortcut]) -> bool {
+	let toggle = Action::Run(Command::ToggleSource);
+	wins(&keymap::current(), keys, &toggle, |other| {
+		*other == toggle || editor_claim(Mode::Rendered, other) == Some(true)
+	})
+}
+
 /// Claims determined by the target editor alone. An inactive split must
 /// not inherit a notebook, browser or terminal's local shortcuts.
 fn editor_claim(mode: Mode, action: &Action) -> Option<bool> {
@@ -656,7 +671,8 @@ fn editor_claim(mode: Mode, action: &Action) -> Option<bool> {
 			| Command::Copy
 			| Command::Paste
 			| Command::Find
-			| Command::ReplyStart,
+			| Command::ReplyStart
+			| Command::ReplyWithSelection,
 		) => false,
 		_ => return None,
 	})
@@ -720,6 +736,7 @@ impl<'a> Here<'a> {
 		let notebook = super::notebook::focused(app).is_some();
 		// The scratch file editor takes keys before the pane it covers.
 		let draft = super::draft::focused(app);
+		let git_editor = super::git::editor::editor_focused(app);
 		Self {
 			plugin_block: crate::plugins::focused_block(app),
 			embed: app.is_embed(),
@@ -742,7 +759,7 @@ impl<'a> Here<'a> {
 			disasm: super::disasm::focused(app).is_some(),
 			screen: super::screen::focused(app),
 			draft,
-			editor: draft.or(file),
+			editor: draft.or(file).or_else(|| git_editor.then_some(Mode::Text)),
 			grid: app
 				.ui
 				.focused()
@@ -858,6 +875,8 @@ fn applies_at(
 		},
 		// Only in the quick terminal, on a terminal.
 		Action::Run(Command::KeepQuick) => Command::KeepQuick.available(app),
+		// This acts on the Glimpse itself, not the stage behind it.
+		Action::Run(Command::ToggleTerminalGlimpse) => Command::ToggleTerminalGlimpse.available(app),
 		// A terminal's own text: a field or editor keeps its select all.
 		Action::Run(Command::SelectAll) => grid,
 		// Where a composer holds a draft, or in the draft editor (back to
@@ -875,7 +894,7 @@ fn applies_at(
 		Action::Run(Command::ScreenFullScreen) => super::screen::focused(app),
 		Action::Run(Command::ScreenGrab) => super::screen::drives(app),
 		// With tabs along the top ⌘B reaches the view or the program.
-		Action::Run(Command::Sidebar) => super::vtabs::vertical(app),
+		Action::Run(Command::Sidebar) => Command::Sidebar.available(app),
 		// With no widget bar to put away ⌘J reaches the view or the program.
 		Action::Run(Command::WidgetBar) => Command::WidgetBar.available(app),
 		// Only on an omp chat: elsewhere the keys stay the view's (a canvas
@@ -923,8 +942,9 @@ fn applies_at(
 			Command::FormatDocument | Command::DocumentSymbols | Command::WorkspaceSymbols,
 		) => file.is_some_and(Mode::is_text),
 		Action::Run(Command::ToggleSource) => {
+			let target = super::file::source_target(app);
 			matches!(
-				file,
+				target.and_then(|id| app.session.pane(id)?.file().map(|b| b.mode)),
 				Some(
 					Mode::Rendered
 						| Mode::Diagram
@@ -934,7 +954,7 @@ fn applies_at(
 						| Mode::Packages
 						| Mode::Rules
 				)
-			)
+			) || (draft.is_none() && target.is_some_and(|id| super::file::toggles_page(app, id)))
 		},
 		// Code views keep ⌃⇧↑↓ for their carets, notebooks for moving cells
 		// (the palette parks them); rendered Markdown has no carets to add,
@@ -950,6 +970,7 @@ fn applies_at(
 			| Command::NavigateBack
 			| Command::NavigateForward,
 		) => file.is_some(),
+		Action::Run(Command::CommentOnSelection) => super::file::comments::available(app),
 		Action::Run(Command::InsertPath) => {
 			file.is_none_or(Mode::is_text) && draft.is_none() && !browser && !git && !screen
 		},
@@ -986,6 +1007,11 @@ fn applies_at(
 		Action::Run(Command::ReplyStart) => {
 			!browser && file.is_none() && Command::ReplyStart.available(app)
 		},
+		// A transcript selection in a chat whose program has a docked
+		// composer; elsewhere there is no quote to reply with.
+		Action::Run(Command::ReplyWithSelection) => {
+			!browser && file.is_none() && Command::ReplyWithSelection.available(app)
+		},
 		Action::Run(
 			Command::PasteSelection
 			| Command::LineUp
@@ -999,6 +1025,7 @@ fn applies_at(
 			| Command::OpenScrollback
 			| Command::CopyCommand
 			| Command::CopyCommandOutput
+			| Command::CopyCommandAndOutput
 			| Command::FoldOutput
 			| Command::Clear
 			| Command::Restart,
@@ -1018,13 +1045,12 @@ fn applies_at(
 		// Git keys need focus in a git block or the Changes or Refs tab, which
 		// `git` ([`in_git`]) already read.
 		Action::Git(key) => git && git::applies(app, *key),
-		// In the browser block itself, not the Files pane beside it; its
-		// tab keys only once it has tabs.
+		// In the browser block itself, not the Files pane beside it.
 		Action::Browser(key) => {
 			browser
 				&& !git
 				&& !super::files::has_focus(app)
-				&& (!key.on_tabs() || super::browser::tabbed(app))
+				&& (!key.requires_multiple_tabs() || super::browser::tabbed(app))
 		},
 		Action::FindStep(_) => file.is_none() && find::is_open(app),
 		Action::Send(_) => grid,
@@ -1037,7 +1063,7 @@ fn applies_at(
 				&& app
 					.session
 					.focused()
-					.and_then(|p| p.term.as_ref())
+					.and_then(crate::session::Pane::navigable)
 					.is_some_and(|t| !t.screen().alt_screen())
 		},
 		_ => true,
@@ -1147,11 +1173,18 @@ pub(super) struct KeyContext {
 	doc_editing:    bool,
 	/// The settings sheet has focus ([`prefs::key`]).
 	prefs:          bool,
-	/// The focused pane's program ended: ↵ restarts it ([`restart_ended`]).
+	/// The focused pane's program ended and ↵ is the pane's: it restarts it
+	/// ([`restart_ended`]).
 	ended:          bool,
+	/// It shows a lost host's text, whose grid would take that ↵
+	/// ([`crate::session::Pane::keeps_text`]).
+	kept_text:      bool,
 	/// The extra keys hold modifiers for the next character
 	/// ([`super::extrakeys::text`]).
 	extra_held:     bool,
+	/// Keys go to a plugin block though nothing has focus
+	/// ([`super::softkeys::unfocused_block`]).
+	unfocused:      bool,
 	/// What each pane's grid asks of the app.
 	panes:          stencil_hash::HashMap<u64, PaneKeys>,
 }
@@ -1160,7 +1193,7 @@ pub(super) struct KeyContext {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PaneKeys {
 	/// Plain `PageUp` and `PageDown` page its scrollback while a program runs,
-	/// and while it sleeps (`TermPolicy::pages`).
+	/// while it sleeps, and in a lost host's text (`TermPolicy::pages`).
 	pub(super) pages: bool,
 	/// What its starting agent is not ready for (`TermPolicy::holds`).
 	pub(super) hold:  super::composer::Hold,
@@ -1248,6 +1281,27 @@ pub(super) fn refresh(app: &mut Tern) {
 		return;
 	}
 	let _span = tracing::trace_span!("keys_publish").entered();
+	// Losing focus need not cause a full stage sync. Give an active composer
+	// the next keystroke if nothing took the keys, before publishing its
+	// bindings. An open layer (Settings) keeps Escape, and text selected
+	// outside the pane keeps Ctrl+C; a plain press leaves an empty selection.
+	if app.ui.focused().is_none()
+		&& app.session.window_focused
+		&& app.ui.top_layer().is_none()
+		&& app
+			.ui
+			.input()
+			.selection()
+			.is_none_or(|sel| sel.anchor == sel.focus)
+		&& app
+			.session
+			.focus_id()
+			.and_then(|id| app.stage.grid(&app.ui, id))
+			.is_some_and(|grid| grid.at_composer())
+		&& !super::surface::web_focused(app)
+	{
+		super::stage::focus_grid(app);
+	}
 	publish(app);
 	// After publishing, which may have bumped the generation itself.
 	let after = Published { generation: app.ui.generation(), ..now };
@@ -1258,8 +1312,8 @@ pub(super) fn refresh(app: &mut Tern) {
 /// turn ([`refresh`]), and before app code dispatches input itself.
 pub(super) fn publish(app: &mut Tern) {
 	let keymap = keymap::current();
-	let here = Here::new(app);
 	let composer = super::composer::Keys::of(app);
+	let here = Here::new(app);
 	// Sized as last time: the set grows without rehashing as it fills.
 	let before = KeyContext::current(&app.ui).map_or(0, |ctx| ctx.applies.len());
 	let mut applies = stencil_hash::HashSet::with_capacity_and_hasher(before, Default::default());
@@ -1275,19 +1329,24 @@ pub(super) fn publish(app: &mut Tern) {
 	let ctrl_c = KeyPress::new(Key::Char('c'), Modifiers { primary: true, ..Modifiers::default() });
 	// Only visible panes (not hidden tabs with `.off`) can receive keyboard
 	// dispatch, so skip hidden panes to avoid locking background parsers or
-	// walking surface trees for off-screen tabs on every turn.
+	// walking surface trees for off-screen tabs on every turn. One whose grid
+	// still holds typing asks when to let it go.
 	let ids: Vec<u64> = app
 		.stage
 		.grid_handles()
-		.filter(|&(_, root, _)| !app.ui.has_class(root, "off"))
+		.filter(|&(_, root, grid)| {
+			!app.ui.has_class(root, "off")
+				|| grid.get(&app.ui).is_some_and(stencil_termview::Grid::holds)
+		})
 		.map(|(id, ..)| id)
 		.collect();
 	let mut panes = stencil_hash::HashMap::with_capacity_and_hasher(ids.len(), Default::default());
 	for id in ids {
 		// A sleeping pane's PageUp and PageDown scroll it, never waking its
-		// program.
+		// program, and a lost host's text has none to take them.
 		let pages = app.session.pane(id).is_some_and(|p| {
 			p.hibernated
+				|| p.keeps_text()
 				|| p
 					.term
 					.as_ref()
@@ -1310,8 +1369,13 @@ pub(super) fn publish(app: &mut Tern) {
 		web: super::surface::web_focused(app),
 		doc_editing: super::surface::doc_editing(app),
 		prefs: prefs::has_focus(app),
-		ended: !prefs::has_focus(app) && app.session.focused().is_some_and(|p| !p.alive()),
+		ended: app.session.focused().is_some_and(|p| !p.alive()) && !enter_is_taken(app),
+		kept_text: app
+			.session
+			.focused()
+			.is_some_and(|p| !p.alive() && p.keeps_text()),
 		extra_held: super::extrakeys::holds_mods(app),
+		unfocused: super::softkeys::unfocused_block(app).is_some(),
 		panes,
 		keymap,
 	};
@@ -1381,17 +1445,21 @@ pub(crate) fn claims(doc: &Document, press: &KeyPress) -> bool {
 
 /// Whether a focused grid hands `press` to the app (`TermPolicy::keeps`):
 /// the transcript's copy, the composer's keys, Tern's actions and every key
-/// of a sequence, an Escape that closes a popover or leaves a subagent, and
-/// every key while a chat's web page has the keyboard.
+/// of a sequence, an Escape that closes a popover or leaves a subagent, the ↵
+/// that connects a lost host again, and every key while a chat's web page has
+/// the keyboard.
 pub(super) fn grid_keeps(doc: &Document, _: NodeId, press: &KeyPress) -> bool {
 	let Some(ctx) = KeyContext::current(doc) else {
 		return false;
 	};
 	let plain_escape = press.key == Key::Escape && press.mods == Modifiers::default();
+	let chord = press.mods.primary || press.mods.secondary;
+	let retries = ctx.kept_text && press.key == Key::Enter && !chord;
 	ctx.web
 		|| ctx.copies(press)
 		|| ctx.composer.takes(press)
 		|| (plain_escape && (doc.layer_owns_back() || ctx.closes_popover || ctx.leaves_agent))
+		|| retries
 		|| is_kept(ctx.resolve(doc, press))
 }
 
@@ -1471,6 +1539,8 @@ pub(in crate::view) fn code_policy() -> stencil_code::CodePolicy {
 		keeps: Some(Rc::new(kept_in_file)),
 		chord: code_chord,
 		keys: code_keys,
+		#[cfg(desktop)]
+		clipboard_text: Some(Rc::new(super::window::vim_clipboard)),
 		..stencil_code::CodePolicy::default()
 	}
 }
@@ -1731,24 +1801,35 @@ fn keydown_event(doc: &mut Document, ev: &mut Event) {
 	{
 		return;
 	}
-	if claims(doc, &press) {
+	// Tab moves no focus off a block that reads the keys without it.
+	let unfocused =
+		doc.focused().is_none() && KeyContext::current(doc).is_some_and(|ctx| ctx.unfocused);
+	if unfocused || claims(doc, &press) {
 		ev.prevent();
 		ev.stop();
 	}
 	let mods = ev.mods;
 	let time = ev.time;
+	let repeat = ev.repeat;
 	// A key that only types re-renders nothing: [`keydown_app`] marks the
 	// window edited where the keymap or the chrome acted.
-	super::defer_tracked(doc, move |app| keydown_app(app, &press, mods, time));
+	super::defer_tracked(doc, move |app| {
+		app.input.key_repeat = repeat;
+		keydown_app(app, &press, mods, time);
+		app.input.key_repeat = false;
+	});
 }
 
 /// What the document keydown listener has the app do with `press`
 /// ([`keydown_event`]); views that pass keys on to the window run it too,
-/// having claimed them ([`claims`]).
+/// having claimed them ([`claims`]). What it leaves goes to the block that
+/// reads keys without focus ([`super::softkeys::hardware_key`]).
 pub(super) fn keydown_app(app: &mut Tern, press: &KeyPress, mods: Modifiers, time: f64) {
 	let _span = tracing::trace_span!("keymap_dispatch").entered();
 	if keydown_acts(app, press, mods, time) {
 		app.edited();
+	} else {
+		super::softkeys::hardware_key(app, press);
 	}
 }
 
@@ -1823,7 +1904,7 @@ fn keydown_acts(app: &mut Tern, press: &KeyPress, mods: Modifiers, time: f64) ->
 						_ if mods.primary || mods.secondary => false,
 						_ => match key {
 							Key::Escape => dismiss_chrome(app),
-							Key::Enter => !prefs::has_focus(app) && restart_ended(app),
+							Key::Enter => restart_ended(app),
 							_ => false,
 						},
 					}
@@ -1850,6 +1931,11 @@ pub(super) fn keyup_app(app: &mut Tern, mods: Modifiers, time: f64, up: Option<&
 	};
 	if matches!(up.key, OPTION) || !mods.alt {
 		super::pip::option(app, false);
+	}
+	if app.git.has_deferred_detail()
+		&& matches!(up.key, Key::Up | Key::Down | Key::Char('j' | 'k' | 'J' | 'K'))
+	{
+		super::git::flush_deferred_detail(app);
 	}
 	let keymap = keymap::current();
 	let (ran, after) = release(&keymap, &app.input.taps, up, time, |a| applies(app, a));
@@ -1947,7 +2033,23 @@ fn pressed(app: &mut Tern, action: Action) {
 			return;
 		}
 	}
+	if matches!(action, Action::Run(Command::ClosePane)) && git::close_layer(app) {
+		return;
+	}
 	run(app, action);
+}
+
+/// Sends a keymap's terminal bytes once earlier input to this pane has landed.
+pub(super) fn send_bytes(app: &mut Tern, id: u64, bytes: &[u8]) {
+	if let Some(handle) = app.stage.grid_handle(id) {
+		app.stage.lend_terms(&mut app.session);
+		stencil_termview::release_held(&mut app.ui, handle.root());
+		app.stage.reclaim_terms(&mut app.session);
+	}
+	super::composer::send_kept(app, id);
+	super::composer::sent(app, id, tern_surface::EditSent::Other);
+	super::broadcast::type_bytes(app, id, bytes);
+	super::grid_typed(app, id);
 }
 
 /// Runs a shortcut's action.
@@ -1976,19 +2078,10 @@ pub(super) fn run(app: &mut Tern, action: Action) {
 			command.run(app);
 		},
 		Action::Send(bytes) => {
-			if let Some(id) = app.session.focus_id() {
-				if let Some(handle) = app.stage.grid_handle(id) {
-					app.stage.lend_terms(&mut app.session);
-					stencil_termview::release_held(&mut app.ui, handle.root());
-					app.stage.reclaim_terms(&mut app.session);
-				}
-				super::composer::send_kept(app, id);
-				super::composer::sent(app, id, tern_surface::EditSent::Other);
-				super::broadcast::type_bytes(app, id, &bytes);
-				tabbar::typed(app);
-				super::summon::typed(app);
-				super::pip::typed(app, id);
-				super::park::dodge(app);
+			if let Some(id) = app.session.focus_id()
+				&& let Some(bytes) = super::window::queue_keybind(&mut app.ui, id, bytes)
+			{
+				send_bytes(app, id, &bytes);
 			}
 			app.render();
 		},
@@ -2037,8 +2130,28 @@ fn git_escape(app: &mut Tern) -> bool {
 	super::git::refdrag::cancel(app) || git::escape(app)
 }
 
-/// ↵ on a pane whose shell exited or failed to start: restarts it.
+/// Whether ↵ belongs to what has focus rather than to the focused pane: the
+/// settings, the find bar, or a text field or editor outside the pane.
+fn enter_is_taken(app: &Tern) -> bool {
+	prefs::has_focus(app)
+		|| find::has_focus(app)
+		|| app.ui.focused().is_some_and(|node| {
+			let pane = app
+				.session
+				.focus_id()
+				.and_then(|id| app.stage.pane_root(id));
+			(is_field(app, node) || app.ui.edit_context(node).is_some())
+				&& !app.ui.inclusive_ancestors(node).any(|n| Some(n) == pane)
+		})
+}
+
+/// ↵ on a pane whose shell exited or failed to start: restarts it. The ↵ had
+/// to be the pane's when it was pressed too: a field's own ↵ may have closed
+/// it and given the pane focus since.
 fn restart_ended(app: &mut Tern) -> bool {
+	if enter_is_taken(app) || !KeyContext::current(&app.ui).is_some_and(|ctx| ctx.ended) {
+		return false;
+	}
 	let Some(pane) = app.session.focused().filter(|p| !p.alive()) else {
 		return false;
 	};
@@ -2046,6 +2159,40 @@ fn restart_ended(app: &mut Tern) -> bool {
 	app.session.retry(id);
 	app.render();
 	true
+}
+
+/// Runs explicit Copy: local selections first, then the foreground program
+/// if it owns mouse selection and accepts kitty keyboard input.
+pub(super) fn copy_or_forward(app: &mut Tern, id: u64) -> bool {
+	if copy(app, id) || super::composer::run(app, EditCommand::Copy) {
+		return true;
+	}
+	if super::composer::focused_grid(app) != Some(id) {
+		return false;
+	}
+	let Some(pane) = app
+		.session
+		.pane_mut(id)
+		.filter(|p| p.alive() && !p.hibernated)
+	else {
+		return false;
+	};
+	let Some(term) = pane.term.as_ref() else {
+		return false;
+	};
+	let screen = term.screen();
+	if screen.at_prompt()
+		|| !screen.mouse_reporting()
+		|| screen.key_flags() == 0
+		|| term.deferring_input()
+		|| crate::program::Program::blocks_copy_forwarding(pane)
+	{
+		return false;
+	}
+	pane
+		.term
+		.as_mut()
+		.is_some_and(|term| term.press(stencil_term::Key::Char('c'), stencil_term::Mods::SUPER))
 }
 
 /// Copies pane `id`'s selection; the grid flashes it and raises its
@@ -2067,7 +2214,7 @@ pub fn copy(app: &mut Tern, id: u64) -> bool {
 		return true;
 	}
 	let Tern { ui, session, stage, .. } = app;
-	let term = session.pane(id).and_then(|p| p.term.as_ref());
+	let term = session.pane(id).and_then(crate::session::Pane::navigable);
 	stage
 		.grid_handle(id)
 		.and_then(|handle| handle.with_grid(ui, |grid, doc| grid.copy(doc, term)))
@@ -2395,6 +2542,26 @@ mod tests {
 		app.render();
 	}
 
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn command_b_toggles_rails_own_column_but_not_a_top_strip() {
+		use crate::settings::{Layout, Settings, TabOrientation};
+		let settings =
+			Settings { layout: Layout::Rail, tabs: TabOrientation::Horizontal, ..Default::default() };
+		let mut app = Tern::new(crate::session::Session::new(settings, "/tmp".into(), true));
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		app.render();
+		let key = letter('b', mods(false, false, false, true));
+		type_key(&mut app, &key);
+		assert!(app.session.settings.tabs_autohide);
+		type_key(&mut app, &key);
+		assert!(!app.session.settings.tabs_autohide);
+		app.session.settings.layout = Layout::Tiles;
+		app.render();
+		type_key(&mut app, &key);
+		assert!(!app.session.settings.tabs_autohide);
+	}
+
 	/// A window on a PC keyboard (a Mac with Ctrl and ⌘ swapped reads keys
 	/// as one) with `path`, a Markdown file, open rendered and focused: the
 	/// window, the block and the keyboard.
@@ -2480,6 +2647,53 @@ mod tests {
 
 		type_key(&mut app, &letter('e', ctrl(false)));
 		assert_eq!(mode(&app), Some(Mode::Source));
+	}
+
+	#[test]
+	fn markdown_file_menu_shows_only_a_shortcut_that_runs_use_selection_for_find() {
+		use stencil_code::MenuContext;
+
+		use crate::view::file;
+
+		let dir = tempfile::tempdir().expect("tmp");
+		let path = dir.path().join("notes.md");
+		std::fs::write(&path, "# Notes\n\nSome text.\n").expect("write");
+		let (mut app, block, _) = pc_markdown(dir.path(), &path);
+		let menu_keys = |app: &mut Tern| {
+			file::menu(app, block, 400.0, 300.0, &MenuContext::Text {
+				selection: true,
+				target:    None,
+				read_only: false,
+				block:     false,
+				diagram:   false,
+			});
+			app.ui.update(2000.0);
+			let label = stencil_i18n::tr!("files_carly.file_context_menu.use_selection_for_find");
+			let menu = app.ui.top_layer().expect("open menu");
+			let row = app
+				.ui
+				.query_all_in(menu, ".mi")
+				.expect("selector")
+				.into_iter()
+				.find(|&row| app.ui.text_content(row).starts_with(label.as_ref()))
+				.expect("Use Selection for Find remains available in the menu");
+			let shown = app
+				.ui
+				.children(row)
+				.iter()
+				.find(|&&node| app.ui.has_class(node, "sub"))
+				.map_or_default(|&node| app.ui.text_content(node));
+			crate::view::menus::close(app);
+			shown
+		};
+
+		assert_eq!(menu_keys(&mut app), "");
+		app.session.settings.keybinds.insert(
+			"f6".into(),
+			crate::settings::Binding::One("editor.use_selection_for_find".into()),
+		);
+		apply(&mut app);
+		assert_eq!(menu_keys(&mut app), "F6");
 	}
 
 	/// On PC keyboards kitty's paste key over a terminal pastes into a
@@ -2832,14 +3046,16 @@ mod tests {
 		}
 	}
 
-	/// A browser block takes Chrome's tab keys once it has tabs; before,
-	/// ⌘T / ⌘W (PCs Ctrl+T / Ctrl+Shift+W) stay a new Tern tab and closing
-	/// the block, and ⌃⇧Tab the previous Tern tab.
+	/// New tab works even before the browser's tab strip appears. Only
+	/// closing and switching tabs depend on there being more than one.
 	#[test]
-	fn browser_tab_keys_take_over_only_in_a_block_with_tabs() {
-		use stencil_kit::browser::TabEdit;
-
-		use crate::view::keymap::BrowserKey;
+	fn browser_new_tab_opens_the_second_tab_and_the_third() {
+		fn tabs(app: &Tern) -> &stencil_kit::browser::Tabs {
+			app.session
+				.focused()
+				.and_then(crate::session::Pane::tabs)
+				.expect("focused browser block")
+		}
 
 		let dir = tempfile::tempdir().expect("tmp");
 		let settings =
@@ -2849,50 +3065,43 @@ mod tests {
 			Tern::new(crate::session::Session::new(settings, dir.path().to_path_buf(), true));
 		app.ui.set_viewport(1280.0, 800.0, 1.0);
 		apply(&mut app);
-		let web = app
-			.session
-			.new_browser("https://a.example/", crate::session::file::Where::Beside);
-		app.render();
 		let held = |shift: bool, ctrl: bool, meta: bool| {
 			Held { shift, ctrl, meta, ..Held::default() }.modifiers(keyboard.keymap())
 		};
 		// ⌘ on Apple keyboards, Ctrl on PCs.
 		let shortcut = held(false, keyboard.is_pc(), !keyboard.is_pc());
-		let new_tab = KeyPress::new(Key::Char('t'), shortcut);
-		let close = KeyPress::new(Key::Char('w'), shortcut);
+		let new_tab = letter('t', shortcut);
+		let close = letter('w', shortcut);
 		let previous = KeyPress::new(Key::Tab, held(true, true, false));
 		let next = KeyPress::new(Key::Tab, held(false, true, false));
+		if !keyboard.is_pc() {
+			assert_eq!(resolve(&app, &new_tab), Some(Resolved::Run(Action::Run(Command::NewTab))));
+		}
+
+		let web = app
+			.session
+			.new_browser("https://a.example/", crate::session::file::Where::Beside);
+		app.render();
+		assert_eq!(tabs(&app).len(), 1);
 		assert_eq!(
 			resolve(&app, &previous),
 			Some(Resolved::Run(Action::Run(Command::ShowPreviousTab)))
 		);
 		if !keyboard.is_pc() {
-			assert_eq!(resolve(&app, &new_tab), Some(Resolved::Run(Action::Run(Command::NewTab))));
 			assert_eq!(resolve(&app, &close), Some(Resolved::Run(Action::Run(Command::ClosePane))));
 		}
 
-		crate::view::browser::edit_tabs(&mut app, web, TabEdit::New);
-		let tabs = |app: &Tern| {
-			app.session
-				.pane(web)
-				.and_then(crate::session::Pane::tabs)
-				.cloned()
-				.expect("tabs")
-		};
-		for (press, key) in [
-			(&new_tab, BrowserKey::NewTab),
-			(&close, BrowserKey::CloseTab),
-			(&next, BrowserKey::NextTab),
-			(&previous, BrowserKey::PrevTab),
-		] {
-			assert_eq!(resolve(&app, press), Some(Resolved::Run(Action::Browser(key))), "{key:?}");
+		for count in [2, 3] {
+			type_key(&mut app, &new_tab);
+			assert_eq!(app.session.focus_id(), Some(web));
+			assert_eq!(tabs(&app).len(), count);
+			assert_eq!(tabs(&app).shown_index(), count - 1);
 		}
-		run(&mut app, Action::Browser(BrowserKey::NewTab));
-		assert_eq!(tabs(&app).len(), 3);
-		run(&mut app, Action::Browser(BrowserKey::NextTab));
+		type_key(&mut app, &next);
 		assert_eq!(tabs(&app).shown_index(), 0, "the next after the last is the first");
-		run(&mut app, Action::Browser(BrowserKey::PrevTab));
-		run(&mut app, Action::Browser(BrowserKey::CloseTab));
+		type_key(&mut app, &previous);
+		assert_eq!(tabs(&app).shown_index(), 2);
+		type_key(&mut app, &close);
 		assert_eq!(tabs(&app).len(), 2);
 		assert_eq!(app.session.focus_id(), Some(web), "the block stays");
 	}
@@ -3228,6 +3437,104 @@ mod tests {
 		app.drain_deferred();
 		app.render();
 		assert!(!find::is_open(&app));
+	}
+
+	#[test]
+	fn terminal_copy_shortcut_reaches_the_program_only_without_a_local_selection() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let settings = crate::settings::Settings {
+			shell: String::from("/bin/sh"),
+			swap_ctrl_cmd: true,
+			..Default::default()
+		};
+		let keyboard = settings.keyboard();
+		let mut session = crate::session::Session::new(settings, dir.path().to_path_buf(), true);
+		let id = session.focus_id().unwrap();
+		let (_inbox, written) = crate::session::tests::heard_pane(&mut session, id);
+		let mut app = Tern::new(session);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		apply(&mut app);
+		app.render();
+		let input = app.stage.grid(&app.ui, id).unwrap().input();
+		app.ui.focus(input);
+		let shortcut = letter(
+			'c',
+			Held { ctrl: true, shift: true, ..Held::default() }.modifiers(keyboard.keymap()),
+		);
+		let set_program = |app: &mut Tern, line: Option<&str>, output: &[u8]| {
+			let pane = app.session.pane_mut(id).unwrap();
+			pane.commands.running = line.map(|line| crate::session::Running {
+				line:    line.into(),
+				started: stencil_time::clock::instant(),
+			});
+			let screen = pane.term.as_mut().unwrap().screen_mut();
+			screen.clear_selection();
+			screen.feed(output);
+			written.lock().clear();
+		};
+
+		set_program(&mut app, Some("pi"), b"\x1b[?1049h\x1b[?1002h\x1b[=1uowned selection");
+		type_key(&mut app, &shortcut);
+		assert_eq!(written.lock().as_slice(), b"\x1b[99;9u", "program-owned selection");
+		written.lock().clear();
+
+		app.session
+			.pane_mut(id)
+			.unwrap()
+			.term
+			.as_mut()
+			.unwrap()
+			.screen_mut()
+			.select((0, 0), (0, 4));
+		type_key(&mut app, &shortcut);
+		let mut requests = Vec::new();
+		app.ui.drain_host_requests(&mut requests);
+		assert!(
+			requests.iter().any(
+				|r| matches!(r, stencil_ui::HostRequest::Clipboard { text, .. } if text == "owned")
+			)
+		);
+		assert!(written.lock().is_empty(), "local selection took priority");
+
+		for line in [
+			"claude --add-dir /src/code",
+			"claude --resume git",
+			"codex explain this more",
+			"wsl codex explain this more",
+		] {
+			set_program(&mut app, Some(line), b"");
+			type_key(&mut app, &shortcut);
+			assert_eq!(written.lock().as_slice(), b"\x1b[99;9u", "{line} must receive Super+C");
+		}
+
+		for line in [
+			"nvim",
+			"nvim CLAUDE.md",
+			"wsl nvim",
+			"wsl nvim claude",
+			"ssh box nvim",
+			r#"wsl "/usr/bin/nvim""#,
+			"ssh box",
+			"tmux",
+		] {
+			set_program(&mut app, Some(line), b"\x1b[?1049l\x1b[?1049h\x1b[?1002h\x1b[=1u");
+			type_key(&mut app, &shortcut);
+			assert!(written.lock().is_empty(), "{line} must not receive Super+C");
+		}
+		set_program(&mut app, Some("pi"), b"\x1b[?1002l");
+		type_key(&mut app, &shortcut);
+		assert!(written.lock().is_empty(), "no mouse reporting");
+		set_program(&mut app, Some("pi"), b"\x1b[?1002h\x1b[=0u");
+		type_key(&mut app, &shortcut);
+		assert!(written.lock().is_empty(), "no kitty keyboard protocol");
+
+		set_program(
+			&mut app,
+			Some("pi"),
+			b"\x1b[?1049l\x1b[?1002h\x1b[=1u\x1b]133;A\x07$ \x1b]133;B\x07",
+		);
+		type_key(&mut app, &shortcut);
+		assert!(written.lock().is_empty(), "nothing typed at the shell prompt");
 	}
 
 	#[test]

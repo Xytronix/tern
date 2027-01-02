@@ -10,11 +10,11 @@
 //!
 //! [`Screen::save`] covers everything on screen: both grids (main and, while
 //! a full-screen program runs, alternate), whether the main one was cleared
-//! since it last scrolled, the cursor and its saved copies,
-//! the scroll region, modes, keyboard flags, character sets, tab stops,
-//! titles, the working directory, OSC 1337 user variables, shell-integration
-//! state (the current and next prompt bars included), hyperlinks, the
-//! program's progress report
+//! since it last scrolled, the cursor, the colors its program gave it, its
+//! saved copies, the scroll region, modes, keyboard flags, character sets, tab
+//! stops, titles, the working directory, OSC 1337 user variables,
+//! shell-integration state (the current and next prompt bars included),
+//! hyperlinks, the program's progress report
 //! (`OSC 9;4`, [`Screen::progress`]), its status records (OSC 7501,
 //! [`Screen::status`]) and, while a synchronized update holds, the frame it
 //! holds ([`Screen::shown`]), so a mirror restored mid-update draws that
@@ -34,8 +34,9 @@
 //! for [`Screen::restore_history`] to bring its row. Lens blocks ride along
 //! the same way (`o` with `mode:"block"`); one still running reopens its lens
 //! and captures on (`screen/lens.rs`). Their blobs do not: the replayed
-//! frames read them back from [`Config::blob_cache`], and a mirror asks its
-//! host for the rest ([`Screen::take_missing_blobs`]).
+//! frames read them back from [`Config::blob_cache`] (a mirror's terminal
+//! does it later with [`Config::defer_blobs`]), and a mirror asks its host
+//! for the rest ([`Screen::take_missing_blobs`]).
 //!
 //! A store keeping snapshots one after another takes a scrollback apart
 //! ([`split_history`]): each cold page keeps its bytes from one snapshot to
@@ -66,6 +67,7 @@ use super::{
 use crate::{
 	Config,
 	cell::{Attrs, Color, Line, Pen, Style, Underline},
+	colors::{CursorColors, ProgramColor},
 	keys::KeyFlagStack,
 	mouse::{MouseEncoding, MouseTracking},
 	notify::ProgressState,
@@ -74,6 +76,15 @@ use crate::{
 	status::Records,
 	surface::SurfaceId,
 };
+
+/// How much of a saved screen to build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extent {
+	/// All of it.
+	Whole,
+	/// Passing over what its surfaces hold ([`Screen::outline`]).
+	Outline,
+}
 
 impl Screen {
 	/// The screen, without its scrollback, as bytes [`Screen::restore`]
@@ -159,6 +170,29 @@ impl Screen {
 		Ok(screen)
 	}
 
+	/// The outline ([`Screen::outline`]) of the screen [`Screen::save`] bytes
+	/// hold: its documents and images are never built.
+	///
+	/// # Errors
+	/// When the bytes are not a screen snapshot.
+	pub fn restore_outline(bytes: &[u8], config: Config) -> Result<Self, Corrupt> {
+		if bytes.starts_with(snapshot_legacy::SCREEN_MAGIC) {
+			let mut screen = Self::restore(bytes, config)?;
+			screen.outline();
+			return Ok(screen);
+		}
+		let _span = tracing::debug_span!("screen_restore_outline", bytes = bytes.len()).entered();
+		let mut message = pb::Screen::decode(bytes).map_err(|_| Corrupt)?;
+		message.graphics_main = None;
+		message.graphics_alt = None;
+		let mut screen = Self::build(message, config, Extent::Outline)?;
+		screen.shed_drawing();
+		if screen.synchronized() && screen.held().is_none() {
+			screen.freeze();
+		}
+		Ok(screen)
+	}
+
 	/// The scrollback as bytes [`Screen::restore_history`] reads back.
 	#[must_use]
 	pub fn save_history(&self) -> Vec<u8> {
@@ -232,6 +266,9 @@ impl Screen {
 	/// # Errors
 	/// When the bytes are not a scrollback snapshot (nothing changes).
 	pub fn restore_history(&mut self, bytes: &[u8]) -> Result<(), Corrupt> {
+		if self.outlined {
+			return Ok(());
+		}
 		let _span = tracing::debug_span!("history_restore", bytes = bytes.len()).entered();
 		self.touch();
 		self.settle_reflow();
@@ -297,9 +334,15 @@ impl Screen {
 
 	/// The screen a `Screen` message describes, with `config`.
 	fn from_message(m: pb::Screen, config: Config) -> Result<Self, Corrupt> {
+		Self::build(m, config, Extent::Whole)
+	}
+
+	/// `extent` of the screen a `Screen` message describes, with `config`.
+	fn build(m: pb::Screen, config: Config, extent: Extent) -> Result<Self, Corrupt> {
 		let (cols, rows) = grid_size(size_of(m.cols)?, size_of(m.rows)?)?;
 		let grid = grid_of(&m.grid, &m.grid_statuses, rows, cols)?;
 		let mut s = Self::with_grid(grid, cols, config);
+		s.outlined = extent == Extent::Outline;
 		s.scroll.blocks = m.blocks.unwrap_or(true);
 		if let Some(main) = &m.main_stash {
 			s.scroll.main_stash = Some(grid_of(main, &m.main_stash_statuses, rows, cols)?);
@@ -335,6 +378,8 @@ impl Screen {
 		s.vt.key_flags = [key_flags_of(&m.key_flags_main)?, key_flags_of(&m.key_flags_alt)?];
 		s.look.cursor_shape = shape_of(m.cursor_shape)?;
 		s.look.cursor_shape_set = m.cursor_shape_set;
+		s.palette
+			.restore_cursor_colors(cursor_colors_of(m.cursor_colors));
 		s.shell.last_exit_status = m.last_exit_status;
 		s.shell.command_running = m.command_running;
 		s.shell.command_line = m.command_line;
@@ -381,6 +426,12 @@ impl Screen {
 			..Bars::default()
 		};
 		s.restore_surfaces(m.surfaces_next, &m.surfaces, true);
+		if let Some(chunks) = m.surface_chunks {
+			s.tsp.surfaces.chunks.restore(chunks);
+			if extent == Extent::Outline {
+				s.tsp.surfaces.chunks.outline();
+			}
+		}
 		if m.cell_width > 0 && m.cell_height > 0 {
 			let cell = crate::CellSize::new(m.cell_width, m.cell_height);
 			s.cell_px = cell;
@@ -501,6 +552,11 @@ fn message(s: &Screen, surfaces: bool, live: bool) -> pb::Screen {
 		status_reported,
 		status_mapped,
 		status_superseded,
+		surface_chunks: if live {
+			s.tsp.surfaces.chunks.save()
+		} else {
+			None
+		},
 		grid_statuses: pack::bar_statuses(&s.grid),
 		main_stash_statuses: s
 			.scroll
@@ -520,6 +576,7 @@ fn message(s: &Screen, surfaces: bool, live: bool) -> pb::Screen {
 		cell_width: if live { s.cell_px.width } else { 0 },
 		cell_height: if live { s.cell_px.height } else { 0 },
 		held: s.held().map(pb::HeldFrame::from),
+		cursor_colors: cursor_colors_code(s.palette.cursor_colors()),
 	}
 }
 
@@ -535,6 +592,7 @@ impl From<&Frame> for pb::HeldFrame {
 			cursor_shape_set: f.shape_set,
 			cursor_blink:     f.blink,
 			alt_screen:       Some(f.alt_screen),
+			cursor_colors:    cursor_colors_code(f.cursor_colors),
 		}
 	}
 }
@@ -566,6 +624,7 @@ fn frame_of(
 		shape_set: h.cursor_shape_set,
 		blink: h.cursor_blink,
 		alt_screen: h.alt_screen.unwrap_or(alt_screen),
+		cursor_colors: cursor_colors_of(h.cursor_colors),
 	})
 }
 
@@ -643,7 +702,7 @@ fn grid_of(
 	rows: usize,
 	cols: usize,
 ) -> Result<VecDeque<Line>, Corrupt> {
-	let mut lines = pack::decode_lines(packed)?;
+	let mut lines = pack::decode_untrusted(packed)?;
 	if lines.len() != rows {
 		return Err(Corrupt);
 	}
@@ -828,14 +887,44 @@ impl TryFrom<pb::Pen> for Pen {
 	}
 }
 
+/// `colors` on the wire: no message when the program set neither.
+fn cursor_colors_code(colors: CursorColors) -> Option<pb::CursorColors> {
+	let code = |color| match color {
+		ProgramColor::NotSet => None,
+		ProgramColor::Special => Some(pb::CursorColor { rgb: None }),
+		ProgramColor::Rgb(rgb) => Some(pb::CursorColor { rgb: Some(rgb_code(rgb)) }),
+	};
+	(colors != CursorColors::default())
+		.then(|| pb::CursorColors { fill: code(colors.fill), text: code(colors.text) })
+}
+
+/// The colors [`cursor_colors_code`] wrote.
+fn cursor_colors_of(colors: Option<pb::CursorColors>) -> CursorColors {
+	let of = |color: Option<pb::CursorColor>| match color {
+		None => ProgramColor::NotSet,
+		Some(pb::CursorColor { rgb: None }) => ProgramColor::Special,
+		Some(pb::CursorColor { rgb: Some(rgb) }) => ProgramColor::Rgb(rgb_of(rgb)),
+	};
+	colors.map_or_default(|colors| CursorColors { fill: of(colors.fill), text: of(colors.text) })
+}
+
+/// `rgb` on the wire: `0x00RRGGBB`.
+const fn rgb_code(Rgb8([r, g, b]): Rgb8) -> u32 {
+	u32::from_be_bytes([0, r, g, b])
+}
+
+/// The color [`rgb_code`] wrote.
+const fn rgb_of(rgb: u32) -> Rgb8 {
+	let [_, r, g, b] = rgb.to_be_bytes();
+	Rgb8([r, g, b])
+}
+
 /// `color` on the wire: no message for the default.
 fn color_code(color: Color) -> Option<pb::Color> {
 	let kind = match color {
 		Color::Default => return None,
 		Color::Indexed(i) => pb::color::Kind::Indexed(u32::from(i)),
-		Color::Rgb(Rgb8([r, g, b])) => {
-			pb::color::Kind::Rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
-		},
+		Color::Rgb(rgb) => pb::color::Kind::Rgb(rgb_code(rgb)),
 	};
 	Some(pb::Color { kind: Some(kind) })
 }
@@ -845,10 +934,7 @@ fn color_of(color: Option<pb::Color>) -> Result<Color, Corrupt> {
 	Ok(match color.and_then(|c| c.kind) {
 		None => Color::Default,
 		Some(pb::color::Kind::Indexed(i)) => Color::Indexed(u8::try_from(i).map_err(|_| Corrupt)?),
-		Some(pb::color::Kind::Rgb(rgb)) => {
-			let [_, r, g, b] = rgb.to_be_bytes();
-			Color::Rgb(Rgb8([r, g, b]))
-		},
+		Some(pb::color::Kind::Rgb(rgb)) => Color::Rgb(rgb_of(rgb)),
 	})
 }
 
@@ -1092,6 +1178,121 @@ mod tests {
 		assert!(round_trip(&s).command_drew());
 	}
 
+	/// An outline still says whose session is open, what it reports and when
+	/// it ends, however it was made, and never takes documents, images or
+	/// scrollback in again.
+	/// A live mirror taken between two chunks of a frame gets the first with
+	/// its screen, so the frame applies once the rest reaches it as output.
+	#[test]
+	fn a_live_snapshot_carries_a_half_received_frame() {
+		let config = Config { surfaces: true, ..Config::default() };
+		let mut host = Screen::with_config(80, 24, config.clone());
+		host.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[]}\x1b\\");
+		host.feed(b"\x1b_tsp;o;{\"id\":\"s1\"}\x1b\\");
+		host.feed(b"\x1b_tsp;f;c=k;m=1;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"m\",\x1b\\");
+		let rest: &[u8] =
+			b"\x1b_tsp;f;c=k;\"s1\",null,{\"id\":\"m\",\"k\":\"text\",\"p\":{\"text\":\"whole\"}}]]}\x1b\\";
+		let drawn = |s: &Screen| {
+			s.surfaces()
+				.live()
+				.is_some_and(|live| live.doc().get("m").is_some())
+		};
+		let mut mirror = Screen::restore(&host.save_live(), config.clone()).unwrap();
+		let mut stored = Screen::restore(&host.save(), config.clone()).unwrap();
+		let mut outline = Screen::restore_outline(&host.save_live(), config.clone()).unwrap();
+		for s in [&mut host, &mut mirror, &mut stored, &mut outline] {
+			assert!(!drawn(s));
+			s.feed(rest);
+		}
+		assert!(drawn(&host) && drawn(&mirror));
+		assert!(!drawn(&stored), "a copy that gets no more output holds no half");
+		assert!(!drawn(&outline));
+
+		// What an outline knows of its surfaces survives the cut too, also as
+		// a whole screen becomes one: here the session's end.
+		host.feed(b"\x1b_tsp;x;c=k;m=1;{\"id\":\x1b\\");
+		let mut cut = Screen::restore(&host.save_live(), config.clone()).unwrap();
+		cut.outline();
+		let mut restored = Screen::restore_outline(&host.save_live(), config).unwrap();
+		for s in [&mut cut, &mut restored] {
+			assert!(s.surfaces().live().is_some());
+			s.feed(b"\x1b_tsp;x;c=k;\"s1\"}\x1b\\");
+			assert!(s.surfaces().live().is_none());
+		}
+	}
+
+	/// Neither a large frame that reaches an outline nor one put off as the
+	/// screen became it is prepared for it.
+	#[cfg(native)]
+	#[test]
+	fn an_outline_puts_no_frame_off_for_a_worker() {
+		let config = Config { surfaces: true, ..Config::default() };
+		let mut s = Screen::with_config(80, 24, config);
+		s.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[]}\x1b\\");
+		s.feed(b"\x1b_tsp;o;{\"id\":\"s1\"}\x1b\\");
+		let text = "transcript ".repeat(1024);
+		let frame = format!(
+			"\x1b_tsp;f;{{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"m\",\"s1\",null,{{\"id\":\"m\",\"\
+			 k\":\"text\",\"p\":{{\"text\":\"{text}\"}}}}]]}}\x1b\\"
+		);
+		s.feed_yielding(frame.as_bytes());
+		assert!(s.has_deferred_surface());
+		let before = s.surface_generation();
+		s.outline();
+		assert!(!s.has_deferred_surface());
+		assert_ne!(s.surface_generation(), before, "one on a worker is of the screen it was");
+		s.feed_yielding(frame.as_bytes());
+		assert!(!s.has_deferred_surface());
+	}
+
+	#[test]
+	fn an_outline_follows_its_program_without_what_drawing_it_takes() {
+		let config = Config { surfaces: true, scrollback_lines: 1000, ..Config::default() };
+		let mut host = Screen::with_config(80, 4, config.clone());
+		host.set_cell_size(crate::CellSize::new(10, 20));
+		host.feed(b"\x1b_Ga=T,f=24,i=7,s=1,v=1,q=2;QUJD\x1b\\\r\n");
+		host.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[]}\x1b\\");
+		host.feed(b"\x1b_tsp;o;{\"id\":\"s:1\",\"role\":\"omp.session\",\"closable\":true}\x1b\\");
+		let frame = |s: u32| {
+			let text = "transcript ".repeat(8192);
+			let frame = serde_json::json!({"sf": "s:1", "s": s, "ops": [
+				["add", format!("m{s}"), "s:1", null, {"id": format!("m{s}"), "k": "text", "p": {"text": text}}],
+			]});
+			format!("\x1b_tsp;f;{frame}\x1b\\")
+		};
+		host.feed(frame(1).as_bytes());
+		// Stops inside a title, which only the output after it ends.
+		host.feed(b"\x1b]2;wor");
+		let bytes = host.save_live();
+		let mut cut = Screen::restore(&bytes, config.clone()).unwrap();
+		assert!(cut.surfaces().weight() > 8192 && !cut.layers().is_empty());
+		cut.outline();
+		let restored = Screen::restore_outline(&bytes, config).unwrap();
+		for mut s in [Box::new(cut), Box::new(restored)] {
+			assert!(s.is_outline());
+			s.feed(b"king\x07");
+			assert_eq!(s.title(), "working");
+			let bare = s.surfaces().weight();
+			assert!(bare < 1024, "{bare}");
+			s.feed(frame(2).as_bytes());
+			s.feed(b"\x1b_Ga=T,f=24,i=8,s=1,v=1,q=2;QUJD\x1b\\");
+			s.set_scrollback_lines(1000);
+			s.feed(&b"line\r\n".repeat(500));
+			s.restore_history(&host.save_history()).unwrap();
+			assert_eq!(s.surfaces().weight(), bare);
+			assert!(s.layers().is_empty());
+			assert!(s.history_len() <= 4);
+			// Its anchor is long gone; the session is not.
+			assert!(s.surfaces().live().is_some_and(crate::Surface::chat));
+			assert_eq!(s.surfaces().app(), Some("omp"));
+			assert!(s.surfaces().closable());
+			s.feed(b"\x1b]7501;state=blocked:kind=question:app=omp:msg=T2s/\x07");
+			assert_eq!(s.status().current().and_then(|r| r.msg.as_deref()), Some("Ok?"));
+			s.feed(b"\x1b_tsp;x;{\"id\":\"s:1\"}\x1b\\");
+			assert!(s.surfaces().live().is_none());
+		}
+	}
+
 	#[test]
 	fn live_snapshot_preserves_mid_sequence_parser_and_graphics() {
 		let mut host = Screen::with_config(20, 4, Config::default());
@@ -1134,6 +1335,24 @@ mod tests {
 		s.feed(b"\x1b[?1049l");
 		copy.feed(b"\x1b[?1049l");
 		assert_eq!(seen(&copy), seen(&s));
+	}
+
+	/// A window attaching to a pane whose program colored the cursor draws it
+	/// so, mid-update in the colors the update began on.
+	#[test]
+	fn a_snapshot_keeps_the_cursors_colors() {
+		let mut s = Screen::new(10, 2);
+		s.feed(b"\x1b]12;#ff0000\x07\x1b[?2026h\x1b]21;cursor=;cursor_text=#010203\x07");
+		let copy = round_trip(&s);
+		let red = ProgramColor::Rgb(Rgb8::new(0xff, 0, 0));
+		assert_eq!(copy.shown().cursor_colors(), CursorColors {
+			fill: red,
+			text: ProgramColor::NotSet,
+		});
+		assert_eq!(copy.palette().cursor_colors(), CursorColors {
+			fill: ProgramColor::Special,
+			text: ProgramColor::Rgb(Rgb8::new(1, 2, 3)),
+		});
 	}
 
 	#[test]

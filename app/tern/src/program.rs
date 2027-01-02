@@ -156,7 +156,12 @@ pub enum Program {
 	/// Anything else.
 	Other,
 	/// A file block, by what its file is.
-	File(FileGlyph),
+	File {
+		/// What the file is: its tile and its label.
+		glyph: FileGlyph,
+		/// Its one-color icon ([`FileBlock::icon`](crate::session::file::FileBlock::icon)).
+		icon:  Icon,
+	},
 	/// A screen block: its host's display.
 	Screen,
 	/// A board block: its task file as a board or a list.
@@ -179,7 +184,7 @@ impl Program {
 	/// title's (an unknown command may still title itself), else the shell's.
 	pub fn of(pane: &Pane) -> Self {
 		if let Some(block) = pane.file() {
-			return Self::File(block.glyph());
+			return Self::File { glyph: block.glyph(), icon: block.icon() };
 		}
 		if pane.procs().is_some() {
 			return Self::Monitor;
@@ -208,35 +213,17 @@ impl Program {
 		if let Some(block) = pane.github() {
 			return Self::GitHub(block.target.page());
 		}
-		let (surface_app, live_chat, has_status) = pane.term.as_ref().map_or_else(
-			|| {
-				(
-					None,
-					false,
-					pane
-						.ended
-						.as_ref()
-						.is_some_and(|t| t.with_screen_summary(|s| s.status.is_some())),
-				)
-			},
-			|t| {
-				t.with_screen_summary(|s| {
-					let program = s.app.map(|app| {
-						if app.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
-							Self::named(&app.to_lowercase())
-						} else {
-							Self::named(app)
-						}
-					});
-					(program, s.live_chat, s.status.is_some())
-				})
-			},
-		);
-		let app = surface_app.or_else(|| {
-			has_status
-				.then(|| pane.status_app())
-				.flatten()
-				.map(|app| Self::named(&app.to_lowercase()))
+		let live = pane.term.is_some();
+		let (app, live_chat) = pane.with_screen_summary(|s| {
+			let name = s.app.filter(|_| live).or(s.status_app);
+			let program = name.map(|app| {
+				if app.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
+					Self::named(&app.to_lowercase())
+				} else {
+					Self::named(app)
+				}
+			});
+			(program, live && s.live_chat)
 		});
 		if let Some(program) = app.filter(|&p| p != Self::Other) {
 			return program;
@@ -292,10 +279,150 @@ impl Program {
 		named
 	}
 
+	/// Whether Copy must stay local: these programs can bind Super+C to
+	/// something else (Neovim deletes its selection), or hide the real
+	/// foreground program behind a remote login or multiplexer.
+	pub(crate) fn blocks_copy_forwarding(pane: &Pane) -> bool {
+		let blocked = |program| {
+			matches!(
+				program,
+				Self::Vim
+					| Self::Helix
+					| Self::Emacs
+					| Self::Editor
+					| Self::Btop
+					| Self::Htop
+					| Self::Top
+					| Self::Monitor
+					| Self::Git
+					| Self::Lazygit
+					| Self::Pager
+					| Self::Ssh
+					| Self::Tmux
+			)
+		};
+		let program = Self::of(pane);
+		program == Self::Shell
+			|| blocked(program)
+			|| pane.commands.running.as_ref().is_some_and(|run| {
+				// Look through launchers, but not at arguments to a known agent.
+				words(&run.line)
+					.into_iter()
+					.map(|mut word| {
+						word.make_ascii_lowercase();
+						Self::named(base(&word))
+					})
+					.take_while(|program| !program.is_agent_cli())
+					.any(blocked)
+			})
+	}
+
+	/// Whether this catalog entry names an agent executable.
+	const fn is_agent_cli(self) -> bool {
+		matches!(
+			self,
+			Self::Claude
+				| Self::Codex
+				| Self::Omp
+				| Self::Hermes
+				| Self::Gemini
+				| Self::Copilot
+				| Self::CursorAgent
+				| Self::Opencode
+				| Self::Antigravity
+				| Self::Agent
+		)
+	}
+
 	/// An agent whose surface speaks omp's chat vocabulary, so Tern can read
 	/// its transcript and prompt it (`cx.agents`): omp and Hermes.
 	pub const fn is_chat_agent(self) -> bool {
 		matches!(self, Self::Omp | Self::Hermes)
+	}
+
+	/// Whether pane `pane`'s terminal runs a coding agent, whose prompt takes
+	/// whole sentences: a phone keyboard may suggest and correct words there.
+	///
+	/// By the program in front of it, which its daemon names
+	/// ([`Pane::front_program`]): an alias or a script that `exec`s the agent
+	/// counts, a script that waits for it stays in front itself. A status
+	/// report tells only where that names nothing: before the daemon
+	/// answered, when the command that runs tells too, and for a program Tern
+	/// doesn't know or one that shows another machine's or session's (ssh,
+	/// tmux). A report stays while the agent's editor or another program is
+	/// in front. Titles and arguments mention agents where keys are commands
+	/// (`vim CLAUDE.md`).
+	pub fn prompts_in_prose(pane: &Pane) -> bool {
+		if pane.term.is_none() || pane.rests() {
+			return false;
+		}
+		let reported = || {
+			pane.with_screen_summary(|s| {
+				s.status_app
+					.is_some_and(|app| Self::named(&app.to_lowercase()).is_agent_cli())
+			})
+		};
+		match pane.front_program() {
+			Some(Self::Ssh | Self::Tmux | Self::Other) => reported(),
+			Some(front) => front.is_agent_cli(),
+			None => {
+				reported()
+					|| pane
+						.commands
+						.running
+						.as_ref()
+						.is_some_and(|r| Self::runs_agent(&r.line))
+			},
+		}
+	}
+
+	/// The program a terminal's foreground process runs: the process by its
+	/// own name (a script goes by its file's) or the one it gave itself, else
+	/// the script its runtime or shell runs (`node …/bin/gemini`; macOS names
+	/// a `#!/bin/sh` script's process after the shell, `/bin/sh …/claude`).
+	/// Unlike [`Program::of_process`] no other argument counts: `grep -r x
+	/// claude` is no agent, nor is the text of a shell's `-c`.
+	pub fn of_front(name: &str, argv: &[String]) -> Self {
+		let of = |word: &str| Self::named(&base(word).to_lowercase());
+		let known = |p: &Self| *p != Self::Other;
+		let runtime =
+			|p: &Self| matches!(p, Self::Node | Self::Bun | Self::Deno | Self::Python | Self::Shell);
+		let own =
+			[Some(name), argv.first().map(String::as_str)].map(|word| word.map_or(Self::Other, of));
+		if let Some(own) = own.into_iter().find(|p| known(p) && !runtime(p)) {
+			return own;
+		}
+		let Some(own) = own.into_iter().find(runtime) else {
+			return Self::Other;
+		};
+		let runs_text =
+			|arg: &String| arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c');
+		if own == Self::Shell
+			&& argv
+				.iter()
+				.skip(1)
+				.take_while(|arg| arg.starts_with('-'))
+				.any(runs_text)
+		{
+			return own;
+		}
+		argv
+			.iter()
+			.skip(1)
+			.find(|arg| !arg.starts_with('-'))
+			.map(|script| {
+				let script = base(script);
+				of(script.split('.').next().unwrap_or(script))
+			})
+			.filter(known)
+			.unwrap_or(own)
+	}
+
+	/// Whether command line `line`'s own command is a coding agent's CLI.
+	fn runs_agent(line: &str) -> bool {
+		let words = words(line);
+		display_command(words.iter().map(String::as_str))
+			.is_some_and(|name| Self::named(&base(name).to_lowercase()).is_agent_cli())
 	}
 
 	/// Its full-color app icon (`tile-*`): an app's own, else its family's;
@@ -350,7 +477,7 @@ impl Program {
 			Self::Pager => Icon::TilePager,
 			Self::Database => Icon::TileDatabase,
 			Self::Other => Icon::TileExec,
-			Self::File(glyph) => glyph.tile(),
+			Self::File { glyph, .. } => glyph.tile(),
 			Self::Screen => Icon::TileScreen,
 			Self::Board => Icon::TileBoard,
 			Self::Carly => Icon::TileCarly,
@@ -407,7 +534,7 @@ impl Program {
 			Self::Ssh => Icon::Server,
 			Self::Pager => Icon::Doc,
 			Self::Database => Icon::Database,
-			Self::File(glyph) => glyph.icon(),
+			Self::File { icon, .. } => icon,
 			Self::Screen => Icon::Monitor,
 			Self::Board => Icon::Kanban,
 			Self::Carly => Icon::Message,
@@ -582,7 +709,7 @@ impl Program {
 			Self::Pager => "Pager",
 			Self::Database => "Database",
 			Self::Other => "Program",
-			Self::File(glyph) => glyph.label(),
+			Self::File { glyph, .. } => glyph.label(),
 			Self::Screen => "Screen",
 			Self::Board => "Board",
 			Self::Carly => "Carly",
@@ -644,7 +771,7 @@ impl Program {
 			Self::Pager => "pager",
 			Self::Database => "database",
 			Self::Other => "other",
-			Self::File(_) => "file",
+			Self::File { .. } => "file",
 			Self::Screen => "screen",
 			Self::Board => "board",
 			Self::Carly => "carly",
@@ -791,6 +918,16 @@ pub fn tidy(pane: &Pane) -> String {
 	ellipsize(&label)
 }
 
+/// Title `title` without the status glyphs a program heads it with, trimmed:
+/// a spinner's frame (`⠋`, `◐`) or an agent's star (`✳ Claude Code`). Empty
+/// when it is nothing else.
+pub fn past_glyph(title: &str) -> &str {
+	title.trim_end().trim_start_matches(|c: char| {
+		c.is_whitespace()
+			|| matches!(c, '\u{2800}'..='\u{28ff}' | '\u{2722}'..='\u{274b}' | '◐'..='◓' | '\u{fe0f}')
+	})
+}
+
 /// [`tidy`] of a command line or title, in `cwd`.
 fn tidy_text(text: &str, cwd: &Path) -> String {
 	let text = strip_login(text);
@@ -836,6 +973,60 @@ mod tests {
 		assert!(!Program::launches_chat("omp commit"), "a subcommand");
 		assert!(!Program::launches_chat("claude"), "no surface to wait for");
 		assert!(!Program::launches_chat(""));
+	}
+
+	/// Suggestions hold words back, which only an agent's prompt can take:
+	/// a file named after one is still edited with keys.
+	#[test]
+	fn only_an_agents_own_command_takes_prose() {
+		for line in ["claude", "claude --resume", "FOO=1 ~/.local/bin/claude -c", "codex", "aider"] {
+			assert!(Program::runs_agent(line), "{line}");
+		}
+		for line in
+			["vim CLAUDE.md", "less codex.log", "ssh claude-box", "tmux", "zsh", "sudo -s", ""]
+		{
+			assert!(!Program::runs_agent(line), "{line}");
+		}
+	}
+
+	/// The process in front names the agent whoever started it, and a file
+	/// or folder named after one is no agent.
+	#[test]
+	fn the_process_in_front_is_named_by_itself_or_its_script() {
+		let front = |name: &str, argv: &[&str]| {
+			let argv: Vec<String> = argv.iter().map(|&arg| arg.to_owned()).collect();
+			Program::of_front(name, &argv)
+		};
+		assert_eq!(front("claude", &["claude", "--resume", "1"]), Program::Claude);
+		assert_eq!(front("2.1.353", &["claude"]), Program::Claude, "a versioned executable");
+		assert_eq!(front("codex.exe", &[]), Program::Codex, "Windows tells only the name");
+		assert_eq!(
+			front("node", &["node", "--no-warnings", "/usr/bin/gemini", "vim"]),
+			Program::Gemini
+		);
+		assert_eq!(front("python3", &["python3", "-m", "aider"]), Program::Agent);
+		assert_eq!(
+			front("bash", &["/bin/sh", "/home/me/bin/claude", "--resume"]),
+			Program::Claude,
+			"macOS names a script's process after its shell"
+		);
+		assert_eq!(front("node", &["claude"]), Program::Claude, "a runtime under the agent's name");
+		assert_eq!(
+			front("node", &["/home/me/.local/bin/cursor-agent", "/opt/x/index.js"]),
+			Program::CursorAgent
+		);
+		for (name, argv) in [
+			("work", &["/bin/bash", "/home/me/bin/work", "claude"][..]),
+			("bash", &["-bash"]),
+			("bash", &["bash", "-lc", "claude"]),
+			("bash", &["/bin/sh", "/home/me/bin/work", "claude"]),
+			("vim", &["vim", "CLAUDE.md"]),
+			("grep", &["grep", "-r", "x", "claude"]),
+			("node", &["node", "server.js", "claude"]),
+			("ssh", &["ssh", "claude"]),
+		] {
+			assert!(!front(name, argv).is_agent_cli(), "{argv:?}");
+		}
 	}
 
 	#[test]
@@ -942,6 +1133,16 @@ mod tests {
 		assert_eq!(tidy_text(r"rg '\bfoo\b' src", cwd), r"rg \bfoo\b", "a pattern, not a path");
 		assert_eq!(tidy_text("me@host:~/src/cmd", cwd), "cmd", "a directory, not a shell");
 		assert_eq!(ellipsize(&"x".repeat(40)).chars().count(), TIDY_MAX);
+	}
+
+	#[test]
+	fn status_glyphs_head_no_name() {
+		for title in ["⠋ build", "✳ build", "✳\u{fe0f} build ", "◐ ⠙ build", "build"] {
+			assert_eq!(past_glyph(title), "build", "{title}");
+		}
+		assert_eq!(past_glyph("~/src · main"), "~/src · main");
+		assert_eq!(past_glyph("🧪 tests"), "🧪 tests");
+		assert_eq!(past_glyph("⠋"), "");
 	}
 
 	#[test]

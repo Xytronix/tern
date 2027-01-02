@@ -14,7 +14,10 @@
 //! Windows) wakes the loop the same way and quits it as the user would
 //! ([`stencil_os::hangup`]): `session/close`, then the agent stopped.
 
-use std::time::{Duration, Instant};
+use std::{
+	path::PathBuf,
+	time::{Duration, Instant},
+};
 
 use flume::Receiver;
 use serde::Serialize;
@@ -50,6 +53,7 @@ use crate::{
 
 mod agent;
 mod answers;
+mod btw;
 mod commands;
 mod events;
 mod input;
@@ -108,10 +112,7 @@ fn chat(launch: Launch) -> Exit {
 		.feature(feature::EDIT)
 		.feature(feature::UNDO)
 		.feature(feature::SEND);
-	let surface = SurfaceOptions::inline()
-		.id(SURFACE)
-		.role("omp.session")
-		.title(launch.agent.name.as_str());
+	let surface = chat_surface(&launch.agent.name);
 	// Before connecting too, so ours are what tern-sdk puts back on close.
 	hangup::arm(QUIT_WAIT);
 	let mut ui = match Ui::connect(options.clone(), surface) {
@@ -159,10 +160,32 @@ fn chat(launch: Launch) -> Exit {
 		if let Some(exit) = app.leave.exit.take() {
 			return app.quit(ui, exit);
 		}
+		if !ui.tern.is_open(ui.sf) {
+			// TSP dropped the view, not the live conversation. Open a new
+			// anchor and send the full view with its focus from local state.
+			match ui.tern.open(chat_surface(&app.launch.agent.name)) {
+				Ok(sf) => ui.sf = sf,
+				Err(err) => {
+					tracing::warn!(%err, "reopening the chat surface failed");
+					app.leave.hung_up = true;
+					return app.quit(ui, Exit::Quit(1));
+				},
+			}
+			ui.focus = None;
+			app.screen.dirty = true;
+		}
 		if app.screen.dirty {
 			app.render(&mut ui);
 		}
 	}
+}
+
+/// The chat's inline surface, whether opened fresh or adopted after sign-in.
+fn chat_surface(title: &str) -> SurfaceOptions {
+	SurfaceOptions::inline()
+		.id(SURFACE)
+		.role("omp.session")
+		.title(title)
 }
 
 /// Waits up to `timeout` (`None`: until something arrives) for the next
@@ -241,6 +264,8 @@ impl Ui {
 struct App {
 	/// How the chat was launched.
 	launch:       Launch,
+	/// The user's home folder, where Antigravity keeps its settings.
+	home:         Option<PathBuf>,
 	/// The TSP connection's settings and waker.
 	tsp:          Tsp,
 	/// The agent: its install, its process and what it said about itself.
@@ -253,6 +278,8 @@ struct App {
 	requests:     Requests,
 	/// The running turn, the prompts waiting for it and the steer out.
 	prompts:      Prompts,
+	/// The side questions asked (`/btw`).
+	asides:       Vec<btw::Run>,
 	/// The program status (OSC 7501).
 	status:       Status,
 	/// Per-terminal OSC 7577 token captured at launch (`None` when unsupported).
@@ -354,6 +381,9 @@ struct SessionState {
 	id:       Option<acp::SessionId>,
 	/// Local Antigravity work belongs to one parent, even during session/load.
 	observer: Option<(acp::SessionId, crate::agy::Observer)>,
+	/// The times and tokens of the Antigravity session a load replayed, on
+	/// their way from agy's own store.
+	past:     Option<(acp::SessionId, flume::Receiver<Vec<crate::agy::history::Record>>)>,
 	/// The session a load or resume is opening.
 	opening:  Option<acp::SessionId>,
 	/// The folder and directories the chat moves to once the session being
@@ -510,7 +540,7 @@ fn params(value: &impl Serialize) -> Value {
 impl App {
 	/// The chat for `launch`, its welcome card on screen.
 	fn new(launch: Launch, options: Options, ui: &mut Ui) -> Self {
-		let history = History::path().map_or_default(History::load);
+		let history = History::open(&launch.state_dir);
 		let logo = view::welcome::logo_svg(&launch.agent.icon).and_then(|bytes| {
 			let id = ui
 				.tern
@@ -534,6 +564,7 @@ impl App {
 			session: SessionState {
 				id:       None,
 				observer: None,
+				past:     None,
 				opening:  None,
 				moving:   None,
 				kept:     None,
@@ -546,10 +577,12 @@ impl App {
 			},
 			requests: Requests::default(),
 			prompts: Prompts::default(),
+			asides: Vec::new(),
 			status: Status::default(),
+			// An elevated daemon takes no reports.
 			resume_token: std::env::var(osc::RESUME_TOKEN_ENV)
 				.ok()
-				.filter(|t| (22..=64).contains(&t.len())),
+				.filter(|t| (22..=64).contains(&t.len()) && !stencil_os::user::is_elevated()),
 			transcript,
 			overlays: Stack::default(),
 			draft: Draft {
@@ -562,6 +595,7 @@ impl App {
 			screen: Screen { main: Main::new(), child: None, logo, dirty: true },
 			news: News::new(&launch.tern_version),
 			leave: Leave::default(),
+			home: std::env::home_dir().filter(|home| home.is_absolute()),
 			launch,
 		}
 	}
@@ -574,6 +608,18 @@ impl App {
 	/// Whether the agent is Tern's own Antigravity entry.
 	fn agy(&self) -> bool {
 		self.launch.agent.id == "agy" && self.launch.agent.source == Source::BuiltIn
+	}
+
+	/// Whether the agent is Tern's own Pi entry.
+	fn pi(&self) -> bool {
+		self.launch.agent.id == "pi" && self.launch.agent.source == Source::BuiltIn
+	}
+
+	/// Whether the agent is Antigravity: Tern's own entry, or another that
+	/// says so.
+	fn antigravity(&self) -> bool {
+		let server = self.agent.init.as_ref().and_then(|i| i.agent_info.as_ref());
+		self.agy() || server.is_some_and(|info| info.name == ext::ANTIGRAVITY)
 	}
 
 	/// The limits the dock shows: the connection's quota snapshot, else the

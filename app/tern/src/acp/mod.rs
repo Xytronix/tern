@@ -6,11 +6,13 @@
 //!   --sessions] [--model <model>] [--effort <level>] [--mode <mode>] [--prompt
 //!   <text>] [--add-dir <path>]…` opens agent `id`'s chat; `tern acp --resume
 //!   <id>:<session>` (or `--fork`, with `--handoff <token>` naming what the
-//!   fork handed over) is how the daemon reopens one.
+//!   fork handed over) is how the daemon reopens one, after the flags of the
+//!   agent's own it was typed with and may keep ([`Forward::resume`]).
 //! - Sessions get Settings › Agents' MCP servers for the agent
-//!   ([`mcp_servers`]) and the `--add-dir` directories, which a `/fork` hands
-//!   its copy, as the chat has them then, along with the message a 'Fork from
-//!   here' cuts at ([`fork`]).
+//!   ([`mcp_servers`]), Tern's own feedback one ([`crate::mcp`]) among them
+//!   when it is on, and the `--add-dir` directories, which a `/fork` hands its
+//!   copy, as the chat has them then, along with the message a 'Fork from here'
+//!   cuts at ([`fork`]).
 //! - Settings › Agents also say whether Claude shows its thinking and which
 //!   agents use their own file and terminal tools ([`host_tools`]); the chat
 //!   keeps its state under Tern's state directory, in `acp/`.
@@ -37,12 +39,16 @@ use stencil_acp::{
 	catalog::{self, Agent, Custom, Inputs},
 	registry,
 };
+use stencil_os::user::Env;
 use tern_acpchat::{Exit, ForkHook, ForkRequest, Forward, Launch, Start, Target};
 
 use self::args::Invocation;
 use crate::{
-	daemon::identity::{PANE_ENV, PANE_SOCKET_ENV},
-	exec,
+	daemon::{
+		identity::{PANE_ENV, PANE_SOCKET_ENV},
+		open::ROUTE_ENV,
+	},
+	exec, mcp,
 	settings::{
 		Settings,
 		agents::{AgentSettings, McpServer, McpTransport},
@@ -124,9 +130,19 @@ pub fn main() -> ExitCode {
 	}
 }
 
+/// Where this user's agents are: adapters in `agents/` under Tern's state
+/// directory ([`crate::daemon::state_dir`]), the registry in `acp/` under its
+/// cache directory. `None` without a home directory.
+pub(crate) fn dirs() -> Option<Dirs> {
+	Some(Dirs {
+		agents: crate::daemon::state_dir()?.join("agents"),
+		cache:  Env::current().cache_dir("Tern")?.join("acp"),
+	})
+}
+
 /// `tern acp <id> …`: agent `id`'s chat.
 fn direct(id: &str, chat: Chat) -> ExitCode {
-	let Some(dirs) = Dirs::current() else {
+	let Some(dirs) = dirs() else {
 		stencil_trace::errln!("{}", stencil_i18n::tr!("cli.acp_mod.no_home_directory"));
 		return ExitCode::FAILURE;
 	};
@@ -176,7 +192,7 @@ fn direct(id: &str, chat: Chat) -> ExitCode {
 /// Every agent `tern acp AGENT` takes for this user ([`detect`] under their
 /// settings); none without a home directory. `tern __complete` offers them.
 pub(crate) fn agents() -> Vec<Agent> {
-	let Some(dirs) = Dirs::current() else {
+	let Some(dirs) = dirs() else {
 		return Vec::new();
 	};
 	let path = std::env::var_os("PATH").unwrap_or_default();
@@ -193,9 +209,43 @@ fn detect(settings: &Settings, dirs: &Dirs, path: &OsStr) -> Vec<Agent> {
 }
 
 /// The MCP servers `settings` give agent `id`, `${VAR}`s read from the
-/// process's environment, as ACP sends them.
+/// process's environment, as ACP sends them, with Tern's own when it is on
+/// ([`feedback_server`]).
 fn mcp_servers(settings: &AgentSettings, id: &str) -> Vec<acp::McpServer> {
-	expanded_mcp_servers(settings, id, &|key: &str| std::env::var(key).ok())
+	let var = |key: &str| std::env::var(key).ok();
+	let mut servers = expanded_mcp_servers(settings, id, &var);
+	if let Some(exe) = crate::exe() {
+		servers.extend(feedback_server(settings, id, exe, &var).map(to_acp));
+	}
+	servers
+}
+
+/// Tern's feedback server ([`mcp`], run by `exe`) when `settings` hand it
+/// to agents, unless a server of the user's for agent `id` has its name.
+/// Agents may start servers without the chat's environment, so it takes
+/// what leads to the pane's window along.
+fn feedback_server(
+	settings: &AgentSettings,
+	id: &str,
+	exe: &str,
+	var: &dyn Fn(&str) -> Option<String>,
+) -> Option<McpServer> {
+	if !settings.drafts_feedback() || settings.mcp_for(id).any(|s| s.name.trim() == mcp::SERVER) {
+		return None;
+	}
+	Some(McpServer {
+		name:      mcp::SERVER.to_owned(),
+		enabled:   true,
+		agents:    Vec::new(),
+		transport: McpTransport::Stdio {
+			command: exe.to_owned(),
+			args:    vec![String::from("mcp")],
+			env:     ROUTE_ENV
+				.into_iter()
+				.filter_map(|key| Some((key.to_owned(), var(key)?)))
+				.collect(),
+		},
+	})
 }
 
 /// [`mcp_servers`] with `${VAR}`s read by `var`; one that expansion leaves
@@ -304,7 +354,9 @@ fn run_chat(
 		Box::new(move |request: &ForkRequest<'_>| fork::fork_pane(&cache, request)) as _
 	});
 	let mcp_servers = mcp_servers(settings, &agent.id);
-	let host_tools = host_tools(settings, &agent.id);
+	// An agent that never calls the host's file and terminal tools (Pi) gets
+	// none advertised, whatever the setting says.
+	let host_tools = agent.host_tools && host_tools(settings, &agent.id);
 	// The chat creates it when it first writes there.
 	let state_dir =
 		crate::daemon::state_dir().map_or_else(|| dirs.cache.join("state"), |dir| dir.join("acp"));
@@ -430,6 +482,26 @@ mod tests {
 			.map(|server| serde_json::to_value(server).unwrap()["url"].clone())
 			.collect();
 		assert_eq!(urls, ["https://set.example.com/mcp", "https://mcp.example.com"]);
+	}
+
+	#[test]
+	fn the_feedback_server_waits_to_be_turned_on_and_finds_its_window() {
+		let var = |key: &str| (key == PANE_ENV).then(|| String::from("7"));
+		let server = |settings: &AgentSettings| feedback_server(settings, "codex", "/bin/tern", &var);
+		assert_eq!(server(&AgentSettings::default()), None);
+
+		let mut on = AgentSettings { feedback_mcp: Some(true), ..AgentSettings::default() };
+		let tern = server(&on).expect("on");
+		assert_eq!(tern.transport, McpTransport::Stdio {
+			command: "/bin/tern".into(),
+			args:    vec!["mcp".into()],
+			env:     BTreeMap::from([(PANE_ENV.into(), "7".into())]),
+		});
+
+		// Two servers of one name: the user's own stays, for its agents.
+		on.mcp = vec![McpServer { agents: vec!["codex".into()], ..tern }];
+		assert_eq!(server(&on), None);
+		assert!(feedback_server(&on, "claude", "/bin/tern", &var).is_some());
 	}
 
 	#[test]

@@ -2,8 +2,9 @@
 //! `WM_WTSSESSION_CHANGE`) as [`Event::Power`], the accent color
 //! (`HKCU\Software\Microsoft\Windows\DWM\AccentColor`, else
 //! `DwmGetColorizationColor`) and its changes, the displays
-//! (`EnumDisplayMonitors`) and their changes, the idle time, the cursor
-//! position and keeping the system awake (`SetThreadExecutionState`).
+//! (`EnumDisplayMonitors`) and their changes (see `displays`), the idle
+//! time, the cursor position and keeping the system awake
+//! (`SetThreadExecutionState`).
 //!
 //! Screen points are a monitor's virtual-screen pixels divided by its
 //! scale (its effective DPI / 96), with the primary monitor's top-left at
@@ -13,7 +14,7 @@
 //! the same space, at the scale of the display under the window.
 
 use std::{
-	cell::{Cell, RefCell},
+	cell::{Cell, Ref},
 	mem, ptr,
 	time::Duration,
 };
@@ -42,8 +43,8 @@ use windows_sys::{
 			Input::KeyboardAndMouse::{GetDoubleClickTime, GetLastInputInfo, LASTINPUTINFO},
 			WindowsAndMessaging::{
 				GetCursorPos, GetWindowRect, MONITORINFOF_PRIMARY, PBT_APMRESUMEAUTOMATIC,
-				PBT_APMSUSPEND, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WTS_SESSION_LOCK,
-				WTS_SESSION_UNLOCK,
+				PBT_APMSUSPEND, PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+				WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 			},
 		},
 	},
@@ -52,8 +53,9 @@ use windows_sys::{
 
 use super::{
 	accessory,
+	displays::Displays,
 	menu::rgb,
-	window::{Shared, user_dword},
+	window::{Shared, WM_DISPLAYS, user_dword},
 };
 use crate::{DRect, DVec2, Display, Event, KeepAwake, PowerEvent};
 
@@ -65,31 +67,25 @@ pub struct SystemState {
 	/// The accent color.
 	accent:   Cell<Option<Rgba>>,
 	/// The displays.
-	displays: RefCell<Vec<Display>>,
+	displays: Displays,
 }
 
 impl SystemState {
 	/// The current accent color and displays.
 	pub fn new() -> Self {
-		Self { accent: Cell::new(accent_color()), displays: RefCell::new(displays()) }
+		Self { accent: Cell::new(accent_color()), displays: Displays::new(displays()) }
+	}
+
+	/// The connected displays, primary first, as last reported to the app:
+	/// no system call, so a frame may ask.
+	pub fn displays(&self) -> Ref<'_, [Display]> {
+		self.displays.get()
 	}
 
 	/// Reads the accent color: the new one when it changed.
 	fn accent_changed(&self) -> Option<Rgba> {
 		let accent = accent_color()?;
 		(self.accent.replace(Some(accent)) != Some(accent)).then_some(accent)
-	}
-
-	/// Enumerates the displays: whether any was added, removed, moved,
-	/// resized or rescaled.
-	fn displays_changed(&self) -> bool {
-		let current = displays();
-		if *self.displays.borrow() == current {
-			return false;
-		}
-		tracing::debug!(count = current.len(), "display changed");
-		self.displays.replace(current);
-		true
 	}
 }
 
@@ -137,11 +133,29 @@ impl Shared {
 		}
 	}
 
-	/// Reports changed displays ([`Event::DisplaysChanged`]).
+	/// The displays may have changed: a worker reads them, and
+	/// [`WM_DISPLAYS`] brings them back.
 	pub(super) fn displays_changed(&self) {
-		if self.system.displays_changed() {
+		let hwnd = self.hwnd() as isize;
+		self.system.displays.refresh(displays, move || {
+			// SAFETY: posting to a window that is gone fails without harm.
+			unsafe { PostMessageW(hwnd as HWND, WM_DISPLAYS, 0, 0) };
+		});
+	}
+
+	/// [`WM_DISPLAYS`]: reports changed displays
+	/// ([`Event::DisplaysChanged`]).
+	pub(super) fn displays_read(&self) {
+		if self.system.displays.update() {
 			self.dispatch(Event::DisplaysChanged);
 		}
+	}
+
+	/// Moves and resizes the window to `frame` (screen points) in pixels at
+	/// the scale of the display under it ([`accessory::to_pixels`]).
+	pub(super) fn place_frame(&self, frame: DRect) {
+		let pixels = accessory::to_pixels(frame, &self.system.displays());
+		set_window_pixels(self.hwnd(), pixels);
 	}
 }
 
@@ -183,9 +197,10 @@ pub fn accent_color() -> Option<Rgba> {
 	(status >= 0).then(|| Rgb8::from_u32(color).into())
 }
 
-/// The connected displays in screen points, the primary one first (as on
-/// macOS).
-pub fn displays() -> Vec<Display> {
+/// Enumerates the connected displays in screen points, the primary one first
+/// (as on macOS). Waits on the window manager: [`SystemState::displays`] is
+/// the list for the window's thread.
+fn displays() -> Vec<Display> {
 	/// Appends the display of `monitor` to the `Vec<Display>` at `data`.
 	unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
 		// SAFETY: `data` is the vector `displays` passed, borrowed for the
@@ -266,21 +281,23 @@ fn points(rect: RECT, scale: f64) -> DRect {
 /// The frame of window `hwnd` in screen points: its pixels divided by its
 /// scale, which is the scale of the monitor showing most of it.
 pub fn window_frame(hwnd: HWND) -> DRect {
-	let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-	// SAFETY: `rect` is writable; plain queries of the window.
-	let dpi = unsafe {
-		GetWindowRect(hwnd, &mut rect);
-		GetDpiForWindow(hwnd)
-	};
-	points(rect, f64::from(dpi.max(1)) / BASE_DPI)
+	let [x, y, w, h] = window_pixels(hwnd);
+	// SAFETY: plain query of this window.
+	let dpi = unsafe { GetDpiForWindow(hwnd) };
+	accessory::to_points(x, y, x + w, y + h, f64::from(dpi.max(1)) / BASE_DPI)
 }
 
-/// Moves and resizes window `hwnd` to `frame` (screen points) in pixels at
-/// the scale of the display under it ([`accessory::to_pixels`]). Arriving
-/// on a monitor of another scale, the window took the system's suggested
-/// rect (`WM_DPICHANGED`, sized for the old scale), so it is placed again.
-pub fn set_window_frame(hwnd: HWND, frame: DRect) {
-	let [x, y, width, height] = accessory::to_pixels(frame, &displays());
+/// The outer frame `[left, top, width, height]` in virtual-screen pixels.
+pub(super) fn window_pixels(hwnd: HWND) -> [i32; 4] {
+	let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+	// SAFETY: `rect` is writable.
+	unsafe { GetWindowRect(hwnd, &mut rect) };
+	[rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top]
+}
+
+/// Places a window at a physical outer frame. A DPI change applies Windows'
+/// suggested rect during the move, so place the requested frame again.
+pub(super) fn set_window_pixels(hwnd: HWND, [x, y, width, height]: [i32; 4]) {
 	let place = || {
 		// SAFETY: positioning a window of this thread.
 		unsafe {

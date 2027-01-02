@@ -34,18 +34,79 @@ Pairing needs Tern on the computer and the app on the phone, nothing else.
 
 On a computer without a window (a server you reach over SSH), run
 `tern remote pair` in its shell instead: it prints the code in the terminal,
-with its link below, under the same rules. Your own remote service must be
-running there (`tern remote serve --user`, or `tern remote install --user`).
+with its link below, under the same rules. Pass `--addr IP:PORT` (repeatable,
+up to four addresses) to replace automatic private-network discovery with
+explicit addresses in order while keeping relay fallback. Your own remote
+service must be running there (`tern remote serve --user`, or
+`tern remote install --user`).
 
 The code carries the computer's host key, so the phone trusts that computer
 without asking, and its addresses on each private network it is on; the
-phone connects by whichever answers first. Pairing adds the phone's key to
-your `authorized_keys`, so later connections need no code.
+phone connects by whichever answers first. Pairing remembers the phone's
+key, so later connections need no code. The key lets the phone in to Tern,
+not to an SSH server on the computer.
+
+### Removing a phone
+
+On the computer, delete the phone's line from `paired_keys` in the state
+directory of your remote service. That is the directory its `--state-dir`
+names, else `TERN_REMOTE_DIR` in its environment, else Tern's config folder:
+
+| Computer | Default file |
+| --- | --- |
+| macOS | `~/Library/Application Support/Tern/paired_keys` |
+| Linux | `~/.config/tern/paired_keys` |
+| Windows | `%APPDATA%\Tern\paired_keys` |
+
+Each line ends with the day the phone was paired. A phone paired by an older
+Tern has its line in `~/.ssh/authorized_keys` instead, or in both files if
+you paired it again since: delete it from both.
+
+### Phones paired by an older Tern
+
+Tern used to add a phone's key to `~/.ssh/authorized_keys`, which also lets
+it log in to an SSH server on the computer. Those phones still connect. To
+keep one out of SSH:
+
+1. Update Tern on the computer.
+2. Delete the phone's line, which ends in `tern-paired` and a date, from
+   `~/.ssh/authorized_keys`.
+3. Pair the phone again. It cannot connect until you do.
+
+Keep that order for a line you gave options, such as `no-port-forwarding`:
+while it is there, it decides what the phone may do, and pairing again adds
+nothing. The options do not carry over to `paired_keys`; you can put them on
+the phone's new line there.
+
+`tern remote doctor --host` says how many such lines are left. If you go back
+to an older Tern afterwards, pair the phone once more: it does not read
+`paired_keys`.
+
+A service started with `--authorized-keys FILE` reads only that file, and
+pairing adds to it.
+
+When none of those addresses answers, the phone reaches the computer through
+Stencil's relay. With **Settings › Hosts › Sharing › Use Stencil's relay** off
+on the computer it does not, so the phone has to be on the computer's network
+or your VPN; see
+[Using Tern without the relay](../guide/remote.md#using-tern-without-the-relay).
 
 ## Adding a host by address
 
 On the phone's first screen, **Add a host by address** connects to a host
 you name instead of scanning a code.
+
+## Sharing to Tern
+
+Share a picture, a link or text from another app and choose **Tern** in the
+share sheet. Tern opens and asks where it goes: **New chat** starts an agent
+on the computer you are viewing, in the directory a new block would start in;
+below it are open chats that can take what you shared. Tern waits for the
+chat's prompt, even if you need to sign in first. Nothing is sent for you.
+
+If a terminal agent doesn't tell Tern when its prompt is ready, tap **Paste**
+once you see the prompt. If the notice has gone, press and hold the terminal
+and choose **Paste shared item**. Ordinary **Paste** still uses the clipboard.
 
 ## Notifications and the Live Activity
 

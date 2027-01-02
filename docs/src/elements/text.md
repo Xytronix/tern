@@ -207,7 +207,7 @@ plain click opens it too, unless ⇧ is held or the click ended a text selection
 | --- | --- |
 | A URL with a scheme (`https://…`, `mailto:…`) | Through the window's link handling, `tern.route.link` first (see [Routing](../guides/routing.md)) |
 | `file://…` | The file, in a file block, through Tern's system integration |
-| No scheme: a path (`./README.md`, `docs/a.md:12`, `../b.md#L3`, `src/a.rs:10-20`, `src/a.rs#L10-L20`, `~/x`, `C:\x`) | `%XX`-decoded; a relative one resolves against the pane's working directory (inside an `md` node with a `cwd`, against that folder), on the pane's host; it opens in a file block like a `file://` link, at the line (a range at its first line). A path that does not exist on this machine shows a toast naming the resolved path |
+| No scheme: a path (`./README.md`, `docs/a.md:12`, `../b.md#L3`, `src/a.rs:10-20`, `src/a.rs#L10-L20`, `~/x`, `C:\x`) | `%XX`-decoded; a relative one resolves against the pane's working directory (inside an `md` node with a `cwd`, against that folder), on the pane's host; it opens in a file block like a `file://` link, at the line (a range with its lines selected). A path that does not exist on this machine shows a toast naming the resolved path |
 
 `tern.ui.path(p, cwd)` builds a `path` span linked to the absolute `file://` URL.
 
@@ -407,17 +407,25 @@ dialect below) it is drawn the same way; a tag without a `src` draws nothing. A 
 written; copied as HTML it is an `img` keeping its size.
 
 **Selecting.** The text selects like a page's: drag with a mouse, or hold a finger on a word on a touch screen and
-drag on to extend by words. When the finger lifts, Copy shows. This works on a phone held upright too. Only an
-agent chat's transcript takes the hold there for its own menu.
+drag on to extend by words. When the finger lifts, Copy shows. This works on a phone held upright too. In an
+agent chat there, holding a word of a message selects it, with handles to drag, and shows the selection menu
+(Copy, Select Paragraph, Select Message). Its more button (⋯) opens the message menu, with Quote and more for the
+selected text; holding beside the text opens it too.
 
 **Build it:** `tern.ui.md(text, opts?)` (`opts`: `cwd`, `run`, `icons`, `head`, as below; see [UI Builders](../reference/ui.md#text-and-code)), or
 `tern.ui.node("md", { text = src, stream = true })`.
+
+A `marks` entry can set `leadingIcon` to an [icon name](data.md#icon).
+For example, `{"t":"✦ Astra","leadingIcon":"provider:openai"}` draws the
+logo in place of `✦` without changing the text. An unknown name leaves
+the fallback character visible. If marks with the same text specify
+different icons, all occurrences keep the fallback.
 
 | Prop | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `text` | string | `""` | The Markdown source |
 | `stream` | bool | `false` | The source is still arriving: the last block is provisional (`.streaming`), it may be an unclosed fence or list. Its last element draws at 86% opacity, and a trailing paragraph, heading or list item ends in a pulsing accent caret. A mermaid, math or TikZ fence left open shows as code until it closes or `stream` turns off, so a half-written diagram is never laid out. Text that arrives while the pane shows the node types out at a steady pace (feature `pace`): 30 steps a second, each at least three characters and an eighth of what waits, so a burst catches up within about a second. A link's destination, a formula and a table row appear whole. It shows whole once `stream` turns off and when the node first draws with a restored screen |
-| `marks` | `Spans` | none | Spans drawn in place of their literal text wherever it occurs in prose. At each point the earliest match wins, the longest on a tie. omp uses it for chips, skills and mentions in a sent prompt. A mark whose `href` is `agent://<id>` or `job://<id>` is a live chip instead of a link, its `status` (`failed`, `queued`, `running`, `done`, `stopped`) drawn as a glyph and color; a click sends `action` `fleet.thread` with the id as `value` on the `md` node. A mark with an `expansion` (the whole text a collapsed paste stands for) is a button: a click opens that text read-only in Tern's draft editor |
+| `marks` | `Spans` | none | Spans drawn in place of their literal text wherever it occurs in prose. At each point the earliest match wins, the longest on a tie. omp uses it for chips, skills and mentions in a sent prompt. A mark whose `href` is `agent://<id>` or `job://<id>` is a live chip instead of a link, its `status` (`failed`, `queued`, `running`, `done`, `stopped`) drawn as a glyph and color; a click sends `action` `fleet.thread` with the id as `value` on the `md` node. A mark with an `expansion` (the whole text a collapsed paste stands for) is a button: a click opens that text read-only in Tern's draft editor. A mark also takes `leadingIcon`, an icon name drawn over its first character |
 | `cwd` | string | the pane's | The text's folder: relative image sources, path links (`[a](docs/a.md:12)`) and path spans (`` `src/a.rs:10` ``) resolve against it, their text staying as written, and a shell code block's Run runs in it. `~` is the home, a relative path is under the pane's folder. Run reports a path that is no folder there (`Couldn't start: no folder …`) |
 | `run` | bool | `true` | `false`: shell code blocks offer no Run (text the program does not trust) |
 | `icons` | bool | `true` in omp chats styled Reader or Spine, else `false` | Code block heads are icons: the language its own in its GitHub color (`.code-lang`; one without an icon keeps its word), Run a play (Stop a stop while it runs), Copy a copy that turns into a check once copied (`.code-icon`); their words are the tooltip and accessible name. The card is `.head-icons` |
@@ -655,11 +663,13 @@ In a card's field: Enter saves, ⇧Enter is a new line, Esc cancels.
 ```html
 <div class="sf sf-doc editing margin" data-id="…" data-role="…">
 	<div class="sf-doc-scroll">
-		<div class="sf-doc-text sf-md" role="document" aria-label="Document">
-			<div class="md">…the editor's Markdown DOM…</div>
+		<div class="sf-doc-flow">
+			<div class="sf-doc-text sf-md" role="document" aria-label="Document">
+				<div class="md">…the editor's Markdown DOM…</div>
+			</div>
+			<div class="sf-doc-hls"><div class="sf-doc-hl active"></div><div class="sf-doc-hl"></div></div>
+			<div class="sf-doc-over"><div class="sf-doc-sel"></div><div class="sf-doc-caret on"></div></div>
 		</div>
-		<div class="sf-doc-hls"><div class="sf-doc-hl active"></div><div class="sf-doc-hl"></div></div>
-		<div class="sf-doc-over"><div class="sf-doc-sel"></div><div class="sf-doc-caret on"></div></div>
 		<div class="sf-doc-margin" role="complementary" aria-label="Comments">
 			<div class="sf-doc-card active" data-id="c1">
 				<div class="sf-doc-note">Why not reuse the cache?</div>
@@ -675,7 +685,7 @@ In a card's field: Enter saves, ⇧Enter is a new line, Esc cancels.
 | Target | Selector |
 | --- | --- |
 | The node, editing, with a margin | `.sf-doc`, `.sf-doc.editing`, `.sf-doc.margin` |
-| The scroller | `.sf-doc-scroll` |
+| The scroller | `.sf-doc-scroll` (wide), `.sf-doc-flow` (narrow) |
 | The text (prose rules of `.sf-md` apply) | `.sf-doc-text`, `.sf-doc-text .md` |
 | Tints | `.sf-doc-hl`, `.sf-doc-hl.active` |
 | Caret, selection, IME composition | `.sf-doc-caret`, `.sf-doc-sel`, `.sf-doc-preedit` |
@@ -923,7 +933,7 @@ Check `supports("shell")`; unsupported hosts can use `code` with `lang = "bash"`
 | `liveOrigin` | Set only when this mount observed actual live execution, never for historical loading; allows a first already-completed snapshot to show its fast-command trail |
 | `stream` | `true` while the command text is still streaming in: its last line is provisional, a caret marks the write head and the preview follows it. Like `md`'s `stream` |
 | `steps` | `true` makes the command a stream selector: every segment with an execution node (`executionNode`, else `node`, else its row's `node`) is a button emitting `select:<that node>`, and hovering one washes every segment of its step. Chips with `expanded` still emit only `expand:<node>`. No details panel and no gutter inspect button; tips, effects and notes are tooltips. The host decides what a selection shows (omp: that step's output) |
-| `focus` | Execution-node keys of the step whose output the host shows now; their segments are tinted and underlined (`.sv-focus`, `aria-current`). A changed `focus` re-marks them even when no row changed |
+| `focus` | Execution-node keys of the step whose output the host shows now; their segments are tinted and underlined (`.sv-focus` on each line's `.sf-shell-step`, `aria-current` on the segments). A changed `focus` re-marks them even when no row changed |
 | `preview` | `{lines}`: clamp the command to that many drawn lines (wrapped lines count) under an Expand button. The window follows a cursor: the write head while `stream`, the playhead while the command runs, the first failed command once it ends, else the top, keeping two lines around it. Scrolled down, it pins the scope heads (`for`, `if`, …) enclosing its first line above itself, the innermost third of its lines at most. Inside a folded tool/card the button opens it; elsewhere it expands in place, then offers "Show less". The switch stays on the first visible line; an open disclosure and the inspector show every line. omp passes `{lines: 6}`, as for a plain command |
 
 **Code and source links.** Normal code clicks and drags perform ordinary text
@@ -1073,7 +1083,10 @@ Producer preferences remain canonical; no local fake playback.
 `.sf-shell-segment.active`, `.sf-shell-trail`, `.sf-shell-playhead`,
 `.sf-shell-node-select`, `.sf-shell-annotations`, `.sf-shell-annotation`,
 `.sf-shell-output`, `.sf-shell-details.open`; step mode: `.sf-shell.sv-steps`,
-`.sv-step[data-exec]`, `.sv-step-hover`, `.sv-focus`. Syntax uses existing `.tk-*` colors.
+`.sf-shell-step` (a line's run of one step), `.sv-step[data-exec]`,
+`.sf-shell-step.sv-step-hover`, `.sf-shell-step.sv-focus`. Syntax uses existing `.tk-*` colors.
+In step mode, a plain line of a command over 32 lines is one text a step (`.sf-shell-row.sv-code`),
+its syntax colors painted by `.sf-shell::highlight(tk-*)` rules rather than `.tk-*` elements.
 
 ### Fixture interactions
 

@@ -77,6 +77,7 @@ use stencil_git::{
 	model::{DiffRequest, ReviewDetail, ReviewSource, Scope, Snapshot, WorkingFile, short},
 	repo::{Open, OpenMode, RepoSession, adjacent},
 	repos::Place,
+	settings::FileListMode,
 };
 use stencil_hash::HashSet;
 use stencil_i18n::tr;
@@ -224,24 +225,26 @@ pub struct Ending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Frame {
 	/// What the review reads.
-	reading: Reading,
+	reading:      Reading,
 	/// The source's files once read ([`Reading::Source`]).
-	detail:  Option<Rc<ReviewDetail>>,
+	detail:       Option<Rc<ReviewDetail>>,
 	/// Why the source could not be read.
-	error:   Option<String>,
+	error:        Option<String>,
 	/// Fingerprint of the working tree's status (0 for a source).
-	status:  u64,
+	status:       u64,
 	/// Files on each side of the working tree: unstaged, staged.
-	counts:  (usize, usize),
-	/// Files as a folder tree.
-	tree:    bool,
+	counts:       (usize, usize),
+	/// Active file-list display mode.
+	mode:         FileListMode,
+	/// Sort flat file lists by file name.
+	sort_by_name: bool,
 	/// Files marked reviewed.
-	read:    usize,
+	read:         usize,
 	/// Comments on what it reads.
-	notes:   usize,
+	notes:        usize,
 	/// The checked-out branch's pull request (its number), when `gh`
 	/// knows one.
-	pull:    Option<u64>,
+	pull:         Option<u64>,
 }
 
 impl Frame {
@@ -373,7 +376,7 @@ pub fn watch(app: &Tern, before: &BTreeMap<u64, Watched>) -> BTreeMap<u64, Watch
 				marks:  app.session.reviews.rev(),
 				snap:   repo.map(|r| Rc::downgrade(&r.snap)),
 				detail: repo
-					.and_then(|r| r.review.as_ref()?.detail.as_ref())
+					.and_then(|r| r.review(&source_of(app, id)?)?.detail.as_ref())
 					.map(Rc::downgrade),
 			};
 			let kept = before.get(&id).filter(|w| w.read == read);
@@ -426,6 +429,7 @@ fn sheet(
 ) -> (NodeId, NodeId) {
 	let mut head = NodeId::default();
 	let mut scroll = NodeId::default();
+	let mut bar_host = NodeId::default();
 	ui!(retain doc, host =>
 		<div class="ki gr" role="region" aria-label={tr!("git.review.files_to_review")}>
 			<div class="gr-srcs">
@@ -443,8 +447,10 @@ fn sheet(
 			</div>
 			<div ref={&mut head} class="ki-head"/>
 			<div ref={&mut scroll} class="ki-scroll"/>
+			<div ref={&mut bar_host} class="kit-bar-host"/>
 		</div>
 	);
+	let _ = stencil_kit::Scrollbar::attach(doc, bar_host, scroll);
 	(head, scroll)
 }
 
@@ -463,6 +469,100 @@ pub fn open(app: &mut Tern, root: &Place, source: Option<ReviewSource>) {
 		app.session.review_git(root.clone(), source);
 		app.render();
 	}
+}
+
+/// Shows working-tree file `request` in the review of `root`'s working tree
+/// glimpsed over the tab, on the side the file is from: where a click on a
+/// Changes tab row goes while that review is up, instead of a diff glimpsed
+/// in its place. False, nothing changed, without such a review.
+pub(in crate::view::git) fn show(
+	app: &mut Tern,
+	root: &Place,
+	request: &DiffRequest,
+	mode: OpenMode,
+) -> bool {
+	let Some(side) = [Side::Unstaged, Side::Staged]
+		.into_iter()
+		.find(|side| side.scope() == request.scope)
+	else {
+		return false;
+	};
+	let Some(id) = app.session.glimpse().map(|g| g.pane).filter(|&id| {
+		is(app, id) && source_of(app, id).is_none() && git::root(app, id).as_ref() == Some(root)
+	}) else {
+		return false;
+	};
+	if let Some(view) = git::view_mut(app, id) {
+		view.review.side = Some(side);
+	}
+	git::with_repo(app, id, |repo, _| repo.open_file(request.clone(), mode));
+	diff::focus(app, id);
+	app.render();
+	true
+}
+
+/// Shows branch review `source` of the checkout at `root` in a tab.
+///
+/// A tab holding a review of that branch already turns to `source`'s base,
+/// named `name` when given; else a new one opens in the session of pane
+/// `near` ([`Session::review_git_in_tab`]). Without `focus` what the window
+/// shows stays, a glimpse included. The review's id; `None` when the window
+/// has no session on `root`'s host.
+///
+/// [`Session::review_git_in_tab`]: crate::session::Session::review_git_in_tab
+pub fn open_in_tab(
+	app: &mut Tern,
+	root: Place,
+	source: ReviewSource,
+	near: Option<u64>,
+	name: Option<&str>,
+	focus: bool,
+) -> Option<u64> {
+	let id = if let Some(id) = tab_reviewing(app, &root, &source) {
+		if source_of(app, id).as_ref() != Some(&source) {
+			app.session.set_review_source(id, Some(source));
+			if let Some(view) = git::view_mut(app, id) {
+				view.review.at = 0;
+			}
+		}
+		id
+	} else {
+		app.session.review_git_in_tab(root, source, near)?
+	};
+	if name.is_some()
+		&& let Some(at) = app.session.tab_of(id)
+	{
+		app.session.name_tab(app.session.tabs[at].id, name);
+	}
+	if focus {
+		app.session.focus(id);
+	}
+	app.render();
+	Some(id)
+}
+
+/// The review a tab holds (no glimpse) of the branch `source` compares, in
+/// the checkout at `root`.
+fn tab_reviewing(app: &Tern, root: &Place, source: &ReviewSource) -> Option<u64> {
+	let ReviewSource::Branch { tip, .. } = source else {
+		return None;
+	};
+	app.session.panes.iter().map(|pane| pane.id).find(|&id| {
+		matches!(source_of(app, id), Some(ReviewSource::Branch { tip: held, .. }) if held == *tip)
+			&& git::root(app, id).as_ref() == Some(root)
+			&& app.session.tab_of(id).is_some()
+			&& !app.session.is_glimpse(id)
+	})
+}
+
+/// The sources the reviews of the checkout at `root` read.
+fn sources(app: &Tern, root: &Place) -> Vec<ReviewSource> {
+	app.session
+		.panes
+		.iter()
+		.filter(|pane| git::root(app, pane.id).as_ref() == Some(root))
+		.filter_map(|pane| pane.git()?.source.clone())
+		.collect()
 }
 
 /// Syncs review `id` with its repository once it was read: picks the side,
@@ -491,18 +591,17 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let counts = (working.unstaged().count(), working.staged().count());
 	let status = wip::fingerprint(working);
 	let refs = repo.snap.refs_sig;
-	let (detail, error) = repo
-		.review
-		.as_ref()
-		.filter(|r| Some(&r.source) == source.as_ref())
-		.map_or((None, None), |r| (r.detail.clone(), r.error.clone()));
+	let read = source.as_ref().and_then(|s| repo.review(s));
+	let unasked = read.is_none();
+	let (detail, error) = read.map_or((None, None), |r| (r.detail.clone(), r.error.clone()));
 	let pull = repo
 		.snap
 		.head
 		.branch()
 		.and_then(|branch| app.session.pulls.get(&root.root, branch))
 		.map(|p| p.number);
-	let tree = app.session.settings.git.path_tree;
+	let mode = app.session.settings.git.file_list_mode();
+	let sort_by_name = app.session.settings.git.file_sort_by_name;
 	let focused = app.session.focus_id() == Some(id);
 	let Some(view) = git::view_mut(app, id) else {
 		return;
@@ -520,17 +619,22 @@ pub fn sync(app: &mut Tern, id: u64) {
 		});
 	view.inspector.panel.root = Some(root.clone());
 	let ask = source.clone().filter(|s| {
-		view
-			.review
-			.asked
-			.as_ref()
-			.is_none_or(|(a, at)| a != s || *at != refs)
+		unasked
+			|| view
+				.review
+				.asked
+				.as_ref()
+				.is_none_or(|(a, at)| a != s || *at != refs)
 	});
 	if let Some(s) = &ask {
 		view.review.asked = Some((s.clone(), refs));
 	}
 	if let Some(s) = ask {
-		app.session.repos.with(&root, |repo, _| repo.read_review(s));
+		let sources = sources(app, &root);
+		app.session.repos.with(&root, |repo, _| {
+			repo.keep_reviews(|read| sources.contains(read));
+			repo.read_review(s);
+		});
 	}
 	if unread {
 		let host = crate::filetree::host_identity(&app.session, root.host);
@@ -546,7 +650,8 @@ pub fn sync(app: &mut Tern, id: u64) {
 		Some(source) => (Reading::Source(source), 0),
 		None => (Reading::Side(side), status),
 	};
-	let next = Frame { reading, detail, error, status, counts, tree, read, notes, pull };
+	let next =
+		Frame { reading, detail, error, status, counts, mode, sort_by_name, read, notes, pull };
 	let shown = git::view(app, id).and_then(|v| v.review.shown.as_ref());
 	if shown != Some(&next) {
 		let moved = shown.is_none_or(|s| s.reading != next.reading);
@@ -604,12 +709,7 @@ pub(super) fn annotation_scope<'a>(
 
 /// What `source` holds, once review `id`'s repository read it.
 fn detail_of<'a>(app: &'a Tern, id: u64, source: &ReviewSource) -> Option<&'a Rc<ReviewDetail>> {
-	git::repo(app, id)?
-		.review
-		.as_ref()
-		.filter(|r| r.source == *source)?
-		.detail
-		.as_ref()
+	git::repo(app, id)?.review(source)?.detail.as_ref()
 }
 
 /// The trees review `id`'s files open in: its side's, else its source's
@@ -722,9 +822,7 @@ fn stamps(repo: &RepoSession, source: Option<&ReviewSource>, scope: &Scope) -> V
 			.collect();
 	};
 	repo
-		.review
-		.as_ref()
-		.filter(|r| r.source == *source)
+		.review(source)
 		.and_then(|r| r.detail.as_ref())
 		.filter(|d| d.scope == *scope)
 		.map_or_default(|d| d.files.iter().map(|f| (f.path.clone(), f.stamp)).collect())
@@ -1629,7 +1727,7 @@ mod tests {
 			(
 				marks
 					.badges("a.txt", source)
-					.map(|(_, badge)| badge.to_owned())
+					.map(|(_, badge, _)| badge.to_owned())
 					.collect::<Vec<_>>(),
 				marks
 					.notes("a.txt", source)
@@ -1839,6 +1937,62 @@ mod tests {
 			.and_then(|r| r.open.as_ref()?.doc.as_ref())
 			.is_some_and(|d| d.request.path == path && d.request.scope == *scope)
 			&& !diff::landing(app, id)
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn quoted_plugin_notes_follow_the_nearest_line_until_it_is_gone() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut app = reviewing_app(dir.path());
+		let file = dir.path().join("a.txt");
+		std::fs::write(&file, "start\nlock\nbefore\nlock\nafter\n").unwrap();
+		let id = app
+			.session
+			.review_git(Place::local(dir.path().into()), None);
+		let root = git::root(&app, id).unwrap();
+		settle(&mut app, |app| reads(app, id, "a.txt", &Scope::Unstaged));
+		lua(
+			&mut app,
+			id,
+			r#"
+			assert(cx.git:annotate(pane, {notes = {
+				{id = "check", path = "a.txt", side = "new", from = 3, to = 4,
+				 quote = "lock", text = "Check this.", tone = "success"},
+			}, files = {["a.txt"] = {badge = "1", tone = "warning"}}}))
+		"#,
+		);
+		let check = |app: &mut Tern, start, end, stale| {
+			app.render();
+			// Let the window bind the virtual rows requested during layout.
+			stencil_window::update(app, 0.0);
+			let lines = app.ui.query_all(".kd-ap-lines").unwrap();
+			assert_eq!(lines.len(), 1);
+			assert_eq!(app.ui.text_content(lines[0]), reviews::Lines::lines_label(start, end));
+			assert_eq!(!app.ui.query_all(".kd-ap-text .kd-no").unwrap().is_empty(), stale);
+		};
+		check(&mut app, 3, 4, false);
+		assert!(!app.ui.query_all(".kd-ap-text.ok").unwrap().is_empty());
+		assert!(!app.ui.query_all(".ki-badge.warn").unwrap().is_empty());
+
+		let rewrite = |app: &mut Tern, text: &str| {
+			std::fs::write(&file, text).unwrap();
+			app.session.repos.refresh(&root);
+			settle(app, |app| {
+				git::repo(app, id)
+					.and_then(|r| r.open.as_ref()?.doc.as_ref())
+					.is_some_and(|doc| {
+						doc.rows
+							.iter()
+							.filter_map(|r| r.new.as_ref().map(|l| l.text.as_str()))
+							.eq(text.lines())
+					})
+			});
+		};
+		// The first "lock" is farther away than the second.
+		rewrite(&mut app, "start\nlock\ninserted\nbefore\nlock\nafter\n");
+		check(&mut app, 4, 5, false);
+		rewrite(&mut app, "start\nnext\nbefore\nreplacement\nafter\n");
+		check(&mut app, 3, 4, true);
 	}
 
 	#[test]

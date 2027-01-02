@@ -31,10 +31,13 @@ pub mod ai_stage;
 pub mod asset;
 pub mod avatars;
 pub mod blame;
-#[cfg(desktop)]
+#[cfg(native)]
+pub mod builtin;
+#[cfg(native)]
 pub mod cache;
+pub mod diagnostics;
 pub mod diff;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod fastforward;
 #[cfg(desktop)]
 pub mod fixture;
@@ -42,25 +45,27 @@ pub mod forge;
 pub mod formatting;
 pub mod graph;
 mod i18n;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod lines;
+pub mod merge;
 pub mod model;
 pub mod notes;
 #[cfg(desktop)]
 pub mod omp;
 pub mod ops;
-#[cfg(desktop)]
+#[cfg(native)]
 mod ovnfs;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod read;
+pub mod rebase;
+pub mod refs;
 pub mod repo;
 pub mod repos;
-#[cfg(desktop)]
+#[cfg(native)]
 mod run;
 pub mod settings;
-#[cfg(desktop)]
+#[cfg(native)]
 pub mod stream;
-#[cfg(desktop)]
 pub mod undo;
 mod wire;
 pub mod worker;
@@ -70,18 +75,19 @@ use std::{
 	path::{Component, Path, PathBuf},
 };
 
-#[cfg(desktop)]
+#[cfg(native)]
 pub use run::{base_command, discover, run};
-#[cfg(desktop)]
-pub(crate) use run::{log_exit, redact};
+#[cfg(native)]
+pub(crate) use run::{output, redact};
 use serde::{Deserialize, Serialize};
 use stencil_i18n::tr;
 
 /// Whether this build runs git in process.
 ///
 /// That is its own repositories with the `git` executable, worker threads,
-/// omp and avatar fetches. A browser tab and iOS run none of that; their
-/// repositories run on an attached host.
+/// omp and avatar fetches. A browser tab and iOS start no programs; their
+/// repositories run on an attached host, which may be in the app itself and
+/// run them on [`builtin`].
 pub const IN_PROCESS: bool = cfg!(desktop);
 
 /// A failed git call or repository operation.
@@ -142,6 +148,20 @@ pub enum GitError {
 	Vcs(#[from] stencil_vcs::Error),
 }
 
+impl GitError {
+	/// When git refused the repository for dubious ownership (`safe.directory`),
+	/// returns the directory path git named (or the looked-up path as fallback).
+	pub fn untrusted_path(&self) -> Option<PathBuf> {
+		match self {
+			Self::Refused { path, why } => {
+				crate::model::detect_untrusted_repo(why, path).map(|info| info.path)
+			},
+			Self::Failed { message, .. } => crate::model::parse_dubious_ownership_path(message),
+			_ => None,
+		}
+	}
+}
+
 fn spawn_error(program: &str, source: &std::io::Error) -> String {
 	tr!("error.spawn", program = program, source = stencil_i18n::Arg::display(source))
 }
@@ -192,22 +212,55 @@ pub struct Ssh {
 }
 
 /// Text encoding of blobs in diffs and the file view (Preferences ›
-/// Encoding).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Encoding, or a per-file override in the diff toolbar).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Encoding {
 	/// UTF-8 (invalid bytes become U+FFFD).
 	#[default]
 	Utf8,
 	/// ISO-8859-1: every byte is the code point of the same value.
 	Latin1,
+	/// Windows-1252 (CP1252).
+	Windows1252,
+	/// UTF-16 Little Endian.
+	Utf16Le,
+	/// UTF-16 Big Endian.
+	Utf16Be,
 }
 
 impl Encoding {
+	/// Every supported encoding in toolbar menu order.
+	pub const ALL: [Self; 5] =
+		[Self::Utf8, Self::Latin1, Self::Windows1252, Self::Utf16Le, Self::Utf16Be];
+
+	/// Display label for toolbars and menus.
+	pub const fn label(self) -> &'static str {
+		match self {
+			Self::Utf8 => "UTF-8",
+			Self::Latin1 => "ISO-8859-1",
+			Self::Windows1252 => "Windows-1252",
+			Self::Utf16Le => "UTF-16 LE",
+			Self::Utf16Be => "UTF-16 BE",
+		}
+	}
+
 	/// Decodes `bytes`.
 	pub fn decode(self, bytes: &[u8]) -> String {
 		match self {
 			Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
 			Self::Latin1 => bytes.iter().map(|&b| char::from(b)).collect(),
+			Self::Windows1252 => stencil_textbuf::encoding::WINDOWS_1252
+				.decode(bytes)
+				.0
+				.into_owned(),
+			Self::Utf16Le => stencil_textbuf::encoding::UTF_16LE
+				.decode(bytes)
+				.0
+				.into_owned(),
+			Self::Utf16Be => stencil_textbuf::encoding::UTF_16BE
+				.decode(bytes)
+				.0
+				.into_owned(),
 		}
 	}
 }
@@ -215,7 +268,8 @@ impl Encoding {
 /// Settings every git call honors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitConfig {
-	/// The git executable (Preferences › Experimental).
+	/// The git executable (Preferences › Experimental), or
+	/// `builtin::PROGRAM` for the one in this process.
 	pub program:      String,
 	/// Author and committer override for commits, tags and merges.
 	pub identity:     Option<Identity>,
@@ -231,6 +285,10 @@ pub struct GitConfig {
 	pub gpg_key:      String,
 	/// Blob text encoding.
 	pub encoding:     Encoding,
+	/// Automatically stash dirty working-tree changes before pull, checkout,
+	/// merge, rebase, cherry-pick, revert and squash, then pop them back.
+	#[serde(default)]
+	pub auto_stash:   bool,
 }
 
 impl GitConfig {
@@ -247,6 +305,7 @@ impl GitConfig {
 			sign_tags: self.sign_tags,
 			gpg_key: self.gpg_key.clone(),
 			encoding: self.encoding,
+			auto_stash: self.auto_stash,
 			..local
 		}
 	}
@@ -263,6 +322,7 @@ impl Default for GitConfig {
 			gpg_program:  String::from("gpg"),
 			gpg_key:      String::new(),
 			encoding:     Encoding::Utf8,
+			auto_stash:   false,
 		}
 	}
 }

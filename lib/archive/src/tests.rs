@@ -1314,6 +1314,125 @@ fn tar_and_all_compressed_tar_variants() {
 	}
 }
 
+/// One tar block group: a header of `kind` named `name`, plus its payload.
+fn append_tar_entry(
+	builder: &mut ::tar::Builder<Vec<u8>>,
+	kind: ::tar::EntryType,
+	name: &str,
+	data: &[u8],
+) {
+	let mut header = ::tar::Header::new_ustar();
+	header.set_entry_type(kind);
+	header.set_path(name).unwrap();
+	header.set_size(data.len() as u64);
+	header.set_cksum();
+	builder.append(&header, data).unwrap();
+}
+
+/// Encodes PAX `<len> <key>=<value>\n` records, where `len` counts itself.
+fn pax_records(records: &[(&str, &str)]) -> Vec<u8> {
+	let mut out = Vec::new();
+	for (key, value) in records {
+		let rest = key.len() + value.len() + 3;
+		let mut len = rest + 1;
+		while len != rest + len.to_string().len() {
+			len = rest + len.to_string().len();
+		}
+		writeln!(out, "{len} {key}={value}").unwrap();
+	}
+	out
+}
+
+#[test]
+fn tar_global_pax_names_apply_until_overridden() {
+	use ::tar::EntryType;
+
+	let mut builder = ::tar::Builder::new(Vec::new());
+	let global = pax_records(&[("path", "shared/name"), ("linkpath", "target"), ("mtime", "7")]);
+	append_tar_entry(&mut builder, EntryType::XGlobalHeader, "g", &global);
+	append_tar_entry(&mut builder, EntryType::Regular, "own", b"one");
+	let local = pax_records(&[("path", "local"), ("mtime", "9")]);
+	append_tar_entry(&mut builder, EntryType::XHeader, "x", &local);
+	append_tar_entry(&mut builder, EntryType::Symlink, "own", b"");
+	append_tar_entry(&mut builder, EntryType::XHeader, "x", &pax_records(&[("mtime", "11")]));
+	append_tar_entry(&mut builder, EntryType::Regular, "own", b"");
+	let raw = builder.into_inner().unwrap();
+
+	let ar = Archive::open(&raw, Format::Tar, Limits::DEFAULT).unwrap();
+	let seen: Vec<_> = ar
+		.entries()
+		.iter()
+		.map(|e| (e.path.as_str(), e.link_target.as_deref(), e.modified))
+		.collect();
+	assert_eq!(seen, [
+		("shared/name", None, Some(7)),
+		("local", Some("target"), Some(9)),
+		("shared/name", None, Some(11)),
+	]);
+	assert_eq!(ar.read("shared/name", Limits::DEFAULT).unwrap().as_ref(), b"one");
+}
+
+#[test]
+fn tar_global_pax_names_are_bounded_across_entries() {
+	use ::tar::EntryType;
+
+	let long = "a".repeat(250_000);
+	let blank = "/".repeat(250_000);
+	// (global key, its value, type of the zero-byte entries repeating it)
+	for (key, value, kind) in [
+		("path", &long, EntryType::Regular),
+		("linkpath", &long, EntryType::Symlink),
+		("linkpath", &long, EntryType::Link),
+		// Normalizes to nothing, so no entry is listed, but still costs work.
+		("path", &blank, EntryType::Regular),
+	] {
+		let mut builder = ::tar::Builder::new(Vec::new());
+		append_tar_entry(&mut builder, EntryType::XGlobalHeader, "g", &pax_records(&[(key, value)]));
+		for _ in 0..400 {
+			append_tar_entry(&mut builder, kind, "own", b"");
+		}
+		let raw = builder.into_inner().unwrap();
+		let tgz = gzip::tests::pack(&raw, None);
+		for (bytes, format) in [(&raw, Format::Tar), (&tgz, Format::TarGz)] {
+			assert!(
+				matches!(Archive::open(bytes, format, Limits::DEFAULT), Err(Error::TooLarge(_))),
+				"{key} on {kind:?} as {format:?}"
+			);
+		}
+	}
+}
+
+#[test]
+fn tar_with_many_long_names_of_its_own_opens() {
+	// 20 MB of names, more than entries may inherit from a global header.
+	let dir = "long-directory-name/".repeat(500);
+	let names: Vec<_> = (0..2_000).map(|i| format!("{dir}{i}")).collect();
+	let files: Vec<_> = names.iter().map(|name| (name.as_str(), &b""[..])).collect();
+
+	let raw = pack_tar(&files);
+	let ar = Archive::open(&raw, Format::Tar, Limits::DEFAULT).unwrap();
+	assert!(ar.entries().iter().map(|e| &e.path).eq(&names));
+}
+
+#[test]
+fn tar_hard_links_read_their_target() {
+	use ::tar::EntryType;
+
+	let mut builder = ::tar::Builder::new(Vec::new());
+	append_tar_entry(&mut builder, EntryType::Regular, "first", b"1");
+	append_tar_entry(&mut builder, EntryType::Regular, "Second", b"two");
+	for (name, target) in [("exact", "Second"), ("folded", "second")] {
+		let local = pax_records(&[("path", name), ("linkpath", target)]);
+		append_tar_entry(&mut builder, EntryType::XHeader, "x", &local);
+		append_tar_entry(&mut builder, EntryType::Link, "own", b"");
+	}
+	let raw = builder.into_inner().unwrap();
+
+	let ar = Archive::open(&raw, Format::Tar, Limits::DEFAULT).unwrap();
+	assert_eq!(ar.read("exact", Limits::DEFAULT).unwrap().as_ref(), b"two");
+	assert_eq!(ar.read("folded", Limits::DEFAULT).unwrap().as_ref(), b"two");
+}
+
 #[test]
 fn single_stream_compressors_and_limits() {
 	let body = b"line one\nline two\n".repeat(40);
@@ -1584,6 +1703,39 @@ fn archive_cpio_and_rpm() {
 	assert_eq!(ar.read("usr/bin/hello", Limits::DEFAULT).unwrap().as_ref(), b"#!/bin/sh\necho hi\n");
 
 	assert!(Archive::open(&rpm_gz[..32], Format::Rpm, Limits::DEFAULT).is_err());
+}
+
+#[test]
+fn deb_counts_retained_tar_padding_and_rejects_duplicate_members() {
+	let tar = pack_tar(&[("a", b"x")]);
+	let compressed = gzip::tests::pack(&tar, None);
+	let package = |extra: Option<(&str, &[u8])>| {
+		let mut entries = vec![
+			("debian-binary", b"2.0\n".as_slice()),
+			("control.tar.gz", &compressed),
+			("data.tar.gz", &compressed),
+		];
+		entries.extend(extra);
+		pack_unix_ar(&entries)
+	};
+	let bytes = package(None);
+	let mut limits = Limits { max_total_size: 2 * tar.len() as u64, ..Limits::DEFAULT };
+	let deb = Archive::open(&bytes, Format::Deb, limits).unwrap();
+	assert_eq!(deb.read("control/a", limits).unwrap().as_ref(), b"x");
+	assert_eq!(deb.read("a", limits).unwrap().as_ref(), b"x");
+	limits.max_total_size -= 1;
+	assert!(matches!(Archive::open(&bytes, Format::Deb, limits), Err(Error::TooLarge(_))));
+	let xz = pack_xz(&tar);
+	for name in ["control.tar.xz", "data.tar.xz"] {
+		let duplicate = package(Some((name, &xz)));
+		assert!(
+			matches!(
+				Archive::open(&duplicate, Format::Deb, Limits::DEFAULT),
+				Err(Error::Malformed(_))
+			),
+			"{name}"
+		);
+	}
 }
 
 #[test]

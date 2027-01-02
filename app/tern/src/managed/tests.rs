@@ -160,12 +160,12 @@ impl Stub {
 
 /// The `latest` route for this build's target.
 fn latest_path() -> String {
-	format!("/api/products/omp/latest/{}", update::target())
+	format!("/api/products/omp/latest/{}", service::target())
 }
 
 /// The `versions/{version}` route for this build's target.
 fn version_path(version: &str) -> String {
-	format!("/api/products/omp/versions/{version}/{}", update::target())
+	format!("/api/products/omp/versions/{version}/{}", service::target())
 }
 
 /// The build service's answer for omp `version`, `bytes` at `download`,
@@ -277,7 +277,7 @@ fn a_version_with_build_metadata_is_named_intact() {
 	// build to patch from.
 	let stub = Stub::start();
 	stub.publish("18.9.1", &build(1, 64), None);
-	latest(&OMP, &stub.base, update::target(), Some("18.9.0+b5")).expect("latest");
+	latest(&OMP, &stub.base, service::target(), Some("18.9.0+b5")).expect("latest");
 	assert_eq!(
 		stub.asked.lock().last().cloned(),
 		Some(format!("{}?channel=stable&from_version=18.9.0%2Bb5", latest_path()))
@@ -470,7 +470,7 @@ fn a_manifest_that_isnt_this_builds_is_refused() {
 	let stub = Stub::start();
 	let (_tmp, root) = managed();
 	let bytes = build(1, 2048);
-	let target = update::target();
+	let target = service::target();
 	let line = |product: &str, version: &str, channel: &str, target: &str| {
 		crate::signed::tests::manifest(product, version, channel, &[(
 			"omp-darwin-arm64",
@@ -515,21 +515,26 @@ fn a_pinned_version_needs_a_signature_from_the_floor_on() {
 	stub.signing(false);
 	stub.publish_version("0.0.1", &build(1, 1024));
 	assert!(!crate::signed::required("0.0.1", OMP.floor));
-	pin(&root, &stub.base, update::target(), "0.0.1", &|_| false).expect("from before the floor");
+	pin(&root, &stub.base, service::target(), "0.0.1", &|_| false).expect("from before the floor");
 	stub.publish_version(OMP.floor, &build(2, 1024));
-	assert!(pin(&root, &stub.base, update::target(), OMP.floor, &|_| false).is_err());
+	assert!(pin(&root, &stub.base, service::target(), OMP.floor, &|_| false).is_err());
 	assert!(!root.dir().join("versions").join(OMP.floor).exists());
 	stub.signing(true);
 	stub.publish_version(OMP.floor, &build(2, 1024));
-	pin(&root, &stub.base, update::target(), OMP.floor, &|_| false).expect("signed");
+	pin(&root, &stub.base, service::target(), OMP.floor, &|_| false).expect("signed");
 	// Below the floor too, a manifest there must be the version's own: here
 	// the floor version's, replayed.
 	let bytes = build(3, 1024);
 	stub.publish_version("0.0.2", &bytes);
-	let replay =
-		crate::signed::tests::listing("omp", OMP.floor, "omp-darwin-arm64", update::target(), &bytes);
+	let replay = crate::signed::tests::listing(
+		"omp",
+		OMP.floor,
+		"omp-darwin-arm64",
+		service::target(),
+		&bytes,
+	);
 	stub.sign("omp", "0.0.2", &replay, &crate::signed::tests::sign(&replay));
-	assert!(pin(&root, &stub.base, update::target(), "0.0.2", &|_| false).is_err());
+	assert!(pin(&root, &stub.base, service::target(), "0.0.2", &|_| false).is_err());
 }
 
 #[test]
@@ -541,14 +546,14 @@ fn a_pinned_version_installs_beside_the_managed_one_without_moving_bin() {
 	check_once(&root, &stub).expect("install");
 	let pinned = build(2, 1024);
 	stub.publish_version("18.9.4", &pinned);
-	let file = pin(&root, &stub.base, update::target(), "18.9.4", &|_| false).expect("pin");
+	let file = pin(&root, &stub.base, service::target(), "18.9.4", &|_| false).expect("pin");
 	assert_eq!(file, root.dir().join("versions/18.9.4"));
 	assert_eq!(fs::read(&file).expect("pinned"), pinned);
 	assert_eq!(fs::metadata(&file).expect("meta").permissions().mode() & 0o777, 0o755);
 	assert_eq!(fs::read_link(root.current()).expect("link"), Path::new("../versions/18.10.0"));
 	assert_eq!(root.load().installed.map(|i| i.version).as_deref(), Some("18.10.0"));
 	// Pinned again: the checked copy is there, nothing is downloaded.
-	pin(&root, &stub.base, update::target(), "18.9.4", &|_| false).expect("again");
+	pin(&root, &stub.base, service::target(), "18.9.4", &|_| false).expect("again");
 	assert_eq!(stub.count("/files/18.9.4"), 1);
 }
 
@@ -559,7 +564,7 @@ fn a_pinned_version_becomes_bin_omp_where_nothing_is_managed() {
 	let root = Root::at(&OMP, tmp.path().join("omp"), tmp.path());
 	let pinned = build(3, 1536);
 	stub.publish_version("18.9.4", &pinned);
-	let file = pin(&root, &stub.base, update::target(), "18.9.4", &|_| false).expect("pin");
+	let file = pin(&root, &stub.base, service::target(), "18.9.4", &|_| false).expect("pin");
 	assert_eq!(fs::read(root.current()).expect("bin/omp"), pinned);
 	assert_eq!(fs::canonicalize(root.current()).ok(), fs::canonicalize(&file).ok());
 	assert!(root.dir().join("manager.json").is_file());
@@ -583,11 +588,11 @@ fn a_pinned_version_without_a_build_fails_and_changes_nothing() {
 	let tmp = tempfile::tempdir().expect("tmp");
 	let root = Root::at(&OMP, tmp.path().join("omp"), tmp.path());
 	let error =
-		pin(&root, &stub.base, update::target(), "18.9.4", &|_| false).expect_err("no build");
+		pin(&root, &stub.base, service::target(), "18.9.4", &|_| false).expect_err("no build");
 	assert!(error.contains("18.9.4"), "{error}");
 	assert!(!root.current().exists());
 	assert_eq!(root.load(), State::default());
-	assert!(pin(&root, &stub.base, update::target(), "../18", &|_| false).is_err());
+	assert!(pin(&root, &stub.base, service::target(), "../18", &|_| false).is_err());
 }
 
 #[test]
@@ -611,7 +616,7 @@ fn nothing_published_is_a_state_not_a_failure() {
 	let stub = Stub::start();
 	let (_tmp, root) = managed();
 	stub.route(&latest_path(), 404, br#"{"error":"no_build"}"#.to_vec());
-	assert_eq!(latest(&OMP, &stub.base, update::target(), None), Ok(None));
+	assert_eq!(latest(&OMP, &stub.base, service::target(), None), Ok(None));
 	check_once(&root, &stub).expect("no build is no failure");
 	let state = root.load();
 	assert!(state.no_build && state.managed && state.installed.is_none());
@@ -875,7 +880,7 @@ fn a_pending_patch_is_waited_for_then_downloaded_alone() {
 	let state = root.load();
 	let since = state.waiting.as_ref().expect("waiting").since;
 	assert!(state.due(state.checked, true, false), "a pending patch is checked for again");
-	assert_eq!(state.retry(), update::PATCH_RETRY);
+	assert_eq!(state.retry(account::now()), update::PATCH_RETRY);
 	assert_eq!(report(&root, &state, None, None, None).waiting.as_deref(), Some("18.10.0"));
 	// Asked again while pending: the wait keeps its start.
 	check_once(&root, &stub).expect("pending");
@@ -891,7 +896,7 @@ fn a_pending_patch_is_waited_for_then_downloaded_alone() {
 	let state = root.load();
 	assert_eq!(state.waiting, None);
 	assert!(!state.due(state.checked, true, false));
-	assert_eq!(state.retry(), RETRY);
+	assert_eq!(state.retry(account::now()), RETRY);
 }
 
 #[test]
@@ -1218,7 +1223,8 @@ fn a_takeover_waits_for_a_pending_patch_then_downloads_only_it() {
 	assert_eq!(stub.count("/files/omp"), 0, "the whole file waits");
 	let state = root.load();
 	assert_eq!(state.installed, None);
-	assert!(state.due(state.checked, true, false) && state.retry() == update::PATCH_RETRY);
+	assert!(state.due(state.checked, true, false));
+	assert_eq!(state.retry(account::now()), update::PATCH_RETRY);
 	let shown = report(&root, &state, None, None, None);
 	assert_eq!((shown.installed, shown.waiting.as_deref()), (None, Some("18.10.0")));
 	// The re-check finds the patch: only it is downloaded.
@@ -1394,7 +1400,7 @@ fn managed_ovnfs() -> (tempfile::TempDir, Root, String) {
 	let tmp = tempfile::tempdir().expect("tmp");
 	let root = Root::at(&OVNFS, tmp.path().join("ovnfs"), tmp.path());
 	root.update(|state| state.managed = true).expect("state");
-	(tmp, root, format!("/api/products/ovnfs/latest/{}", update::target()))
+	(tmp, root, format!("/api/products/ovnfs/latest/{}", service::target()))
 }
 
 /// `latest` (ovnfs's) answering `version`, `bytes` at `/files/<version>`.
@@ -1413,8 +1419,12 @@ fn ovnfs_installs_and_updates_from_its_own_product() {
 	check_once(&root, &stub).expect("install");
 	assert_eq!(
 		fs::read_link(root.dir().join("bin/ovnfs")).expect("link"),
-		Path::new("../versions/0.2.3")
+		Path::new("../versions/0.2.3/ovnfs")
 	);
+	// macOS names a process after its executable's real path.
+	let real = fs::canonicalize(root.current()).expect("real");
+	assert_eq!(real.file_name().expect("name"), "ovnfs");
+	assert_eq!(fs::metadata(&real).expect("meta").permissions().mode() & 0o777, 0o755);
 	assert_eq!(fs::read(root.current()).expect("bin/ovnfs"), first);
 	assert!(!root.dir().join("manager.json").exists(), "ovnfs reads no manager.json");
 	assert_eq!(stub.count(&latest_path()), 0, "omp's product is never asked");
@@ -1434,6 +1444,52 @@ fn ovnfs_installs_and_updates_from_its_own_product() {
 
 	stop(&root, NOWHERE).expect("stop");
 	assert!(!root.current().exists() && !root.load().managed);
+	let left = fs::read_dir(root.dir().join("versions"))
+		.expect("versions")
+		.count();
+	assert_eq!(left, 0, "every version's folder is gone");
+}
+
+#[test]
+fn an_ovnfs_installed_as_a_bare_file_stays_until_an_update() {
+	let stub = Stub::start();
+	let (_tmp, root, latest) = managed_ovnfs();
+	// What Tern 1.0.7 and older left: the executable named by its version.
+	let old = build(3, 2048);
+	let flat = root.dir().join("versions/0.2.3");
+	fs::create_dir_all(root.dir().join("versions")).expect("versions");
+	fs::create_dir_all(root.bin()).expect("bin");
+	fs::write(&flat, &old).expect("ovnfs");
+	symlink("../versions/0.2.3", root.current()).expect("bin/ovnfs");
+	root
+		.update(|state| {
+			state.installed =
+				Some(Installed { version: String::from("0.2.3"), sha256: sha(&old), via: None });
+		})
+		.expect("state");
+	publish_ovnfs(&stub, &latest, "0.2.3", &old);
+	check_once(&root, &stub).expect("check");
+	assert_eq!(stub.count("/files/0.2.3"), 0, "that build isn't downloaded again");
+	assert_eq!(fs::read(&flat).expect("ovnfs"), old, "a daemon may run it: not moved");
+	// Its link gone, it is put back.
+	fs::remove_file(root.current()).expect("unlink");
+	check_once(&root, &stub).expect("check");
+	assert_eq!(fs::read(root.current()).expect("bin/ovnfs"), old);
+
+	let newer = build(4, 2048);
+	publish_ovnfs(&stub, &latest, "0.10.0", &newer);
+	check_once(&root, &stub).expect("update");
+	assert_eq!(
+		fs::canonicalize(root.current()).expect("real"),
+		fs::canonicalize(root.dir().join("versions/0.10.0/ovnfs")).expect("new")
+	);
+	assert_eq!(fs::read(root.current()).expect("bin/ovnfs"), newer);
+	// Pruned alike, unless something runs from them.
+	let ran = root.dir().join("versions/0.10.0");
+	prune(&root, 0, None, &|path| path == ran);
+	assert!(!flat.exists() && ran.join("ovnfs").is_file());
+	prune(&root, 0, None, &|_| false);
+	assert!(!ran.exists());
 }
 
 #[test]
@@ -1452,7 +1508,7 @@ fn a_first_ovnfs_install_copies_the_users_release_binary() {
 		Other { path: file.clone(), origin: Origin::Other, ahead: true, checkout: None };
 	let before = fingerprint(&file);
 	stub.route(
-		&format!("/api/products/ovnfs/versions/0.2.3/{}", update::target()),
+		&format!("/api/products/ovnfs/versions/0.2.3/{}", service::target()),
 		200,
 		answer("0.2.3", &bytes, &format!("{}/files/0.2.3", stub.base), ""),
 	);
@@ -1529,7 +1585,7 @@ fn engine_build(version: &str) -> Vec<u8> {
 /// `latest` answering ABKit `version` with `bytes` at `/files/abkit-<version>`.
 fn publish_abkit(stub: &Stub, version: &str, bytes: &[u8]) {
 	let file = format!("/files/abkit-{version}");
-	let latest = format!("/api/products/abkit/latest/{}", update::target());
+	let latest = format!("/api/products/abkit/latest/{}", service::target());
 	stub.route(&latest, 200, answer(version, bytes, &format!("{}{file}", stub.base), ""));
 	stub.route(&file, 200, bytes.to_vec());
 }
@@ -1643,7 +1699,7 @@ fn abkit_is_never_downgraded() {
 	let installed = engine_build("0.2.0");
 	publish_abkit(&stub, "0.2.0", &installed);
 	stub.route(
-		&format!("/api/products/abkit/versions/0.2.0/{}", update::target()),
+		&format!("/api/products/abkit/versions/0.2.0/{}", service::target()),
 		200,
 		answer("0.2.0", &installed, &format!("{}/files/abkit-0.2.0", stub.base), ""),
 	);
@@ -1664,7 +1720,7 @@ fn a_bad_abkit_build_is_refused_and_the_link_stays() {
 	let current = root.dir().join("versions/0.1.0");
 
 	// Its SHA-256 isn't what the build service says.
-	let latest = format!("/api/products/abkit/latest/{}", update::target());
+	let latest = format!("/api/products/abkit/latest/{}", service::target());
 	let served = engine_build("0.1.1");
 	let mut claimed = served.clone();
 	claimed[0] ^= 1;

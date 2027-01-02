@@ -31,6 +31,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use rustls::NamedGroup;
 use stencil_net::{
 	Interfaces, Network, NodeId, PathKind,
 	infra::Infra,
@@ -248,9 +249,10 @@ fn client_main(target: &str, punch: bool) -> ExitCode {
 				)
 				.collect();
 			let answer = runtime.block_on(udp(addr, trusted));
-			let id = known_id(&known, &spec, answer.as_ref().ok().map(String::as_str));
+			let presented = answer.as_ref().ok();
+			let id = known_id(&known, &spec, presented.map(|answer| answer.fingerprint.as_str()));
 			report.add(udp_check(&spec, addr, network, &answer, id.as_deref()));
-			answer.ok()
+			answer.ok().map(|answer| answer.fingerprint)
 		},
 		(None, None) => {
 			report.add(Check::skip("udp", stencil_i18n::tr!("daemon.remote_doctor.no_address_try")));
@@ -459,32 +461,57 @@ fn no_keys(network: Option<Network>) -> Check {
 	}
 }
 
-/// Asks `addr` for a QUIC handshake: the key it presents (its fingerprint)
-/// proves UDP gets there and back. Nothing past the TLS handshake is sent;
-/// a key in `trusted` (pinned, or vouched for) completes it, so the
-/// connection closes as any other does, and any other key aborts it.
-async fn udp(addr: SocketAddr, trusted: Vec<String>) -> Result<String, String> {
+/// What a host answered [`udp`].
+struct Answer {
+	/// The fingerprint of the key it presented.
+	fingerprint:  String,
+	/// The key exchange the handshake agreed on.
+	key_exchange: Option<NamedGroup>,
+}
+
+/// The protocol of a connection as a check names it: QUIC, with the key
+/// exchange its handshake agreed on.
+fn protocol(key_exchange: Option<NamedGroup>) -> String {
+	match key_exchange.and_then(|group| group.as_str()) {
+		Some(name) => format!("QUIC, {name}"),
+		None => String::from("QUIC"),
+	}
+}
+
+/// Asks `addr` for a QUIC handshake: the key it presents proves UDP gets
+/// there and back. Nothing past the TLS handshake is sent; a key in
+/// `trusted` (pinned, or vouched for) completes it, so the connection closes
+/// as any other does, and any other key aborts it.
+async fn udp(addr: SocketAddr, trusted: Vec<String>) -> Result<Answer, String> {
 	let endpoint = stencil_net::probe::endpoint(addr).map_err(|e| e.to_string())?;
 	let seen = Arc::new(Mutex::new(None));
 	let config =
 		tls::client_config(trusted.clone(), Arc::clone(&seen), &profile::tls(UDP_TIMEOUT, true))
 			.map_err(|e| e.to_string())?;
-	let connecting = endpoint
+	let mut connecting = endpoint
 		.connect_with(config, addr, "tern")
 		.map_err(|e| e.to_string())?;
-	let outcome = tokio::time::timeout(UDP_TIMEOUT, connecting).await;
+	let handshake = async {
+		let agreed = stencil_net::probe::key_exchange(&mut connecting).await;
+		(agreed, connecting.await)
+	};
+	let (key_exchange, outcome) = match tokio::time::timeout(UDP_TIMEOUT, handshake).await {
+		Ok((agreed, outcome)) => (agreed, Ok(outcome)),
+		Err(late) => (None, Err(late)),
+	};
 	if let Ok(Ok(conn)) = &outcome {
 		conn.close(0u32.into(), b"doctor");
 	}
 	let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
 	let presented = seen.lock().take();
+	let answer = |fingerprint| Ok(Answer { fingerprint, key_exchange });
 	match (presented, outcome) {
 		// A new key its pinned old one vouched for answers as the pinned
 		// one: the next connection moves the pin to it.
 		(Some(Presented { alias: Some(alias), .. }), _) if trusted.contains(&alias.fingerprint()) => {
-			Ok(alias.fingerprint())
+			answer(alias.fingerprint())
 		},
-		(Some(presented), _) => Ok(presented.fingerprint),
+		(Some(presented), _) => answer(presented.fingerprint),
 		(None, Err(_)) => Err(String::from("timeout")),
 		(None, Ok(Err(error))) => Err(error.to_string()),
 		(None, Ok(Ok(_))) => {
@@ -499,7 +526,7 @@ fn udp_check(
 	spec: &HostSpec,
 	addr: SocketAddr,
 	network: Option<Network>,
-	answer: &Result<String, String>,
+	answer: &Result<Answer, String>,
 	id: Option<&str>,
 ) -> Check {
 	let port = addr.port();
@@ -514,12 +541,13 @@ fn udp_check(
 			.into_owned(),
 	};
 	match answer {
-		Ok(_) => Check::ok(
+		Ok(answer) => Check::ok(
 			"udp",
 			stencil_i18n::tr!(
 				"daemon.remote_doctor.answers_udp_quic",
 				addr = stencil_i18n::Arg::display(&addr),
 				port = stencil_i18n::Arg::display(&port),
+				protocol = stencil_i18n::Arg::display(&protocol(answer.key_exchange)),
 			),
 		),
 		Err(why) if why == "timeout" && network == Some(Network::Mesh) => Check::fail(
@@ -580,6 +608,7 @@ fn known_id(known: &KnownHosts, spec: &HostSpec, seen: Option<&str>) -> Option<S
 /// linked to it. Either failing fails the run when the host is reached by
 /// endpoint id (`needed`), through the relay; else they warn. With
 /// `punch`, also probes every way of punching a direct path to the host.
+/// With the relay setting off, skips both without contacting it.
 fn relay_checks(
 	runtime: &tokio::runtime::Runtime,
 	id: Option<&str>,
@@ -587,6 +616,12 @@ fn relay_checks(
 	punch: bool,
 	report: &mut Report,
 ) {
+	if !super::relay::allowed() {
+		let why = stencil_i18n::tr!("daemon.remote_doctor.relay_off");
+		report.add(Check::skip("relay", why.clone()));
+		report.add(Check::skip("linked", why));
+		return;
+	}
 	let infra = super::relay::infra();
 	let probed = runtime.block_on(diag::probe_relay(&infra, RELAY_TIMEOUT));
 	report.add(relay_check(&infra, &probed, needed));
@@ -628,6 +663,14 @@ fn relay_checks(
 				.public_v4
 				.map_or_else(|| String::from("no public IPv4"), |ip| ip.to_string());
 			report.add(Check::ok("nat", format!("{} ({public})", info.nat)));
+		} else if let Some(public) = info.public_v4 {
+			report.add(Check::warn(
+				"nat",
+				stencil_i18n::tr!(
+					"daemon.remote_doctor.nat_single_server",
+					public = stencil_i18n::Arg::display(&public),
+				),
+			));
 		}
 	}
 	if punch {
@@ -854,25 +897,27 @@ fn host_key_check(spec: &HostSpec, known: &KnownHosts, seen: Option<&str>) -> Ch
 
 /// The direct check's line: what the authentication probe of a host
 /// reached through the relay saw of its connection's path after the login
-/// (`seen`), having waited up to `within`.
+/// (`seen`), having waited up to `within`, and the connection's protocol
+/// (the UDP check, which names it otherwise, is skipped for such a host).
 fn direct_check(seen: &client::PathSeen, within: Duration) -> Check {
+	let line = |path: &str| format!("{path} ({})", protocol(seen.key_exchange));
 	match (seen.at_login, seen.direct_after) {
 		(PathKind::Direct, _) => {
-			Check::ok("direct", stencil_i18n::tr!("daemon.remote_doctor.direct_path_start",))
+			Check::ok("direct", line(&stencil_i18n::tr!("daemon.remote_doctor.direct_path_start",)))
 		},
 		(PathKind::Relayed, Some(after)) => Check::ok(
 			"direct",
-			stencil_i18n::tr!(
+			line(&stencil_i18n::tr!(
 				"daemon.remote_doctor.moved_relay_direct_path_ms_after",
 				as_millis = stencil_i18n::Arg::display(&after.as_millis()),
-			),
+			)),
 		),
 		(PathKind::Relayed, None) => Check::warn(
 			"direct",
-			stencil_i18n::tr!(
+			line(&stencil_i18n::tr!(
 				"daemon.remote_doctor.still_relay_s_after_login",
 				as_secs = stencil_i18n::Arg::display(&within.as_secs()),
-			),
+			)),
 		)
 		.fix(DIRECT_HINT),
 	}
@@ -946,6 +991,8 @@ fn auth_failed(error: &ConnectError) -> Check {
 mod host {
 	#[cfg(unix)]
 	use std::process::{Command, Stdio};
+	#[cfg(target_os = "linux")]
+	use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
 	use std::{
 		path::{Path, PathBuf},
 		process::ExitCode,
@@ -962,7 +1009,10 @@ mod host {
 	#[cfg(windows)]
 	use crate::daemon::remote::control::{self, Found};
 	use crate::daemon::remote::{
-		DEFAULT_PORT, HOST_KEYS, access, install, relay::default_infra, serve,
+		DEFAULT_PORT, HOST_KEYS, access, install,
+		relay::{self, default_infra},
+		serve,
+		user_keys::UserKeys,
 	};
 	#[cfg(unix)]
 	use crate::daemon::remote::{
@@ -1061,13 +1111,13 @@ mod host {
 	struct Layout {
 		/// The `--user` service (else the system one).
 		#[cfg(unix)]
-		user:       bool,
+		user:  bool,
 		/// The user running this.
-		me:         Account,
+		me:    Account,
 		/// The host key's directory.
-		state:      Option<PathBuf>,
-		/// The user service's `authorized_keys`.
-		authorized: PathBuf,
+		state: Option<PathBuf>,
+		/// The keys that log in to the user service.
+		keys:  UserKeys,
 	}
 
 	/// `tern remote doctor --host …`.
@@ -1101,34 +1151,45 @@ mod host {
 		};
 		#[cfg(unix)]
 		let root = stencil_os::user::is_root();
-		// Root's own user service when it has one, else the system's; anyone
-		// else's unless only the system's is installed.
+		#[cfg(unix)]
+		let user_service = (args.user != Some(false)).then(|| service_state(true, &me));
+		// Prefer this account's service if installed; otherwise root checks
+		// the system service, and other users check it only if installed.
 		#[cfg(unix)]
 		let user = args.user.unwrap_or_else(|| {
 			args.authorized_keys.is_some()
-				|| if root {
-					unit_path(true, &me.home).exists()
-				} else {
-					!unit_path(false, &me.home).exists()
-				}
+				|| user_service.as_ref().is_some_and(|s| s.unit.is_some())
+				|| (!root && !unit_path(false, &me.home).exists())
 		});
 		// Windows has the user service alone (`parse` refused `--mode system`).
 		#[cfg(windows)]
 		let user = true;
-		let state = args
-			.state_dir
-			.clone()
-			.or_else(|| install::installed(user).and_then(|s| s.state_dir));
-		let authorized = args
-			.authorized_keys
-			.clone()
-			.unwrap_or_else(|| me.home.join(".ssh/authorized_keys"));
+		#[cfg(target_os = "linux")]
+		let active = user
+			&& user_service
+				.as_ref()
+				.is_some_and(|s| s.active || s.pid.is_some());
+		#[cfg(target_os = "linux")]
+		let running = active
+			.then(|| user_service.as_ref()?.pid.and_then(running_user_paths))
+			.flatten();
+		#[cfg(not(target_os = "linux"))]
+		let (active, running) = (false, None::<UserPaths>);
+		let inspect_login =
+			!active || running.is_some() || (args.authorized_keys.is_some() && args.access.is_some());
+		let paths = running.unwrap_or_else(|| UserPaths {
+			state: install::installed(user).and_then(|s| s.state_dir),
+			..UserPaths::default()
+		});
+		let state = serve::state_dir(user, args.state_dir.or(paths.state).as_deref());
+		let flag = args.authorized_keys.or(paths.keys);
+		let keys = UserKeys::new(flag.as_deref(), &me.home, state.as_deref());
 		let layout = Layout {
 			#[cfg(unix)]
 			user,
-			state: serve::state_dir(user, state.as_deref()),
+			state,
 			me,
-			authorized,
+			keys,
 		};
 		let mut report = Report::printing();
 		#[cfg(unix)]
@@ -1136,9 +1197,9 @@ mod host {
 		#[cfg(windows)]
 		report.add(user_mode_check(&layout.me));
 		let access = if user {
-			args.access.clone()
+			args.access.or(paths.access)
 		} else {
-			Some(args.access.clone().unwrap_or_else(|| {
+			Some(args.access.unwrap_or_else(|| {
 				layout
 					.state
 					.clone()
@@ -1150,19 +1211,41 @@ mod host {
 		if let (false, Some(state), Some(access)) = (user, &layout.state, &access) {
 			report.add(state_check(state, access));
 		}
-		let (check, policy) = policy_check(access.as_deref(), &layout.me.name);
-		report.add(check);
-		if let Some(policy) = &policy {
-			report.add(key_check(policy, &layout, args.key.as_deref(), args.target.as_deref()));
+		if inspect_login {
+			let (check, policy) = policy_check(access.as_deref(), &layout.me.name);
+			report.add(check);
+			if let Some(policy) = &policy {
+				report.add(key_check(policy, &layout, args.key.as_deref(), args.target.as_deref()));
+			}
+			if user && let Some(check) = paired_check(&layout.keys) {
+				report.add(check);
+			}
+		} else {
+			report.add(
+				Check::warn("key", "could not read the running Tern user service's arguments").fix(
+					"check systemctl --user status tern-remote for its authorized keys and access \
+					 policy",
+				),
+			);
 		}
 		report.add(match &layout.state {
 			Some(dir) => host_key_check(dir),
 			None => Check::fail("host key", "no state directory (no config directory)"),
 		});
 		let port = args.port.unwrap_or(DEFAULT_PORT);
+		#[cfg(target_os = "linux")]
+		let mut pid = None;
 		#[cfg(unix)]
 		{
-			let service = service_state(user, &layout.me);
+			let service = if user {
+				user_service.unwrap_or_default()
+			} else {
+				service_state(false, &layout.me)
+			};
+			#[cfg(target_os = "linux")]
+			{
+				pid = service.pid;
+			}
 			report.add(service_check(&service, user));
 			report.add(port_check(port, &service, user));
 			if !user {
@@ -1178,8 +1261,76 @@ mod host {
 			report.add(service_check(&service));
 			report.add(port_check(port, &service));
 		}
-		host_relay(&mut report);
+		#[cfg_attr(
+			not(target_os = "linux"),
+			expect(unused_mut, reason = "Linux alone reads it anew")
+		)]
+		let mut service = install::installed(user).unwrap_or_default();
+		// The running service's arguments, where they can be read, are the
+		// ones in effect: a systemd drop-in replaces the file's.
+		#[cfg(target_os = "linux")]
+		if let Some((relay, ca)) = pid.and_then(running_relay) {
+			(service.relay, service.relay_ca) = (relay, ca);
+		}
+		host_relay(user, &service, &mut report);
 		report.exit()
+	}
+
+	/// File arguments of a running Linux user service.
+	#[derive(Default)]
+	struct UserPaths {
+		/// The `--authorized-keys` override.
+		keys:   Option<PathBuf>,
+		/// The `--access` override.
+		access: Option<PathBuf>,
+		/// The `--state-dir` override.
+		state:  Option<PathBuf>,
+	}
+
+	/// Reads the same resolved service arguments as SSH setup.
+	#[cfg(target_os = "linux")]
+	fn running_user_paths(pid: u32) -> Option<UserPaths> {
+		let script = concat!(include_str!("user_service_paths.sh"), "\nuser_service_paths \"$1\"");
+		let output = Command::new("sh")
+			.args(["-c", script, "sh", &pid.to_string()])
+			.stdin(Stdio::null())
+			.stderr(Stdio::null())
+			.output()
+			.ok()?;
+		if !output.status.success() {
+			return None;
+		}
+		let mut fields = output.stdout.strip_suffix(&[0])?.split(|&byte| byte == 0);
+		let mut path = || {
+			fields
+				.next()
+				.map(|bytes| (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes))))
+		};
+		Some(UserPaths { keys: path()?, access: path()?, state: path()? })
+	}
+
+	/// The `--relay` and `--relay-ca` of the running Linux service whose main
+	/// process is `pid` (`None`: its arguments cannot be read).
+	#[cfg(target_os = "linux")]
+	fn running_relay(pid: u32) -> Option<(Option<String>, Option<PathBuf>)> {
+		let script =
+			concat!(include_str!("user_service_paths.sh"), "\nuser_service_paths \"$1\" relay");
+		let output = Command::new("sh")
+			.args(["-c", script, "sh", &pid.to_string()])
+			.stdin(Stdio::null())
+			.stderr(Stdio::null())
+			.output()
+			.ok()?;
+		if !output.status.success() {
+			return None;
+		}
+		let mut fields = output.stdout.strip_suffix(&[0])?.split(|&byte| byte == 0);
+		let relay = String::from_utf8(fields.next()?.to_vec()).ok()?;
+		let ca = fields.next()?;
+		Some((
+			(!relay.is_empty()).then_some(relay),
+			(!ca.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(ca))),
+		))
 	}
 
 	/// Which service is checked.
@@ -1295,7 +1446,7 @@ mod host {
 				stencil_i18n::tr!("daemon.remote_doctor.pass_key_sha256_follow_one_key",),
 			);
 		};
-		user_key_check(policy, &layout.me, &layout.authorized, key, target)
+		user_key_check(policy, &layout.me, &layout.keys, key, target)
 	}
 
 	/// Whether `key` (a fingerprint or public key) may act as `target` (the
@@ -1314,7 +1465,7 @@ mod host {
 			);
 		};
 		if layout.user {
-			return user_key_check(policy, &layout.me, &layout.authorized, key, target);
+			return user_key_check(policy, &layout.me, &layout.keys, key, target);
 		}
 		let Some(check) = serve::check_keys(policy, target, &[key.to_owned()])
 			.into_iter()
@@ -1375,11 +1526,39 @@ mod host {
 		}
 	}
 
+	/// What is wrong with the paired devices' `keys`, if anything: their file
+	/// does not count, or an older Tern left some where SSH takes them too.
+	fn paired_check(keys: &UserKeys) -> Option<Check> {
+		if let Err(error) = keys.paired() {
+			return Some(
+				Check::fail("paired", format!("the paired devices' keys do not count: {error}")).fix(
+					"make it a regular file of yours, under 1 MiB and with no other hard link, that \
+					 nobody else can write",
+				),
+			);
+		}
+		let over_ssh = keys.over_ssh();
+		let authorized = keys.authorized.display();
+		(over_ssh > 0).then(|| {
+			Check::warn(
+				"paired",
+				format!(
+					"an SSH server here also takes the keys of devices paired by an older Tern: \
+					 {over_ssh} in {authorized}"
+				),
+			)
+			.fix(format!(
+				"delete the lines ending in `tern-paired` and a date from {authorized}, then pair \
+				 each device again (tern remote pair)"
+			))
+		})
+	}
+
 	/// [`key_check`] for the user service: it serves `me` only.
 	fn user_key_check(
 		policy: &Policy,
 		me: &Account,
-		authorized: &Path,
+		keys: &UserKeys,
 		key: &str,
 		target: Option<&str>,
 	) -> Check {
@@ -1406,7 +1585,9 @@ mod host {
 		let privilege = Privilege::User;
 		let fingerprint = stencil_sshkey::PublicKey::from_openssh(key)
 			.map_or_else(|_| key.to_owned(), |k| proof::ssh::fingerprint(&k));
-		let listed = proof::ssh::authorized_keys(authorized)
+		let authorized = &keys.authorized;
+		let listed = keys
+			.entries()
 			.iter()
 			.any(|entry| proof::ssh::fingerprint(&entry.key) == fingerprint);
 		if !policy.allows(Method::SshKey, &fingerprint, &me.name, privilege) {
@@ -1739,7 +1920,7 @@ mod host {
 	fn service_state(user: bool, me: &Account) -> Service {
 		let unit = unit_path(user, &me.home);
 		let mut service = Service { unit: unit.exists().then_some(unit), ..Service::default() };
-		if service.unit.is_none() {
+		if cfg!(target_os = "macos") && service.unit.is_none() {
 			return service;
 		}
 		let (output, state_key, pid_key, separator) = if cfg!(target_os = "macos") {
@@ -1748,9 +1929,23 @@ mod host {
 			let mut command = Command::new("systemctl");
 			if user {
 				command.arg("--user");
+				let runtime = Path::new("/run/user").join(me.uid.to_string());
+				if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) && runtime.is_dir()
+				{
+					command.env("XDG_RUNTIME_DIR", runtime);
+				}
 			}
 			let output = command
-				.args(["show", "-p", "ActiveState", "-p", "MainPID", SYSTEMD_UNIT])
+				.args([
+					"show",
+					"-p",
+					"ActiveState",
+					"-p",
+					"MainPID",
+					"-p",
+					"FragmentPath",
+					SYSTEMD_UNIT,
+				])
 				.stdin(Stdio::null())
 				.stderr(Stdio::null())
 				.output();
@@ -1768,6 +1963,8 @@ mod host {
 				service.state = Some(value.to_owned());
 			} else if key == pid_key && service.pid.is_none() {
 				service.pid = value.parse().ok().filter(|&pid| pid != 0);
+			} else if key == "FragmentPath" && !value.is_empty() {
+				service.unit = Some(PathBuf::from(value));
 			}
 		}
 		service
@@ -1831,9 +2028,10 @@ mod host {
 			.unwrap_or("unknown to the service manager");
 		let fix = match (cfg!(target_os = "macos"), user) {
 			(true, false) => format!(
-				"sudo launchctl bootstrap system {}; its log: /var/log/tern-remote.log or `log show \
+				"sudo launchctl bootstrap system {}; its log: {}/tern-remote.log or `log show \
 				 --predicate 'process == \"tern\"' --last 10m`",
-				unit.display()
+				unit.display(),
+				super::super::MACOS_SYSTEM_LOG_DIR,
 			),
 			(true, true) => String::from("tern remote install --user --start"),
 			(false, false) => format!(
@@ -2057,9 +2255,24 @@ mod host {
 		}
 	}
 
-	/// Stencil's relay, which clients reach this host by endpoint id
-	/// through: unreachable from here, it fails the run.
-	fn host_relay(report: &mut Report) {
+	/// The relay `service` (the user's own when `user`) links to by its
+	/// `--relay`, which clients reach this host by endpoint id through:
+	/// unreachable from here, it fails the run. Skipped when the user's own
+	/// service is off it by their setting, or it links to none.
+	fn host_relay(user: bool, service: &install::Installed, report: &mut Report) {
+		if user && !relay::allowed() {
+			report.add(Check::skip("relay", stencil_i18n::tr!("daemon.remote_doctor.relay_off")));
+			return;
+		}
+		let infra = match &service.relay {
+			Some(asked) => relay::of_installed(asked, service.relay_ca.as_deref()),
+			None if user => relay::infra(),
+			None => default_infra(),
+		};
+		if infra.relay.is_none() {
+			report.add(Check::skip("relay", stencil_i18n::tr!("daemon.remote_doctor.no_relay")));
+			return;
+		}
 		let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
 			.enable_all()
 			.build()
@@ -2067,7 +2280,6 @@ mod host {
 			report.add(Check::fail("relay", stencil_i18n::tr!("daemon.remote_doctor.start_runtime")));
 			return;
 		};
-		let infra = default_infra();
 		let probed = runtime.block_on(diag::probe_relay(&infra, RELAY_TIMEOUT));
 		report.add(relay_check(&infra, &probed, true));
 	}
@@ -2079,6 +2291,76 @@ mod host {
 		use stencil_net::relay::RelayError;
 
 		use super::*;
+		use crate::daemon::remote::user_keys::PAIRED;
+
+		/// `doctor --host` probes the relay the installed service's
+		/// `--relay` names, not Stencil's, and none for `none` or a user's
+		/// service whose setting is off.
+		// The loopback relay is a dev dependency on Unix alone.
+		#[cfg(unix)]
+		#[test]
+		fn the_host_check_goes_by_the_services_relay() {
+			let dir = tempfile::tempdir().expect("tmp");
+			crate::daemon::remote::use_settings(dir.path());
+			let serving = tokio::runtime::Runtime::new().expect("runtime");
+			let relay = serving
+				.block_on(stencil_net::testing::relay::LoopbackRelay::start())
+				.expect("the relay starts");
+			let url = relay.url().to_string();
+			let checked = |user, asked: &str| {
+				let service =
+					install::Installed { relay: Some(asked.to_owned()), ..Default::default() };
+				let mut report = Report::default();
+				host_relay(user, &service, &mut report);
+				report.checks
+			};
+			// What the check says once it reached the loopback relay.
+			let reached = |checks: &[Check]| {
+				matches!(checks, [check] if check.status == super::super::Status::Ok
+					&& check.detail.contains(url.trim_end_matches('/')))
+			};
+
+			for user in [false, true] {
+				assert_eq!(checked(user, "none"), [Check::skip("relay", "no relay")]);
+			}
+			let probed = checked(true, &url);
+			assert!(reached(&probed), "{probed:?}");
+			std::fs::write(dir.path().join("settings.json"), r#"{"relay":false}"#).expect("settings");
+			assert_eq!(checked(true, &url), [Check::skip("relay", "off in settings")]);
+			// The system service does not read the setting.
+			let probed = checked(false, &url);
+			assert!(reached(&probed), "{probed:?}");
+		}
+
+		/// A relay with a certificate of its own is trusted as the service
+		/// trusts it, by its `--relay-ca`.
+		#[cfg(unix)]
+		#[test]
+		fn the_host_check_trusts_the_services_relay_ca() {
+			use stencil_net::testing::relay::{Behaviour, LoopbackRelay, Stalls};
+
+			let dir = tempfile::tempdir().expect("tmp");
+			crate::daemon::remote::use_settings(dir.path());
+			let serving = tokio::runtime::Runtime::new().expect("runtime");
+			let relay = serving
+				.block_on(LoopbackRelay::with(Behaviour {
+					tls: Some(Stalls::default()),
+					..Behaviour::default()
+				}))
+				.expect("the relay starts");
+			let ca = dir.path().join("relay.der");
+			std::fs::write(&ca, relay.target().ca.expect("a certificate")).expect("written");
+			let checked = |relay_ca| {
+				let relay = Some(relay.url().to_string());
+				let service = install::Installed { relay, relay_ca, ..Default::default() };
+				let mut report = Report::default();
+				host_relay(false, &service, &mut report);
+				report.checks.pop().expect("a check")
+			};
+			assert_eq!(checked(None).status, super::super::Status::Fail);
+			let trusted = checked(Some(ca));
+			assert_eq!(trusted.status, super::super::Status::Ok, "{trusted}");
+		}
 
 		#[test]
 		fn a_policy_without_rules_fails_with_the_rule_to_add() {
@@ -2126,14 +2408,19 @@ mod host {
 			let (check, policy) = policy_check(Some(&path), "alice");
 			assert_eq!(check.status, super::super::Status::Ok, "{check}");
 			let policy = policy.expect("parsed");
-			let authorized = home.path().join(".ssh/authorized_keys");
+			let keys = UserKeys::new(None, home.path(), Some(home.path()));
+			let paired = stencil_sshkey::PrivateKey::ed25519("").expect("key");
+			assert!(keys.pair(paired.public(), "2026-10-12").expect("pairs"));
+			let paired = proof::ssh::fingerprint(paired.public());
 			let layout = Layout {
 				#[cfg(unix)]
 				user: true,
 				me,
 				state: None,
-				authorized,
+				keys,
 			};
+			let own = key_check(&Policy::own_keys("alice"), &layout, Some(&paired), None);
+			assert_eq!(own.status, super::super::Status::Ok, "a paired device: {own}");
 			for key in [FINGERPRINT, KEY] {
 				let check = key_check(&policy, &layout, Some(key), None);
 				assert_eq!(check.status, super::super::Status::Ok, "{check}");
@@ -2143,6 +2430,108 @@ mod host {
 			assert!(other.fix.is_some_and(|f| f.contains("[[allow]]")));
 			let elsewhere = key_check(&policy, &layout, Some(FINGERPRINT), Some("bob"));
 			assert_eq!(elsewhere.status, super::super::Status::Fail, "the user service serves alice");
+		}
+
+		/// The arguments a running service really has, the system one's too.
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn a_running_service_says_which_relay_it_was_given() {
+			let dir = tempfile::tempdir().expect("tmp");
+			std::fs::write(dir.path().join("remote"), "read hold\n").expect("process script");
+			let mut process = Command::new("sh")
+				.current_dir(dir.path())
+				.args(["remote", "serve", "--relay", "https://relay.example", "--relay-ca", "ca.pem"])
+				.stdin(Stdio::piped())
+				.spawn()
+				.expect("serve process");
+			let asked = running_relay(process.id());
+			drop(process.stdin.take());
+			process.wait().expect("close serve process");
+
+			let (relay, ca) = asked.expect("service arguments");
+			assert_eq!(relay.as_deref(), Some("https://relay.example"));
+			let cwd = std::fs::canonicalize(dir.path()).expect("cwd");
+			assert_eq!(ca, Some(cwd.join("ca.pem")));
+		}
+
+		#[cfg(target_os = "linux")]
+		#[test]
+		fn running_user_service_checks_its_own_keys_and_policy() {
+			const KEY: &str = "ssh-ed25519 \
+			                   AAAAC3NzaC1lZDI1NTE5AAAAICcZtpyVahl/EBPxdVwPFxaO/HWf/TT624WtcahU7mq3 \
+			                   doctor";
+			let dir = tempfile::tempdir().expect("tmp");
+			let home = dir.path();
+			std::fs::create_dir(home.join(".ssh")).expect("mkdir");
+			std::fs::write(home.join(".ssh/authorized_keys"), KEY).expect("default keys");
+			std::fs::write(home.join("service keys"), "").expect("service keys");
+			std::fs::write(home.join("remote"), "read hold\n").expect("process script");
+			std::fs::write(
+				home.join("local policy"),
+				"[[allow]]\nmethod = \"ssh-key\"\nidentity = \"*\"\nusers = [\"alice\"]\n",
+			)
+			.expect("policy");
+			let mut process = Command::new("sh")
+				.current_dir(home)
+				.args([
+					"remote",
+					"serve",
+					"--user",
+					"--authorized-keys",
+					"service keys",
+					"--access",
+					"local policy",
+				])
+				.stdin(Stdio::piped())
+				.spawn()
+				.expect("serve process");
+			let paths = running_user_paths(process.id()).expect("service arguments");
+			drop(process.stdin.take());
+			process.wait().expect("close serve process");
+
+			let me = Account {
+				name:  String::from("alice"),
+				uid:   501,
+				gid:   20,
+				home:  home.to_path_buf(),
+				shell: None,
+			};
+			let access = paths.access.expect("service policy");
+			let (_, policy) = policy_check(Some(&access), &me.name);
+			let policy = policy.expect("parsed policy");
+			let file = paths.keys.expect("service keys");
+			let keys = UserKeys::new(Some(&file), &me.home, None);
+			let missing = user_key_check(&policy, &me, &keys, KEY, None);
+			assert_eq!(missing.status, super::super::Status::Fail, "{missing}");
+			assert!(missing.fix.is_some_and(|fix| fix.contains("service keys")));
+			std::fs::write(&file, KEY).expect("list the device key");
+			let listed = user_key_check(&policy, &me, &keys, KEY, None);
+			assert_eq!(listed.status, super::super::Status::Ok, "{listed}");
+			std::fs::write(&access, "# no rules\n").expect("deny logins");
+			let (_, policy) = policy_check(Some(&access), &me.name);
+			let denied = user_key_check(&policy.expect("parsed policy"), &me, &keys, KEY, None);
+			assert_eq!(denied.status, super::super::Status::Fail, "{denied}");
+		}
+
+		#[test]
+		fn devices_an_older_tern_paired_are_a_warning_until_they_leave_authorized_keys() {
+			let home = tempfile::tempdir().expect("tmp");
+			let keys = UserKeys::new(None, home.path(), Some(home.path()));
+			let key = |comment: &str| {
+				let key = stencil_sshkey::PrivateKey::ed25519(comment).expect("key");
+				key.public().to_openssh() + "\n"
+			};
+			let own = key("me@laptop");
+			std::fs::create_dir(home.path().join(".ssh")).expect("mkdir");
+			std::fs::write(&keys.authorized, own.clone() + &key("tern-paired 2026-09-01"))
+				.expect("keys");
+			let check = paired_check(&keys).expect("a check");
+			assert_eq!(check.status, super::super::Status::Warn, "{check}");
+			std::fs::write(&keys.authorized, own).expect("keys");
+			assert!(paired_check(&keys).is_none());
+			std::fs::create_dir(home.path().join(PAIRED)).expect("mkdir");
+			let check = paired_check(&keys).expect("a check");
+			assert_eq!(check.status, super::super::Status::Fail, "{check}");
 		}
 
 		#[test]
@@ -2161,6 +2550,22 @@ mod host {
 			assert_eq!(check.status, super::super::Status::Fail, "{check}");
 			assert_eq!(check.fix.as_deref(), Some(diag::PROXY_HINT));
 		}
+
+		#[cfg(target_os = "macos")]
+		#[test]
+		fn stopped_macos_system_service_points_at_rotating_log() {
+			let service = Service {
+				unit:   Some(PathBuf::from("/Library/LaunchDaemons/so.stencil.tern.remote.plist")),
+				state:  Some(String::from("not loaded")),
+				active: false,
+				pid:    None,
+			};
+			let check = service_check(&service, false);
+			assert_eq!(check.status, super::super::Status::Fail, "{check}");
+			let fix = check.fix.as_deref().expect("fix");
+			assert!(fix.contains("/Library/Logs/Tern/tern-remote.log"), "{fix}");
+			assert!(!fix.contains("/var/log/tern-remote.log"), "{fix}");
+		}
 	}
 }
 
@@ -2170,23 +2575,55 @@ mod tests {
 
 	use super::{super::DEFAULT_PORT, *};
 
+	/// With the relay setting off the client's relay checks are skipped
+	/// without contacting it.
+	// The loopback relay is a dev dependency on Unix alone.
+	#[cfg(unix)]
+	#[test]
+	fn the_relay_is_not_contacted_while_the_setting_is_off() {
+		let dir = tempfile::tempdir().expect("tmp");
+		std::fs::write(dir.path().join("settings.json"), r#"{"relay":false}"#).expect("settings");
+		super::super::use_settings(dir.path());
+		let serving = tokio::runtime::Runtime::new().expect("runtime");
+		let relay = serving
+			.block_on(stencil_net::testing::relay::LoopbackRelay::start())
+			.expect("the relay starts");
+		super::super::use_relay(relay.url().as_str(), None).expect("dials the loopback relay");
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("runtime");
+		let id = stencil_net::NodeId::from_seed(&[7; 32]).to_string();
+		let mut report = Report::default();
+		relay_checks(&runtime, Some(&id), true, false, &mut report);
+		let why = "off in settings";
+		assert_eq!(report.checks, [Check::skip("relay", why), Check::skip("linked", why)]);
+		assert_eq!(relay.accepted(), 0);
+	}
+
 	/// A connection that logged in on a direct path, or moved to one
 	/// within the wait, passes; one still on the relay warns (the session
 	/// works) with what usually keeps UDP out, and says how long it waited.
 	#[test]
 	fn the_direct_check_passes_a_move_and_warns_of_a_connection_left_on_the_relay() {
 		let wait = Duration::from_secs(7);
-		let direct =
-			client::PathSeen { at_login: PathKind::Direct, direct_after: Some(Duration::ZERO) };
-		assert_eq!(direct_check(&direct, wait).status, Status::Ok);
+		let direct = client::PathSeen {
+			at_login:     PathKind::Direct,
+			direct_after: Some(Duration::ZERO),
+			key_exchange: Some(NamedGroup::X25519MLKEM768),
+		};
+		let check = direct_check(&direct, wait);
+		assert_eq!(check.status, Status::Ok);
+		assert!(check.detail.contains("X25519MLKEM768"), "{check}");
 		let moved = client::PathSeen {
-			at_login:     PathKind::Relayed,
+			at_login: PathKind::Relayed,
 			direct_after: Some(Duration::from_millis(1240)),
+			..direct
 		};
 		let check = direct_check(&moved, wait);
 		assert_eq!(check.status, Status::Ok);
 		assert!(check.detail.contains("1240 ms"), "{check}");
-		let stayed = client::PathSeen { at_login: PathKind::Relayed, direct_after: None };
+		let stayed = client::PathSeen { direct_after: None, ..moved };
 		let check = direct_check(&stayed, wait);
 		assert_eq!(check.status, Status::Warn, "the relay carries the session: a warning");
 		assert!(check.detail.contains("still on the relay 7 s"), "{check}");

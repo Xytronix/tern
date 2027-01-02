@@ -39,40 +39,53 @@ enum Phase {
 #[derive(Debug)]
 struct Mirror {
 	/// Where it stands.
-	phase:  Phase,
+	phase:      Phase,
 	/// Sync cursor `(epoch, seq, numbering)` of this mirror; `None` until
 	/// synced or spawned in the current daemon run.
-	cursor: Option<SyncCursor>,
+	cursor:     Option<SyncCursor>,
 	/// The absolute line its next older scrollback page ends before.
-	before: u64,
+	before:     u64,
 	/// Older scrollback remains at the daemon.
-	more:   bool,
+	more:       bool,
 	/// Its first page is still to come without the view asking.
-	first:  bool,
+	first:      bool,
 	/// The view scrolled to the top of its scrollback: the next older page
 	/// is wanted.
-	wanted: bool,
-	/// The window holds a terminal for it (it started the pane, or the pane
-	/// was in sync once): after a reconnect it syncs again whether or not
-	/// the window ever said its order.
-	held:   bool,
+	wanted:     bool,
+	/// The window holds a terminal for it, or a screen that becomes one (it
+	/// started the pane, or the pane's screen came once): after a reconnect
+	/// it syncs again whether or not the window ever said its order.
+	held:       bool,
+	/// It is only an outline ([`stencil_term::Screen::outline`]): output
+	/// goes on reaching it, but drawing it takes a fresh screen.
+	outline:    bool,
 	/// Its pane sleeps ([`wire::Reply::Hibernated`]) and no live screen came
 	/// since: syncing it again waits until the window shows it.
-	asleep: bool,
+	asleep:     bool,
+	/// A [`Request::RestartPane`] of it is in flight on this connection:
+	/// what comes of that tells whether the daemon runs it, not the answer
+	/// to a sync asked for before.
+	restarting: bool,
+	/// Image blobs its screen asked for that have not come, each with the
+	/// connection asked ([`Pull::generation`]).
+	blobs:      Vec<(u64, String)>,
 }
 
 impl Mirror {
 	/// A mirror with nothing in it yet.
 	const fn due() -> Self {
 		Self {
-			phase:  Phase::Due,
-			cursor: None,
-			before: 0,
-			more:   false,
-			first:  false,
-			wanted: false,
-			held:   false,
-			asleep: false,
+			phase:      Phase::Due,
+			cursor:     None,
+			before:     0,
+			more:       false,
+			first:      false,
+			wanted:     false,
+			held:       false,
+			outline:    false,
+			asleep:     false,
+			restarting: false,
+			blobs:      Vec::new(),
 		}
 	}
 }
@@ -102,6 +115,9 @@ pub(super) struct Pull {
 	/// An explicit request for all screens in the daemon's order. A window
 	/// with a layout instead names every pane it can actually consume.
 	all:        bool,
+	/// The panes the window needs whole, the others' mirrors being outlines
+	/// ([`stencil_term::Screen::outline`]); `None`: it needs every one.
+	whole:      Option<Vec<u64>>,
 	/// What the last [`Request::Shown`] on this connection said.
 	told:       Option<Vec<u64>>,
 	/// The scrollback page in flight: its pane and the request's name
@@ -121,6 +137,9 @@ impl Pull {
 	/// window shows.
 	pub(super) fn welcomed(&mut self, version: u32, out: &mut Vec<Request>) {
 		self.on = version >= wire::PULL_LEVEL;
+		if version < wire::SURFACE_CHUNKS_LEVEL {
+			self.whole = None;
+		}
 		self.restart();
 		self.live = true;
 		self.tell_shown(out);
@@ -153,6 +172,7 @@ impl Pull {
 		for mirror in self.mirrors.values_mut() {
 			mirror.phase = Phase::Due;
 			mirror.wanted = false;
+			mirror.restarting = false;
 		}
 	}
 
@@ -162,19 +182,16 @@ impl Pull {
 			return;
 		}
 		// One this connection synced already (the window just started it)
-		// stays.
-		self
-			.mirrors
-			.retain(|pane, m| panes.contains(pane) || m.phase == Phase::Synced);
-		for (&pane, _) in self
-			.mirrors
-			.iter()
-			.filter(|(_, m)| m.phase == Phase::Synced)
-		{
-			if !panes.contains(&pane) {
-				panes.push(pane);
+		// stays. So does one whose screen the window holds: the list alone
+		// does not end it (its start may still be on its way), the answer to
+		// its sync does ([`Self::synced`]'s `gone`).
+		self.mirrors.retain(|pane, m| {
+			let kept = m.phase == Phase::Synced || m.held || m.asleep;
+			if kept && !panes.contains(pane) {
+				panes.push(*pane);
 			}
-		}
+			kept || panes.contains(pane)
+		});
 		for &pane in &panes {
 			let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
 			if mirror.phase == Phase::Synced {
@@ -210,16 +227,84 @@ impl Pull {
 	}
 
 	/// Pane `pane`'s screen came. One from a daemon that pushes puts its
-	/// mirror in sync; a pulled one's [`wire::Reply::Synced`] follows.
-	pub(super) fn snapshot(&mut self, pane: u64) {
+	/// mirror in sync; a pulled one's [`wire::Reply::Synced`] follows. True
+	/// when the window needs only its outline.
+	#[must_use]
+	pub(super) fn snapshot(&mut self, pane: u64) -> bool {
 		if !self.on {
 			self.mirrors.entry(pane).or_insert_with(Mirror::due).phase = Phase::Synced;
-			return;
+			return false;
 		}
 		self.drop_page(pane);
+		let outline = !self.needs_whole(pane);
+		let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
+		// A live screen: the pane is awake again, and asks for its images.
+		mirror.asleep = false;
+		mirror.held = true;
+		mirror.outline = outline;
+		mirror.blobs.clear();
+		outline
+	}
+
+	/// Whether the window needs pane `pane`'s whole screen.
+	fn needs_whole(&self, pane: u64) -> bool {
+		self
+			.whole
+			.as_ref()
+			.is_none_or(|whole| whole.contains(&pane))
+	}
+
+	/// Whether pane `pane`'s mirror may be cut down to its outline: it is
+	/// whole, the window does not need it so, its daemon sends screens when
+	/// asked, and none is on its way.
+	pub(super) fn can_outline(&self, pane: u64) -> bool {
+		self.on
+			&& !self.needs_whole(pane)
+			&& self
+				.mirrors
+				.get(&pane)
+				.is_some_and(|m| !m.outline && !m.asleep && m.phase != Phase::Asked)
+	}
+
+	/// Pane `pane`'s mirror was cut down to its outline
+	/// ([`Self::can_outline`]): no scrollback is due for it.
+	pub(super) fn outlined(&mut self, pane: u64, out: &mut Vec<Request>) {
 		if let Some(mirror) = self.mirrors.get_mut(&pane) {
-			// A live screen: the pane is awake again.
-			mirror.asleep = false;
+			mirror.outline = true;
+			mirror.blobs.clear();
+			self.drop_page(pane);
+			self.pump(out);
+		}
+	}
+
+	/// Pane `pane`'s screen lacks image blobs `ids`.
+	pub(super) fn want_blobs(&mut self, pane: u64, ids: Vec<String>, out: &mut Vec<Request>) {
+		if let Some(mirror) = self.mirrors.get_mut(&pane) {
+			let asked = ids.iter().map(|id| (self.generation, id.clone()));
+			mirror.blobs.extend(asked);
+		}
+		out.push(Request::Blobs { pane, ids });
+	}
+
+	/// Image blob `id` came for pane `pane`.
+	pub(super) fn blob(&mut self, pane: u64, id: &str) {
+		if let Some(mirror) = self.mirrors.get_mut(&pane) {
+			mirror.blobs.retain(|(_, wanted)| wanted != id);
+		}
+	}
+
+	/// Pane `pane` keeps the screen it had: image blobs that one asked an
+	/// earlier connection for, and never got, are asked of this one.
+	pub(super) fn kept(&mut self, pane: u64, out: &mut Vec<Request>) {
+		let Some(mirror) = self.mirrors.get_mut(&pane) else {
+			return;
+		};
+		let lost = mirror
+			.blobs
+			.extract_if(.., |(asked, _)| *asked != self.generation);
+		let ids: Vec<String> = lost.map(|(_, id)| id).collect();
+		if !ids.is_empty() {
+			self.want_blobs(pane, ids, out);
 		}
 	}
 
@@ -241,21 +326,36 @@ impl Pull {
 			self.panes.push(pane);
 		}
 		// Neither the cursor nor outstanding scrollback pages from the
-		// retired live terminal can be used with a frozen screen.
-		self
-			.mirrors
-			.insert(pane, Mirror { phase: Phase::Synced, asleep: true, ..Mirror::due() });
+		// retired live terminal can be used with a frozen screen. The window
+		// may keep the one it has, and what that asked for ([`Self::kept`]).
+		let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
+		let blobs = std::mem::take(&mut mirror.blobs);
+		*mirror = Mirror { phase: Phase::Synced, asleep: true, blobs, ..Mirror::due() };
 		if self.page.take_if(|(of, _)| *of == pane).is_some() {
 			// No history reply is due to release the one shared page slot.
 			self.pump(out);
 		}
 	}
 
-	/// Clears pane `pane`'s live sync cursor so a reconnect asks for a fresh
-	/// snapshot rather than replaying against a discarded inbox.
-	pub(super) fn invalidate(&mut self, pane: u64) {
+	/// The window asks the daemon to restart pane `pane`: its screen comes
+	/// with the new program, or [`Self::restart_failed`] says that none does.
+	/// A reconnect asks for a fresh snapshot rather than replaying against a
+	/// discarded inbox.
+	pub(super) fn restarting(&mut self, pane: u64) {
+		let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
+		mirror.cursor = None;
+		mirror.held = true;
+		mirror.restarting = true;
+		if self.on && !self.panes.contains(&pane) {
+			self.panes.push(pane);
+		}
+	}
+
+	/// The daemon could not restart pane `pane`: one not in sync is asked for
+	/// again with the next [`Self::pump`].
+	pub(super) fn restart_failed(&mut self, pane: u64) {
 		if let Some(mirror) = self.mirrors.get_mut(&pane) {
-			mirror.cursor = None;
+			mirror.restarting = false;
 		}
 	}
 
@@ -279,14 +379,25 @@ impl Pull {
 		self.pump(out);
 	}
 
+	/// A new sleeping screen asks for its own images. The daemon never
+	/// answers requests for blobs it no longer has.
+	pub(super) fn replace_cold_screen(&mut self, pane: u64) {
+		if let Some(mirror) = self.mirrors.get_mut(&pane)
+			&& mirror.asleep
+		{
+			mirror.blobs.clear();
+		}
+	}
+
 	/// The window dropped sleeping pane `pane`'s mirror: it is synced afresh
 	/// (no output to resume from) once the window shows the pane again.
 	pub(super) fn evict_hibernated(&mut self, pane: u64) {
-		let Some(mirror) = self.mirrors.get_mut(&pane) else {
+		let Some(mirror) = self.mirrors.get_mut(&pane).filter(|m| m.asleep) else {
 			return;
 		};
-		// Leave a newer live mirror or a sync already in flight alone.
-		if mirror.asleep && mirror.phase == Phase::Synced {
+		mirror.blobs.clear();
+		// Leave a sync already in flight alone.
+		if mirror.phase == Phase::Synced {
 			mirror.phase = Phase::Due;
 		}
 	}
@@ -294,7 +405,8 @@ impl Pull {
 	/// Pane `pane` is in sync at output `seq` (`lines`: where its first
 	/// scrollback page ends, in the daemon's scrollback numbering
 	/// `numbering`; `replayed`: its mirror kept its screen, and its paging
-	/// goes on as it was), or `gone`.
+	/// goes on as it was), or `gone`. True when that ends a pane whose screen
+	/// the window holds: not one started again since it was asked for.
 	pub(super) fn synced(
 		&mut self,
 		pane: u64,
@@ -302,12 +414,21 @@ impl Pull {
 		replayed: bool,
 		gone: bool,
 		out: &mut Vec<Request>,
-	) {
+	) -> bool {
 		if !self.on {
-			return;
+			return false;
 		}
+		let mut ended = false;
 		if gone {
-			self.forget(pane);
+			match self.mirrors.get_mut(&pane) {
+				// Started since it was asked for.
+				Some(mirror) if mirror.phase == Phase::Synced => {},
+				Some(mirror) if mirror.restarting => mirror.phase = Phase::Due,
+				mirror => {
+					ended = mirror.is_some_and(|m| m.held || m.asleep);
+					self.forget(pane);
+				},
+			}
 		} else {
 			if !self.panes.contains(&pane) {
 				// Another window started it.
@@ -315,6 +436,7 @@ impl Pull {
 			}
 			let epoch = self.epoch.unwrap_or(0);
 			let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
+			mirror.restarting = false;
 			// Hibernated already completed this sync without a live
 			// cursor. Record scrollback numbering so cold HistoryPage
 			// requests can run when lines > 0; reconnect still sends
@@ -329,13 +451,14 @@ impl Pull {
 					self.drop_page(pane);
 				}
 				self.pump(out);
-				return;
+				return false;
 			}
 			mirror.phase = Phase::Synced;
 			mirror.held = true;
 			if replayed {
 				let prev_numbering = mirror.cursor.map_or(0, |c| c.numbering);
 				mirror.cursor = Some(SyncCursor::new(epoch, seq, prev_numbering));
+				self.kept(pane, out);
 			} else {
 				// A fresh screen: its scrollback starts over, and a page in
 				// flight is not coming (the daemon renumbered the scrollback
@@ -349,6 +472,7 @@ impl Pull {
 			}
 		}
 		self.pump(out);
+		ended
 	}
 
 	/// Pane `pane`'s scrollback page came, answering `request`: older lines
@@ -367,7 +491,9 @@ impl Pull {
 		more: bool,
 		out: &mut Vec<Request>,
 	) -> bool {
-		if request != 0 && self.page != Some((pane, request)) {
+		if (request != 0 && self.page != Some((pane, request)))
+			|| self.mirrors.get(&pane).is_some_and(|m| m.outline)
+		{
 			return false;
 		}
 		if !self.on || self.page.is_none_or(|(of, _)| of != pane) {
@@ -407,18 +533,24 @@ impl Pull {
 	}
 
 	/// The window wants the panes' screens in `order`, the first `shown`
-	/// on screen.
+	/// on screen, and needs only those of `whole` whole (`None`: all).
 	pub(super) fn prioritize(
 		&mut self,
 		order: &[u64],
 		shown: usize,
 		all: bool,
+		whole: Option<&[u64]>,
 		out: &mut Vec<Request>,
 	) {
 		let shown = shown.min(order.len());
-		if self.all == all && self.order == order && self.shown == shown {
+		if self.all == all
+			&& self.order == order
+			&& self.shown == shown
+			&& self.whole.as_deref() == whole
+		{
 			return;
 		}
+		self.whole = whole.map(<[u64]>::to_vec);
 		self.all = all;
 		self.order.clear();
 		self.order.extend_from_slice(order);
@@ -453,6 +585,13 @@ impl Pull {
 	/// The daemon run the last list of panes came from.
 	pub(super) const fn epoch(&self) -> Option<u64> {
 		self.epoch
+	}
+
+	/// Whether the daemon listed the panes it runs on this connection, and
+	/// pane `pane` is none of them.
+	#[cfg(native)]
+	pub(super) fn lacks(&self, pane: u64) -> bool {
+		self.on && self.listed && !self.panes.contains(&pane)
 	}
 
 	/// Pane `pane`'s mirror is current.
@@ -505,6 +644,18 @@ impl Pull {
 		let Some(epoch) = self.epoch.filter(|_| self.on && self.listed) else {
 			return;
 		};
+		// An outline the window needs whole now, also one whose sync was
+		// under way as it came to: no replay fills it in.
+		let whole = self.whole.as_deref();
+		for (pane, mirror) in &mut self.mirrors {
+			if mirror.outline
+				&& mirror.phase != Phase::Asked
+				&& whole.is_none_or(|whole| whole.contains(pane))
+			{
+				mirror.phase = Phase::Due;
+				mirror.cursor = None;
+			}
+		}
 		let on_screen = &self.order[..self.shown];
 		let asked = self
 			.mirrors
@@ -515,10 +666,9 @@ impl Pull {
 			let due: Vec<u64> = self
 				.queue()
 				.filter(|p| {
-					self
-						.mirrors
-						.get(p)
-						.is_some_and(|m| m.phase == Phase::Due && (!m.asleep || on_screen.contains(p)))
+					self.mirrors.get(p).is_some_and(|m| {
+						m.phase == Phase::Due && !m.restarting && (!m.asleep || on_screen.contains(p))
+					})
 				})
 				.take(SYNCS - asked)
 				.collect();
@@ -540,8 +690,8 @@ impl Pull {
 		if self.page.is_some() {
 			return;
 		}
-		let first = |m: &Mirror| m.first && m.more;
-		let wanted = |m: &Mirror| m.wanted && m.more;
+		let first = |m: &Mirror| m.first && m.more && !m.outline;
+		let wanted = |m: &Mirror| m.wanted && m.more && !m.outline;
 		// Sleeping panes off screen wait to be shown, not for their pages.
 		let all_synced = self.queue().all(|p| {
 			self.synced_mirror(p).is_some() || self.mirrors.get(&p).is_some_and(|m| m.asleep)
@@ -590,6 +740,89 @@ impl Pull {
 mod tests {
 	use super::*;
 
+	/// Every pane syncs, but only those needed whole page their scrollback.
+	#[test]
+	fn outlines_sync_without_their_scrollback() {
+		let mut pull = Pull::default();
+		let mut out = Vec::new();
+		pull.welcomed(wire::SURFACE_CHUNKS_LEVEL, &mut out);
+		pull.listed(7, vec![1, 2, 3, 4], &mut out);
+		pull.prioritize(&[1, 2, 3, 4], 1, false, Some(&[1]), &mut out);
+		let (mut synced, mut paged) = (Vec::new(), Vec::new());
+		while let Some(request) = out.pop() {
+			match request {
+				Request::Sync { pane, .. } => {
+					synced.push(pane);
+					assert_eq!(pull.snapshot(pane), pane != 1);
+					pull.synced(pane, (5, 100, 1), false, false, &mut out);
+				},
+				Request::HistoryPage { pane, request, .. } => {
+					paged.push(pane);
+					assert!(pull.paged(pane, request, (0, 1), false, &mut out));
+				},
+				_ => {},
+			}
+		}
+		synced.sort_unstable();
+		assert_eq!((synced, paged), (vec![1, 2, 3, 4], vec![1]));
+	}
+
+	/// An outline needed whole takes a fresh screen, never a replay: also
+	/// when that comes up between its screen and its `Synced`, or while the
+	/// link is down. One that stays an outline resumes by replay.
+	#[test]
+	fn an_outline_needed_whole_takes_a_fresh_screen() {
+		let mut pull = Pull::default();
+		let mut out = Vec::new();
+		pull.welcomed(wire::SURFACE_CHUNKS_LEVEL, &mut out);
+		pull.listed(7, vec![1, 2], &mut out);
+		pull.prioritize(&[1, 2], 0, false, Some(&[]), &mut out);
+		assert!(pull.snapshot(1) && pull.snapshot(2));
+		pull.synced(2, (9, 0, 2), false, false, &mut out);
+		pull.prioritize(&[1, 2], 1, false, Some(&[1]), &mut out);
+		out.clear();
+		pull.synced(1, (23, 40, 2), false, false, &mut out);
+		let fresh = Request::Sync { pane: 1, epoch: 7, have: None };
+		assert_eq!(out, std::slice::from_ref(&fresh));
+		assert!(!pull.snapshot(1));
+		pull.synced(1, (25, 42, 2), false, false, &mut out);
+		assert!(matches!(out.last(), Some(Request::HistoryPage { pane: 1, request: 1, .. })));
+
+		assert!(!pull.can_outline(1), "it is needed whole");
+		pull.prioritize(&[1, 2], 0, false, Some(&[]), &mut out);
+		assert!(pull.can_outline(1));
+		pull.outlined(1, &mut out);
+		assert!(!pull.can_outline(1));
+		assert!(!pull.paged(1, 1, (0, 2), false, &mut out), "the page is of the whole screen");
+		pull.lost();
+		pull.prioritize(&[1, 2], 1, false, Some(&[1]), &mut out);
+		out.clear();
+		pull.welcomed(wire::SURFACE_CHUNKS_LEVEL, &mut out);
+		pull.listed(7, vec![1, 2], &mut out);
+		assert!(out.contains(&fresh));
+		assert!(out.contains(&Request::Sync { pane: 2, epoch: 7, have: Some(9) }));
+	}
+
+	/// A daemon whose live screens leave out a half received message, as the
+	/// host may run after a reconnect, sends every pane's whole: one asked for
+	/// again later could miss a frame.
+	#[test]
+	fn an_older_daemon_sends_no_outlines() {
+		let mut pull = Pull::default();
+		let mut out = Vec::new();
+		pull.welcomed(wire::SURFACE_CHUNKS_LEVEL, &mut out);
+		pull.listed(7, vec![1], &mut out);
+		pull.prioritize(&[1], 0, false, Some(&[]), &mut out);
+		assert!(pull.snapshot(1), "an outline is enough");
+		pull.lost();
+		out.clear();
+		pull.welcomed(wire::SURFACE_CHUNKS_LEVEL - 1, &mut out);
+		pull.listed(8, vec![1], &mut out);
+		assert!(out.contains(&Request::Sync { pane: 1, epoch: 8, have: None }));
+		assert!(!pull.snapshot(1), "its screen comes whole");
+		assert!(!pull.can_outline(1));
+	}
+
 	/// A window that never says its order (one running only its own panes,
 	/// as Tern's cloud jobs do) gets those back in sync after a reconnect;
 	/// panes it holds no mirror of wait for an order.
@@ -607,13 +840,96 @@ mod tests {
 		assert_eq!(out, [Request::Sync { pane: 2, epoch: 7, have: Some(0) }]);
 	}
 
+	/// A pane whose screen the window holds is not ended by a list without it:
+	/// it is asked for, and only the daemon's `gone` ends it. A sleeping one
+	/// out of sight waits to be shown. A daemon that pushes is asked nothing.
+	#[test]
+	fn a_list_without_a_held_pane_asks_for_it() {
+		let mut pull = Pull::default();
+		let mut out = Vec::new();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		pull.listed(7, vec![1, 2], &mut out);
+		pull.prioritize(&[1, 2], 1, false, None, &mut out);
+		pull.synced(1, (3, 0, 0), false, false, &mut out);
+		pull.hibernated(2, &mut out);
+		pull.lost();
+		// Started while the link was down: its start goes out first.
+		pull.spawned(3);
+		pull.lost();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		out.clear();
+		pull.listed(8, Vec::new(), &mut out);
+		assert_eq!(out, [Request::Sync { pane: 1, epoch: 8, have: None }, Request::Sync {
+			pane:  3,
+			epoch: 8,
+			have:  None,
+		}]);
+		assert!([1, 2, 3].into_iter().all(|p| pull.runs(p)), "the list ends none");
+		pull.synced(3, (0, 0, 0), false, false, &mut out);
+		pull.synced(1, (0, 0, 0), false, true, &mut out);
+		assert!(!pull.runs(1) && pull.runs(2) && pull.runs(3));
+
+		let mut pull = Pull::default();
+		out.clear();
+		pull.welcomed(wire::PULL_LEVEL - 1, &mut out);
+		pull.spawned(1);
+		pull.listed(8, Vec::new(), &mut out);
+		assert_eq!(out, []);
+	}
+
+	/// A pane started again while its sync is in flight outlives the answer
+	/// to it, and is asked for again after the next reconnect.
+	#[test]
+	fn an_old_gone_answer_does_not_forget_a_pane_started_again() {
+		let sync = |pane, epoch| Request::Sync { pane, epoch, have: None };
+		let mut pull = Pull::default();
+		let mut out = Vec::new();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		pull.listed(7, vec![1, 2], &mut out);
+		pull.prioritize(&[1, 2], 2, false, None, &mut out);
+		// Pane 2's screen came, but the link dropped before its `Synced`.
+		pull.synced(1, (3, 0, 0), false, false, &mut out);
+		assert!(!pull.snapshot(2), "whole, not an outline");
+		pull.lost();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		out.clear();
+		pull.listed(8, Vec::new(), &mut out);
+		assert_eq!(out, [sync(1, 8), sync(2, 8)]);
+
+		pull.spawned(1);
+		pull.restarting(2);
+		out.clear();
+		assert!(!pull.synced(1, (0, 0, 0), false, true, &mut out));
+		assert!(!pull.synced(2, (0, 0, 0), false, true, &mut out));
+		assert!(pull.in_sync(1) && pull.runs(1) && pull.runs(2));
+		assert_eq!(out, [], "the restart's outcome says whether pane 2 runs");
+		pull.restart_failed(2);
+		pull.pump(&mut out);
+		assert_eq!(out, [sync(2, 8)]);
+		assert!(pull.synced(2, (0, 0, 0), false, true, &mut out), "nothing runs there");
+
+		// Another window starts pane 2; the link drops before its `Synced`.
+		assert!(!pull.snapshot(2), "whole, not an outline");
+		pull.lost();
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		out.clear();
+		pull.listed(9, Vec::new(), &mut out);
+		assert_eq!(out, [sync(1, 9), sync(2, 9)]);
+		// A restart asked for on the last connection never reached this one.
+		pull.lost();
+		pull.restarting(1);
+		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
+		pull.listed(9, Vec::new(), &mut out);
+		assert!(pull.synced(1, (0, 0, 0), false, true, &mut out));
+	}
+
 	#[test]
 	fn hibernating_during_a_page_request_releases_scroll_back_for_other_panes() {
 		let mut pull = Pull::default();
 		let mut out = Vec::new();
 		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
 		pull.listed(7, vec![1, 2], &mut out);
-		pull.prioritize(&[1, 2], 2, false, &mut out);
+		pull.prioritize(&[1, 2], 2, false, None, &mut out);
 		pull.synced(1, (23, 40, 2), false, false, &mut out);
 		pull.synced(2, (57, 60, 3), false, false, &mut out);
 		assert!(matches!(out.last(), Some(Request::HistoryPage { pane: 1, .. })));
@@ -633,7 +949,7 @@ mod tests {
 		let mut out = Vec::new();
 		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
 		pull.listed(7, vec![1], &mut out);
-		pull.prioritize(&[1], 1, false, &mut out);
+		pull.prioritize(&[1], 1, false, None, &mut out);
 		pull.synced(1, (23, 40, 2), false, false, &mut out);
 		pull.hibernated(1, &mut out);
 		pull.lost();
@@ -656,13 +972,13 @@ mod tests {
 		let mut out = Vec::new();
 		pull.welcomed(wire::HIBERNATE_LEVEL, &mut out);
 		pull.listed(7, vec![1, 2], &mut out);
-		pull.prioritize(&[1, 2], 2, false, &mut out);
+		pull.prioritize(&[1, 2], 2, false, None, &mut out);
 		pull.hibernated(2, &mut out);
 		pull.synced(2, (5, 0, 0), false, false, &mut out);
 		pull.synced(1, (3, 0, 0), false, false, &mut out);
 		pull.evict_hibernated(2);
 		out.clear();
-		pull.prioritize(&[1, 2], 1, false, &mut out);
+		pull.prioritize(&[1, 2], 1, false, None, &mut out);
 		assert_eq!(out, [Request::Shown { panes: vec![1] }]);
 		out.clear();
 		pull.lost();
@@ -674,7 +990,7 @@ mod tests {
 			have:  Some(3),
 		}]);
 		out.clear();
-		pull.prioritize(&[2, 1], 1, false, &mut out);
+		pull.prioritize(&[2, 1], 1, false, None, &mut out);
 		assert!(out.contains(&Request::Sync { pane: 2, epoch: 7, have: None }));
 	}
 
@@ -687,7 +1003,7 @@ mod tests {
 		let mut out = Vec::new();
 		pull.welcomed(wire::PULL_LEVEL, &mut out);
 		pull.listed(7, vec![1], &mut out);
-		pull.prioritize(&[1], 1, false, &mut out);
+		pull.prioritize(&[1], 1, false, None, &mut out);
 		pull.synced(1, (3, 500, 2), false, false, &mut out);
 		let page =
 			|request| Request::HistoryPage { pane: 1, before: 500, max: PAGE, generation: 2, request };
@@ -715,7 +1031,7 @@ mod tests {
 		let mut out = Vec::new();
 		pull.welcomed(wire::PULL_LEVEL, &mut out);
 		pull.listed(7, vec![1], &mut out);
-		pull.prioritize(&[1], 1, false, &mut out);
+		pull.prioritize(&[1], 1, false, None, &mut out);
 		pull.synced(1, (3, 500, 2), false, false, &mut out);
 		assert_eq!(
 			out.last(),

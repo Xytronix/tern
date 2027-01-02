@@ -54,6 +54,8 @@ mod terminfo;
 mod transfer;
 mod width;
 
+#[cfg(windows)]
+pub use self::pty::front_paths;
 #[cfg(unix)]
 pub use self::pty::ssh_command;
 #[cfg(native)]
@@ -64,7 +66,10 @@ pub use self::{
 		ClipboardPolicy, ClipboardStatus, ClipboardTarget, PermissionAnswer, PermissionRequest,
 		Protocol, ReadRequest,
 	},
-	colors::{Palette, PaletteGenerate, ResolvedColors, Role, Theme, TransparentColor},
+	colors::{
+		CursorColors, Palette, PaletteGenerate, ProgramColor, ResolvedColors, Role, Theme,
+		TransparentColor,
+	},
 	config::{Config, SURFACE_BUDGET, StripTrailingSpaces, URL_PREFIXES},
 	dnd::{
 		DndAction, DragData, DragImage, DragNotify, DragRequest, DropOffer, DropOps, Errno, FsObject,
@@ -98,6 +103,7 @@ pub use self::{
 		Capture, CaptureFormat, CellUrl, CommandBlock, CommandOutput, Corrupt, CursorShape,
 		ExtraCursor, ExtraCursorColor, HistoryParts, MAX_MARK_GROUP, Marker, MarkerClick, OutputFold,
 		Run, Screen, SearchSnapshot, SelectionMode, Shown, TmuxControl, join_history, split_history,
+		web_url,
 	},
 	surface::{
 		Blob, ChunkMeta, ChunkSearchHit, ComposerDraft, DEFAULT_BLOCKS_PER_CHUNK, DecodedChunk,

@@ -76,11 +76,9 @@ mod spaces;
 
 #[cfg(coretext)]
 pub use backend::prefetch_families;
-#[cfg(all(target_os = "macos", coretext))]
-pub use backend::prefetch_rasterization;
 #[cfg(any(coretext, portable))]
 pub use backend::register_font_folder;
-pub use bidi::Direction;
+pub use bidi::{CellOrder, Direction, order_cells, strong};
 #[cfg(portable)]
 pub use fonts::MissingHook;
 pub use fonts::{
@@ -89,17 +87,13 @@ pub use fonts::{
 };
 pub use hidden::{HiddenText, is_hidden, marked};
 pub use layout::{
-	Align, BoxAlign, DominantBaseline, EllipsisAt, Exclusions, Fit, FitLines, FitMode, GlyphRun,
-	Glyphs, InlineItem, Line, OverEdge, OverflowWrap, Paragraph, ParagraphStyle, PlacedBox,
-	PlacedGlyph, RunGlyphs, Shaped, SpanStyle, TextBoxTrim, TextOrientation, UnderEdge, WhiteSpace,
-	Wrap, WritingMode, layout, layout_around, layout_shaped, relayout_shaped, shape,
+	Align, BOLD, BoxAlign, DominantBaseline, EllipsisAt, Exclusions, Fit, FitLines, FitMode,
+	GlyphRun, Glyphs, InlineItem, Line, OverEdge, OverflowWrap, Paragraph, ParagraphStyle,
+	PlacedBox, PlacedGlyph, RunGlyphs, Shaped, SpanStyle, TextBoxTrim, TextOrientation, UnderEdge,
+	WhiteSpace, Wrap, WritingMode, bold_items, layout, layout_around, layout_shaped,
+	relayout_shaped, shape,
 };
 #[cfg(dwrite)]
 pub use raster::Stripes;
 pub use raster::{FontSmoothing, GlyphBitmap, GlyphKey, GlyphMask, TextSnap, VectorColorBounds};
 pub use registrations::FontRegistrations;
-
-/// No-op on macOS's pure-Rust backend, which needs no CoreText
-/// initialization before rasterizing glyphs.
-#[cfg(all(target_os = "macos", not(coretext)))]
-pub const fn prefetch_rasterization(_data: &'static [u8]) {}

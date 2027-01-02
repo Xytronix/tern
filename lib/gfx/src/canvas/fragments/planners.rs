@@ -37,19 +37,20 @@ pub(in crate::canvas) struct Task {
 	pub(in crate::canvas) encoded:   Option<Encoded>,
 }
 
-/// The renderer's dedicated planning threads, [`lanes`] of them, which
+/// The renderer's dedicated planning threads, up to [`lanes`] of them, which
 /// render the canvases a parallel level hands over
-/// ([`Fragments::render_parallel`]): started on the first such level,
-/// parked on [`Batch::ready`] while no job is queued (never spinning or
-/// yielding) and joined on drop.
+/// ([`Fragments::render_parallel`]): grown lazily on demand up to the peak
+/// concurrent jobs dispatched (`Batch::send`), parked on [`Batch::ready`]
+/// while no job is queued (never spinning or yielding) and joined on drop.
 #[cfg(native)]
 pub(in crate::canvas) struct Planners {
-	/// The jobs and results shared with the threads.
+	/// The jobs, results and lazily spawned worker threads.
 	pub(in crate::canvas) batch: Arc<Batch>,
-	/// The threads (`None`: not started yet).
-	pub(in crate::canvas) threads: Option<Vec<std::thread::JoinHandle<()>>>,
-	/// Threads [`offload`] plans a level's handed-over canvases on and
-	/// [`Self::start`] starts ([`lanes`]); fixed once they started.
+	/// Whether a parallel level has started dispatching (`set_max` stays
+	/// open until then).
+	started: bool,
+	/// Maximum threads [`offload`] plans a level's handed-over canvases on
+	/// and [`Batch::send`] grows up to ([`lanes`]); fixed once started.
 	pub(in crate::canvas) lanes: usize,
 	/// Empty batch storage, exclusively the caller's.
 	pub(in crate::canvas) spare: Vec<Vec<Task>>,
@@ -67,7 +68,7 @@ impl Default for Planners {
 	fn default() -> Self {
 		Self {
 			batch:   Arc::default(),
-			threads: None,
+			started: false,
 			lanes:   lanes(RenderOptions::default().planner_lanes),
 			spare:   Vec::new(),
 			queued:  Vec::new(),
@@ -106,37 +107,29 @@ impl Planners {
 	/// Sizes the threads by [`RenderOptions::planner_lanes`] `max` while
 	/// they have not started; started ones stay as they are.
 	pub(in crate::canvas) fn set_max(&mut self, max: usize) {
-		if self.threads.is_none() {
+		if !self.started {
 			self.lanes = lanes(max);
 		}
 	}
 
-	/// The queue the threads serve, starting them when they are not yet.
-	/// `None` if no planner could start: the caller renders in turn.
+	/// The queue the threads serve; actual worker threads are spawned lazily
+	/// on demand in [`Batch::send`] up to `jobs.min(self.lanes)`.
 	pub(in crate::canvas) fn start(&mut self) -> Option<Arc<Batch>> {
-		let Self { batch, threads, lanes, .. } = self;
-		let active = threads.get_or_insert_with(|| {
-			(0..*lanes)
-				.filter_map(|i| {
-					let batch = Arc::clone(batch);
-					stencil_thread::Builder::new(format!("frag-planner-{i}"), Qos::Interactive)
-						.spawn(move || batch.work())
-						.inspect_err(|err| tracing::warn!(%err, "cannot start a planner"))
-						.ok()
-				})
-				.collect()
-		});
-		*lanes = active.len();
-		(!active.is_empty()).then(|| Arc::clone(batch))
+		if self.lanes == 0 {
+			return None;
+		}
+		self.started = true;
+		Some(Arc::clone(&self.batch))
 	}
 }
 
 #[cfg(native)]
 impl Drop for Planners {
 	fn drop(&mut self) {
-		let Some(threads) = self.threads.take() else {
+		let threads = std::mem::take(&mut *self.batch.threads.lock());
+		if threads.is_empty() {
 			return;
-		};
+		}
 		self.batch.pending.lock().stop = true;
 		self.batch.ready.notify_all();
 		for thread in threads {
@@ -150,7 +143,9 @@ impl Drop for Planners {
 #[cfg(native)]
 impl std::fmt::Debug for Planners {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		let threads = self.threads.as_ref().map(Vec::len);
+		let threads = self
+			.started
+			.then(|| self.batch.spawned.load(Ordering::Relaxed));
 		f.debug_struct("Planners")
 			.field("threads", &threads)
 			.finish_non_exhaustive()
@@ -165,13 +160,18 @@ pub(in crate::canvas) struct Batch {
 	/// Queued or executing jobs. The caller can briefly spin on completion
 	/// without taking the queue lock; results themselves are mutex-protected.
 	remaining: AtomicUsize,
+	/// Number of worker threads already spawned in [`Self::threads`].
+	spawned: AtomicUsize,
 	/// Protects job ownership, completed results, and the parking predicates.
-	pending:   Mutex<Pending>,
+	pending: Mutex<Pending>,
 	/// Signalled once per queued job (to all on stop): wakes a parked
 	/// planner.
-	ready:     Condvar,
+	ready: Condvar,
 	/// Signalled when the last running job reports to a parked caller.
-	idle:      Condvar,
+	idle: Condvar,
+	/// Lazily spawned planning threads, grown up to `lanes` on demand and
+	/// joined in [`Planners::drop`].
+	pub(in crate::canvas) threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 /// What a [`Batch`] has left and what came back; the lock is only held to
@@ -191,21 +191,61 @@ struct Pending {
 
 #[cfg(native)]
 impl Batch {
-	/// Publishes a nonempty level in one locked swap and wakes only its lanes.
-	pub(in crate::canvas) fn send(&self, queued: &mut Vec<Job>, lanes: usize) {
+	/// Grows [`Self::threads`] lazily up to `want` workers. Returns `Some(n)`
+	/// with the live worker count when spawning a worker fails so the caller
+	/// can clamp `lanes` and stop retrying every frame.
+	fn ensure_threads(self: &Arc<Self>, want: usize) -> Option<usize> {
+		let mut threads = self.threads.lock();
+		let mut failed = false;
+		while threads.len() < want {
+			let i = threads.len();
+			let batch = Arc::clone(self);
+			match stencil_thread::Builder::new(format!("frag-planner-{i}"), Qos::Interactive)
+				.spawn(move || batch.work())
+			{
+				Ok(handle) => threads.push(handle),
+				Err(err) => {
+					tracing::warn!(%err, "cannot start a planner");
+					failed = true;
+					break;
+				},
+			}
+		}
+		let count = threads.len();
+		self.spawned.store(count, Ordering::Release);
+		failed.then_some(count)
+	}
+
+	/// Publishes a nonempty level in one locked swap, wakes already-spawned
+	/// lanes immediately, and lazily spawns additional lanes only up to
+	/// `jobs.min(lanes)`. Returns `Some(cap)` if spawning failed so the caller
+	/// can clamp `lanes` to the live worker count.
+	pub(in crate::canvas) fn send(
+		self: &Arc<Self>,
+		queued: &mut Vec<Job>,
+		lanes: usize,
+	) -> Option<usize> {
 		let jobs = queued.len();
 		{
 			let mut pending = self.pending.lock();
 			self.remaining.store(jobs, Ordering::Relaxed);
 			std::mem::swap(&mut pending.queued, queued);
 		}
-		if jobs >= lanes {
-			self.ready.notify_all();
-		} else {
-			for _ in 0..jobs {
-				self.ready.notify_one();
+		let active = self.spawned.load(Ordering::Acquire);
+		if active > 0 {
+			if jobs >= active {
+				self.ready.notify_all();
+			} else {
+				for _ in 0..jobs {
+					self.ready.notify_one();
+				}
 			}
 		}
+		let want = jobs.min(lanes);
+		if active < want {
+			return self.ensure_threads(want);
+		}
+		None
 	}
 
 	/// Completes one claimed job under the queue lock. Only the last
@@ -317,13 +357,15 @@ pub(in crate::canvas) trait Cargo: Send + 'static {
 
 /// A frame's passes to submit ([`Fragments::submit_ahead`]) and, for a frame
 /// whose last pass copied into a drawable, that drawable to present with
-/// them ([`Fragments::show_ahead`]).
+/// them ([`Fragments::show_ahead`]), or for a side render whose pixels are
+/// wanted, the read that follows them ([`Fragments::read_ahead`]).
 #[cfg(native)]
 pub(in crate::canvas) struct Outgoing {
 	pub(in crate::canvas) device:   gpu::Device,
 	pub(in crate::canvas) rendered: Rendered,
 	pub(in crate::canvas) commands: gpu::Commands,
 	pub(in crate::canvas) show:     Option<gpu::Drawable>,
+	pub(in crate::canvas) read:     Option<Readback>,
 }
 
 #[cfg(native)]
@@ -331,10 +373,36 @@ impl Cargo for Outgoing {
 	type Out = ();
 
 	fn run(self) {
-		let Self { device, rendered, commands, show } = self;
+		let Self { device, rendered, commands, show, read } = self;
 		// The system may hold this thread until the GPU finished the frame
 		// before (Android's buffer queue does).
 		rendered.submit(&device, commands, show);
+		if let Some(read) = read {
+			read.run(&device);
+		}
+	}
+}
+
+/// Pixels to read back from a rendered texture, and who waits for them.
+#[cfg(native)]
+pub struct Readback {
+	/// What to read.
+	pub(crate) texture: gpu::Texture,
+	/// Its texels wanted, from its top left corner.
+	pub(crate) size:    [u32; 2],
+	/// Takes the texels; `None` when the GPU could not render or read them.
+	pub(crate) into:    flume::Sender<Option<Vec<u8>>>,
+}
+
+#[cfg(native)]
+impl Readback {
+	/// Reads the texels once the GPU ran everything submitted, which it waits
+	/// for.
+	pub(crate) fn run(self, device: &gpu::Device) {
+		let Self { texture, size: [w, h], into } = self;
+		let _span = tracing::trace_span!("readback").entered();
+		// The asker may have given up on them.
+		let _ = into.send(device.try_read_texture(&texture, [0, 0, w, h]));
 	}
 }
 
@@ -358,6 +426,28 @@ impl Showing {
 	#[cfg(any(windows, target_os = "linux"))]
 	pub(crate) fn busy(&self) -> bool {
 		!self.0.is_done()
+	}
+
+	/// Whether the courier finished presenting this frame, giving it up to
+	/// `patience`. Unlike [`Self::wait`], never presents it here.
+	#[cfg(any(windows, target_os = "linux"))]
+	pub(crate) fn presented_within(&self, patience: Duration) -> bool {
+		self.0.done_within(patience)
+	}
+
+	/// A frame the courier is presenting, and what ends that present.
+	#[cfg(all(test, any(windows, target_os = "linux")))]
+	pub(crate) fn flying() -> (Self, impl FnOnce() + Send) {
+		let flight = Arc::new(Flight {
+			state:  Mutex::new(FlightState::Flying),
+			landed: Condvar::new(),
+			done:   Mutex::new(None),
+		});
+		let shown = Self(Arc::clone(&flight));
+		(shown, move || {
+			*flight.state.lock() = FlightState::Landed(Some(()));
+			flight.landed.notify_all();
+		})
 	}
 }
 
@@ -463,6 +553,21 @@ impl<C: Cargo> Flight<C> {
 	#[cfg(any(windows, target_os = "linux", test))]
 	pub(in crate::canvas) fn is_done(&self) -> bool {
 		matches!(*self.state.lock(), FlightState::Landed(_) | FlightState::Taken)
+	}
+
+	/// Whether the cargo ran by the end of `patience`, parked until then.
+	/// Never runs it here.
+	#[cfg(any(windows, target_os = "linux"))]
+	fn done_within(&self, patience: Duration) -> bool {
+		let mut state = self.state.lock();
+		!self
+			.landed
+			.wait_while_for(
+				&mut state,
+				|state| matches!(state, FlightState::Queued(_) | FlightState::Flying),
+				patience,
+			)
+			.timed_out()
 	}
 }
 

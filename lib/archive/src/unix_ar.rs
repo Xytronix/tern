@@ -278,11 +278,22 @@ impl<'a> DebArchive<'a> {
 		let mut sources: Vec<DebSource> = Vec::new();
 		let mut entries: Vec<Entry> = Vec::new();
 		let mut total_size = 0u64;
+		// Both tar buffers stay alive, including their headers and padding.
+		let mut remaining = limits;
+		let mut seen = [false; 2];
 
 		for outer_entry in outer_entries {
 			if let Some((is_control, comp)) = classify_deb_tar(&outer_entry.path) {
+				if std::mem::replace(&mut seen[usize::from(is_control)], true) {
+					return Err(Error::Malformed(format!(
+						"duplicate deb member '{}'",
+						outer_entry.path
+					)));
+				}
 				let raw = outer.read_entry(outer_entry.index(), limits)?;
-				let tar_bytes = decompress_deb_tar(&raw, comp, limits)?;
+				let tar_bytes = decompress_deb_tar(&raw, comp, remaining)?;
+				check_total_size(tar_bytes.len() as u64, remaining)?;
+				remaining.max_total_size -= tar_bytes.len() as u64;
 				let (tar_archive, tar_entries) = TarArchive::open(Cow::Owned(tar_bytes), limits)?;
 				let tar_idx = tars.len();
 				tars.push(tar_archive);
@@ -324,12 +335,17 @@ impl<'a> DebArchive<'a> {
 		Ok((Self { outer, tars, sources }, entries))
 	}
 
-	/// Reads the entry at `index` under `limits`.
-	pub(crate) fn read_entry(&self, index: usize, limits: Limits) -> Result<Cow<'a, [u8]>, Error> {
+	/// Reads the entry at `index` under `limits`, calling it `name` in errors.
+	pub(crate) fn read_entry(
+		&self,
+		index: usize,
+		limits: Limits,
+		name: &str,
+	) -> Result<Cow<'a, [u8]>, Error> {
 		match self.sources.get(index) {
 			Some(DebSource::Outer(outer_idx)) => self.outer.read_entry(*outer_idx, limits),
 			Some(DebSource::Tar { tar_idx, entry_idx }) => {
-				let bytes = self.tars[*tar_idx].read_entry(*entry_idx, limits)?;
+				let bytes = self.tars[*tar_idx].read_entry(*entry_idx, limits, name)?;
 				Ok(Cow::Owned(bytes.into_owned()))
 			},
 			None => Err(Error::Malformed("invalid deb entry index".into())),

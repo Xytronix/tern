@@ -530,20 +530,21 @@ struct PillTurnProps {
 /// Inputs for [`CarlyPill`].
 #[derive(Clone, Default)]
 struct PillProps {
-	open:            bool,
-	live:            bool,
-	phase:           String,
-	placeholder:     String,
-	orb_title:       Cow<'static, str>,
-	mic_hidden:      bool,
-	mic_pressed:     bool,
-	mic_title:       Cow<'static, str>,
-	dictation_phase: Option<String>,
-	notice:          Option<String>,
-	link:            Option<(String, bool)>,
-	turn:            Option<PillTurnProps>,
-	answers:         bool,
-	shows_card:      bool,
+	open:             bool,
+	live:             bool,
+	phase:            String,
+	placeholder:      String,
+	orb_title:        Cow<'static, str>,
+	mic_hidden:       bool,
+	mic_pressed:      bool,
+	mic_title:        Cow<'static, str>,
+	dictation_phase:  Option<String>,
+	notice:           Option<String>,
+	link:             Option<(String, bool)>,
+	turn:             Option<PillTurnProps>,
+	answers:          bool,
+	shows_card:       bool,
+	voice_transcript: bool,
 }
 
 /// Retained state of [`CarlyPill`].
@@ -723,6 +724,7 @@ pub fn mount(app: &mut Tern) {
 		phase: String::from("idle"),
 		orb_title: stencil_i18n::tr!("files_carly.carly_mod.carly"),
 		mic_title: stencil_i18n::tr!("files_carly.carly_mod.talk_to_carly"),
+		voice_transcript: app.session.settings.carly.show_voice_transcript,
 		..PillProps::default()
 	};
 	let root = ui.mount_component::<CarlyPill>(host, initial);
@@ -944,8 +946,7 @@ fn agent(app: &Tern) -> Option<tern_carly::Agent> {
 	}))
 }
 
-/// Applies Settings › Carly: the model, and the heartbeat where this
-/// window fires it.
+/// Applies Carly's model, heartbeat and voice transcript preferences.
 pub fn configure(app: &mut Tern) {
 	let heartbeat = tasks::heartbeat(app);
 	if let Some(brain) = &mut app.carly.brain {
@@ -956,6 +957,11 @@ pub fn configure(app: &mut Tern) {
 	}
 	tasks::configure(app);
 	schedule(app);
+	if app.carly.pill(&app.ui).props.voice_transcript
+		!= app.session.settings.carly.show_voice_transcript
+	{
+		sync_pill(app);
+	}
 }
 
 /// Whether Carly thinks on this machine (in this process, or headless):
@@ -1002,6 +1008,12 @@ pub fn bottom(app: &Tern) -> Option<f32> {
 	(r.h > 0.0).then_some(r.y + r.h)
 }
 
+/// Whether Carly can be asked: not on the demo computer, which runs no real
+/// agent for her to think with.
+pub fn offered(app: &Tern) -> bool {
+	!app.session.on_demo()
+}
+
 /// Opens Carly with the keys, or closes her when she has them (⌘ twice).
 pub fn toggle(app: &mut Tern) {
 	let held = app
@@ -1022,6 +1034,9 @@ pub fn toggle(app: &mut Tern) {
 /// gesture), and when that shows her (she was closed or only peeking),
 /// Settings › Carly › Start with voice turns the microphone on.
 pub fn summon(app: &mut Tern) {
+	if !offered(app) {
+		return;
+	}
 	// On the phone she lives at the Attention sheet's foot.
 	if super::phone::on(app) && !super::attention::holds_carly(app) {
 		super::attention::open(app, true);
@@ -1046,6 +1061,9 @@ pub fn summon(app: &mut Tern) {
 /// Opens Carly with the keys in her field, knowing the block the user is
 /// on.
 pub fn open(app: &mut Tern) {
+	if !offered(app) {
+		return;
+	}
 	app.carly.peek = false;
 	app.carly.peek_epoch = app.carly.peek_epoch.wrapping_add(1);
 	super::menus::close(app);
@@ -1078,7 +1096,7 @@ fn show(app: &mut Tern) {
 		.filter(|p| !p.is_carly())
 		.map_or_else(
 			|| stencil_i18n::tr!("files_carly.carly_mod.ask_carly").into_owned(),
-			|p| format!("Ask Carly about “{}”", clip(&p.label(), 32)),
+			|p| format!("Ask Carly about “{}”", marked(&clip(&p.label(), 32), HiddenText::Mark)),
 		);
 	let root = c.root;
 	c.placeholder = placeholder;
@@ -1112,6 +1130,9 @@ pub(super) const fn turns(app: &Tern) -> usize {
 
 /// Asks Carly `text` about pane `pane` from the phone's Attention sheet.
 pub(super) fn ask_about(app: &mut Tern, pane: u64, text: &str) {
+	if !offered(app) {
+		return;
+	}
 	reveal(app);
 	app.carly.target = Some(pane);
 	app.ui.set_input_value(app.carly.input(&app.ui), text);
@@ -1153,6 +1174,9 @@ pub fn close(app: &mut Tern) {
 
 /// Opens Carly and submits a question from a plugin's user-initiated handler.
 pub fn ask(app: &mut Tern, text: &str) {
+	if !offered(app) {
+		return;
+	}
 	if super::phone::on(app) && !super::attention::holds_carly(app) {
 		super::attention::open(app, false);
 	}
@@ -1276,6 +1300,9 @@ pub fn act(app: &mut Tern, pane: u64, payload: &str) {
 
 /// Starts a new conversation: Carly saves what matters first.
 pub fn new_conversation(app: &mut Tern) {
+	if !offered(app) {
+		return;
+	}
 	// Settle host calls before the engine queues its reset. Dropping a wait
 	// alone leaves omp's host-tool promise unresolved.
 	for (id, _) in app.carly.waits.drain(..) {
@@ -1628,6 +1655,8 @@ fn apply_voice(app: &mut Tern, voice: Voice) {
 				turn.done |= last;
 			}
 		},
+		// Only a window that made a call hears these, and none does yet.
+		Voice::Answer { .. } | Voice::CallEnded { .. } => {},
 		Voice::Ended(error) => {
 			app.carly.voice = VoiceView::default();
 			show_level(app, 0.0);
@@ -2026,9 +2055,13 @@ fn link(app: &Tern) -> Option<&brain::Notice> {
 		.and_then(HostBrain::notice)
 }
 
-/// Draws what changed: the phase, the microphone, the last turn, the
-/// notices and a hosted Carly's link.
+/// Updates the corner pill and Carly blocks from the shared conversation.
 pub fn sync(app: &mut Tern) {
+	sync_pill(app);
+	block::sync(app);
+}
+
+fn sync_pill(app: &mut Tern) {
 	let phase = phase(app);
 	let link = link(app).cloned();
 	let busy = phase == "thinking";
@@ -2048,7 +2081,14 @@ pub fn sync(app: &mut Tern) {
 	let notice = app.carly.notice.clone();
 	let mic_hidden = !thinks_here(app);
 	let dictation_phase = app.carly.dictation.phase(input).map(str::to_owned);
-	let last_turn = app.carly.turns.last().filter(|t| !t.past);
+	let voice_transcript = app.session.settings.carly.show_voice_transcript;
+	// A failed spoken turn shows either way: its card is the only place that
+	// says so.
+	let last_turn = app
+		.carly
+		.turns
+		.last()
+		.filter(|t| !t.past && (voice_transcript || t.kind != Kind::Spoken || t.error.is_some()));
 	let answers = last_turn.is_some_and(Turn::shows);
 	let shows_card = answers || notice.is_some() || link.is_some();
 	let turn_props = last_turn.map(|t| PillTurnProps {
@@ -2082,10 +2122,9 @@ pub fn sync(app: &mut Tern) {
 		turn: turn_props,
 		answers,
 		shows_card,
+		voice_transcript,
 	};
 	app.ui.patch_component::<CarlyPill>(root, props);
-
-	block::sync(app);
 }
 
 /// The orb's phase: the voice's, else thinking while a turn runs, else
@@ -2137,6 +2176,7 @@ fn run_in(app: &mut Tern, fences: Vec<Fence>) {
 			Button::default()
 				// Cut first: no marker is cut in two.
 				.label(format!("Run in {}", marked(&clip(&name, 16), HiddenText::Mark)))
+				.label_slot(true)
 				.icon(Some(Icon::Play))
 				.title(stencil_i18n::tr!(
 					"files_carly.carly_mod.run_in_name",
@@ -2547,8 +2587,8 @@ while IFS= read -r line; do
 			fi ;;
 		*) reply "$id" "Hello" " there" ;;
 		esac ;;
-	*'"type":"get_messages"'*)
-		echo "{\"id\":\"$id\",\"type\":\"response\",\"command\":\"get_messages\",\"success\":true,\"data\":{\"messages\":[]}}" ;;
+	*'"type":"get_messages_page"'*)
+		echo "{\"id\":\"$id\",\"type\":\"response\",\"command\":\"get_messages_page\",\"success\":true,\"data\":{\"messages\":[]}}" ;;
 	*'"type":"new_session"'*)
 		echo "{\"id\":\"$id\",\"type\":\"response\",\"command\":\"new_session\",\"success\":true,\"data\":{\"cancelled\":false}}" ;;
 	esac
