@@ -215,6 +215,7 @@ versions (`src/changelog.rs`).
 - The window could freeze shortly after launch, while Carly saved task history on a slow disk, when a window plugin listed panes as a remote pane processed output, or after an animation ran for hours
 - Resizing a window drawn with OpenGL could freeze Tern while the graphics driver was slow to show a frame (Linux, Windows, Android)
 - The window could freeze while Tern built its own view of a command's long output, such as `go build`, `mypy` or `brew list` printing very long lines
+- The window could freeze on a slow filesystem when the Files pane and a Git view opened the same checkout through different paths
 - Windows could stutter as a pane went to sleep, closed or failed to start, or as an image arrived in a chat
 - The window could freeze when you opened a tab with a hibernated chat, or scrolled up in one, while the disk was slow to read its images
 - A file reopened while still opening, or opened just as another window closed it, could stay empty, stop updating or no longer save what you typed
