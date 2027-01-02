@@ -192,29 +192,30 @@ impl Slot {
 impl BoxData {
 	/// The state of a node never laid out.
 	const EMPTY: Self = Self {
-		style:       SharedStyle(None),
-		calcs:       Lazy::new(),
-		atomic:      false,
-		absolute:    false,
-		fixed:       false,
-		definite:    false,
-		children:    Vec::new(),
-		anons:       Vec::new(),
-		out_of_flow: Lazy::new(),
-		lists:       0,
-		listed:      None,
-		engine:      EngineSlot(None),
-		unrounded:   Layout::ZERO,
-		baseline:    None,
-		stamp:       0,
-		performed:   0,
-		measured:    false,
-		styled:      0,
-		built:       0,
-		inner:       0,
-		written:     0,
-		escapes:     false,
-		placed:      false,
+		style:        SharedStyle(None),
+		calcs:        Lazy::new(),
+		atomic:       false,
+		absolute:     false,
+		fixed:        false,
+		definite:     false,
+		contain_size: 0,
+		children:     Vec::new(),
+		anons:        Vec::new(),
+		out_of_flow:  Lazy::new(),
+		lists:        0,
+		listed:       None,
+		engine:       EngineSlot(None),
+		unrounded:    Layout::ZERO,
+		baseline:     None,
+		stamp:        0,
+		performed:    0,
+		measured:     false,
+		styled:       0,
+		built:        0,
+		inner:        0,
+		written:      0,
+		escapes:      false,
+		placed:       false,
 	};
 }
 
@@ -222,68 +223,71 @@ impl BoxData {
 #[derive(Clone, Debug, Default)]
 pub(super) struct BoxData {
 	/// Converted layout style.
-	pub style:       SharedStyle,
+	pub style:        SharedStyle,
 	/// The handles of the `calc()` expressions in `style`, which this box
 	/// owns ([`convert::Calcs`]).
-	pub calcs:       Lazy<Vec<engine::Calc>>,
+	pub calcs:        Lazy<Vec<engine::Calc>>,
 	/// Inline-level atomic box (inline-block/flex/grid, inline replaced).
-	pub atomic:      bool,
+	pub atomic:       bool,
 	/// `position: absolute` or `fixed`.
-	pub absolute:    bool,
+	pub absolute:     bool,
 	/// `position: fixed`.
-	pub fixed:       bool,
+	pub fixed:        bool,
 	/// Absolutely positioned with a border-box size that does not depend on
 	/// its content (definite `width`/`height`, or both insets of an axis).
-	pub definite:    bool,
+	pub definite:     bool,
+	/// Size containment bitflags cached from `contain`: bit 0 = inline-size,
+	/// bit 1 = block-size (`contain: size`).
+	pub contain_size: u8,
 	/// Layout children (element boxes and anonymous boxes).
-	pub children:    Vec<engine::NodeId>,
+	pub children:     Vec<engine::NodeId>,
 	/// Anonymous boxes among `children`.
-	pub anons:       Vec<AnonKey>,
+	pub anons:        Vec<AnonKey>,
 	/// Boxes laid out after the flow: fixed descendants and outside markers.
-	pub out_of_flow: Lazy<Vec<NodeId>>,
+	pub out_of_flow:  Lazy<Vec<NodeId>>,
 	/// The build that last wrote `children` and `out_of_flow`
 	/// ([`build_children`]), unique in the document; 0 before any.
-	pub lists:       u64,
+	pub lists:        u64,
 	/// The lists of the last build that took this box in ([`listed`]).
-	pub listed:      Option<Listed>,
+	pub listed:       Option<Listed>,
 	/// What only a box the layout engine lays out holds.
-	pub engine:      EngineSlot,
+	pub engine:       EngineSlot,
 	/// Unrounded layout written by the algorithms.
-	pub unrounded:   Layout,
+	pub unrounded:    Layout,
 	/// First baseline of the last full layout, from the border box's top:
 	/// where an outside marker sits ([`Tree::place_marker`]).
-	pub baseline:    Option<f32>,
+	pub baseline:     Option<f32>,
 	/// Pass that last invalidated this node's caches.
-	pub stamp:       u64,
+	pub stamp:        u64,
 	/// Pass of the last `PerformLayout` request recorded in `last`, or that
 	/// ended it, since this box's caches were last cleared.
-	pub performed:   u64,
+	pub performed:    u64,
 	/// Whether, since the chain of a change last ran through this box
 	/// ([`Self::forget`]), a request sized it by its content or it was laid
 	/// out for more than one request: its ancestors' cached layouts then
 	/// hold more of its content than `last`'s output, and it is no relayout
 	/// boundary in the flow ([`imposed`]).
-	pub measured:    bool,
+	pub measured:     bool,
 	/// Pass that last re-converted this node's style.
-	pub styled:      u64,
+	pub styled:       u64,
 	/// Pass that last rebuilt this node's structure ([`build_children`]).
-	pub built:       u64,
+	pub built:        u64,
 	/// Pass that last invalidated this node's caches for a change inside it
 	/// or wrote the layout of a box inside it: its subtree's output is
 	/// written again that pass,
 	/// else it stands ([`Tree::emit_box`]).
-	pub inner:       u64,
+	pub inner:        u64,
 	/// Pass that last wrote a different unrounded layout for this box (or
 	/// wrote it outside the engine): while it is not this pass and nothing
 	/// inside changed, its output stands and its parent skips it
 	/// ([`Tree::emit_box`]).
-	pub written:     u64,
+	pub written:      u64,
 	/// Whether the subtree holds out-of-flow boxes other than markers: they
 	/// are placed against a containing block that may lie outside it, so
 	/// the subtree is always emitted.
-	pub escapes:     bool,
+	pub escapes:      bool,
 	/// Whether an atomic inline box was placed on a line.
-	pub placed:      bool,
+	pub placed:       bool,
 }
 
 // Every box holds one: past 256 bytes the allocator rounds it up to 320.
@@ -564,14 +568,32 @@ pub(super) struct Tree<'a> {
 	/// While emitting: whether the subtree being written holds out-of-flow
 	/// boxes ([`BoxData::escapes`]).
 	pub escapes: bool,
+	/// While emitting: absolute boxes inside atomic boxes of an inline element
+	/// they are placed against, by the box holding that element's lines, which
+	/// places them in this order once its lines are written
+	/// ([`Tree::lines_holder`]).
+	unplaced:    stencil_hash::HashMap<NodeId, Vec<NodeId>>,
 	/// Block whose direct children land at uniform slot offsets, and its content
 	/// top.
 	rows:        Option<(NodeId, f32)>,
 }
 
+/// Where an out-of-flow box is placed ([`Tree::containing_block`]).
+struct ContainingBlock {
+	/// The box its layout is relative to: the containing block, or the box
+	/// holding the lines of an inline element that is.
+	parent: NodeId,
+	/// The containing block's padding-box size.
+	size:   gfx::Size,
+	/// That padding box's origin in `parent`'s border box.
+	origin: gfx::Vec2,
+	/// The containing block's axes.
+	axes:   engine::FlowAxes,
+}
+
 impl<'a> Tree<'a> {
 	fn new(doc: &'a mut Document) -> Self {
-		Self { doc, escapes: false, rows: None }
+		Self { doc, escapes: false, unplaced: stencil_hash::HashMap::default(), rows: None }
 	}
 
 	/// Unrounded layout of `id`.
@@ -735,7 +757,9 @@ impl<'a> Tree<'a> {
 				height: inputs.known_dimensions.height.map(|h| h.max(pb.height)),
 			};
 		}
-		if let Ref::Node(n) = decode(id) {
+		if let Ref::Node(n) = decode(id)
+			&& self.doc.nodes[n].layout.data.contain_size != 0
+		{
 			inputs = self.size_contained(n, inputs);
 		}
 		let mut bfc = bfc;
@@ -779,22 +803,21 @@ impl<'a> Tree<'a> {
 	/// `inline-size`): in a contained axis its content-based size is that of
 	/// an empty box (its `contain-intrinsic-*` size, padding and border,
 	/// under its sizing properties), imposed as a known size so its contents
-	/// lay out inside it. The inline axis is contained where it would be
-	/// sized from content alone (a min-/max-content request); the block axis
-	/// whenever it is not imposed.
+	/// lay out inside it. An axis is contained whenever its size is not
+	/// imposed: a definite available inline size only caps a shrink-to-fit
+	/// width, which comes from the content all the same. Size containment has
+	/// no effect on tables.
 	fn size_contained(&self, n: NodeId, mut inputs: LayoutInput) -> LayoutInput {
 		let node = &self.doc.nodes[n];
-		if node.layout.data.kind == Kind::Skipped {
+		if matches!(node.layout.data.kind, Kind::Skipped | Kind::Table) {
 			return inputs;
 		}
-		let cs = &node.style.computed;
-		let block = cs.contains(K::Size);
-		let inline = block || cs.contains(K::InlineSize);
+		let contain = node.layout.data.contain_size;
+		let block = contain & 0b10 != 0;
+		let inline = contain & 0b01 != 0;
 		let axes = node.layout.data.style.flow;
 		let mut logical_known = axes.size(inputs.known_dimensions);
-		let inline = inline
-			&& logical_known.width.is_none()
-			&& !matches!(axes.size(inputs.available_space).width, AvailableSpace::Definite(_));
+		let inline = inline && logical_known.width.is_none();
 		let block = block && logical_known.height.is_none();
 		if !inline && !block {
 			return inputs;
@@ -803,18 +826,27 @@ impl<'a> Tree<'a> {
 		let style = node.layout.data.style.clone();
 		let viewport = self.doc.viewport;
 		let calcs = &self.doc.layout.calcs;
-		let empty = engine::leaf::layout(
-			LayoutInput { run_mode: RunMode::ComputeSize, ..inputs },
-			&style,
-			|c, basis| convert::resolve_calc(calcs.get(c), basis, viewport),
-			|known, _| Size {
-				width:  known.width.unwrap_or(natural.w),
-				height: known.height.unwrap_or(natural.h),
-			},
-		);
-		let empty = axes.size(empty.size);
+		let measure = |sizing_mode| {
+			let output = engine::leaf::layout(
+				LayoutInput { run_mode: RunMode::ComputeSize, sizing_mode, ..inputs },
+				&style,
+				|c, basis| convert::resolve_calc(calcs.get(c), basis, viewport),
+				|known, _| Size {
+					width:  known.width.unwrap_or(natural.w),
+					height: known.height.unwrap_or(natural.h),
+				},
+			);
+			axes.size(output.size)
+		};
+		let empty = measure(inputs.sizing_mode);
 		if inline {
-			logical_known.width = Some(empty.width);
+			// A content-size request leaves out min- and max-width, yet in a
+			// definite space the height it asks for is the one at the used width.
+			let width = match axes.size(inputs.available_space).width {
+				AvailableSpace::Definite(_) => measure(SizingMode::InherentSize).width,
+				_ => empty.width,
+			};
+			logical_known.width = Some(width);
 		}
 		if block {
 			logical_known.height = Some(empty.height);
@@ -1428,6 +1460,7 @@ impl<'a> Tree<'a> {
 		let node = &self.doc.nodes[n];
 		let field = node.input.field();
 		let mut masked = None;
+		let mut bold = Vec::new();
 		let (content, style) = if field.value.is_empty() && field.preedit.is_none() {
 			let placeholder = node
 				.attr(Atom::new("placeholder"))
@@ -1442,14 +1475,21 @@ impl<'a> Tree<'a> {
 			(placeholder, style)
 		} else {
 			let mut content = field.value.clone();
+			bold.extend_from_slice(field.bold());
 			if let Some(preedit) = &field.preedit {
 				let at = content.floor_char_boundary(field.caret);
 				content.insert_str(at, &preedit.text);
+				for end in bold.iter_mut().flat_map(|r| [&mut r.start, &mut r.end]) {
+					if *end >= at {
+						*end += preedit.text.len();
+					}
+				}
 			}
 			if self.doc.is_secret(n) {
 				let (mask, offsets) = crate::a11y::text::mask(&content);
 				content = mask;
 				masked = Some(offsets);
+				bold.clear();
 			}
 			// A trailing line break opens an empty last line for the caret; a
 			// space gives it a caret stop (offsets past the value are clamped).
@@ -1473,8 +1513,7 @@ impl<'a> Tree<'a> {
 		let direction = style::direction(self.doc, n);
 		style::set_direction(&mut para, &node.style.computed, direction, &content);
 		para.span_style.raise = style::text_baseline_shift(&node.style.computed, &mut self.doc.fonts);
-		let items =
-			[text::InlineItem::Text { text: content, style: style::text_style(&style), span: 0 }];
+		let (items, starts) = text::bold_items(content, style::text_style(&style), &bold);
 		let shaped = text::shape(&mut self.doc.fonts, &items, &para);
 		let mut paragraph = text::layout_shaped(&mut self.doc.fonts, &shaped, &items, wrap, &para);
 		let natural = paragraph.width;
@@ -1486,6 +1525,7 @@ impl<'a> Tree<'a> {
 			para.ellipsis = true;
 			paragraph = text::layout_shaped(&mut self.doc.fonts, &shaped, &items, Some(limit), &para);
 		}
+		paragraph.join_spans(&starts);
 		if let Some(offsets) = masked {
 			let (unit, last) = (crate::a11y::text::MASK.len_utf8(), offsets.len() - 1);
 			paragraph.map_offsets(0, |at| offsets[(at / unit).min(last)]);
@@ -1808,11 +1848,15 @@ impl<'a> Tree<'a> {
 				// current.
 				self.escapes = true;
 			} else {
-				let (cb, size, origin) = self.containing_block(c, root);
-				self.place_absolute(c, size, self.flow_axes(tid(cb)));
-				self.emit_box(c, Some(cb), origin);
+				match self.lines_holder(c) {
+					Some(holder) if holder != n => self.unplaced.entry(holder).or_default().push(c),
+					_ => self.place_out_of_flow(c, root),
+				}
 				self.escapes = true;
 			}
+		}
+		for c in self.unplaced.remove(&n).unwrap_or_default() {
+			self.place_out_of_flow(c, root);
 		}
 		// The children without boxes change only with `n`'s rebuild (a child
 		// list change, or a child or one past `display: contents`
@@ -1846,29 +1890,82 @@ impl<'a> Tree<'a> {
 			&& !self.doc.virtuals.contains_key(&c)
 	}
 
-	/// The containing block of out-of-flow box `c`: the box its layout is
-	/// relative to, its padding-box size and that padding box's origin in the
-	/// box's border box. The viewport (at `root`) for `position: fixed` and
-	/// for absolute boxes without a positioned ancestor, else the nearest
-	/// positioned or transformed ancestor, however deep.
-	fn containing_block(&self, c: NodeId, root: NodeId) -> (NodeId, gfx::Size, gfx::Vec2) {
-		let viewport = (root, self.doc.viewport, gfx::Vec2::ZERO);
+	/// Lays out and emits out-of-flow box `c` against its containing block.
+	fn place_out_of_flow(&mut self, c: NodeId, root: NodeId) {
+		let cb = self.containing_block(c, root);
+		self.place_absolute(c, cb.size, cb.axes);
+		self.emit_box(c, Some(cb.parent), cb.origin);
+	}
+
+	/// The nearest ancestor of out-of-flow box `c` that is its containing
+	/// block; `None` for the viewport.
+	fn containing_ancestor(&self, c: NodeId) -> Option<NodeId> {
 		if self.doc.nodes[c].layout.data.fixed {
-			return viewport;
+			return None;
 		}
-		let Some(a) = self
+		self
 			.doc
 			.ancestors(c)
 			.find(|&a| establishes_containing_block(self.doc, a))
-		else {
-			return viewport;
+	}
+
+	/// The box whose lines hold the inline element that is the containing
+	/// block of out-of-flow box `c`, if one is. While that box emits its
+	/// children its lines are out of the document, so a box deeper than its
+	/// own inline content (in an `inline-block` on those lines) waits for it.
+	fn lines_holder(&self, c: NodeId) -> Option<NodeId> {
+		let kind = |n: NodeId| self.doc.nodes[n].layout.data.kind;
+		let a = self
+			.containing_ancestor(c)
+			.filter(|&a| kind(a) == Kind::Inline)?;
+		self
+			.doc
+			.ancestors(a)
+			.find(|&n| !matches!(kind(n), Kind::Inline | Kind::Contents))
+	}
+
+	/// The containing block of out-of-flow box `c`: the viewport (at `root`)
+	/// for `position: fixed` and for absolute boxes without a positioned
+	/// ancestor, else the nearest positioned or transformed ancestor, however
+	/// deep. An inline element has no box: its padding box spans its fragments
+	/// ([`InlineLayout::containing_box`]), in the box holding its lines.
+	fn containing_block(&self, c: NodeId, root: NodeId) -> ContainingBlock {
+		let Some(a) = self.containing_ancestor(c) else {
+			return ContainingBlock {
+				parent: root,
+				size:   self.doc.viewport,
+				origin: gfx::Vec2::ZERO,
+				axes:   self.flow_axes(tid(root)),
+			};
 		};
+		if self.doc.nodes[a].layout.data.kind == Kind::Inline
+			&& let Some((holder, lines)) = super::inline_layout(self.doc, a)
+		{
+			let cs = &self.doc.nodes[a].style.computed;
+			let rtl = cs.is(P::Direction, K::Rtl);
+			if let Some(r) = lines.containing_box(a, rtl) {
+				let b = edges(cs, BORDER, 0.0);
+				return ContainingBlock {
+					parent: holder,
+					size:   gfx::Size::new(
+						(r.w - b.horizontal()).max(0.0),
+						(r.h - b.vertical()).max(0.0),
+					),
+					origin: gfx::Vec2::new(r.x + b.left, r.y + b.top),
+					axes:   engine::FlowAxes { rtl, ..self.flow_axes(tid(holder)) },
+				};
+			}
+		}
 		let l = &self.doc.nodes[a].layout.data.unrounded;
-		let size = gfx::Size::new(
-			l.size.width - l.border.left - l.border.right,
-			l.size.height - l.border.top - l.border.bottom,
-		);
-		(a, size, gfx::Vec2::new(l.border.left, l.border.top))
+		ContainingBlock {
+			parent: a,
+			size:   gfx::Size::new(
+				l.size.width - l.border.left - l.border.right,
+				l.size.height - l.border.top - l.border.bottom,
+			),
+			origin: gfx::Vec2::new(l.border.left, l.border.top),
+			axes:   self.flow_axes(tid(a)),
+		}
 	}
 
 	/// Block-end of block container `n`'s in-flow content from its border-box
@@ -1944,7 +2041,7 @@ impl<'a> Tree<'a> {
 	) {
 		let a = &mut self.doc.layout.anon[k];
 		let origin = gfx::Vec2::new(
-			quantize(a.layout.location.x, self.doc.scale),
+			quantize(a.layout.location.x, self.doc.scale) + a.align_shift,
 			quantize(a.layout.location.y + shift, self.doc.scale),
 		);
 		let old = ifcs.get(index);
@@ -2605,11 +2702,7 @@ fn classify(doc: &Document, n: NodeId) -> (Kind, bool, bool, bool) {
 			_ => Kind::Block,
 		},
 	};
-	// Containment applies to boxes that lay out content of their own, not
-	// to inline elements, `display: contents` or table parts.
-	let kind = if matches!(kind, Kind::Block | Kind::Flex | Kind::Grid | Kind::Table)
-		&& crate::visibility::skips(node)
-	{
+	let kind = if crate::visibility::skips(node) {
 		Kind::Skipped
 	} else {
 		kind
@@ -2687,6 +2780,9 @@ fn convert_node(doc: &mut Document, n: NodeId, pass: u64) {
 	if was_skipped != (kind == Kind::Skipped) {
 		doc.changed_layout(n);
 	}
+	let contain_block = cs.contains(K::Size);
+	let contain_inline = contain_block || cs.contains(K::InlineSize);
+	let contain_size = (u8::from(contain_block) << 1) | u8::from(contain_inline);
 	let data = &mut doc.nodes[n].layout.data;
 	data.style = style;
 	data.calcs.put(calcs);
@@ -2695,6 +2791,7 @@ fn convert_node(doc: &mut Document, n: NodeId, pass: u64) {
 	data.absolute = absolute;
 	data.fixed = fixed;
 	data.definite = definite;
+	data.contain_size = contain_size;
 	data.order = match cs.get(P::Order) {
 		Value::Integer(order) => *order,
 		_ => 0,
@@ -2715,30 +2812,43 @@ fn flatten(doc: &Document, n: NodeId, visit: &mut impl FnMut(NodeId)) {
 }
 
 /// Collects positioned descendants of inline element `n` (they are laid out
-/// by the IFC owner).
+/// by the IFC owner): into `absolute` those the owner may itself contain, into
+/// `after` those placed once its lines are, `position: fixed` or with an
+/// inline element for their containing block (`held`: one around `n` is).
 fn positioned_in_inline(
 	doc: &Document,
 	n: NodeId,
+	held: bool,
 	absolute: &mut Vec<NodeId>,
-	fixed: &mut Vec<NodeId>,
+	after: &mut Vec<NodeId>,
 ) {
-	for &c in &doc.nodes[n].children {
+	let node = &doc.nodes[n];
+	let held =
+		held || (node.layout.data.kind == Kind::Inline && establishes_containing_block(doc, n));
+	for &c in &node.children {
 		let d = &doc.nodes[c].layout.data;
-		if d.fixed {
-			fixed.push(c);
+		if d.fixed || (d.absolute && held) {
+			after.push(c);
 		} else if d.absolute {
 			absolute.push(c);
 		} else if matches!(d.kind, Kind::Inline | Kind::Contents) {
-			positioned_in_inline(doc, c, absolute, fixed);
+			positioned_in_inline(doc, c, held, absolute, after);
 		}
 	}
 }
 
 /// Whether `n` is the containing block of its absolutely positioned
 /// descendants: positioned, transformed, or under `contain: layout` or
-/// `paint`.
+/// `paint` (the last three do not apply to inline elements, and none does to
+/// `display: contents`, which has no box).
 fn establishes_containing_block(doc: &Document, n: NodeId) -> bool {
-	let cs = &doc.nodes[n].style.computed;
+	let node = &doc.nodes[n];
+	let cs = &node.style.computed;
+	match node.layout.data.kind {
+		Kind::Contents => return false,
+		Kind::Inline => return !cs.is(P::Position, K::Static),
+		_ => {},
+	}
 	!cs.is(P::Position, K::Static)
 		|| matches!(cs.get(P::Transform), Value::Transforms(list) if !list.is_empty())
 		|| cs.contains(K::Layout)
@@ -2842,7 +2952,7 @@ fn build_children(doc: &mut Document, n: NodeId, pass: u64) {
 					_ if d.absolute => absolute.push(c),
 					Kind::Text | Kind::Inline => {
 						if d.kind == Kind::Inline {
-							positioned_in_inline(doc, c, &mut absolute, &mut out_of_flow);
+							positioned_in_inline(doc, c, false, &mut absolute, &mut out_of_flow);
 						}
 						run.push(c);
 					},
@@ -2933,15 +3043,20 @@ fn build_children(doc: &mut Document, n: NodeId, pass: u64) {
 			// A block container's first and last formatted lines are its first
 			// and last in-flow children's when those are runs (`text-box-trim`);
 			// a flex or grid container's runs have none.
-			let in_flow = |&id: &engine::NodeId| match decode(id) {
-				Ref::Anon(_) => true,
-				Ref::Node(c) => !is_float(&doc.nodes[c].layout.data),
-			};
-			let first = children.iter().position(in_flow).filter(|_| !flex_like);
-			let last = children.iter().rposition(in_flow).filter(|_| !flex_like);
-			for (i, &id) in children.iter().enumerate() {
-				if let Ref::Anon(k) = decode(id) {
-					doc.layout.anon[k].set_formatted_lines(first == Some(i), last == Some(i));
+			if !anons.is_empty() {
+				let in_flow = |&id: &engine::NodeId| match decode(id) {
+					Ref::Anon(_) => true,
+					Ref::Node(c) => !is_float(&doc.nodes[c].layout.data),
+				};
+				let (first, last) = if flex_like {
+					(None, None)
+				} else {
+					(children.iter().position(in_flow), children.iter().rposition(in_flow))
+				};
+				for (i, &id) in children.iter().enumerate() {
+					if let Ref::Anon(k) = decode(id) {
+						doc.layout.anon[k].set_formatted_lines(first == Some(i), last == Some(i));
+					}
 				}
 			}
 			if order_changed {
@@ -3275,13 +3390,13 @@ fn prepare(doc: &mut Document) -> Vec<(NodeId, Option<Point<f32>>)> {
 					.parent
 					.is_some_and(|p| matches!(doc.nodes[p].layout.data.kind, Kind::Flex | Kind::Grid)));
 		let before = (data.styled != 0 && stands && data.engine.last.is_some()).then(|| {
-			let class = (data.kind, data.atomic, data.absolute, data.fixed);
+			let class = (data.kind, data.atomic, data.absolute, data.fixed, data.contain_size);
 			(data.style.clone(), calc_pairs(doc, n), class, data.order)
 		});
 		convert_node(doc, n, pass);
 		let data = &doc.nodes[n].layout.data;
 		if let Some((style, calcs, class, order)) = before
-			&& class == (data.kind, data.atomic, data.absolute, data.fixed)
+			&& class == (data.kind, data.atomic, data.absolute, data.fixed, data.contain_size)
 			&& let Some((last, _)) = &data.engine.last
 		{
 			let now = calc_pairs(doc, n);
@@ -3811,7 +3926,9 @@ pub(crate) fn place_layer_anchors(doc: &mut Document) {
 			| AnchorSizing::Within(_)
 			| AnchorSizing::EndAt(_) => None,
 			AnchorSizing::Joined { .. } => Some(Overflow::Flip),
-			AnchorSizing::Fixed(overflow) | AnchorSizing::Centered(overflow) => Some(overflow),
+			AnchorSizing::Fixed(overflow)
+			| AnchorSizing::Centered(overflow)
+			| AnchorSizing::ViewportFit(overflow) => Some(overflow),
 			AnchorSizing::Menu { min_room } if fit.is_some_and(|p| p.max_h < min_room) => {
 				Some(Overflow::Prefer)
 			},
@@ -3854,10 +3971,16 @@ pub(crate) fn place_layer_anchors(doc: &mut Document) {
 				height < natural,
 			)
 		} else if let Some(overflow) = fixed {
+			let height = if matches!(sizing, AnchorSizing::ViewportFit(_)) {
+				natural.min((bounds.h - 2.0 * spec.margin).max(0.0))
+			} else {
+				natural
+			};
+			let size = gfx::Size { h: height, ..size };
 			(
 				place_fixed(aligned, size, bounds, spec.gap, spec.margin, spec.prefer, overflow),
-				natural,
-				false,
+				height,
+				height < natural,
 			)
 		} else {
 			let fit = fit.expect("a fit policy computed its space");
@@ -4619,5 +4742,90 @@ mod tests {
 		d.remove_class(c.block, "big");
 		assert_current(&mut d, "both went back");
 		assert_eq!(d.box_size(c.block).h, small);
+	}
+
+	#[test]
+	fn aligned_lines_break_before_a_box_with_a_negative_margin() {
+		// 40, 40 and -20px wide: 60px together, but the second box ends at 80px.
+		let mut d = doc(concat!(
+			".r { width: 65px; font: 14px/20px sans-serif; text-align: right }",
+			".b { display: inline-block; width: 40px; height: 10px }",
+			".n { width: 20px; margin-right: -40px }",
+		));
+		let body = d.body();
+		let block = el(&mut d, body, Tag::Div, "r");
+		let first = el(&mut d, block, Tag::Span, "b");
+		let second = el(&mut d, block, Tag::Span, "b");
+		let last = el(&mut d, block, Tag::Span, "b");
+		d.add_class(last, "n");
+		d.flush();
+		let y = |n: NodeId| d.node(n).layout.y;
+		assert!(y(second) > y(first), "the second box overflows the first line");
+	}
+
+	#[test]
+	fn right_and_center_aligned_single_line_labels_reuse_paragraph_across_width_changes() {
+		let mut d = doc(concat!(
+			".box { width: 120px; font: 14px/20px sans-serif }",
+			".box.wide { width: 240px }",
+			".box.narrow { width: 40px }",
+			".c { text-align: center }",
+			".r { text-align: right }",
+			".nowrap { white-space: nowrap }",
+			".rtl { direction: rtl }",
+			".icon { display: inline-block; width: 20px; height: 10px }",
+		));
+		let body = d.body();
+		let centered = el(&mut d, body, Tag::Div, "box");
+		d.add_class(centered, "c");
+		d.add_class(centered, "nowrap");
+		let centered_text = d.append_text(centered, "mid");
+
+		let right = el(&mut d, body, Tag::Div, "box");
+		d.add_class(right, "r");
+		let right_text = d.append_text(right, "alpha beta");
+
+		let rtl = el(&mut d, body, Tag::Div, "box");
+		d.add_class(rtl, "r");
+		d.add_class(rtl, "rtl");
+		d.append_text(rtl, "שלום");
+
+		let boxed = el(&mut d, body, Tag::Div, "box");
+		d.add_class(boxed, "c");
+		let icon = el(&mut d, boxed, Tag::Span, "icon");
+
+		assert_current(&mut d, "initial aligned layout");
+		let c_before =
+			std::rc::Rc::clone(&d.node(centered).layout.inline.as_ref().unwrap().paragraph);
+		let r_before = std::rc::Rc::clone(&d.node(right).layout.inline.as_ref().unwrap().paragraph);
+
+		// Widening reuses the unshifted `Rc<Paragraph>` via origin shift.
+		d.add_class(centered, "wide");
+		d.add_class(right, "wide");
+		d.add_class(rtl, "wide");
+		d.add_class(boxed, "wide");
+		d.flush();
+		assert!((d.node(icon).layout.x - 110.0).abs() < 0.01, "the box moves with its line");
+		let c_ifc = d.node(centered).layout.inline.as_ref().unwrap();
+		let r_ifc = d.node(right).layout.inline.as_ref().unwrap();
+		assert!(std::rc::Rc::ptr_eq(&c_before, &c_ifc.paragraph));
+		assert!(std::rc::Rc::ptr_eq(&r_before, &r_ifc.paragraph));
+		let c_rect = c_ifc.span_rects(centered_text).next().unwrap();
+		let r_rect = r_ifc.span_rects(right_text).next().unwrap();
+		assert!((c_rect.center().x - 120.0).abs() < 1.0, "centered in 240px: {c_rect:?}");
+		assert!((r_rect.right() - 240.0).abs() < 1.0, "right-aligned in 240px: {r_rect:?}");
+		assert_current(&mut d, "widened aligned layout");
+
+		// The same letters are as wide, so the text is swapped in place.
+		d.set_text(centered_text, "dim");
+		assert_current(&mut d, "replaced centered text");
+
+		// Narrowing a wrapping right-aligned paragraph drops out of shift reuse
+		// and wraps across multiple lines accurately.
+		d.remove_class(right, "wide");
+		d.add_class(right, "narrow");
+		assert_current(&mut d, "wrapped right-aligned layout");
+		let wrapped = d.node(right).layout.inline.as_ref().unwrap();
+		assert!(wrapped.paragraph.lines.len() >= 2);
 	}
 }

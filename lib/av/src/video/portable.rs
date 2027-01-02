@@ -28,7 +28,6 @@ use std::{
 	mem::ManuallyDrop,
 	panic::{AssertUnwindSafe, catch_unwind},
 	sync::Arc,
-	thread::JoinHandle,
 	time::{Duration, Instant},
 };
 
@@ -48,7 +47,10 @@ use symphonia::core::{
 		},
 	},
 	errors::Error as SymphoniaError,
-	formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType},
+	formats::{
+		FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint,
+		well_known::FORMAT_ID_ISOMP4,
+	},
 	meta::MetadataOptions,
 	units::{Time, TimeBase},
 };
@@ -108,14 +110,14 @@ enum Cmd {
 	SetMuted(bool),
 	SetRate(f32),
 	SetLooping(bool),
-	Stop,
 }
 
 /// Portable video backend.
 pub struct PortableVideoBackend {
 	shared: Arc<Mutex<SharedState>>,
+	/// Closing it stops the worker, which must never be joined: it may be
+	/// decoding or closing an audio device.
 	cmd_tx: flume::Sender<Cmd>,
-	worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PortableVideoBackend {
@@ -131,7 +133,7 @@ impl PortableVideoBackend {
 		let (init_tx, init_rx) = flume::bounded::<Result<Arc<Mutex<SharedState>>>>(1);
 		let (cmd_tx, cmd_rx) = flume::unbounded::<Cmd>();
 
-		let worker = Builder::new("av-portable-video", Qos::User)
+		Builder::new("av-portable-video", Qos::User)
 			.spawn(move || {
 				#[cfg(target_os = "android")]
 				let stream = match open_portable_stream(&source, headless) {
@@ -147,27 +149,10 @@ impl PortableVideoBackend {
 				AvError::Backend(format!("failed to spawn portable video thread: {err}"))
 			})?;
 
-		match init_rx.recv() {
-			Ok(Ok(shared)) => Ok(Self { shared, cmd_tx, worker: Mutex::new(Some(worker)) }),
-			Ok(Err(err)) => {
-				let _ = worker.join();
-				Err(err)
-			},
-			Err(_) => {
-				let _ = worker.join();
-				Err(AvError::Backend("portable video worker terminated during open".to_string()))
-			},
-		}
-	}
-}
-
-impl Drop for PortableVideoBackend {
-	fn drop(&mut self) {
-		let _ = self.cmd_tx.send(Cmd::Stop);
-		let worker = self.worker.lock().take();
-		if let Some(handle) = worker {
-			let _ = handle.join();
-		}
+		let shared = init_rx.recv().map_err(|_| {
+			AvError::Backend("portable video worker terminated during open".to_string())
+		})??;
+		Ok(Self { shared, cmd_tx })
 	}
 }
 
@@ -369,7 +354,7 @@ fn is_riff_avi(source: &MediaSource) -> bool {
 }
 
 /// Worker loop running decoding, PTS pacing, audio sync, seeking, and frame
-/// stepping.
+/// stepping, until the backend closes `cmd_rx`.
 fn run_worker(
 	mut stream: PortableStream,
 	headless: bool,
@@ -428,16 +413,14 @@ fn run_worker(
 	let mut wall_origin = Instant::now();
 	let mut pending_cmd: Option<Cmd> = None;
 
-	loop {
+	while !cmd_rx.is_disconnected() {
 		let cmd = if let Some(c) = pending_cmd.take() {
 			Some(c)
 		} else if playing {
 			cmd_rx.try_recv().ok()
 		} else {
-			match cmd_rx.recv() {
-				Ok(c) => Some(c),
-				Err(_) => Some(Cmd::Stop),
-			}
+			let Ok(c) = cmd_rx.recv() else { break };
+			Some(c)
 		};
 
 		if let Some(cmd) = cmd {
@@ -471,7 +454,17 @@ fn run_worker(
 					shared.lock().playing = false;
 					notify_wake(wake.as_ref());
 				},
-				Cmd::Seek(secs) => {
+				Cmd::Seek(mut secs) => {
+					// Only the newest of queued seeks runs, so a scrub leaves
+					// no backlog playing out after it.
+					while let Ok(next) = cmd_rx.try_recv() {
+						if let Cmd::Seek(newer) = next {
+							secs = newer;
+						} else {
+							pending_cmd = Some(next);
+							break;
+						}
+					}
 					let target = shared
 						.lock()
 						.duration_secs
@@ -539,10 +532,6 @@ fn run_worker(
 					looping = enabled;
 					shared.lock().looping = enabled;
 				},
-				Cmd::Stop => {
-					stream.flush_audio();
-					break;
-				},
 			}
 			continue;
 		}
@@ -561,12 +550,9 @@ fn run_worker(
 					let wait = Duration::from_secs_f64((target_wall - elapsed).min(0.5));
 					if let Ok(early) = cmd_rx.recv_timeout(wait) {
 						pending_cmd = Some(early);
-						// Still publish or wait? If Stop/Pause/Seek arrived, handle
+						// Still publish or wait? If Pause/Seek arrived, handle
 						// command next.
-						if matches!(
-							pending_cmd,
-							Some(Cmd::Stop | Cmd::Pause | Cmd::Seek(_) | Cmd::StepFrame(_))
-						) {
+						if matches!(pending_cmd, Some(Cmd::Pause | Cmd::Seek(_) | Cmd::StepFrame(_))) {
 							continue;
 						}
 					}
@@ -607,6 +593,7 @@ fn run_worker(
 			},
 		}
 	}
+	stream.flush_audio();
 }
 
 fn publish_frame(shared: &Arc<Mutex<SharedState>>, frame: RgbaFrame, wake: Option<&Wake>) {
@@ -807,7 +794,8 @@ fn picture_to_rgba_frame(picture: &rav1d::Picture, pts_secs: f64) -> Result<Rgba
 
 /// Symphonia-backed video + optional audio demuxer and decoder.
 struct SymphoniaVideoStream {
-	format:        Box<dyn FormatReader>,
+	format:        Option<Box<dyn FormatReader>>,
+	mp4_eof:       bool,
 	video_track:   u32,
 	video_tb:      Option<TimeBase>,
 	video_codec:   SymphoniaVideoCodec,
@@ -911,7 +899,8 @@ impl SymphoniaVideoStream {
 		};
 
 		Ok(Self {
-			format,
+			format: Some(format),
+			mp4_eof: false,
 			video_track: video_track.id,
 			video_tb: video_track.time_base,
 			video_codec,
@@ -925,10 +914,12 @@ impl SymphoniaVideoStream {
 	}
 
 	fn next_video_frame(&mut self, play_audio: bool, gain: f32) -> Result<Option<RgbaFrame>> {
+		let format = self.format.as_mut().ok_or(AvError::NoVideoTrack)?;
 		loop {
-			let packet = match self.format.next_packet() {
+			let packet = match format.next_packet() {
 				Ok(Some(pkt)) => pkt,
 				Ok(None) => {
+					self.mp4_eof = format.format_info().format == FORMAT_ID_ISOMP4;
 					#[cfg(target_os = "android")]
 					if let SymphoniaVideoCodec::Avc(avc) = &mut self.video_codec {
 						return avc.drain();
@@ -990,18 +981,78 @@ impl SymphoniaVideoStream {
 		}
 	}
 
+	fn reprobe_mp4(&mut self) -> Result<()> {
+		let mut source = self
+			.format
+			.take()
+			.ok_or(AvError::NoVideoTrack)?
+			.into_inner();
+		source.rewind()?;
+		self.format = Some(
+			symphonia::default::get_probe()
+				.probe(&Hint::new(), source, FormatOptions::default(), MetadataOptions::default())
+				.map_err(|e| AvError::UnsupportedFormat(format!("symphonia probe failed: {e}")))?,
+		);
+		self.mp4_eof = false;
+		Ok(())
+	}
+
 	fn seek(&mut self, secs: f64) -> Result<Option<RgbaFrame>> {
-		let target_time = Time::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
-		let _ = self.format.seek(SeekMode::Coarse, SeekTo::Time {
-			time:     target_time,
-			track_id: Some(self.video_track),
-		});
-		if let SymphoniaVideoCodec::Av1(av1) = &mut self.video_codec {
-			av1.reset()?;
+		let secs = secs.max(0.0);
+		let target_time = Time::try_from_secs_f64(secs).unwrap_or_default();
+		let reprobed = self.mp4_eof
+			&& self
+				.format
+				.as_ref()
+				.is_some_and(|format| format.format_info().format == FORMAT_ID_ISOMP4);
+		if reprobed {
+			self.reprobe_mp4()?;
 		}
+		let format = self.format.as_mut().ok_or(AvError::NoVideoTrack)?;
 		#[cfg(target_os = "android")]
-		if let SymphoniaVideoCodec::Avc(avc) = &mut self.video_codec {
-			avc.reset()?;
+		match &mut self.video_codec {
+			SymphoniaVideoCodec::Avc(avc) if format.format_info().format == FORMAT_ID_ISOMP4 => {
+				avc.reset()?;
+				if secs > 0.0 {
+					avc::mp4_seek(
+						&mut **format,
+						self.video_track,
+						self.video_tb,
+						secs,
+						avc.length_size(),
+					)?;
+				} else if !reprobed {
+					let _ = format.seek(SeekMode::Coarse, SeekTo::Time {
+						time:     target_time,
+						track_id: Some(self.video_track),
+					});
+				}
+			},
+			codec => {
+				if !reprobed || secs > 0.0 {
+					let _ = format.seek(SeekMode::Coarse, SeekTo::Time {
+						time:     target_time,
+						track_id: Some(self.video_track),
+					});
+				}
+				match codec {
+					SymphoniaVideoCodec::Av1(av1) => av1.reset()?,
+					SymphoniaVideoCodec::Avc(avc) => avc.reset()?,
+					SymphoniaVideoCodec::Mjpeg => {},
+				}
+			},
+		}
+		#[cfg(not(target_os = "android"))]
+		{
+			if !reprobed || secs > 0.0 {
+				let _ = format.seek(SeekMode::Coarse, SeekTo::Time {
+					time:     target_time,
+					track_id: Some(self.video_track),
+				});
+			}
+			if let SymphoniaVideoCodec::Av1(av1) = &mut self.video_codec {
+				av1.reset()?;
+			}
 		}
 		if let Some(dec) = self.audio_decoder.as_mut() {
 			dec.reset();
@@ -1010,7 +1061,15 @@ impl SymphoniaVideoStream {
 		// Decode forward until we reach at least `secs` (bounded to avoid slow
 		// stalls on huge GOPs).
 		let mut latest = None;
-		for _ in 0..120 {
+		#[cfg(target_os = "android")]
+		let limit = if matches!(self.video_codec, SymphoniaVideoCodec::Avc(_)) {
+			avc::MAX_SEEK_SAMPLES
+		} else {
+			120
+		};
+		#[cfg(not(target_os = "android"))]
+		let limit = 120;
+		for _ in 0..limit {
 			match self.next_video_frame(false, 0.0)? {
 				Some(frame) => {
 					let reached = frame.pts_secs + (0.5 / f64::from(self.info.fps.max(1.0))) >= secs;
@@ -1852,7 +1911,7 @@ mod tests {
 	use stencil_thread::Wake;
 
 	use super::*;
-	use crate::{MediaSource, VideoFrame, VideoPlayer};
+	use crate::{MediaSource, VideoFrame, VideoPlayer, test_support::assert_closes_without_worker};
 
 	/// Synthesizes a minimal valid MJPEG RIFF AVI container in memory from
 	/// JPEG-encoded frames.
@@ -2076,6 +2135,21 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!(&white10[0..4], &[255, 255, 255, 255]);
+	}
+
+	#[test]
+	fn closing_does_not_wait_for_the_worker() {
+		let frames = vec![solid_jpeg(16, 16, Rgba8::new(240, 20, 20, 255)); 3];
+		let source =
+			MediaSource::bytes(synth_mjpeg_avi(16, 16, 30, &frames), Some("avi".to_string()));
+		assert_closes_without_worker(
+			|wake| VideoPlayer::open(source, true, Some(wake)).unwrap(),
+			|player| {
+				player.play();
+				player.seek(0.05);
+				player.seek(0.0);
+			},
+		);
 	}
 
 	#[test]

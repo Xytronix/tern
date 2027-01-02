@@ -3,7 +3,7 @@
 use stencil_color::PremulRgba;
 
 use super::*;
-use crate::{Vec2, sense::SenseTarget};
+use crate::{Vec2, gpu_types::NONE, sense::SenseTarget};
 
 impl Canvas {
 	/// Puts this plan's instances, data and uniforms where its passes read
@@ -270,7 +270,7 @@ impl Canvas {
 	/// [`STREAM_IDLE_FRAMES`] or under memory pressure. The next upload
 	/// makes them again; the retained pixels stay valid.
 	pub(crate) fn shrink_frame_data(&mut self) {
-		self.stream.frame_data = None;
+		discard(self.stream.frame_data.take());
 		self.stream.held = false;
 	}
 
@@ -367,15 +367,16 @@ impl Canvas {
 						None => (self.texture_of(env, *target), None),
 					};
 					let rects = partial.unwrap_or(&[]);
+					let pass_area = match (whole, load) {
+						(false, _) => bounds(rects),
+						(true, Load::Load) => self.drawn_area(draws, *globals, *extent),
+						(true, _) => None,
+					};
 					let mut pass = commands.pass(&PassDesc {
 						resolve,
 						// All a partial redraw touches, or all a pass that keeps
 						// the target's pixels draws.
-						area: match (whole, load) {
-							(false, _) => bounds(rects),
-							(true, Load::Load) => self.drawn_area(draws, *globals, *extent),
-							(true, _) => None,
-						},
+						area: pass_area,
 						..PassDesc::new("stencil pass", color, load)
 					});
 					passes += 1;
@@ -384,17 +385,23 @@ impl Canvas {
 						continue;
 					}
 					pass.viewport(Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32));
-					let mut bound = Bound::default();
+					// A fresh pass already starts scissored to its area (the
+					// full target or `drawn_area` for whole passes, or the
+					// single damage rect when `rects.len() == 1`); tracking it
+					// skips redundant `set_scissor_rect` calls on unclipped draws.
+					let mut bound = Bound {
+						scissor: initial_pass_scissor(whole, *extent, rects),
+						..Default::default()
+					};
 					if partial_clear {
 						pass.pipeline(&raster.filter);
 						pass.bind(0, &frame.filter, &[self.bufs.clear_params]);
 						pass.bind(1, &dummy.bind, &[]);
 						pass.bind(2, &dummy.bind, &[]);
-						for r in rects {
-							pass.scissor(*r);
+						for &r in rects {
+							set_scissor(&mut pass, &mut bound.scissor, bound.origin, r);
 							pass.draw(0..3, 0..1);
 						}
-						bound.scissor = rects.last().copied();
 						bound.tex = Some(Tex::Dummy);
 					}
 					if draws.is_empty() {
@@ -455,8 +462,9 @@ impl Canvas {
 					pass.bind(0, &frame.main, &[*globals]);
 					pass.bind(1, self.bind_of(env, *source), &[]);
 					pass.bind(2, self.bind_of(env, *scratch), &[]);
+					let mut active_scissor = Some(*rect);
 					for r in self.blend_rects(*target, *rect) {
-						pass.scissor(r);
+						set_scissor(&mut pass, &mut active_scissor, [0, 0], r);
 						pass.draw(0..4, *comp..*comp + 1);
 						draws_issued += 1;
 					}
@@ -483,7 +491,9 @@ impl Canvas {
 								continue;
 							}
 							pass.pipeline(env.sh.pipes.graph_filter(&self.device));
-							pass.scissor(*scissor);
+							if *scissor != [0, 0, extent[0], extent[1]] {
+								pass.scissor(*scissor);
+							}
 						},
 						_ => unreachable!(),
 					}
@@ -499,7 +509,8 @@ impl Canvas {
 					}
 					let mut pass = self.begin_cleared(env, commands, *target, Some(*extent));
 					backdrop_passes += 1;
-					let mut bound = Bound::default();
+					let mut bound =
+						Bound { scissor: Some([0, 0, extent[0], extent[1]]), ..Default::default() };
 					for slot in slots {
 						let r = slot.rect;
 						pass.bind(0, &frame.main, &[slot.globals]);
@@ -520,7 +531,7 @@ impl Canvas {
 						debug_assert!(false, "planned extract renders into unresolved target {target:?}");
 						continue;
 					}
-					let plain = slots.iter().all(|&(p, _)| {
+					let plain_1x = slots.iter().all(|&(p, _)| {
 						self
 							.bufs
 							.fparams
@@ -529,6 +540,16 @@ impl Canvas {
 								fp.mode == fmode::EXTRACT && fp.v[1][3] <= 1.0 && (fp.flags & 2) == 0
 							})
 					});
+					let plain_2x = !plain_1x
+						&& slots.iter().all(|&(p, _)| {
+							self
+								.bufs
+								.fparams
+								.get(p as usize / SLOT as usize)
+								.is_some_and(|fp| {
+									fp.mode == fmode::EXTRACT && fp.v[1][3] == 2.0 && (fp.flags & 2) == 0
+								})
+						});
 					let mut pass = if *target == Tex::Sense && std::mem::replace(&mut sensed, true) {
 						let mut pass = commands.pass(&PassDesc::new(
 							"stencil sense",
@@ -541,15 +562,18 @@ impl Canvas {
 						self.begin_cleared(env, commands, *target, Some(*extent))
 					};
 					backdrop_passes += 1;
-					pass.pipeline(if plain {
+					pass.pipeline(if plain_1x {
 						&env.sh.pipes.extract_1x
+					} else if plain_2x {
+						&env.sh.pipes.extract_2x
 					} else {
 						&base.filter
 					});
 					pass.bind(1, self.bind_of(env, *src), &[]);
 					pass.bind(2, &dummy.bind, &[]);
+					let mut active_scissor = Some([0, 0, extent[0], extent[1]]);
 					for &(params, r) in slots {
-						pass.scissor(r);
+						set_scissor(&mut pass, &mut active_scissor, [0, 0], r);
 						pass.bind(0, &frame.filter, &[params]);
 						pass.draw(0..3, 0..1);
 					}
@@ -565,8 +589,9 @@ impl Canvas {
 					pass.pipeline(env.sh.pipes.glass(&self.device));
 					pass.bind(1, self.bind_of(env, *src), &[]);
 					pass.bind(2, self.bind_of(env, *aux), &[]);
+					let mut active_scissor = Some([0, 0, extent[0], extent[1]]);
 					for &(params, r) in slots {
-						pass.scissor(r);
+						set_scissor(&mut pass, &mut active_scissor, [0, 0], r);
 						pass.bind(0, &frame.filter, &[params]);
 						pass.draw(0..3, 0..1);
 					}
@@ -625,7 +650,7 @@ impl Canvas {
 		{
 			pass.viewport(Rect::new(origin[0] as f32, origin[1] as f32, *w as f32, *h as f32));
 			pass.bind(0, &frame.main, &[*globals]);
-			let mut bound = Bound { origin, ..Default::default() };
+			let mut bound = Bound { origin, scissor: Some([0, 0, *w, *h]), ..Default::default() };
 			self.draw_list(
 				env,
 				raster,
@@ -749,10 +774,7 @@ impl Canvas {
 			if r[2] == 0 || r[3] == 0 {
 				continue;
 			}
-			if bound.scissor != Some(r) {
-				pass.scissor([r[0] + bound.origin[0], r[1] + bound.origin[1], r[2], r[3]]);
-				bound.scissor = Some(r);
-			}
+			set_scissor(pass, &mut bound.scissor, bound.origin, r);
 			// A multi-pass pipe leaves its last pass bound, so its first binds
 			// again.
 			let (first, rest) = raster.passes(d.pipe);
@@ -774,7 +796,7 @@ impl Canvas {
 		}
 	}
 
-	/// Bound composites by their parent clips before fragment shading. Keep
+	/// Bound composites by the clips they evaluate before fragment shading. Keep
 	/// the original quad: trimming its vertices changes interpolation rounding
 	/// at gradient-mask hard stops. Rounded edges still use shader coverage.
 	pub(super) fn composite_scissor(&self, draw: &Draw, g: &Globals, scissor: [u32; 4]) -> [u32; 4] {
@@ -789,7 +811,7 @@ impl Canvas {
 		let pad = 0.5 / g.edge + 1.0;
 		for c in &self.bufs.comps[draw.range.start as usize..draw.range.end as usize] {
 			let clip = c.params[2].to_bits();
-			if clip == u32::MAX {
+			if clip == NONE {
 				return scissor;
 			}
 			let clip = clip as usize;
@@ -797,12 +819,20 @@ impl Canvas {
 				// ShapeSet and retained-path records are not rounded-rect bounds.
 				return scissor;
 			}
-			let rect = self.bufs.data[clip];
+			let mut rect = Rect::from(self.bufs.data[clip]);
+			// This pipeline takes a second clip, which can be the smaller one.
+			if draw.pipe == Pipe::CompRRect {
+				let second = c.mask[0].to_bits();
+				if second != NONE {
+					rect = rect.intersect(&Rect::from(self.bufs.data[second as usize]));
+				}
+			}
+			let (from, to) = (rect.origin(), rect.max());
 			for axis in 0..2 {
-				let a = ((rect[axis] - g.origin[axis]) * g.scale - pad)
+				let a = ((from[axis] - g.origin[axis]) * g.scale - pad)
 					.floor()
 					.clamp(scissor[axis] as f32, end[axis] as f32) as u32;
-				let b = ((rect[axis] + rect[axis + 2] - g.origin[axis]) * g.scale + pad)
+				let b = ((to[axis] - g.origin[axis]) * g.scale + pad)
 					.ceil()
 					.clamp(scissor[axis] as f32, end[axis] as f32) as u32;
 				lo[axis] = lo[axis].min(a);
@@ -832,5 +862,43 @@ impl Canvas {
 			pass.viewport(Rect::new(0.0, 0.0, w as f32, h as f32));
 		}
 		pass
+	}
+}
+
+/// The content-local scissor already active at the start of an [`Op::Pass`]
+/// (with viewport `[0, 0, extent[0], extent[1]]`):
+/// - For a whole-target pass, either the full target or `drawn_area` is active,
+///   so an unclipped `[0, 0, extent[0], extent[1]]` scissor is a no-op.
+/// - For a single-rect partial pass, `PassDesc::area` was set to `rects[0]`, so
+///   `rects[0]` is already active on the backend.
+/// - For multi-rect partial passes, `PassDesc::area` is the union, so each rect
+///   must explicitly narrow the scissor.
+#[inline]
+const fn initial_pass_scissor(
+	whole: bool,
+	extent: [u32; 2],
+	rects: &[[u32; 4]],
+) -> Option<[u32; 4]> {
+	if whole {
+		Some([0, 0, extent[0], extent[1]])
+	} else if rects.len() == 1 {
+		Some(rects[0])
+	} else {
+		None
+	}
+}
+
+/// Sets `pass`'s scissor (shifted by `origin`) only when `rect` differs from
+/// the pass's `active` content-local scissor.
+#[inline]
+fn set_scissor(
+	pass: &mut gpu::Pass<'_>,
+	active: &mut Option<[u32; 4]>,
+	origin: [u32; 2],
+	rect: [u32; 4],
+) {
+	if *active != Some(rect) {
+		pass.scissor([rect[0] + origin[0], rect[1] + origin[1], rect[2], rect[3]]);
+		*active = Some(rect);
 	}
 }

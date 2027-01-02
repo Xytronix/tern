@@ -11,9 +11,6 @@ use crate::{
 	model::{DiffDoc, DiffRequest, FileBases, FileDoc, Rev, Scope, Whitespace, short},
 };
 
-/// The empty tree: the base of a root commit.
-pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
 /// How many leading bytes [`file`] scans for a NUL to call content binary.
 const BINARY_PROBE: usize = 8000;
 
@@ -124,15 +121,9 @@ pub fn patch_under(repo: &Repo, scope: &Scope, path: &str) -> Result<Vec<u8>, Gi
 }
 
 /// Runs a `git diff --no-index`, which exits 1 when the files differ.
-fn no_index(mut command: Command, program: &str, args: &[&str]) -> Result<Vec<u8>, GitError> {
-	let _span = tracing::debug_span!("git", cmd = "diff --no-index").entered();
-	let started = std::time::Instant::now();
-	let output = command.output().map_err(|source| {
-		tracing::warn!(program, error = %source, "cannot start git");
-		GitError::Spawn { program: program.to_owned(), source }
-	})?;
-	crate::log_exit(args, output.status.code(), output.stdout.len(), started);
-	match output.status.code() {
+fn no_index(command: Command, program: &str, args: &[&str]) -> Result<Vec<u8>, GitError> {
+	let output = crate::output(command, program, args, None)?;
+	match output.code {
 		Some(0 | 1) => Ok(output.stdout),
 		code => Err(GitError::Failed {
 			args: args.join(" "),
@@ -144,7 +135,7 @@ fn no_index(mut command: Command, program: &str, args: &[&str]) -> Result<Vec<u8
 
 /// Whether `path` exists in the worktree but not in the index.
 fn untracked(repo: &Repo, path: &str) -> Result<bool, GitError> {
-	if fs::symlink_metadata(repo.abs(path)).is_err() {
+	if repo.abs(path).and_then(fs::symlink_metadata).is_err() {
 		return Ok(false);
 	}
 	Ok(repo
@@ -166,7 +157,7 @@ pub fn first_parent(repo: &Repo, id: &str) -> Result<Option<String>, GitError> {
 /// `assets`); binary diffs, image paths and LFS pointer changes get their
 /// sides classified into `assets` (previews, resolved LFS objects).
 pub fn diff(repo: &Repo, req: &DiffRequest) -> Result<DiffDoc, GitError> {
-	diff_sides(repo, req, asset::Sides::of(repo, req)?)
+	diff_sides(repo, req, &mut asset::Sides::of(repo, req)?)
 }
 
 /// [`diff`] of `sides`, without looking up again what is known of them
@@ -174,7 +165,7 @@ pub fn diff(repo: &Repo, req: &DiffRequest) -> Result<DiffDoc, GitError> {
 pub fn diff_sides(
 	repo: &Repo,
 	req: &DiffRequest,
-	mut sides: asset::Sides,
+	sides: &mut asset::Sides,
 ) -> Result<DiffDoc, GitError> {
 	let _span = tracing::debug_span!("diff_doc", path = %req.path).entered();
 	sides.probe(repo, req)?;
@@ -197,6 +188,8 @@ pub fn diff_sides(
 			dels: 0,
 			patchable: false,
 			assets: Some(Box::new(assets)),
+			mode_change: None,
+			submodule: None,
 		});
 	}
 	let mut paths = vec![req.path.as_str()];
@@ -272,6 +265,10 @@ pub fn diff_sides(
 	} else {
 		None
 	};
+	let mode_change = parse_mode_change(&patch.header);
+	let submodule = (!patch.binary)
+		.then(|| parse_submodule_diff(&patch.header, &rows))
+		.flatten();
 	let mut doc = DiffDoc {
 		request: req.clone(),
 		old_label,
@@ -283,8 +280,11 @@ pub fn diff_sides(
 		dels,
 		patchable: req.whitespace.patchable()
 			&& !conflicted
+			&& submodule.is_none()
 			&& matches!(req.scope, Scope::Staged | Scope::Unstaged),
 		assets,
+		mode_change,
+		submodule,
 	};
 	if req.whitespace == Whitespace::IgnoreFormatting {
 		formatting::demote(&mut doc);
@@ -375,7 +375,7 @@ fn new_side(scope: &Scope) -> Rev {
 fn present(repo: &Repo, path: &str, rev: &Rev) -> bool {
 	match rev {
 		Rev::Worktree => !matches!(
-			fs::symlink_metadata(repo.abs(path)),
+			repo.abs(path).and_then(fs::symlink_metadata),
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound
 		),
 		Rev::Index => repo.git(&["cat-file", "-e", &format!(":0:{path}")]).is_ok(),
@@ -419,7 +419,7 @@ pub fn bases(repo: &Repo, req: &DiffRequest) -> Result<FileBases, GitError> {
 /// The worktree content of `path` (a symlink's target path; a submodule's
 /// checkout, a directory, its [`subproject`] line).
 pub fn worktree_bytes(repo: &Repo, path: &str) -> Result<Vec<u8>, GitError> {
-	let abs = repo.abs(path);
+	let abs = repo.abs(path)?;
 	let meta = fs::symlink_metadata(&abs)?;
 	if meta.file_type().is_symlink() {
 		return Ok(fs::read_link(&abs)?.into_os_string().into_encoded_bytes());
@@ -595,6 +595,44 @@ pub mod tests {
 		assert!(
 			whole(&t.repo(), &request("guide.md", Scope::Unstaged)).is_err(),
 			"File mode still fails"
+		);
+	}
+
+	#[test]
+	fn worktree_reads_refuse_paths_outside_the_worktree() {
+		let t = TempRepo::new();
+		let repo = Repo { root: t.dir.join("repo"), config: GitConfig::default() };
+		std::fs::create_dir(&repo.root).unwrap();
+		t.write("outside.txt", "outside\n");
+		let outside = t.dir.join("outside.txt");
+		for path in ["../outside.txt", outside.to_str().unwrap()] {
+			assert!(file(&repo, path, &Rev::Worktree).is_err(), "{path}");
+			assert!(whole_sides(&repo, &request(path, Scope::Unstaged)).is_err(), "{path}");
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_folder_replaced_by_a_symlink_reads_as_deleted_files() {
+		let t = TempRepo::new();
+		let target = TempRepo::new();
+		t.write("dir/a.txt", "one\n");
+		t.commit("add");
+		std::fs::remove_dir_all(t.dir.join("dir")).unwrap();
+		target.write("a.txt", "outside\n");
+		std::os::unix::fs::symlink(&target.dir, t.dir.join("dir")).unwrap();
+
+		assert!(file(&t.repo(), "dir/a.txt", &Rev::Worktree).is_err());
+		let req = request("dir/a.txt", Scope::Unstaged);
+		assert_eq!(whole_sides(&t.repo(), &req).unwrap().text.to_string(), "");
+		let doc = diff(&t.repo(), &req).unwrap();
+		assert_eq!((doc.adds, doc.dels), (0, 1));
+
+		let link = file(&t.repo(), "dir", &Rev::Worktree).unwrap();
+		assert_eq!(
+			link.text.to_string(),
+			target.dir.to_str().unwrap(),
+			"the link reads as its target"
 		);
 	}
 
@@ -873,5 +911,71 @@ pub mod tests {
 		let doc = whole(&parent.repo(), &req).unwrap();
 		assert_eq!(doc.text, format!("Subproject commit {new}\n").as_str());
 		assert_eq!(doc.bases.index.unwrap(), format!("Subproject commit {old}\n").as_str());
+
+		let diff_doc = diff(&parent.repo(), &req).unwrap();
+		let sub_diff = diff_doc.submodule.expect("submodule diff parsed");
+		assert_eq!(sub_diff.old.as_deref(), Some(old.as_str()));
+		assert_eq!(sub_diff.new.as_deref(), Some(new.as_str()));
+		assert!(!sub_diff.dirty);
+		assert!(!diff_doc.patchable);
+	}
+
+	#[test]
+	fn intraline_tokens_highlights_multiple_changed_words() {
+		let old = "let alpha = foo(bar, baz);";
+		let new = "let alpha = qux(bar, quux);";
+		let (old_marks, new_marks) = intraline_tokens(old, new);
+		let old_slices: Vec<&str> = old_marks.iter().map(|&(a, z)| &old[a..z]).collect();
+		let new_slices: Vec<&str> = new_marks.iter().map(|&(a, z)| &new[a..z]).collect();
+		assert_eq!(old_slices, vec!["foo", "baz"]);
+		assert_eq!(new_slices, vec!["qux", "quux"]);
+	}
+
+	#[test]
+	fn parse_mode_change_reads_old_and_new_modes() {
+		let header: &[&[u8]] =
+			&[b"diff --git a/run.sh b/run.sh", b"old mode 100644", b"new mode 100755"];
+		assert_eq!(
+			parse_mode_change(header),
+			Some(ModeChange { old: "100644".into(), new: "100755".into() })
+		);
+		let unchanged: &[&[u8]] = &[b"old mode 100644", b"new mode 100644"];
+		assert_eq!(parse_mode_change(unchanged), None);
+	}
+
+	#[test]
+	fn parse_submodule_diff_detects_dirty_and_clean_subprojects() {
+		let patch = concat!(
+			"diff --git a/sub b/sub\n",
+			"index 1111111..2222222 160000\n",
+			"--- a/sub\n",
+			"+++ b/sub\n",
+			"@@ -1 +1 @@\n",
+			"-Subproject commit 1111111111111111111111111111111111111111\n",
+			"+Subproject commit 2222222222222222222222222222222222222222-dirty\n",
+		);
+		let parsed = parse(patch.as_bytes());
+		let (rows, _) = align(&parsed.hunks, Encoding::Utf8);
+		let sub = parse_submodule_diff(&parsed.header, &rows).expect("submodule diff");
+		assert_eq!(sub.old.as_deref(), Some("1111111111111111111111111111111111111111"));
+		assert_eq!(sub.new.as_deref(), Some("2222222222222222222222222222222222222222"));
+		assert!(sub.dirty);
+	}
+
+	#[test]
+	fn find_line_ranges_supports_case_word_and_regex() {
+		assert_eq!(find_line_ranges("Foo foo FOO", "foo", false, false, false), vec![
+			(0, 3),
+			(4, 7),
+			(8, 11)
+		]);
+		assert_eq!(find_line_ranges("Foo foo FOO", "foo", true, false, false), vec![(4, 7)]);
+		assert_eq!(find_line_ranges("foobar foo _foo", "foo", false, true, false), vec![(7, 10)]);
+		assert_eq!(find_line_ranges("a1 b22 c333", r"[a-z]\d+", false, false, true), vec![
+			(0, 2),
+			(3, 6),
+			(7, 11)
+		]);
+		assert!(find_line_ranges("abc", "[", false, false, true).is_empty());
 	}
 }

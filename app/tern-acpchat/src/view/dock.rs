@@ -9,7 +9,10 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use stencil_acp::ext::{AuthKind, AuthStatus, LimitStatus, RateLimit};
+use stencil_acp::{
+	acp,
+	ext::{AuthKind, AuthStatus, LimitStatus, RateLimit},
+};
 use tern_sdk::{
 	Node,
 	ui::{self, Actions},
@@ -130,8 +133,9 @@ pub struct Dock<'a> {
 	pub now:         u64,
 	/// The model chip's text.
 	pub model:       &'a str,
-	/// The thought level, when the agent has one.
-	pub effort:      Option<&'a str>,
+	/// The thought level, when the agent has one: the ring draws its value,
+	/// the tooltip says its name.
+	pub effort:      Option<&'a acp::SessionConfigSelectOption>,
 	/// The mode's name, when there are two or more.
 	pub mode:        Option<&'a str>,
 	/// Context tokens used and the window, when known.
@@ -458,7 +462,12 @@ fn composer(cx: &Dock<'_>) -> Node<Msg> {
 				.prop("thresholds", serde_json::json!({"warn": 0.6, "bad": 0.85}))
 				.prop(
 					"title",
-					format!("Context {percent}% used\n{} of {} tokens", compact(used), compact(size)),
+					stencil_i18n::tr!(
+						"view_dock.context_used",
+						percent = percent,
+						used = compact(used),
+						total = compact(size)
+					),
 				),
 		);
 	}
@@ -578,10 +587,10 @@ fn model(cx: &Dock<'_>) -> Node<Msg> {
 		.title(stencil_i18n::tr!("view_dock.model_title", model = cx.model))
 		.on_click(msg(Action::Model));
 	let lead: Node<Msg> = match cx.effort {
-		Some(effort) => ui::effort(effort.to_ascii_lowercase())
+		Some(effort) => ui::effort(&*effort.value.0)
 			.key("effort")
 			.role("omp.composer.model.effort")
-			.title(stencil_i18n::tr!("view_dock.thinking_title", effort = effort))
+			.title(stencil_i18n::tr!("view_dock.thinking_title", effort = effort.name.as_str()))
 			.on_click(msg(Action::Effort))
 			.into(),
 		None => ui::icon("model").key("icon").into(),
@@ -760,9 +769,16 @@ fn limit_fact(limit: &RateLimit) -> Option<(String, &'static str)> {
 	}
 	let text = match limit.utilization {
 		Some(u) => {
-			format!("{}% of {}", (u * 100.0).round(), named(&stencil_i18n::tr!("view_dock.limit")))
+			stencil_i18n::tr!(
+				"view_dock.limit_percent",
+				percent = (u * 100.0).round(),
+				limit = named(&stencil_i18n::tr!("view_dock.limit"))
+			)
 		},
-		None => format!("Near {}", named(&stencil_i18n::tr!("view_dock.limit"))),
+		None => stencil_i18n::tr!(
+			"view_dock.near_limit",
+			limit = named(&stencil_i18n::tr!("view_dock.limit"))
+		),
 	};
 	Some((text, "warning"))
 }

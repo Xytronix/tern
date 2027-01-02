@@ -161,7 +161,7 @@ impl WebViews {
 	}
 
 	/// Adds a web view loading `url` at `rect` (points) to `win`, its data
-	/// in `store` (through `proxy`: in the store of the proxy's realm beside
+	/// in `store` (through a `proxy` of a realm: in that realm's store beside
 	/// it, [`engine::proxied_name`]); a page that cannot exist reports why
 	/// ([`WebViewEvent::Failed`]).
 	pub fn create(
@@ -226,6 +226,37 @@ impl WebViews {
 			grabbing: RefCell::new(None),
 		});
 		self.views.borrow_mut().push(Rc::clone(&web));
+		// Opt-in out-of-process ABHost over shared-memory arena
+		// (`STENCIL_WEBKIT=agent`), falling back to in-process WPE/GTK when
+		// ABHost is unavailable or older than `shm`.
+		let use_agent = proxy.is_none()
+			&& std::env::var_os("STENCIL_WEBKIT").is_some_and(|v| v == "agent")
+			&& crate::webengine::agent::verdict().is_none()
+			&& crate::webengine::wpe::host().is_some();
+		if use_agent {
+			let waker = std::sync::Arc::clone(&shared.waker);
+			let wake = stencil_thread::Wake::new(move || {
+				waker.send(crate::linux::shared::Message::WebHost);
+			});
+			let events = Rc::clone(&self.events);
+			let report = Box::new(move |event| events.borrow_mut().push((id, event)));
+			match crate::webengine::agent::Host::get(caps, wake)
+				.and_then(|host| host.page(web.store.as_deref(), url, report, sink(&web), |_| {}))
+			{
+				Ok(page) => {
+					let resumed = page.resumed();
+					web.page.replace(Some(Page::Agent(page)));
+					self.place(win, id, rect, None);
+					if !url.is_empty() && !resumed {
+						web.with_page(|page| page.load(url));
+					}
+					return id;
+				},
+				Err(why) => {
+					tracing::warn!(error = %why, "ABHost unavailable on Linux; falling back to in-process engine");
+				},
+			}
+		}
 		let engine = match Engine::get(caps) {
 			Ok(engine) => engine,
 			Err(why) => {
@@ -391,8 +422,23 @@ impl WebViews {
 		let Some(dir) = engine::store_dir(store) else {
 			return;
 		};
+		if let Some(host) = crate::webengine::agent::Host::running() {
+			let pages: Vec<Weak<Web>> = self
+				.views
+				.borrow()
+				.iter()
+				.filter(|web| web.store.as_ref() == Some(&dir))
+				.map(Rc::downgrade)
+				.collect();
+			host.clear(&dir, move || {
+				for web in pages.iter().filter_map(Weak::upgrade) {
+					web.with_page(|page| page.go(WebNav::Reload));
+				}
+			});
+		}
 		let Some(engine) = Engine::loaded() else {
 			engine::remove_store(&dir);
+			crate::webengine::agent::remove_profile(&dir);
 			return;
 		};
 		let erased: Vec<(String, Vec<Weak<Web>>)> = {
@@ -443,6 +489,12 @@ impl WebViews {
 			tracing::debug!(id = id.0, call, "web call refused: no such web view");
 			return Some(Err(format!("no web view {}", id.0)));
 		};
+		if let Ok(page) = web.page.try_borrow()
+			&& let Some(Page::Agent(page)) = page.as_ref()
+		{
+			let clipboard = SystemClipboard(Rc::downgrade(&win.shared));
+			return page.call(call, op, clipboard);
+		}
 		let Some(engine) = Engine::loaded() else {
 			tracing::debug!(id = id.0, call, "web call refused: no web engine");
 			return Some(Err(stencil_i18n::tr!("web_error.no_engine").into_owned()));
@@ -471,7 +523,7 @@ impl WebViews {
 	/// Gives web view `id` the keyboard (`on`) or hands it back to the app.
 	pub fn focus(&self, win: &Win, id: WebViewId, on: bool) {
 		if on {
-			self.focus_page(win, id);
+			self.focus_page(win, id, false);
 		} else if self.focused.get() == Some(id) {
 			self.blur();
 		}
@@ -482,7 +534,7 @@ impl WebViews {
 	/// after each report, and a loss alone (no page focused yet) would have
 	/// it focus the old page again, whose own pair of reports would then
 	/// trade focus between the two forever.
-	fn focus_page(&self, win: &Win, id: WebViewId) {
+	fn focus_page(&self, win: &Win, id: WebViewId, pointer: bool) {
 		if self.focused.get() == Some(id) || self.find(id).is_none() {
 			return;
 		}
@@ -495,7 +547,14 @@ impl WebViews {
 		if let Some(web) = self.find(id) {
 			web.set_focused(active);
 		}
-		self.report(id, WebViewEvent::Focus(true));
+		self.report(
+			id,
+			if pointer {
+				WebViewEvent::PointerFocus
+			} else {
+				WebViewEvent::Focus(true)
+			},
+		);
 		if let Some(old) = previous {
 			self.report(old, WebViewEvent::Focus(false));
 		}
@@ -794,7 +853,7 @@ impl WebViews {
 			return;
 		};
 		if phase == TouchPhase::Down {
-			self.focus_page(win, view);
+			self.focus_page(win, view, true);
 		}
 		let at = web.to_page(pos);
 		web.with_page(|page| page.input(&Input::Touch { id, phase, x: at.x, y: at.y }));
@@ -909,7 +968,7 @@ impl WebViews {
 			let press = Press::next(self.last_press.get(), now(), over.pos, button, MULTI_CLICK);
 			self.last_press.set(Some(press));
 			clicks = press.clicks;
-			self.focus_page(win, over.view);
+			self.focus_page(win, over.view, true);
 		} else {
 			self.buttons.update(|held| held & !bit);
 		}
@@ -920,8 +979,9 @@ impl WebViews {
 	}
 
 	/// A pointer frame's scroll over a page (`dx`, `dy` in points, positive
-	/// towards the bottom right). Wheel-only views take it too.
-	pub fn scroll(&self, win: &Win, dx: f64, dy: f64) -> bool {
+	/// towards the bottom right), as one `step`. Wheel-only views take it
+	/// too.
+	pub fn scroll(&self, win: &Win, dx: f64, dy: f64, step: WheelStep) -> bool {
 		let Some(over) = self.over.get() else {
 			return false;
 		};
@@ -935,14 +995,7 @@ impl WebViews {
 		let d = web.density();
 		let held = win.shared.seat.held.get();
 		web.with_page(|page| {
-			page.input(&Input::Scroll {
-				x: at.x,
-				y: at.y,
-				dx: dx * d.x,
-				dy: dy * d.y,
-				held,
-				step: WheelStep::Gesture,
-			});
+			page.input(&Input::Scroll { x: at.x, y: at.y, dx: dx * d.x, dy: dy * d.y, held, step });
 		});
 		true
 	}
@@ -966,7 +1019,7 @@ impl WebViews {
 		};
 		let pos = origin + local;
 		if phase == TouchPhase::Down {
-			self.focus_page(win, view);
+			self.focus_page(win, view, true);
 		}
 		let at = web.to_page(pos);
 		web.with_page(|page| page.input(&Input::Touch { id, phase, x: at.x, y: at.y }));
@@ -1032,15 +1085,24 @@ impl WebViews {
 		let Some(web) = self.find(id) else {
 			return;
 		};
-		let name = match command {
-			EditCommand::Undo => c"Undo",
-			EditCommand::Redo => c"Redo",
-			EditCommand::Cut => c"Cut",
-			EditCommand::Copy => c"Copy",
-			EditCommand::Paste => c"Paste",
-			EditCommand::SelectAll => c"SelectAll",
+		let (agent_edit, name) = match command {
+			EditCommand::Undo => (crate::webengine::agent::Edit::Undo, c"Undo"),
+			EditCommand::Redo => (crate::webengine::agent::Edit::Redo, c"Redo"),
+			EditCommand::Cut => (crate::webengine::agent::Edit::Cut, c"Cut"),
+			EditCommand::Copy => (crate::webengine::agent::Edit::Copy, c"Copy"),
+			EditCommand::Paste => (crate::webengine::agent::Edit::Paste, c"Paste"),
+			EditCommand::SelectAll => (crate::webengine::agent::Edit::SelectAll, c"SelectAll"),
 			_ => return,
 		};
+		if let Ok(page) = web.page.try_borrow()
+			&& let Some(Page::Agent(page)) = page.as_ref()
+		{
+			#[cfg(feature = "webview-drive")]
+			page.edit(agent_edit, SystemClipboard(Rc::downgrade(&win.shared)));
+			#[cfg(not(feature = "webview-drive"))]
+			let _ = (agent_edit, page);
+			return;
+		}
 		if clipboard(win, &web, command, false) {
 			return;
 		}

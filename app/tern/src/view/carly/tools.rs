@@ -643,7 +643,8 @@ fn open_in(app: &mut Tern, call: &Call, caller: &Caller) -> Result<(), String> {
 		let line = args
 			.get("line")
 			.and_then(Value::as_u64)
-			.and_then(|line| u32::try_from(line).ok());
+			.and_then(|line| u32::try_from(line).ok())
+			.map(Into::into);
 		let how = match text("how") {
 			None => crate::session::file::Where::Default,
 			Some(name) => crate::plugins::how(&name, app.session.focus_id())
@@ -1890,7 +1891,7 @@ mod tests {
 		assert!(app.session.park_pane(parked));
 		let text = context(&mut app, Some(running));
 		assert!(text.contains(&format!("  Parked\n    [{parked}] terminal")), "{text}");
-		assert!(text.contains("Session \"Default\" (current)"), "{text}");
+		assert!(text.contains("Session \"Build\" (current)"), "{text}");
 		assert!(text.contains("\"Build\""), "{text}");
 		assert!(text.contains("\"Workers\" (active)"), "{text}");
 		assert!(text.contains("Tree:"), "{text}");

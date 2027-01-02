@@ -26,12 +26,12 @@
 //! [`Output::StatFile`]: crate::Output::StatFile
 //! [`Output::ReadFile`]: crate::Output::ReadFile
 
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, ops::RangeInclusive, rc::Rc};
 
 use serde_json::Value;
 use stencil_hash::HashMap;
 use stencil_icons::Entry;
-use stencil_term::Document;
+use stencil_term::{Document, Node, surface::EpochId};
 use stencil_ui::{Document as UiDocument, NodeId, Tag};
 use tern_icons::Icon;
 
@@ -99,10 +99,10 @@ pub(crate) fn names_path(href: &str) -> bool {
 }
 
 /// Link target `href` as the host is asked about it: the path (a
-/// `file://` URL as written, any other path percent-decoded) and the line
-/// its `#L12` position names. `None` for an address (`https:`, `mailto:`),
-/// an in-page `#anchor` or nothing.
-pub(crate) fn target(href: &str) -> Option<(String, Option<u32>)> {
+/// `file://` URL as written, any other path percent-decoded) and the lines
+/// its `#L12` or `#L10-L20` position names. `None` for an address (`https:`,
+/// `mailto:`), an in-page `#anchor` or nothing.
+pub(crate) fn target(href: &str) -> Option<(String, Option<RangeInclusive<u32>>)> {
 	if !names_path(href) {
 		return None;
 	}
@@ -114,15 +114,20 @@ pub(crate) fn target(href: &str) -> Option<(String, Option<u32>)> {
 	} else {
 		stencil_encoding::percent::decode_str_lossy(path).into_owned()
 	};
-	let line = fragment
-		.and_then(|f| f.strip_prefix('L'))
-		.and_then(|f| {
-			f[..f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len())]
-				.parse()
-				.ok()
-		})
-		.filter(|&line| line > 0);
-	Some((path, line))
+	let line = |text: &str| {
+		text[..text
+			.find(|c: char| !c.is_ascii_digit())
+			.unwrap_or(text.len())]
+			.parse()
+			.ok()
+	};
+	let lines = fragment.and_then(|f| f.strip_prefix('L')).and_then(|f| {
+		let (first, last) = f.split_once('-').unwrap_or((f, f));
+		let first: u32 = line(first).filter(|&line| line > 0)?;
+		let last = line(last.strip_prefix('L').unwrap_or(last));
+		Some(first..=last.map_or(first, |last| last.max(first)))
+	});
+	Some((path, lines))
 }
 
 /// Link or image target `href` against directory `base` (an `md` node's
@@ -205,9 +210,13 @@ pub(crate) fn icon(path: &str, kind: FileKind) -> Option<Icon> {
 		FileKind::Missing => return None,
 	};
 	let path = readable(path);
-	let path = path.trim_end_matches(['/', '\\']);
-	let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+	let name = last_part(path.trim_end_matches(['/', '\\']));
 	Some(Icon::from(stencil_icons::Icon::for_entry(name, entry)))
+}
+
+/// What follows the last separator of `path`, all of it without one.
+fn last_part(path: &str) -> &str {
+	path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// Marks icon holder `el` `.sf-entry-icon` while it shows a generic file or
@@ -227,13 +236,17 @@ pub(crate) struct Files {
 	stats:    HashMap<ReadId, String>,
 	/// Links waiting for their path's answer.
 	waiting:  Vec<(NodeId, String)>,
-	/// Answers came since the waiting links were looked at.
+	/// The waiting links are due a look: answers came, or [`recheck`].
 	answered: bool,
+	/// The partial path each link led on by the history was written with
+	/// ([`alias`]).
+	aliased:  HashMap<NodeId, String>,
 	/// The texts read for previews, by path, the newest last.
 	heads:    Vec<(String, Head)>,
-	/// The paths the document's links name, in its order, and the node
-	/// count they were read at ([`alias`]).
-	known:    Option<(usize, Vec<String>)>,
+	/// The paths the document's links name ([`alias`]).
+	named:    Named,
+	/// The paths the host found, in the order it answered ([`alias`]).
+	found:    Ends,
 }
 
 /// A preview's text ([`head`]).
@@ -251,9 +264,28 @@ impl Files {
 	/// Takes stat `id`'s answer ([`crate::View::file_stat`]).
 	pub(crate) fn answer(&mut self, id: ReadId, kind: FileKind) {
 		if let Some(path) = self.stats.remove(&id) {
+			if matches!(kind, FileKind::File | FileKind::Dir) {
+				self.found.push(&Rc::from(path.as_str()));
+			}
 			self.kinds.insert(path, Some(kind));
 			self.answered = true;
 		}
+	}
+}
+
+/// Has the next [`sweep`] look up again the partial paths of the links kept
+/// under `root`, a chunk just drawn: the history may name another file now.
+pub(crate) fn recheck(ui: &UiDocument, st: &mut State, root: NodeId) {
+	let files = &mut st.resources.files;
+	files.aliased.retain(|&el, _| ui.contains(el));
+	for (el, path) in files
+		.aliased
+		.extract_if(|&el, _| ui.inclusive_ancestors(el).any(|a| a == root))
+	{
+		// What it waits for is where the history led it before.
+		files.waiting.retain(|(waits, _)| *waits != el);
+		files.waiting.push((el, path));
+		files.answered = true;
 	}
 }
 
@@ -317,8 +349,14 @@ fn resolve(ui: &mut UiDocument, st: &mut State, doc: &Document, el: NodeId, path
 			false
 		},
 		// A longer path each time: the lookup ends.
-		Some(FileKind::Missing) => alias(&mut st.resources.files, doc, &path)
-			.is_some_and(|found| resolve(ui, st, doc, el, found)),
+		Some(FileKind::Missing) => {
+			let files = &mut st.resources.files;
+			let Some(found) = alias(files, doc, &path) else {
+				return false;
+			};
+			files.aliased.entry(el).or_insert(path);
+			resolve(ui, st, doc, el, found)
+		},
 		Some(kind) => decorate(ui, el, &path, kind),
 	}
 }
@@ -350,54 +388,123 @@ fn alias(files: &mut Files, doc: &Document, path: &str) -> Option<String> {
 	if !partial(path) {
 		return None;
 	}
-	// Read again only as nodes come: a reply streaming in names no new link
-	// of a node's own.
-	if files
-		.known
-		.as_ref()
-		.is_none_or(|(len, _)| *len != doc.len())
-	{
-		files.known = Some((doc.len(), named(doc)));
-	}
-	let known = files
-		.known
-		.as_ref()
-		.map_or(&[][..], |(_, paths)| paths.as_slice());
-	let ends = |candidate: &&String| ends_in(&readable(candidate), path);
-	known.iter().rev().find(ends).cloned().or_else(|| {
-		files
-			.kinds
-			.iter()
-			.filter(|(_, kind)| matches!(kind, Some(FileKind::File | FileKind::Dir)))
-			.map(|(candidate, _)| candidate)
-			.find(ends)
-			.cloned()
-	})
+	files.named.sync(doc);
+	files
+		.named
+		.ends
+		.find(path)
+		.or_else(|| files.found.find(path))
+		.map(str::to_owned)
 }
 
-/// The paths the links of `doc`'s nodes name (any `href` or `path` in their
-/// props), as [`target`]s, in document order.
-fn named(doc: &Document) -> Vec<String> {
-	/// Gathers the paths of prop `key`'s `value` and of what it holds.
-	fn gather(key: &str, value: &Value, out: &mut Vec<String>) {
-		match value {
-			Value::String(href) if key == "href" || key == "path" => {
-				out.extend(target(href).map(|(path, _)| path));
-			},
-			Value::Object(map) => map.iter().for_each(|(key, value)| gather(key, value, out)),
-			Value::Array(items) => items.iter().for_each(|item| gather(key, item, out)),
-			_ => {},
+/// Paths (each a [`target`]) by their last part as a person reads it
+/// ([`readable`]): a path that ends in another shares it.
+#[derive(Default)]
+struct Ends(HashMap<String, Vec<Rc<str>>>);
+
+impl Ends {
+	/// Adds `path` after the others.
+	fn push(&mut self, path: &Rc<str>) {
+		let readable = readable(path);
+		let name = last_part(&readable);
+		if let Some(paths) = self.0.get_mut(name) {
+			paths.push(Rc::clone(path));
+		} else {
+			self.0.insert(name.to_owned(), vec![Rc::clone(path)]);
 		}
 	}
-	let mut out = Vec::new();
-	let mut stack = vec![doc.root()];
-	while let Some(node) = stack.pop() {
-		for (key, value) in node.props() {
-			gather(key, value, &mut out);
-		}
-		stack.extend(node.children().iter().rev().filter_map(|id| doc.get(id)));
+
+	/// The last path added that ends in partial path `part` ([`ends_in`]).
+	fn find(&self, part: &str) -> Option<&str> {
+		self
+			.0
+			.get(last_part(part))?
+			.iter()
+			.rev()
+			.find(|full| ends_in(&readable(full), part))
+			.map(|full| &**full)
 	}
-	out
+}
+
+/// The paths the links of a document's nodes name (any `href` or `path` in
+/// their props). An edit reads again only the nodes it changed and those
+/// holding them: a long chat's props are too many to read for each.
+#[derive(Default)]
+struct Named {
+	/// What each node's subtree names, by node id.
+	subtrees: HashMap<String, Subtree>,
+	/// What the document names, in its order.
+	ends:     Ends,
+}
+
+/// The paths a node and those below it name, in document order.
+struct Subtree {
+	/// The revision they were read at.
+	epoch: EpochId,
+	paths: Vec<Rc<str>>,
+}
+
+impl Named {
+	/// Follows `doc` to its current revision.
+	fn sync(&mut self, doc: &Document) {
+		let root = doc.root();
+		let epoch = doc.subtree_epoch(root);
+		if self
+			.subtrees
+			.get(root.id())
+			.is_some_and(|seen| seen.epoch == epoch)
+		{
+			return;
+		}
+		let old = self.subtrees.remove(root.id());
+		self.read(doc, root);
+		let paths = &self.subtrees[root.id()].paths;
+		// Most edits (a reply streaming in) name no path.
+		if old.is_none_or(|old| old.paths != *paths) {
+			self.ends = Ends::default();
+			for path in paths {
+				self.ends.push(path);
+			}
+		}
+		// Nodes gone from the document, once they are most of those kept.
+		if self.subtrees.len() > 2 * doc.len() {
+			self.subtrees.retain(|id, _| doc.get(id).is_some());
+		}
+	}
+
+	/// The paths `node`'s subtree names, read where it changed since the last
+	/// time.
+	fn read(&mut self, doc: &Document, node: &Node) -> &[Rc<str>] {
+		/// Gathers the paths of prop `key`'s `value` and of what it holds.
+		fn gather(key: &str, value: &Value, out: &mut Vec<Rc<str>>) {
+			match value {
+				Value::String(href) if key == "href" || key == "path" => {
+					out.extend(target(href).map(|(path, _)| Rc::from(path)));
+				},
+				Value::Object(map) => map.iter().for_each(|(key, value)| gather(key, value, out)),
+				Value::Array(items) => items.iter().for_each(|item| gather(key, item, out)),
+				_ => {},
+			}
+		}
+		let epoch = doc.subtree_epoch(node);
+		if self
+			.subtrees
+			.get(node.id())
+			.is_none_or(|seen| seen.epoch != epoch)
+		{
+			let mut paths = Vec::new();
+			for (key, value) in node.props() {
+				gather(key, value, &mut paths);
+			}
+			for child in doc.children(node) {
+				paths.extend_from_slice(self.read(doc, child));
+			}
+			self
+				.subtrees
+				.insert(node.id().to_owned(), Subtree { epoch, paths });
+		}
+		&self.subtrees[node.id()].paths
+	}
 }
 
 /// `path` (a [`target`]) as a link's target: a bare path's `%` and `#`
@@ -504,12 +611,17 @@ pub(crate) fn excerpt(text: &str, line: Option<u32>) -> Option<(u32, Vec<String>
 mod tests {
 	use std::fmt::Write as _;
 
+	use serde_json::json;
+	use stencil_term::{Config, Screen};
+
 	use super::*;
 
 	#[test]
-	fn targets_are_paths_and_file_urls_with_their_line() {
-		assert_eq!(target("src/a.rs#L12C4"), Some(("src/a.rs".into(), Some(12))));
-		assert_eq!(target("src/100%25.md#L10-L20"), Some(("src/100%.md".into(), Some(10))));
+	fn targets_are_paths_and_file_urls_with_their_lines() {
+		assert_eq!(target("src/a.rs#L12C4"), Some(("src/a.rs".into(), Some(12..=12))));
+		assert_eq!(target("src/100%25.md#L10-L20"), Some(("src/100%.md".into(), Some(10..=20))));
+		assert_eq!(target("a.rs#L10-20"), Some(("a.rs".into(), Some(10..=20))));
+		assert_eq!(target("a.rs#L20-L10"), Some(("a.rs".into(), Some(20..=20))), "backwards");
 		assert_eq!(
 			target("file:///tmp/a%20b.rs"),
 			Some(("file:///tmp/a%20b.rs".into(), None)),
@@ -547,6 +659,67 @@ mod tests {
 		assert!(ends_in("/work/crates/x/src/view/peek.rs", "view/peek.rs"));
 		assert!(!ends_in("/work/crates/x/src/preview/peek.rs", "view/peek.rs"));
 		assert!(!ends_in("view/peek.rs", "view/peek.rs"), "itself");
+	}
+
+	#[test]
+	fn the_last_path_added_that_ends_in_a_partial_one_is_found() {
+		let mut ends = Ends::default();
+		for path in [
+			"/work/a/src/view/peek.rs",
+			"file:///work/b/src/view/peek%2Ers",
+			"/work/c/src/preview/peek.rs",
+			r"C:\work\docs\api\",
+			"view/peek.rs",
+		] {
+			ends.push(&Rc::from(path));
+		}
+		assert_eq!(ends.find("view/peek.rs"), Some("file:///work/b/src/view/peek%2Ers"));
+		assert_eq!(ends.find("a/src/view/peek.rs"), Some("/work/a/src/view/peek.rs"));
+		assert_eq!(ends.find(r"docs\api\"), Some(r"C:\work\docs\api\"), "a folder");
+		assert_eq!(ends.find("docs/peek.rs"), None);
+	}
+
+	#[test]
+	fn an_edit_reads_only_the_nodes_it_changed_for_the_paths_they_name() {
+		let mut screen = Screen::with_config(80, 24, Config { surfaces: true, ..Config::default() });
+		screen.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\"}\x1b\\");
+		let mut seq = 0;
+		let mut frame = |screen: &mut Screen, ops: Value| {
+			seq += 1;
+			let frame = json!({"sf": "s1", "s": seq, "ops": ops});
+			screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		};
+		let sync = |named: &mut Named, screen: &Screen| {
+			let doc = screen.surfaces().active_inline().expect("open").doc();
+			named.sync(doc);
+			named.subtrees[doc.root().id()].paths.clone()
+		};
+		let step =
+			|id: &str, path: &str| json!({"id": id, "k": "text", "p": {"meta": [{"path": path}]}});
+		let mut named = Named::default();
+		frame(
+			&mut screen,
+			json!([
+				["add", "x", "s1", null, {"id": "x", "k": "col", "c": [step("a", "/a.rs"), step("b", "/b.rs")]}],
+				["add", "y", "s1", null, {"id": "y", "k": "col", "c": [step("c", "/c.rs")]}],
+			]),
+		);
+		let before = sync(&mut named, &screen);
+		assert_eq!(before, ["/a.rs", "/b.rs", "/c.rs"].map(Rc::from));
+
+		frame(
+			&mut screen,
+			json!([["set", "b", {"meta": [{"path": "/b2.rs"}]}], ["add", "d", "y", null, step("d", "/d.rs")]]),
+		);
+		let after = sync(&mut named, &screen);
+		assert_eq!(after, ["/a.rs", "/b2.rs", "/c.rs", "/d.rs"].map(Rc::from));
+		assert!(Rc::ptr_eq(&before[0], &after[0]), "a node beside the edited one is not read again");
+		assert!(Rc::ptr_eq(&before[2], &after[2]));
+
+		// Nodes gone are forgotten.
+		frame(&mut screen, json!([["del", "x"], ["del", "c"]]));
+		assert_eq!(sync(&mut named, &screen), ["/d.rs"].map(Rc::from));
+		assert!(!named.subtrees.contains_key("a"));
 	}
 
 	#[test]

@@ -969,6 +969,17 @@ fn lift_items(app: &Tern, target: &Target) -> Vec<Item> {
 					}
 				},
 			));
+			#[cfg(wasm)]
+			if let Some(root) = app.session.files.root()
+				&& super::is_downloadable(root, rel)
+			{
+				let target = FileRef { host, path: root.abs(rel) };
+				v.push(item(
+					&stencil_i18n::tr!("files_carly.files_menu.download"),
+					Icon::Download,
+					move |app| crate::view::web_download::enqueue(app, vec![target.clone()]),
+				));
+			}
 			v.push(
 				item(
 					&stencil_i18n::tr!("files_carly.files_phone_acts.rename"),
@@ -1235,7 +1246,7 @@ fn fill_picker(app: &mut Tern) {
 	let mut ask = None;
 	if let Some(n) = node {
 		if tree.load(n) == Load::Loaded {
-			let view = filetree::view_of(&app.session.settings.file_tree);
+			let view = filetree::view_of(&app.session);
 			for &k in tree.kids(n) {
 				if tree.kind(k).is_dir() && view.shows(tree, k) {
 					let name = tree.name_str(k).into_owned();

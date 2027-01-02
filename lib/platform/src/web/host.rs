@@ -151,6 +151,13 @@ impl Host {
 		}
 	}
 
+	/// Whether the page has a software keyboard up, as far as a browser says:
+	/// the hidden `<textarea>` that raises it has the focus on a touch-first
+	/// device. Android's Back can put the keyboard away and leave the focus.
+	pub fn keyboard_up(&self) -> bool {
+		super::shared::touch_first() && self.shared.is_active(&self.shared.textarea)
+	}
+
 	/// Always `false`: the hidden `<textarea>` mirrors no field
 	/// ([`TextInput::field`] stays `None`).
 	pub const fn reads_text_fields(&self) -> bool {
@@ -413,6 +420,11 @@ impl Host {
 		webview::set_visible(&self.shared, id, visible);
 	}
 
+	/// Does nothing: this engine opens no popups of its own, every new window
+	/// is the app's ([`WebViewEvent::NewWindow`](crate::WebViewEvent::NewWindow)).
+	#[cfg(feature = "webview")]
+	pub const fn set_webview_popups(&mut self, _id: WebViewId, _on: bool) {}
+
 	/// Loads `url` in web view `id`.
 	#[cfg(feature = "webview")]
 	pub fn webview_navigate(&mut self, id: WebViewId, url: &str) {
@@ -481,6 +493,12 @@ impl Host {
 		true
 	}
 
+	/// Always `true`: a web view is made at once.
+	#[cfg(feature = "webview")]
+	pub const fn webviews_ready(&self) -> bool {
+		true
+	}
+
 	/// Whether a web view can show transformed: yes (`matrix3d`).
 	#[cfg(feature = "webview")]
 	pub const fn webview_transforms(&self) -> bool {
@@ -506,6 +524,15 @@ impl Host {
 	/// above the app's.
 	#[cfg(feature = "webview")]
 	pub const fn webview_in_scene(&self, _id: crate::WebViewId) -> bool {
+		false
+	}
+
+	/// Whether web view `id`'s page stops being presented while it is kept
+	/// live out of sight ([`WebViewLook::offstage`](crate::WebViewLook::offstage)),
+	/// so that it must leave that state as soon as nothing keeps it live:
+	/// no, a page here draws on, muted until it shows.
+	#[cfg(feature = "webview")]
+	pub const fn webview_suspends(&self, _id: crate::WebViewId) -> bool {
 		false
 	}
 

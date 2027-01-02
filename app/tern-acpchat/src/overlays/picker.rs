@@ -7,7 +7,8 @@
 //!
 //! The models open as omp's model switcher: a sheet rising from the
 //! composer, the search leading the list, and the thought level on a
-//! slider at its foot (←/→). A level moved there is set after the picked
+//! slider at its foot (←/→): the highlighted model's levels where the agent
+//! tells them ([`Level`]). A level moved there is set after the picked
 //! model, once the agent agreed to it ([`Effect::SwitchModel`]); on the
 //! current model (Enter, or Esc) it is set alone.
 
@@ -19,17 +20,23 @@ use tern_sdk::{Key, Node, ui};
 
 use crate::{
 	Launch, Target,
-	config::{choices, current_name, select_of},
+	config::current_name,
 	msg::Msg,
 	overlay::{Action, Effect, Feed, ModelChoice, Overlay, Scope, Step},
 	search,
 };
 
+/// The model switcher's thinking slider.
+mod level;
 /// The prompt selector used to rewind a chat.
 mod rewind;
 
+pub use level::Level;
+
 /// The key of the sessions picker (fed pages of `session/list`).
 pub const SESSIONS: &str = "sessions";
+/// The key of the settings picker (fed updated config options).
+pub const CONFIG: &str = "config";
 
 /// What picking a row does.
 #[derive(Clone, Debug)]
@@ -40,9 +47,9 @@ enum Pick {
 	Flip(acp::SessionConfigId, bool),
 	/// Opens the values of a select option.
 	Values(Box<acp::SessionConfigOption>),
-	/// Opens the model switcher over the model option `.0`, the thought
-	/// level option `.1` on its slider.
-	Models(Box<(acp::SessionConfigOption, Option<acp::SessionConfigOption>)>),
+	/// Opens the model switcher over the model option `.0` with the thinking
+	/// slider `.1`.
+	Models(Box<(acp::SessionConfigOption, Option<Level>)>),
 	/// Switches to a mode.
 	Mode(acp::SessionModeId),
 	/// Switches to a model (the model switcher).
@@ -65,82 +72,6 @@ enum Pick {
 	/// The row that's already current: closes (the model switcher sets a
 	/// level its slider moved to).
 	Nothing,
-}
-
-/// The model switcher's thinking slider: the thought level option's values,
-/// low to high as the agent lists them.
-#[derive(Clone, Debug)]
-struct Level {
-	/// The thought level option.
-	option:  acp::SessionConfigId,
-	/// Its name.
-	label:   String,
-	/// Its values and their names.
-	steps:   Vec<(acp::SessionConfigValueId, String)>,
-	/// The session's step.
-	current: usize,
-	/// The slider's step.
-	value:   usize,
-}
-
-impl Level {
-	/// The slider over select option `option`'s values; `None` for fewer
-	/// than two, or without the current one among them.
-	fn of(option: &acp::SessionConfigOption) -> Option<Self> {
-		let acp::SessionConfigKind::Select(select) = &option.kind else {
-			return None;
-		};
-		let values = choices(select);
-		let current = values
-			.iter()
-			.position(|v| v.value == select.current_value)?;
-		(values.len() > 1).then(|| Self {
-			option: option.id.clone(),
-			label: option.name.clone(),
-			steps: values
-				.into_iter()
-				.map(|v| (v.value.clone(), v.name.clone()))
-				.collect(),
-			current,
-			value: current,
-		})
-	}
-
-	/// Moves the slider `delta` steps, stopping at either end.
-	fn step(&mut self, delta: isize) {
-		self.value = self
-			.value
-			.saturating_add_signed(delta)
-			.min(self.steps.len() - 1);
-	}
-
-	/// Moves the slider to the step of value `id` (unknown ids leave it).
-	fn set(&mut self, id: &str) {
-		if let Some(at) = self.steps.iter().position(|(v, _)| *v.0 == *id) {
-			self.value = at;
-		}
-	}
-
-	/// The slider's value, when it left the session's.
-	fn moved(&self) -> Option<&acp::SessionConfigValueId> {
-		(self.value != self.current).then(|| &self.steps[self.value].0)
-	}
-
-	/// The picker's `level` prop.
-	fn prop(&self) -> Value {
-		let steps: Vec<Value> = self
-			.steps
-			.iter()
-			.map(|(id, name)| json!({"id": &*id.0, "label": name}))
-			.collect();
-		json!({
-			"label": self.label,
-			"icon": "brain",
-			"keys": ["left", "right"],
-			"steps": steps,
-			"value": &*self.steps[self.value].0.0,
-		})
-	}
 }
 
 /// One row.
@@ -255,11 +186,11 @@ impl Picker {
 		}
 	}
 
-	/// An empty model switcher, `effort`'s values on its slider.
-	fn switcher(title: impl Into<String>, effort: Option<&acp::SessionConfigOption>) -> Self {
+	/// An empty model switcher with the thinking slider `level`.
+	fn switcher(title: impl Into<String>, level: Option<Level>) -> Self {
 		let mut picker = Self::new("models", title, "cpu", "overlays_picker.noun_models");
 		picker.switcher = true;
-		picker.level = effort.and_then(Level::of);
+		picker.level = level;
 		picker
 	}
 
@@ -409,17 +340,14 @@ impl Picker {
 		)
 	}
 
-	/// The model switcher over model option `option`'s values, thought level
-	/// option `effort`'s on its slider.
-	pub fn models(
-		option: &acp::SessionConfigOption,
-		effort: Option<&acp::SessionConfigOption>,
-	) -> Option<Self> {
+	/// The model switcher over model option `option`'s values with the thinking
+	/// slider `level`.
+	pub fn models(option: &acp::SessionConfigOption, level: Option<Level>) -> Option<Self> {
 		let acp::SessionConfigKind::Select(select) = &option.kind else {
 			return None;
 		};
 		let id = &option.id;
-		Some(Self::switcher(option.name.clone(), effort).listing(select, |o| {
+		Some(Self::switcher(option.name.clone(), level).listing(select, |o| {
 			if o.value == select.current_value {
 				Pick::Nothing
 			} else {
@@ -430,14 +358,11 @@ impl Picker {
 
 	/// The model switcher over the legacy `models` state (Gemini, Qwen,
 	/// `OpenCode`, Grok's `modelState`), the current one marked; picking
-	/// another sets it through `session/set_model`. Thought level option
-	/// `effort`'s values sit on its slider.
-	pub fn legacy_models(
-		models: &legacy::Models,
-		effort: Option<&acp::SessionConfigOption>,
-	) -> Self {
+	/// another sets it through `session/set_model`. `level` is its thinking
+	/// slider.
+	pub fn legacy_models(models: &legacy::Models, level: Option<Level>) -> Self {
 		let mut picker =
-			Self::switcher(stencil_i18n::tr!("overlays_picker.title_models").into_owned(), effort);
+			Self::switcher(stencil_i18n::tr!("overlays_picker.title_models").into_owned(), level);
 		picker.rows = models
 			.available
 			.iter()
@@ -484,47 +409,17 @@ impl Picker {
 		picker
 	}
 
-	/// Every config option: a boolean flips, a select opens its values.
-	pub fn config(options: &[acp::SessionConfigOption]) -> Self {
+	/// Every config option: a boolean flips, a select opens its values, the
+	/// model's with the thinking slider `level`.
+	pub fn config(options: &[acp::SessionConfigOption], level: Option<&Level>) -> Self {
 		let mut picker = Self::new(
-			"config",
+			CONFIG,
 			stencil_i18n::tr!("overlays_picker.title_config").into_owned(),
 			"settings",
 			"overlays_picker.noun_config",
 		);
 		picker.verb = "overlays_picker.verb_change";
-		let effort = select_of(options, &acp::SessionConfigOptionCategory::ThoughtLevel)
-			.map(|(option, _)| option);
-		picker.rows = options
-			.iter()
-			.map(|o| {
-				let (value, pick) = match &o.kind {
-					acp::SessionConfigKind::Select(s) => {
-						let pick = if o.category == Some(acp::SessionConfigOptionCategory::Model) {
-							Pick::Models(Box::new((o.clone(), effort.cloned())))
-						} else {
-							Pick::Values(Box::new(o.clone()))
-						};
-						(current_name(s).unwrap_or_default().to_owned(), pick)
-					},
-					acp::SessionConfigKind::Boolean(b) => {
-						(toggle(b.current_value), Pick::Flip(o.id.clone(), b.current_value))
-					},
-					_ => (String::new(), Pick::Nothing),
-				};
-				let mut facts = Map::new();
-				facts.insert("value".into(), Value::String(value));
-				Row {
-					id: o.id.0.to_string(),
-					label: o.name.clone(),
-					detail: o.description.clone(),
-					group: None,
-					facts,
-					title: None,
-					pick,
-				}
-			})
-			.collect();
+		picker.rows = config_rows(options, level);
 		picker.selected = picker.rows.first().map(|r| r.id.clone());
 		picker
 	}
@@ -707,6 +602,22 @@ impl Picker {
 			.or_else(|| shown.first().cloned())
 	}
 
+	/// The model the thinking slider is for: the highlighted one, else (no
+	/// match for the search) the session's.
+	fn slider_model<'a>(&'a self, selected: Option<&'a str>) -> Option<&'a str> {
+		selected.or(self.current.as_deref())
+	}
+
+	/// Moves the thinking slider as `to` says, given the model it is for.
+	fn move_level(&mut self, to: impl FnOnce(&mut Level, &str)) {
+		let (shown, ..) = self.shown();
+		let selected = self.selection(&shown);
+		let model = self.slider_model(selected.as_deref()).map(str::to_owned);
+		if let Some((level, model)) = self.level.as_mut().zip(model) {
+			to(level, &model);
+		}
+	}
+
 	/// Picks row `id`.
 	fn pick(&mut self, id: Option<&str>) -> Step {
 		let id = id.filter(|id| self.deleting.as_deref() != Some(*id));
@@ -730,14 +641,21 @@ impl Picker {
 				Some(values) => Step::Run(Effect::Open(Box::new(values))),
 				None => Step::Stay,
 			},
-			Pick::Models(options) => match Self::models(&options.0, options.1.as_ref()) {
-				Some(models) => Step::Run(Effect::Open(Box::new(models))),
-				None => Step::Stay,
+			Pick::Models(switcher) => {
+				let (option, level) = *switcher;
+				match Self::models(&option, level) {
+					Some(models) => Step::Run(Effect::Open(Box::new(models))),
+					None => Step::Stay,
+				}
 			},
 			Pick::Mode(mode) => Step::Finish(Effect::SetMode(mode)),
 			Pick::Model(model) => Step::Finish(Effect::SwitchModel {
 				model,
-				effort: self.level.as_ref().and_then(Level::moved).cloned(),
+				effort: self
+					.level
+					.as_ref()
+					.and_then(|level| level.moved(&row.id))
+					.cloned(),
 			}),
 			Pick::Session { id, .. } if self.current.as_deref() == Some(&*id.0) => Step::Close,
 			Pick::Session { id, cwd, add_dirs } => Step::Finish(Effect::Load { id, cwd, add_dirs }),
@@ -751,13 +669,15 @@ impl Picker {
 	/// Closes, setting the thought level the slider moved to: the current
 	/// model's, so nothing waits for a switch.
 	fn keep_level(&self) -> Step {
-		let Some(level) = &self.level else {
-			return Step::Close;
-		};
-		match level.moved() {
-			Some(value) => Step::Finish(Effect::SetConfig {
-				id:    level.option.clone(),
-				value: acp::SessionConfigOptionValue::value_id(value.clone()),
+		match self
+			.level
+			.as_ref()
+			.zip(self.current.as_deref())
+			.and_then(|(level, model)| level.kept(model))
+		{
+			Some((id, value)) => Step::Finish(Effect::SetConfig {
+				id,
+				value: acp::SessionConfigOptionValue::value_id(value),
 			}),
 			None => Step::Close,
 		}
@@ -785,6 +705,41 @@ impl Picker {
 		}
 		Step::Stay
 	}
+}
+
+/// The rows of `/config` for `options`, with the model row's thinking slider
+/// `level`.
+fn config_rows(options: &[acp::SessionConfigOption], level: Option<&Level>) -> Vec<Row> {
+	options
+		.iter()
+		.map(|o| {
+			let (value, pick) = match &o.kind {
+				acp::SessionConfigKind::Select(s) => {
+					let pick = if o.category == Some(acp::SessionConfigOptionCategory::Model) {
+						Pick::Models(Box::new((o.clone(), level.cloned())))
+					} else {
+						Pick::Values(Box::new(o.clone()))
+					};
+					(current_name(s).unwrap_or_default().to_owned(), pick)
+				},
+				acp::SessionConfigKind::Boolean(b) => {
+					(toggle(b.current_value), Pick::Flip(o.id.clone(), b.current_value))
+				},
+				_ => (String::new(), Pick::Nothing),
+			};
+			let mut facts = Map::new();
+			facts.insert("value".into(), Value::String(value));
+			Row {
+				id: o.id.0.to_string(),
+				label: o.name.clone(),
+				detail: o.description.clone(),
+				group: None,
+				facts,
+				title: None,
+				pick,
+			}
+		})
+		.collect()
 }
 
 /// The row of a stored session; `folder` is the folder it shows (another
@@ -961,12 +916,21 @@ impl Overlay for Picker {
 			picker.prop("title", &self.title).prop("size", "lg")
 		};
 		if let Some(level) = &self.level {
-			picker = picker
-				.prop("level", level.prop())
-				.on_action_with("level", move |a| {
-					let step = a.value.as_ref().and_then(Value::as_str).unwrap_or_default();
-					on(Action::Level(step.to_owned()))
-				});
+			let shown = self
+				.slider_model(selected.as_deref())
+				.and_then(|model| level.prop(model));
+			picker = match shown {
+				Some(level) => picker
+					.prop("level", level)
+					.on_action_with("level", move |a| {
+						let step = a.value.as_ref().and_then(Value::as_str).unwrap_or_default();
+						on(Action::Level(step.to_owned()))
+					}),
+				// No slider for a model without levels, but the prop stays: a
+				// phone draws omp's own thinking stops, which do nothing here,
+				// in a models sheet without one.
+				None => picker.prop("level", json!({"steps": []})),
+			};
 		}
 		if let Some(selected) = selected {
 			picker = picker.prop("selected", selected);
@@ -1030,15 +994,10 @@ impl Overlay for Picker {
 			return self.flip_scope();
 		}
 		// ←/→ step the thinking slider: the search has no caret to move.
-		if let Some(level) = &mut self.level {
-			if key.is("left") {
-				level.step(-1);
-				return Step::Stay;
-			}
-			if key.is("right") {
-				level.step(1);
-				return Step::Stay;
-			}
+		if self.level.is_some() && (key.is("left") || key.is("right")) {
+			let delta = if key.is("left") { -1 } else { 1 };
+			self.move_level(|level, model| level.step(model, delta));
+			return Step::Stay;
 		}
 		if let Some(to) = search::move_selection(key, &shown, self.selected.as_deref()) {
 			self.selected = Some(to);
@@ -1086,9 +1045,7 @@ impl Overlay for Picker {
 				_ => Step::Stay,
 			},
 			Action::Level(step) => {
-				if let Some(level) = &mut self.level {
-					level.set(&step);
-				}
+				self.move_level(|level, model| level.set(model, &step));
 				Step::Stay
 			},
 			Action::Edit(_) | Action::Undo | Action::Focus(_) => Step::Stay,
@@ -1156,7 +1113,17 @@ impl Overlay for Picker {
 						.map(|r| r.id.clone());
 				}
 			},
-			Feed::Agents(_) | Feed::TrafficAppend(_) => {},
+			Feed::Config { options, level } if self.key == CONFIG => {
+				self.rows = config_rows(&options, level.as_ref());
+				if self
+					.selected
+					.as_ref()
+					.is_none_or(|id| !self.rows.iter().any(|r| r.id == *id))
+				{
+					self.selected = self.rows.first().map(|r| r.id.clone());
+				}
+			},
+			Feed::Config { .. } | Feed::Agents(_) | Feed::TrafficAppend(_) => {},
 		}
 	}
 }
@@ -1301,7 +1268,7 @@ mod tests {
 	/// last key did.
 	fn switcher_after(keys: &[&str]) -> Step {
 		let config = model_config();
-		let mut picker = Picker::models(&config[0], Some(&config[1])).expect("a select option");
+		let mut picker = Picker::models(&config[0], Level::of(&config[1])).expect("a select option");
 		let (&last, before) = keys.split_last().expect("a key");
 		for &key in before {
 			picker.key_press(&Key::named(key));
@@ -1361,12 +1328,12 @@ mod tests {
 	#[test]
 	fn the_sliders_release_moves_it_and_config_opens_the_switcher_with_it() {
 		let config = model_config();
-		let mut picker = Picker::models(&config[0], Some(&config[1])).expect("a select option");
+		let mut picker = Picker::models(&config[0], Level::of(&config[1])).expect("a select option");
 		picker.action(Action::Level("nope".into()));
 		picker.action(Action::Level("high".into()));
 		assert_eq!(level_set(picker.key_press(&Key::named("enter"))).as_deref(), Some("high"));
 		// `/config` → Model: the same switcher, slider included.
-		let mut config = Picker::config(&config);
+		let mut config = Picker::config(&config, Level::of(&config[1]).as_ref());
 		let Step::Run(Effect::Open(mut models)) = config.key_press(&Key::named("enter")) else {
 			panic!("the model row opens the switcher");
 		};
@@ -1481,5 +1448,79 @@ mod tests {
 		assert!(matches!(picker.key_press(&Key::named("backspace")), Step::Stay));
 		assert_eq!(picker.confirm, None);
 		assert!(picker.notice.is_some());
+	}
+
+	#[test]
+	fn config_feed_refreshes_rows_sub_pickers_and_selection() {
+		let config =
+			|model: &str, effort: &str, fast: bool, mode: &str| -> Vec<acp::SessionConfigOption> {
+				serde_json::from_value(json!([
+					{"id": "model", "name": "Model", "category": "model", "type": "select",
+						"currentValue": model, "options": [
+							{"value": "sonnet", "name": "Sonnet"},
+							{"value": "opus", "name": "Opus"}]},
+					{"id": "effort", "name": "Reasoning effort", "category": "thought_level", "type": "select",
+						"currentValue": effort, "options": [
+							{"value": "low", "name": "Low"},
+							{"value": "high", "name": "High"}]},
+					{"id": "fast", "name": "Fast mode", "type": "boolean", "currentValue": fast},
+					{"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+						"currentValue": mode, "options": [
+							{"value": "auto", "name": "Auto review"},
+							{"value": "full", "name": "Full access"}]},
+				]))
+				.expect("config")
+			};
+		let initial = config("opus", "high", false, "auto");
+		let mut picker = Picker::config(&initial, Level::of(&initial[1]).as_ref());
+		picker.action(Action::Select("mode".into()));
+		picker.query = "m".into();
+
+		let updated = config("sonnet", "low", true, "full");
+		picker.feed(Feed::Config { options: updated.clone(), level: Level::of(&updated[1]) });
+		assert_eq!(picker.selected.as_deref(), Some("mode"));
+		assert_eq!(picker.query, "m");
+		let value = |p: &Picker, id: &str| {
+			p.rows
+				.iter()
+				.find(|r| r.id == id)
+				.and_then(|r| r.facts.get("value"))
+				.and_then(Value::as_str)
+				.map(str::to_owned)
+		};
+		assert_eq!(value(&picker, "model").as_deref(), Some("Sonnet"));
+		assert_eq!(value(&picker, "effort").as_deref(), Some("Low"));
+		assert_eq!(value(&picker, "fast").as_deref(), Some("on"));
+		assert_eq!(value(&picker, "mode").as_deref(), Some("Full access"));
+
+		let Step::Run(Effect::Open(modes)) = picker.action(Action::Activate("mode".into())) else {
+			panic!("activating mode opens its values picker");
+		};
+		let modes_node = modes.node("layer.modes");
+		assert_eq!(modes_node.props().get("current"), Some(&json!(["full"])));
+		assert_eq!(modes_node.props().get("selected"), Some(&json!("full")));
+
+		let Step::Run(Effect::Open(models)) = picker.action(Action::Activate("model".into())) else {
+			panic!("activating model opens the model switcher");
+		};
+		let models_node = models.node("layer.models");
+		assert_eq!(models_node.props().get("current"), Some(&json!(["sonnet"])));
+		assert_eq!(
+			models_node
+				.props()
+				.get("level")
+				.and_then(|l| l.get("value")),
+			Some(&json!("low"))
+		);
+
+		// Dropping the selected row falls back to the first remaining row.
+		picker.feed(Feed::Config { options: updated[..2].to_vec(), level: Level::of(&updated[1]) });
+		assert_eq!(picker.selected.as_deref(), Some("model"));
+
+		// Non-config pickers ignore Feed::Config.
+		let mut other = Picker::values(&initial[3]).expect("a select option");
+		other.feed(Feed::Config { options: updated, level: None });
+		assert_eq!(other.current.as_deref(), Some("auto"));
+		assert_eq!(other.rows.len(), 2);
 	}
 }

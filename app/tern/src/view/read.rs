@@ -177,25 +177,39 @@ pub fn read(app: &Tern, id: u64, caps: &Caps) -> Option<Value> {
 /// The text selected in pane `id`, as copying takes it.
 ///
 /// Its terminal's cell selection, else the window's document selection when
-/// it starts inside the pane (a surface's transcript, a chat, block UI).
-/// `None` when nothing there is selected; a file block's selections are in
-/// its [`read`].
+/// it starts inside the pane (a surface's transcript, a chat, block UI) or,
+/// for a tmux pane mirror `id`, inside its overlay. `None` when nothing there
+/// is selected; a file block's selections are in its [`read`].
 pub fn selection(app: &Tern, id: u64) -> Option<String> {
-	let pane = app.session.pane(id)?;
-	let cells = pane
-		.term
-		.as_ref()
-		.or(pane.ended.as_ref())
+	let term = match app.session.pane(id) {
+		Some(pane) => pane.term.as_ref().or(pane.ended.as_ref()),
+		None => app.session.mirror_term(id),
+	};
+	let cells = term
 		.and_then(|term| term.screen().selection_text())
 		.filter(|text| !text.is_empty());
 	if cells.is_some() {
 		return cells;
 	}
-	let anchor = app.ui.input().selection()?.anchor.node;
-	let root = app.stage.pane_root(id)?;
-	(anchor == root || app.ui.ancestors(anchor).any(|a| a == root))
-		.then(|| stencil_ui::input::selection_text(&app.ui))
-		.filter(|text| !text.is_empty())
+	document_selection(app, id)?;
+	let text = stencil_ui::input::selection_text(&app.ui);
+	(!text.is_empty()).then_some(text)
+}
+
+/// A live, non-collapsed document selection starting in this pane (or tmux
+/// pane mirror), without copying the selected text.
+pub(super) fn document_selection(app: &Tern, id: u64) -> Option<stencil_ui::input::Selection> {
+	let s = app.ui.input().selection()?;
+	let root = if app.session.pane(id).is_some() {
+		app.stage.pane_root(id)?
+	} else {
+		app.stage.grid(&app.ui, id)?.root()
+	};
+	(s.anchor != s.focus
+		&& s.anchor.is_current(&app.ui)
+		&& s.focus.is_current(&app.ui)
+		&& app.ui.inclusive_ancestors(s.anchor.node).any(|a| a == root))
+	.then_some(s)
 }
 
 /// The pane holding the user's selection ([`selection`]) and its text: the
@@ -563,6 +577,12 @@ pub fn text(kind: &str, value: &Value, chars: usize) -> String {
 				for path in conflicts {
 					let _ = writeln!(out, "!! {}", path.as_str().unwrap_or_default());
 				}
+			}
+			if let Some(path) = value["resolving"]["path"].as_str() {
+				let _ = match value["resolving"]["unresolved"].as_u64() {
+					Some(left) => writeln!(out, "Resolving {path} ({left} conflicts left)"),
+					None => writeln!(out, "Resolving {path}"),
+				};
 			}
 			omitted(&mut out, value, "conflicts_more", "rows");
 			if let Some(commits) = value["commits"].as_array() {

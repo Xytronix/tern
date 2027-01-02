@@ -16,7 +16,7 @@ use super::{
 	commands::GlCommands,
 	conv::{self, Kind, Texels},
 	platform::{Display, Window},
-	program::{self, SourceId},
+	program,
 	resources::{
 		BindingsInner, Bound, BufferInner, GlBindings, GlBuffer, GlLayout, GlPipeline, GlSampler,
 		GlShader, GlStopwatch, GlStream, GlTexture, GroupSlots, LayoutInner, Name, PipelineInner,
@@ -30,6 +30,7 @@ use super::{
 use crate::gpu::{
 	backend::Device,
 	cache,
+	kept::SourceId,
 	shader::Wgsl,
 	types::{
 		Bind, BufferDesc, BufferUses, Caps, EntryKind, Error, LayoutDesc, MAX_GROUPS, PipelineDesc,
@@ -65,7 +66,7 @@ impl Drop for GlDevice {
 type Units = Vec<(u8, Option<u8>)>;
 
 /// The error of a call the device's thread no longer takes.
-fn gone() -> Error {
+pub(super) fn gone() -> Error {
 	Error::Gpu(stencil_i18n::tr!("error.the_opengl_device_is_gone").into_owned())
 }
 
@@ -480,6 +481,8 @@ impl Device<Gl> for GlDevice {
 			platform: self.display.platform,
 			latency:  1,
 			texture:  None,
+			pending:  None,
+			set_up:   false,
 		})
 	}
 }
@@ -503,10 +506,11 @@ mod tests {
 	use super::{translate_stage, units};
 	use crate::gpu::{
 		gl::{
-			program::{self, SourceId},
+			program,
 			resources::ShaderInner,
 			translate::{Class, Dialect, Slots},
 		},
+		kept::SourceId,
 		shader::Wgsl,
 	};
 

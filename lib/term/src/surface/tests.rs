@@ -788,7 +788,7 @@ fn a_program_going_away_drops_its_unfinished_chunk_sequence_silently() {
 		close(&mut s);
 		// Nothing is left that the next program's first message would
 		// interrupt.
-		let next = super::wire::split(br#"o;{"id":"s2"}"#).expect("a message");
+		let next = super::wire::split_ref(br#"o;{"id":"s2"}"#).expect("a message");
 		assert_eq!(s.surfaces().chunks.clone().feed(next).1, None, "{end}");
 		s.feed(&msg("o", &json!({"id": "s2"})));
 		let errors: Vec<_> = messages(&s.take_replies())
@@ -1369,6 +1369,174 @@ fn images_naming_unheld_blobs_read_the_blob_cache_or_report_them_once() {
 	assert!(copy.take_relayed_blobs().is_empty());
 	assert_eq!(copy.take_missing_blobs(), [missing]);
 	std::fs::remove_dir_all(&dir).expect("cleans up");
+}
+
+/// With [`Config::defer_blobs`], neither a restore nor a spliced chunk reads
+/// the cache: the terminal does once pumped, on either parser, says that there
+/// is something to draw and asks its far end for the rest.
+#[cfg(native)]
+#[test]
+fn a_mirror_deferring_blobs_looks_them_up_once_pumped() {
+	use std::time::{Duration, Instant};
+
+	use crate::{Inbox, Link, Terminal};
+
+	struct Wants(flume::Sender<Vec<String>>);
+	impl Link for Wants {
+		fn write(&mut self, _: &[u8]) {}
+
+		fn resize(&mut self, _: u16, _: u16, _: u16, _: u16) {}
+
+		fn paste(&mut self, _: &str, _: Vec<(String, Vec<u8>)>) {}
+
+		fn exit_status(&mut self) -> Option<i32> {
+			None
+		}
+
+		fn clear(&mut self) {}
+
+		fn want_blobs(&mut self, ids: Vec<String>) {
+			self.0.send(ids).expect("the test listens");
+		}
+	}
+
+	let dir = std::env::temp_dir().join(format!("tern-blob-defer-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).expect("creates");
+	let cached = |bytes: &[u8]| {
+		let id = super::sha256_hex(bytes);
+		std::fs::write(dir.join(&id), bytes).expect("writes");
+		id
+	};
+	let above = cached(b"\x89PNG\r\n\x1a\n above the last prompt");
+	let below = cached(b"\x89PNG\r\n\x1a\n below the last prompt");
+	let missing = super::sha256_hex(b"never cached");
+	let mut s = Screen::with_config(20, 4, Config { surfaces: true, ..Config::default() });
+	s.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	s.feed(&msg("o", &json!({"id": "s1"})));
+	s.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 1, "ops": [
+			["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+				{"id": "above", "k": "image", "p": {"blob": above}},
+				{"id": "prompt", "k": "text", "p": {"chatPart": "prompt", "text": "Look"}},
+				{"id": "missing", "k": "image", "p": {"blob": missing}},
+				{"id": "below", "k": "image", "p": {"blob": below}},
+			]}],
+		]}),
+	));
+	let archive =
+		FrozenSurfaceArchive::from_surface(surface_s1(&s), &HashMap::<String, f32>::new(), 1)
+			.expect("freezes");
+	let chunk = |index| archive.decode_chunk(index).expect("decodes");
+	let config = Config {
+		surfaces: true,
+		blob_cache: Some(dir.clone()),
+		defer_blobs: true,
+		..Config::default()
+	};
+	let holds = |term: &Terminal, id: &str| term.screen().surfaces().blob(id).is_some();
+	// Pumps until blob `id` is there; whether that pump had the UI draw.
+	let found = |term: &mut Terminal, id: &str| {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			assert!(Instant::now() < deadline, "blob never read");
+			term.release();
+			let draw = term.pump();
+			if holds(term, id) {
+				return draw;
+			}
+			std::thread::yield_now();
+		}
+	};
+
+	for background in [false, true] {
+		let (sender, wanted) = flume::unbounded();
+		let term = |screen: Screen| {
+			let mut term = Terminal::remote(screen, Wants(sender.clone()), &Inbox::new());
+			assert!(term.backlogged(), "its owner pumps it for the blobs");
+			if background {
+				term.parse_in_background(stencil_thread::Wake::Noop);
+			}
+			term
+		};
+
+		let restored = Screen::restore(&s.save(), config.clone()).expect("restores");
+		assert!(restored.surfaces().blob(&above).is_none(), "restoring read the cache");
+		let mut mirror = term(restored);
+		assert!(found(&mut mirror, &below), "background: {background}");
+		assert!(holds(&mirror, &above));
+		mirror.pump();
+		assert_eq!(wanted.drain().collect::<Vec<_>>(), [[missing.clone()]]);
+
+		let mut paged = Screen::with_config(20, 4, config.clone());
+		let key = paged.load_hibernated_surface(&archive.header, &[chunk(1)]);
+		let mut paged = term(paged);
+		assert!(found(&mut paged, &below), "background: {background}");
+		assert!(paged.screen_mut().splice_surface_chunk(key, chunk(0)));
+		assert!(!holds(&paged, &above), "splicing read the cache");
+		assert!(found(&mut paged, &above), "background: {background}");
+		assert_eq!(wanted.drain().collect::<Vec<_>>(), [[missing.clone()]]);
+	}
+	std::fs::remove_dir_all(&dir).expect("cleans up");
+}
+
+#[test]
+fn every_kind_that_draws_blobs_has_them_sought_and_kept() {
+	use stencil_encoding::base64::{Engine as _, STANDARD};
+
+	let bytes = |n: u8| [&b"\x89PNG\r\n\x1a\n "[..], &[n]].concat();
+	let id = |n: u8| super::sha256_hex(&bytes(n));
+	let sorted = |mut ids: Vec<String>| {
+		ids.sort_unstable();
+		ids
+	};
+	let config = Config { surfaces: true, ..Config::default() };
+	let mut s = Screen::with_config(20, 4, config.clone());
+	s.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	s.feed(&msg("o", &json!({"id": "s1"})));
+	s.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 1, "ops": [
+			["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+				{"id": "avatar", "k": "avatar", "p": {"blob": id(1)}},
+				{"id": "prompt", "k": "text", "p": {"chatPart": "prompt", "text": "Look"}},
+				{"id": "stack", "k": "avatars", "p": {"items": [{"blob": id(2)}, {"text": "bo"}]}},
+				{"id": "file", "k": "attachment", "p": {"name": "a.png", "blob": id(3)}},
+			]}],
+		]}),
+	));
+	assert_eq!(s.take_missing_blobs(), [id(1), id(2), id(3)]);
+	s.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 2, "ops": [
+			["set", "avatar", {"blob": id(4)}],
+			["set", "stack", {"items": [{"text": "al"}, {"blob": id(5)}]}],
+			["set", "file", {"blob": id(6)}],
+		]}),
+	));
+	assert_eq!(s.take_missing_blobs(), [id(4), id(5), id(6)]);
+
+	// A window attaching now replays the screen, and lacks the same ones.
+	let mut late = Screen::restore(&s.save(), config.clone()).expect("restores");
+	assert_eq!(late.take_missing_blobs(), [id(4), id(5), id(6)]);
+	// So does one paging a frozen transcript in, from its last prompt up.
+	let archive =
+		FrozenSurfaceArchive::from_surface(surface_s1(&s), &HashMap::<String, f32>::new(), 1)
+			.expect("freezes");
+	let chunk = |index| archive.decode_chunk(index).expect("decodes");
+	let mut paged = Screen::with_config(20, 4, config);
+	let key = paged.load_hibernated_surface(&archive.header, &[chunk(1)]);
+	assert_eq!(sorted(paged.take_missing_blobs()), sorted(vec![id(5), id(6)]));
+	assert!(paged.splice_surface_chunk(key, chunk(0)));
+	assert_eq!(paged.take_missing_blobs(), [id(4)]);
+
+	// Held, they count as drawn: replays carry them and eviction spares them.
+	for n in 4..=6 {
+		s.feed(&apc("b", "mime=image/png", STANDARD.encode(bytes(n)).as_bytes()));
+	}
+	let held = s.surface_blobs().into_iter().map(|blob| blob.id).collect();
+	assert_eq!(sorted(held), sorted(vec![id(4), id(5), id(6)]));
 }
 
 #[test]
@@ -2867,6 +3035,12 @@ fn a_hovercard_prop_becomes_a_card_kept_out_of_the_tree_and_diffed_on_replace() 
 	assert_eq!(meter.prop("value"), Some(&json!(55)));
 	assert!(doc.get("pill").expect("pill").subtree() >= meter.subtree());
 
+	// A child of another kind under an unchanged parent is counted as such.
+	let mut other = card(55);
+	other["c"][0] = json!({"k": "image", "p": {"alt": "bench"}});
+	s.feed(&msg("f", &json!({"sf": "s1", "s": 4, "ops": [["set", "pill", {"hovercard": other}]]})));
+	doc_of(&s).check();
+
 	// A snapshot rebuilds it.
 	let saved = s.save();
 	let copy = Screen::restore(&saved, Config::default()).expect("restores");
@@ -2881,16 +3055,16 @@ fn a_hovercard_prop_becomes_a_card_kept_out_of_the_tree_and_diffed_on_replace() 
 	);
 
 	// `null` takes it away, and so does deleting its host.
-	s.feed(&msg("f", &json!({"sf": "s1", "s": 4, "ops": [["set", "pill", {"hovercard": null}]]})));
+	s.feed(&msg("f", &json!({"sf": "s1", "s": 5, "ops": [["set", "pill", {"hovercard": null}]]})));
 	let doc = doc_of(&s);
 	doc.check();
 	assert_eq!(doc.get("pill").expect("pill").card(), None);
 	assert!(doc.get("pill::hovercard").is_none());
 	s.feed(&msg(
 		"f",
-		&json!({"sf": "s1", "s": 5, "ops": [["set", "pill", {"hovercard": card(1)}]]}),
+		&json!({"sf": "s1", "s": 6, "ops": [["set", "pill", {"hovercard": card(1)}]]}),
 	));
-	s.feed(&msg("f", &json!({"sf": "s1", "s": 6, "ops": [["del", "pill"]]})));
+	s.feed(&msg("f", &json!({"sf": "s1", "s": 7, "ops": [["del", "pill"]]})));
 	let doc = doc_of(&s);
 	doc.check();
 	assert!(doc.get("pill::hovercard/2").is_none());
@@ -3676,4 +3850,518 @@ fn local_navigation_suppresses_mouse_and_host_reports() {
 	s.set_local_navigation(false);
 	assert!(!s.local_navigation());
 	assert!(s.mouse_reporting());
+}
+
+/// A composer drafts Markdown unless it asks or holds code; its own props
+/// come before what its omp role says.
+#[test]
+fn a_composers_props_decide_whether_it_drafts_markdown_before_its_role() {
+	use crate::surface::part;
+
+	for (props, markdown) in [
+		(json!({"role": "omp.editor"}), true),
+		(json!({"role": "omp.editor.bash"}), false),
+		(json!({"role": "omp.editor.python"}), false),
+		(json!({"role": "omp.editor.ask"}), false),
+		(json!({"role": "omp.editor.bash", "markdown": true}), true),
+		(json!({"role": "omp.editor.bash", "composerPart": "composer"}), true),
+		(json!({"composerPart": "composer"}), true),
+		(json!({"composerPart": "composer", "markdown": false}), false),
+		(json!({"composerPart": "composer", "ask": true}), false),
+		(json!({}), false),
+	] {
+		let mut s = screen(30, 6, 50, 1 << 16);
+		s.feed(&msg("o", &json!({"id": "s1"})));
+		s.feed(&msg("f", &regions()));
+		s.feed(&msg(
+			"f",
+			&json!({"sf": "s1", "s": 1, "ops": [
+				["add", "box", "dock", null, {"id": "box", "k": "col", "p": props, "c": [
+					{"id": "line", "k": "row", "p": {"role": "omp.composer.line"}, "c": [
+						{"id": "ed", "k": "editor", "p": {"text": ""}},
+					]},
+				]}],
+			]}),
+		));
+		let doc = doc_of(&s);
+		let field = doc.get("ed").expect("the field");
+		assert_eq!(part::in_markdown_composer(doc, field), markdown, "{props}");
+	}
+}
+
+#[test]
+fn node_prop_flags_subtree_counts_and_tools_epoch_stay_exact_across_all_ops() {
+	let mut doc = Document::new("s1");
+	let mut seen_tools = doc.tools_epoch();
+	let tools_moved = |doc: &Document, seen: &mut EpochId| {
+		doc.check();
+		let now = doc.tools_epoch();
+		std::mem::replace(seen, now) != now
+	};
+
+	// Build a tree with plain tool, omp tool card, image, agent, content
+	// variants, hidden/meta flags, and a hovercard shadow tree (which must stay
+	// out of program subtree counts).
+	let errs = doc.apply_frame(
+		&[json!(["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "b1", "k": "col", "p": {"meta": {"k": 1}, "hidden": true}, "c": [
+				{"id": "plain_tool", "k": "tool", "p": {"title": "ls"}},
+				{"id": "omp_card", "k": "card", "p": {"role": "omp.tool.read", "hovercard": {
+					"k": "col", "c": [
+						{"k": "tool"},
+						{"k": "image", "p": {"blob": "aa"}},
+						{"k": "agent"},
+						{"k": "text", "p": {"text": "shadow"}}
+					]
+				}}, "c": [
+					{"id": "omp_body", "k": "text", "p": {"text": "reading"}}
+				]},
+				{"id": "img1", "k": "image", "p": {"blob": "bb"}},
+				{"id": "ag1", "k": "agent", "p": {"name": "Explore"}},
+				{"id": "code1", "k": "code", "p": {"lines": ["a"], "hunks": [{"a": 1}]}}
+			]},
+			{"id": "b2", "k": "col", "c": [
+				{"id": "empty_txt", "k": "text"}
+			]}
+		]}])],
+		10,
+	);
+	assert!(errs.is_empty(), "{errs:?}");
+	assert!(tools_moved(&doc, &mut seen_tools), "adding an omp tool advances tools_epoch");
+
+	// PropFlags checks.
+	let b1 = doc.get("b1").unwrap();
+	assert!(b1.has_meta() && b1.is_hidden() && !b1.has_text() && !b1.has_lines() && !b1.has_hunks());
+	let omp_body = doc.get("omp_body").unwrap();
+	assert!(omp_body.has_text() && !omp_body.is_hidden());
+	let code1 = doc.get("code1").unwrap();
+	assert!(code1.has_lines() && code1.has_hunks() && !code1.has_text());
+	let empty_txt = doc.get("empty_txt").unwrap();
+	assert!(!empty_txt.has_text());
+
+	// Card shadow subtree has its own counts, never added into program
+	// host/ancestors.
+	let card_root = doc
+		.get(doc.get("omp_card").unwrap().card().unwrap())
+		.unwrap();
+	assert_eq!(card_root.subtree_tools(), 1);
+	assert_eq!(card_root.subtree_images(), 1);
+	assert_eq!(card_root.subtree_agents(), 1);
+	assert_eq!(card_root.subtree_content(), 1);
+
+	// Program subtree counts exclude shadow nodes.
+	assert_eq!(b1.subtree_tools(), 2, "plain_tool + omp_card");
+	assert_eq!(b1.subtree_omp_tools(), 1, "only omp_card");
+	assert_eq!(b1.subtree_images(), 1);
+	assert_eq!(b1.subtree_agents(), 1);
+	assert_eq!(b1.subtree_content(), 2, "omp_body(text) + code1(lines+hunks)");
+	assert_eq!(doc.root().subtree_tools(), 2);
+	assert_eq!(doc.root().subtree_omp_tools(), 1);
+	assert_eq!(doc.root().subtree_content(), 2);
+
+	// Editing unrelated node (plain tool, text/splice on b2) must NOT move
+	// tools_epoch.
+	assert!(
+		doc.apply_frame(
+			&[
+				json!(["set", "plain_tool", {"title": "pwd"}]),
+				json!(["text", "empty_txt", "append", "hello"]),
+				json!(["splice", "empty_txt", 0, 1, "H"]),
+			],
+			20,
+		)
+		.is_empty()
+	);
+	assert!(!tools_moved(&doc, &mut seen_tools));
+	assert!(doc.get("empty_txt").unwrap().has_text());
+	assert_eq!(doc.get("b2").unwrap().subtree_content(), 1);
+	assert_eq!(doc.root().subtree_content(), 3);
+
+	// Removing only `lines` from `code1` keeps `content` count because `hunks`
+	// remains.
+	assert!(
+		doc.apply_frame(
+			&[
+				json!(["set", "code1", {"lines": null}]),
+				json!(["set", "b1", {"hidden": false, "meta": null}]),
+			],
+			30,
+		)
+		.is_empty()
+	);
+	assert!(!doc.get("code1").unwrap().has_lines() && doc.get("code1").unwrap().has_hunks());
+	assert!(!doc.get("b1").unwrap().is_hidden() && !doc.get("b1").unwrap().has_meta());
+	assert_eq!(doc.get("b1").unwrap().subtree_content(), 2);
+	assert!(!tools_moved(&doc, &mut seen_tools));
+
+	// Removing `hunks` too drops `code1`'s content contribution.
+	assert!(
+		doc.apply_frame(&[json!(["set", "code1", {"hunks": null}])], 35)
+			.is_empty()
+	);
+	assert_eq!(doc.get("b1").unwrap().subtree_content(), 1);
+	assert_eq!(doc.root().subtree_content(), 2);
+
+	// Touching a descendant of an omp tool advances tools_epoch.
+	assert!(
+		doc.apply_frame(&[json!(["text", "omp_body", "append", "!"])], 40)
+			.is_empty()
+	);
+	assert!(tools_moved(&doc, &mut seen_tools));
+
+	// Moving an ancestor holding an omp tool advances tools_epoch and transfers
+	// counts.
+	assert!(
+		doc.apply_frame(&[json!(["move", "omp_card", "b2", null])], 50)
+			.is_empty()
+	);
+	assert!(tools_moved(&doc, &mut seen_tools));
+	assert_eq!(doc.get("b1").unwrap().subtree_tools(), 1);
+	assert_eq!(doc.get("b1").unwrap().subtree_omp_tools(), 0);
+	assert_eq!(doc.get("b1").unwrap().subtree_content(), 0);
+	assert_eq!(doc.get("b2").unwrap().subtree_tools(), 1);
+	assert_eq!(doc.get("b2").unwrap().subtree_omp_tools(), 1);
+	assert_eq!(doc.get("b2").unwrap().subtree_content(), 2);
+
+	// Flipping `omp_tool` off via `set` advances tools_epoch and updates counts.
+	assert!(
+		doc.apply_frame(&[json!(["set", "omp_card", {"role": null}])], 60)
+			.is_empty()
+	);
+	assert!(tools_moved(&doc, &mut seen_tools));
+	assert_eq!(doc.get("b2").unwrap().subtree_tools(), 0);
+	assert_eq!(doc.get("b2").unwrap().subtree_omp_tools(), 0);
+
+	// Flipping `omp_tool` on a `Kind::Tool` updates `subtree_omp_tools` without
+	// double-counting `subtree_tools`.
+	assert!(
+		doc.apply_frame(&[json!(["set", "plain_tool", {"role": "omp.tool.bash"}])], 70)
+			.is_empty()
+	);
+	assert!(tools_moved(&doc, &mut seen_tools));
+	assert_eq!(doc.get("b1").unwrap().subtree_tools(), 1);
+	assert_eq!(doc.get("b1").unwrap().subtree_omp_tools(), 1);
+
+	// Deleting a subtree holding an omp tool advances tools_epoch and clears
+	// counts.
+	assert!(doc.apply_frame(&[json!(["del", "b1"])], 80).is_empty());
+	assert!(tools_moved(&doc, &mut seen_tools));
+	assert_eq!(doc.root().subtree_tools(), 0);
+	assert_eq!(doc.root().subtree_omp_tools(), 0);
+	assert_eq!(doc.root().subtree_images(), 0);
+	assert_eq!(doc.root().subtree_agents(), 0);
+	assert_eq!(doc.root().subtree_content(), 2);
+}
+
+#[test]
+fn settle_does_not_bump_node_or_subtree_epochs_and_preserves_eviction() {
+	let mut doc = Document::new("s1");
+	assert!(
+		doc.apply_frame(
+			&[json!(["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+				{"id": "turn1", "k": "col", "c": [
+					{"id": "tool1", "k": "card", "p": {"role": "omp.tool.grep"}},
+					{"id": "ag1", "k": "agent", "p": {"name": "Search"}}
+				]}
+			]}])],
+			1,
+		)
+		.is_empty()
+	);
+	let doc_before = doc.epoch();
+	let main_node = doc.node_epoch(doc.get("main").unwrap());
+	let main_sub = doc.subtree_epoch(doc.get("main").unwrap());
+	let turn_node = doc.node_epoch(doc.get("turn1").unwrap());
+	let turn_sub = doc.subtree_epoch(doc.get("turn1").unwrap());
+	let agents_before = doc.agents_epoch();
+	let tools_before = doc.tools_epoch();
+
+	// Settling `turn1` flips settled false -> true, bumps doc.epoch(), but
+	// leaves node_epoch, subtree_epoch, agents_epoch, and tools_epoch untouched.
+	assert!(doc.apply_frame(&[json!(["settle", "turn1"])], 2).is_empty());
+	assert!(doc.get("turn1").unwrap().settled());
+	assert_eq!(settled(&doc), vec!["turn1"]);
+	assert!(doc.epoch().newer_than(Some(doc_before)));
+	assert_eq!(doc.node_epoch(doc.get("main").unwrap()), main_node);
+	assert_eq!(doc.subtree_epoch(doc.get("main").unwrap()), main_sub);
+	assert_eq!(doc.node_epoch(doc.get("turn1").unwrap()), turn_node);
+	assert_eq!(doc.subtree_epoch(doc.get("turn1").unwrap()), turn_sub);
+	assert_eq!(doc.agents_epoch(), agents_before);
+	assert_eq!(doc.tools_epoch(), tools_before);
+
+	// Re-settling an already-settled node is a complete no-op (even
+	// doc.epoch()).
+	let after_first = doc.epoch();
+	assert!(doc.apply_frame(&[json!(["settle", "turn1"])], 3).is_empty());
+	assert_eq!(doc.epoch(), after_first);
+
+	// Snapshot provenance (`from_snapshot`) and `evict_settled` still work.
+	doc.mark_restored();
+	assert!(doc.from_snapshot(doc.get("turn1").unwrap()));
+	assert_eq!(doc.evict_settled().as_deref(), Some("turn1"));
+	assert!(doc.settled_ids().is_empty());
+	doc.check();
+}
+
+#[test]
+fn wire_split_ref_handles_json_semicolons_param_edge_cases_and_chunked_reassembly() {
+	use super::wire::{Joined, Reassembler, split_ref};
+
+	// JSON payloads starting with `{`, `[`, `"` stop parameter parsing on byte 0
+	// even when containing `;` and `=`.
+	for body in [
+		br#"{"sf":"s1","ops":[["text","a","replace","k=v;x=y;"]]}"#.as_slice(),
+		br#"["k=v;"]"#.as_slice(),
+		br#""a=b;c=d""#.as_slice(),
+		br#"{"no_semicolon":true}"#.as_slice(),
+	] {
+		let mut raw = b"f;".to_vec();
+		raw.extend_from_slice(body);
+		let parsed = split_ref(&raw).expect("valid message");
+		assert_eq!(parsed.verb, "f");
+		assert!(parsed.params.is_empty());
+		assert_eq!(parsed.body, body);
+	}
+
+	// Parameter edge cases: empty value, `=` in value, invalid space stops
+	// params, and spilling past 4 inline parameters.
+	let edge = split_ref(b"o;a=;b=x=y;c=1;d=2;e=3;bad key=1;{\"ok\":true}").expect("edge");
+	assert_eq!(edge.verb, "o");
+	assert_eq!(edge.param("a"), Some(""));
+	assert_eq!(edge.param("b"), Some("x=y"));
+	assert_eq!(edge.param("e"), Some("3"));
+	assert_eq!(edge.param("bad key"), None);
+	assert_eq!(edge.body, b"bad key=1;{\"ok\":true}");
+
+	// Reassembler returns Borrowed for unchunked and Owned for chunked.
+	let mut r = Reassembler::default();
+	let single = split_ref(br#"f;{"sf":"s1","s":1,"ops":[]}"#).unwrap();
+	assert!(matches!(r.feed(single), (Some(Joined::Borrowed(m)), None) if m.verb == "f"));
+
+	let payload = br#"{"sf":"s1","s":2,"ops":[["text","t","replace","k=v;hello;world"]]}"#;
+	let pieces: Vec<&[u8]> = super::wire::tsp_chunks(payload, 13).collect();
+	assert!(pieces.len() > 2);
+	let mut out = None;
+	for (i, piece) in pieces.iter().enumerate() {
+		let more = i + 1 < pieces.len();
+		let head: &[u8] = if more {
+			b"f;c=chunk1;m=1;"
+		} else {
+			b"f;c=chunk1;"
+		};
+		let raw = [head, piece].concat();
+		let msg_ref = split_ref(&raw).unwrap();
+		let (joined, dropped) = r.feed(msg_ref);
+		assert!(dropped.is_none());
+		if more {
+			assert_eq!(joined, Some(Joined::Partial));
+		} else {
+			out = joined.map(|j| match j {
+				Joined::Owned(m) => m,
+				other => panic!("expected Owned, got {other:?}"),
+			});
+		}
+	}
+	assert_eq!(out.unwrap().body, payload);
+}
+
+#[test]
+fn off_lock_prepared_frame_matches_synchronous_surface_message() {
+	use crate::screen::PreparedSurfaceFrame;
+
+	let blob_a = "a".repeat(64);
+	let blob_b = "b".repeat(64);
+	let blob_c = "c".repeat(64);
+
+	let make_screen = || {
+		let mut s = screen(40, 10, 100, crate::SURFACE_BUDGET);
+		s.set_surface_clock(1234);
+		s.feed(&msg("o", &json!({"id": "s1", "mode": "inline"})));
+		s.take_replies();
+		s.take_events();
+		s
+	};
+
+	let mut sync_s = make_screen();
+	let mut prep_s = make_screen();
+
+	let frames: Vec<Vec<u8>> = vec![
+		// Frame 1: rich subtree with images, editor decor, media, omp tool,
+		// agent, hovercard, plus a second op referencing a parent added in the
+		// same frame, plus error cases (unknown parent, duplicate id, bad kind
+		// after live dup, invalid `c`, bad id mismatch).
+		serde_json::to_vec(&json!({
+			"sf": "s1",
+			"s": 1,
+			"ops": [
+				["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+					{"id": "img1", "k": "image", "p": {"blob": blob_a, "x": null}},
+					{"id": "ed1", "k": "editor", "p": {"text": "draft", "decor": [{"blob": blob_b}]}},
+					{"id": "med1", "k": "media", "p": {"path": "foo.png", "rev": "HEAD"}},
+					{"id": "t1", "k": "card", "p": {"role": "omp.tool.read", "age": 500}}
+				]}],
+				["add", "child_later", "main", "ed1", {"id": "child_later", "k": "text", "p": {"chatPart": "reply", "text": "mid"}}],
+				// Error precedence: live duplicate ("img1") beats later unknown kind.
+				["add", "bad1", "main", null, {"id": "bad1", "k": "col", "c": [
+					{"id": "img1", "k": "text"},
+					{"id": "bad_kind", "k": "not_a_kind"}
+				]}],
+				// Error precedence: unknown parent beats unknown kind.
+				["add", "bad2", "no_such_parent", null, {"id": "bad2", "k": "not_a_kind"}],
+				// Error: invalid `c` after valid node.
+				["add", "bad3", "main", null, {"id": "bad3", "k": "col", "c": 42}],
+				// Error: mismatched id.
+				["add", "x", "main", null, {"id": "y", "k": "col"}],
+				// Valid `set` naming a new blob and clearing media rev.
+				["set", "img1", {"blob": blob_c}],
+				["set", "med1", {"rev": null}],
+				["settle", "main"]
+			]
+		}))
+		.unwrap(),
+		// Frame 2: malformed JSON.
+		b"{not valid json".to_vec(),
+		// Frame 3: missing `sf`.
+		br#"{"s": 3, "ops": []}"#.to_vec(),
+		// Frame 4: unknown surface.
+		br#"{"sf": "ghost", "s": 4, "ops": []}"#.to_vec(),
+		// Frame 5: non-array ops.
+		br#"{"sf": "s1", "s": 5, "ops": "nope"}"#.to_vec(),
+	];
+
+	for body in frames {
+		sync_s.feed(&apc("f", "", &body));
+		let message = super::wire::Message { verb: "f".into(), params: Vec::new(), body };
+		let prepared = PreparedSurfaceFrame::prepare(message);
+		prep_s.apply_prepared_frame(prepared);
+	}
+
+	let sync_doc = sync_s.surfaces().live().unwrap().doc();
+	let prep_doc = prep_s.surfaces().live().unwrap().doc();
+	sync_doc.check();
+	prep_doc.check();
+	assert_eq!(sync_doc.to_wire(), prep_doc.to_wire());
+	assert_eq!(settled(sync_doc), settled(prep_doc));
+	assert_eq!(sync_doc.root().subtree_tools(), prep_doc.root().subtree_tools());
+	assert_eq!(sync_doc.root().subtree_omp_tools(), prep_doc.root().subtree_omp_tools());
+	assert_eq!(sync_doc.root().subtree_images(), prep_doc.root().subtree_images());
+	assert_eq!(sync_doc.root().subtree_content(), prep_doc.root().subtree_content());
+	assert_eq!(sync_doc.chat_last_reply().map(Node::id), Some("child_later"));
+	assert_eq!(prep_doc.chat_last_reply().map(Node::id), Some("child_later"));
+	assert_eq!(sync_s.take_missing_blobs(), prep_s.take_missing_blobs());
+	assert_eq!(sync_s.take_replies(), prep_s.take_replies());
+	let media_events = |s: &mut Screen| {
+		s.take_events()
+			.into_iter()
+			.filter_map(|e| match e {
+				crate::Event::MediaNamed(m) => Some(m),
+				_ => None,
+			})
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(media_events(&mut sync_s), media_events(&mut prep_s));
+}
+
+/// Opens surface `id` in `mode` with a line in each region.
+fn three_regions(id: &str, mode: &str) -> String {
+	let open = json!({"id": id, "mode": mode});
+	let ops = json!([
+		["add", "main", id, null, {"id": "main", "k": "col", "c": [
+			{"id": "m", "k": "text", "p": {"text": format!("{mode} main")}}]}],
+		["add", "dock", id, null, {"id": "dock", "k": "col", "c": [
+			{"id": "d", "k": "text", "p": {"text": format!("{mode} dock")}},
+			{"id": "pw", "k": "input", "p": {"text": "hunter2", "secret": true}}]}],
+		["add", "layer", id, null, {"id": "layer", "k": "col", "c": [
+			{"id": "o", "k": "overlay", "p": {"head": "Sure?"}, "c": [
+				{"id": "ot", "k": "text", "p": {"text": format!("{mode} dialog")}}]},
+			{"id": "pk", "k": "picker", "p": {"title": "Models"}, "c": [
+				{"id": "pt", "k": "text", "p": {"text": "preview"}}]},
+			{"id": "pf", "k": "prefs", "p": {"title": "Settings"}},
+			{"id": "t", "k": "toast", "p": {"text": "saved"}}]}],
+	]);
+	let frame = json!({"sf": id, "s": 1, "ops": ops});
+	format!("\x1b_tsp;o;{open}\x1b\\\x1b_tsp;f;{frame}\x1b\\")
+}
+
+/// A lost program's surfaces keep all they showed, in every mode and buffer,
+/// below the text that was there, and at smaller sizes.
+#[test]
+fn a_lost_programs_surfaces_keep_their_text() {
+	for (mode, alt) in [("inline", false), ("flow", false), ("screen", false), ("screen", true)] {
+		let mut s = screen(30, 4, 100, usize::MAX);
+		s.feed(b"one\r\ntwo\r\nthree\r\n$ app");
+		if alt {
+			s.feed(b"\x1b[?1049h");
+		}
+		s.feed(three_regions("a", mode).as_bytes());
+		s.program_lost();
+		for kept in s.surfaces().iter() {
+			kept.doc().check();
+			for covers in ["pk", "pf"] {
+				assert!(kept.doc().get(covers).is_none(), "{covers} would lie over the text");
+			}
+		}
+		for (cols, rows) in [(30, 4), (12, 2), (30, 6)] {
+			s.resize(cols, rows);
+			assert!(s.select_all());
+			let text = s.selection_text().expect("text");
+			let want = format!("{mode} main\n{mode} dock\n{mode} dialog");
+			assert!(text.starts_with("one\ntwo\nthree\n$ app\n"), "{mode} alt={alt}: {text}");
+			assert!(text.contains(&want), "{mode} alt={alt} at {cols}x{rows}: {text}");
+			assert!(!text.contains("hunter2") && !text.contains("saved"), "{text}");
+		}
+		assert!(!s.surfaces().listening() && s.surfaces().live().is_none());
+		assert!(!s.alt_screen());
+	}
+}
+
+/// A full row that scrolled off before its continuation was erased still
+/// counts as wrapped: the text of a lost program's page starts a line of its
+/// own below it.
+#[test]
+fn a_lost_programs_page_never_continues_the_shells_line() {
+	let mut s = screen(10, 1, 100, usize::MAX);
+	s.feed(b"1234567890 \r\x1b[K");
+	s.feed(three_regions("page", "screen").as_bytes());
+	s.program_lost();
+	assert!(s.select_all());
+	let text = s.selection_text().expect("text");
+	assert!(text.starts_with("1234567890\nscreen main\n"), "{text}");
+}
+
+/// A sleeping program's surface closes with the text it holds like a running
+/// one's: all of it is selected, and scrolling away drops none of it, for
+/// nothing would send it again.
+#[test]
+fn a_lost_programs_sleeping_surface_closes_with_its_text() {
+	let (_, archive) = ten_turn_archive();
+	let mut s = screen(80, 24, 100, 1 << 24);
+	s.feed(b"$ omp\r\n");
+	let key = s.load_hibernated_surface(
+		&archive.header,
+		&[3, 4].map(|at| archive.decode_chunk(at).unwrap()),
+	);
+	s.program_lost();
+	let kept = s.surfaces().get(key).expect("it stays");
+	assert_eq!(kept.state(), SurfaceState::Closed);
+	kept.doc().check();
+	assert!(!s.evict_surface_chunk(key, 3, Some(100.0)), "its text stays");
+	assert!(s.select_all());
+	let text = s.selection_text().expect("text");
+	assert!(text.starts_with("$ omp\nQuestion 6\n"), "{text}");
+	assert!(text.contains("Answer 9 part 2 Needle\ndraft"), "{text}");
+}
+
+/// A full-screen surface over a session's: both stay, the covering one last.
+#[test]
+fn a_lost_programs_page_goes_below_the_session_it_covered() {
+	let mut s = screen(30, 6, 100, usize::MAX);
+	s.feed(three_regions("chat", "inline").as_bytes());
+	s.feed(three_regions("page", "screen").as_bytes());
+	s.program_lost();
+	assert!(s.select_all());
+	let text = s.selection_text().expect("text");
+	let at = |t: &str| text.find(t).unwrap_or_else(|| panic!("{t} in {text}"));
+	assert!(at("inline dialog") < at("screen main"));
+	assert!(s.surfaces().page().is_none(), "nothing covers the pane");
 }

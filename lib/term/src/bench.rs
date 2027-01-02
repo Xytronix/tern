@@ -29,7 +29,7 @@ impl Stream {
 	/// Parses `bytes` into the screen, then takes the replies, surface input
 	/// and events a pane would send to the program or hand to the window.
 	pub fn feed(&mut self, bytes: &[u8]) {
-		self.screen.feed(bytes);
+		self.screen.feed_tee(bytes, None, None);
 		black_box(self.screen.take_replies());
 		black_box(self.screen.take_surface_input());
 		black_box(self.screen.take_events());
@@ -37,7 +37,7 @@ impl Stream {
 
 	/// Waits on the scrollback packers, including evicted pages; the benchmark
 	/// runs in isolation so its timing covers all work it issued.
-	pub fn settle(&self) {
+	pub fn settle(&mut self) {
 		self.screen.settle_history();
 	}
 
@@ -46,6 +46,61 @@ impl Stream {
 	pub const fn screen(&self) -> &Screen {
 		&self.screen
 	}
+
+	/// Detailed memory breakdown of the screen for profiling.
+	#[must_use]
+	pub fn mem_stats(&self) -> MemStats {
+		self.screen.mem_stats()
+	}
+}
+
+/// Detailed memory breakdown for benchmark profiling.
+#[allow(missing_docs, reason = "benchmark-only diagnostic counters")]
+#[derive(Clone, Debug)]
+pub struct MemStats {
+	pub screen_size:   usize,
+	pub line_size:     usize,
+	pub cell_size:     usize,
+	pub grid_bytes:    usize,
+	pub history_bytes: usize,
+	pub lines_pushed:  u64,
+	pub scrollback:    ScrollbackStats,
+	pub links:         LinkStats,
+}
+
+/// Scrollback breakdown for benchmark profiling.
+#[allow(missing_docs, reason = "benchmark-only diagnostic counters")]
+#[derive(Clone, Debug)]
+pub struct ScrollbackStats {
+	pub total_lines:        usize,
+	pub pages_len:          usize,
+	pub packed_pages:       usize,
+	pub pending_pages:      usize,
+	pub open_pages:         usize,
+	pub packed_bytes:       usize,
+	pub raw_bytes:          usize,
+	pub min_packed:         usize,
+	pub max_packed:         usize,
+	pub page_buckets:       [usize; 5],
+	pub open_bytes:         usize,
+	pub hot_lines:          usize,
+	pub hot_bytes:          usize,
+	pub spares_len:         usize,
+	pub spares_bytes:       usize,
+	pub page_vec_bytes:     usize,
+	pub page_struct_size:   usize,
+	pub packed_struct_size: usize,
+	pub landmark_bytes:     usize,
+	pub pending_queue_len:  usize,
+}
+
+/// Hyperlink pool breakdown for benchmark profiling.
+#[allow(missing_docs, reason = "benchmark-only diagnostic counters")]
+#[derive(Clone, Debug)]
+pub struct LinkStats {
+	pub count:         usize,
+	pub entries_bytes: usize,
+	pub map_bytes:     usize,
 }
 
 /// The VT parser with a handler that drops every event: a diagnostic for the

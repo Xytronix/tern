@@ -91,6 +91,29 @@ tern.command({
 	end,
 })
 
+tern.command({
+	id = "project",
+	title = "Hello project",
+	icon = "folder",
+	run = function(cx)
+		cx:pick({
+			placeholder = "Switch project…",
+			icon = "folder",
+			action = "switch",
+			placement = "window",
+			items = {
+				{ label = "tern", detail = "~/src/tern", group = "Open", current = true },
+				{ label = "website", detail = "~/src/website", group = "Open" },
+				{ label = "notes", detail = "~/notes", group = "Recent" },
+			},
+		}):next(function(item, _err, cx)
+			if cx then
+				cx:toast("info", "Project", item and item.label or "dismissed")
+			end
+		end)
+	end,
+})
+
 local function canvas_view(status)
 	return tern.ui.col({
 		tern.ui.node("text", { key = "status", text = status }),
@@ -234,6 +257,33 @@ tern.chrome.widget("greeting", {
 			-- Past 1: values clamp, so the bar draws full.
 			value = 1.5,
 		}
+	end,
+})
+
+tern.chrome.tab_item({
+	id = "greet",
+	title = "Say hello to tabs",
+	icon = "wave",
+	available = function(info)
+		return #info.selection > 1
+	end,
+	run = function(info, cx)
+		local names = {}
+		for _, tab in info.selection do
+			table.insert(names, tab.name or tab.title)
+		end
+		cx:toast("info", "Hello from " .. (info.tab.name or info.tab.title), table.concat(names, ", "))
+	end,
+})
+
+tern.chrome.session_item({
+	id = "greet",
+	title = function(info)
+		return `Say hello to {info.session.name}`
+	end,
+	icon = "wave",
+	run = function(info, cx)
+		cx:toast("info", "Hello " .. info.session.name)
 	end,
 })
 

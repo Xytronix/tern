@@ -112,7 +112,12 @@ pub fn action(app: &mut Tern, id: u64, action: FileAction) {
 					.is_some_and(|d| d.save_failed.is_some())
 			}) =>
 		{
-			save(app, id);
+			if let Some(to) = doc.and_then(|doc| failed_save_as(app, doc)) {
+				let again = SaveRequest { version: 0, as_path: Some(to), ask: false };
+				super::editor_host::save(app, id, again);
+			} else {
+				save(app, id);
+			}
 		},
 		FileAction::Retry => {
 			if let Some(doc) = doc {
@@ -153,17 +158,30 @@ pub fn action(app: &mut Tern, id: u64, action: FileAction) {
 		FileAction::Share => phone::share(app, id),
 		FileAction::CreateFolders => {
 			if let Some(doc) = doc {
+				let to = failed_save_as(app, doc);
 				let over = app.files.doc_mut(doc).and_then(|d| {
 					d.saving = Some(app.ui.now);
 					d.savers.push_back(None);
 					d.save_failed = None;
+					if let Some(to) = to.clone() {
+						d.save_as_sent(to);
+					}
 					d.over.take()
 				});
-				app.files.client.save_creating(doc, None, over);
+				app.files.client.save_creating(doc, to, over);
 			}
 		},
 	}
 	app.render();
+}
+
+/// Where the Save As of note document `doc` that failed was to write: what the
+/// error's buttons try again.
+fn failed_save_as(app: &Tern, doc: u64) -> Option<PathBuf> {
+	match &app.files.doc(doc)?.save_as {
+		SaveAs::Failed(to) => Some(to.clone()),
+		_ => None,
+	}
 }
 
 fn on_off(on: bool) -> std::borrow::Cow<'static, str> {
@@ -207,9 +225,18 @@ pub fn command(app: &mut Tern, command: crate::view::commands::Command) {
 		}
 		return;
 	}
-	let Some(id) = focused(app) else {
+	let target = if command == Command::ToggleSource {
+		opening::source_target(app)
+	} else {
+		focused(app)
+	};
+	let Some(id) = target else {
 		return;
 	};
+	if command == Command::ToggleSource && app.session.page_file(id).is_some() {
+		opening::show_source(app, id);
+		return;
+	}
 	match command {
 		Command::Save => save(app, id),
 		Command::SaveAs => action(app, id, FileAction::SaveAs),
@@ -242,6 +269,17 @@ pub fn command(app: &mut Tern, command: crate::view::commands::Command) {
 		},
 		Command::NavigateForward => {
 			nav::step(app, true);
+		},
+		Command::ToggleGitChanges => {
+			let files = &mut app.session.settings.files;
+			files.toggle_git_changes();
+			let shown = files.git_changes;
+			app.session.save_settings();
+			stencil_kit::toast(
+				&mut app.ui,
+				&stencil_i18n::tr!("prefs.files.git_changes"),
+				&shown.label(),
+			);
 		},
 		Command::ToggleGitBlame => {
 			let files = &mut app.session.settings.files;
@@ -346,6 +384,7 @@ pub fn command(app: &mut Tern, command: crate::view::commands::Command) {
 					Mode::Outline | Mode::Form | Mode::Packages | Mode::Rules,
 				)) => Mode::Source,
 				Some((_, Mode::Source)) => Mode::Rendered,
+				Some((Kind::Code, Mode::Text)) if opening::toggles_page(app, id) => Mode::Rendered,
 				_ => return,
 			};
 			super::editor_host::mode(app, id, next);
@@ -539,9 +578,26 @@ pub fn insert_snippet(app: &mut Tern, id: u64, body: &str) {
 		.flatten();
 	if let Some(tx) = tx {
 		super::code_host::edited(app, id, &tx);
-		super::code_host::selection_changed(app, id);
+		super::code_host::selection_synced(app, id);
 	}
 	app.render();
+}
+
+/// Opens file block `id`'s find, or the filter of a view that has one.
+pub fn find(app: &mut Tern, id: u64) {
+	let Some(handle) = file_handle(app, id) else {
+		return;
+	};
+	if handle.view(&app.ui).is_some_and(|v| v.mode().is_code()) {
+		run_code_chord(app, id, stencil_code::keys::Chord::Find(false));
+	} else {
+		handle.with(&mut app.ui, |ui, view, doc| view.open_find(ui, doc.as_deref()));
+	}
+}
+
+/// File block `id`'s find bar while it is open.
+pub fn find_bar(app: &Tern, id: u64) -> Option<stencil_ui::NodeId> {
+	file_handle(app, id)?.view(&app.ui)?.find_bar(&app.ui)
 }
 
 /// Runs code chord `chord` on file block `id` (routing find chords to rendered

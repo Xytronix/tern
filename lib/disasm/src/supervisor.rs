@@ -3,28 +3,31 @@
 //! Each open binary/database runs in its own isolated Python worker speaking
 //! NDJSON v2 over a Unix domain socket (or loopback TCP port file on Windows),
 //! authenticated by a per-session secret token (`OMP_DISASM_WORKER_TOKEN`).
+//! The script it runs, its endpoint and its log live in a directory only the
+//! user may enter, made for the session and removed with it.
 //! Requests execute FIFO on a dedicated `Qos::User` supervisor thread, wake the
 //! UI on every event via [`stencil_thread::Wake`], support live cancellation
 //! (SIGINT for IDA/Binja on Unix; `{"interrupt": id}` frame for Ghidra and
 //! Windows), and autosave dirty databases after 10 seconds of inactivity.
 
 use std::{
-	fs::{self, File, OpenOptions},
-	io::{BufRead, BufReader, Read, Write},
+	fs::File,
+	io::{self, BufRead, BufReader, Read, Write},
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
 	sync::{
 		Arc,
 		atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 	},
-	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+	time::{Duration, Instant},
 };
 
 use flume::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use stencil_os::fs::private_files;
 use stencil_thread::{Builder, Qos, Wake};
+use tempfile::TempDir;
 
 use crate::{
 	binja,
@@ -32,7 +35,7 @@ use crate::{
 	ghidra, ida,
 	ops::{DisasmEvent, DisasmOp, DisasmReply, OpenOptions as DisasmOpenOptions},
 	store::{
-		DatabaseLocation, FileLock, acquire_lock, locate_database, prepare_store_dir,
+		DatabaseLocation, FileLock, acquire_lock, hex_encode, locate_database, prepare_store_dir,
 		remove_creation_leftovers,
 	},
 	types::{
@@ -56,8 +59,6 @@ const EXIT_GRACE: Duration = Duration::from_secs(10);
 const LOG_TAIL_BYTES: u64 = 64 * 1024;
 /// Maximum lines included from the worker log tail.
 const LOG_TAIL_LINES: usize = 20;
-
-static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Return the embedded Python worker script source for `backend`.
 pub const fn worker_script(backend: BackendId) -> &'static str {
@@ -213,30 +214,67 @@ pub struct DisasmSession {
 	cancel:      Arc<CancelState>,
 }
 
+/// The backend's end of a [`DisasmSession`]: the operations asked for and the
+/// events answering them.
+pub struct DisasmPeer {
+	cmd_rx:   Receiver<SupervisorCmd>,
+	event_tx: Sender<DisasmEvent>,
+	wake:     Wake,
+}
+
+impl DisasmPeer {
+	/// The next operation and the ticket its reply goes under, waiting for one;
+	/// `None` once the session closed.
+	pub fn recv(&self) -> Option<(u64, DisasmOp)> {
+		match self.cmd_rx.recv() {
+			Ok(SupervisorCmd::Op { ticket, op }) => Some((ticket, op)),
+			Ok(SupervisorCmd::Shutdown { .. }) | Err(_) => None,
+		}
+	}
+
+	/// The next operation already asked for, if any.
+	pub fn try_recv(&self) -> Option<(u64, DisasmOp)> {
+		match self.cmd_rx.try_recv() {
+			Ok(SupervisorCmd::Op { ticket, op }) => Some((ticket, op)),
+			Ok(SupervisorCmd::Shutdown { .. }) | Err(_) => None,
+		}
+	}
+
+	/// Sends `event` to the session.
+	pub fn send(&self, event: DisasmEvent) {
+		Emit { tx: &self.event_tx, wake: &self.wake }.send(event);
+	}
+}
+
 impl DisasmSession {
-	/// Spawn a background supervisor thread that resolves the backend, prepares
-	/// the database store, starts and authenticates the Python worker, opens the
-	/// binary, and services [`DisasmOp`]s.
-	pub fn start(opts: DisasmOpenOptions, wake: Wake) -> Self {
+	/// A session whose backend is the caller, at the other end.
+	pub fn pair(wake: Wake) -> (Self, DisasmPeer) {
 		let (cmd_tx, cmd_rx) = flume::unbounded();
 		let (event_tx, event_rx) = flume::unbounded();
-		let cancel = Arc::new(CancelState::new());
-		let cancel_bg = Arc::clone(&cancel);
-
-		let spawn_res = Builder::new("disasm-supervisor", Qos::User).spawn(move || {
-			run_supervisor(opts, cmd_rx, event_tx, wake, cancel_bg);
-		});
-		if let Err(err) = spawn_res {
-			tracing::error!(error = %err, "failed to spawn disasm-supervisor thread");
-		}
-
-		Self {
+		let session = Self {
 			cmd_tx,
 			event_rx,
 			next_ticket: AtomicU64::new(1),
 			closed: AtomicBool::new(false),
-			cancel,
+			cancel: Arc::new(CancelState::new()),
+		};
+		(session, DisasmPeer { cmd_rx, event_tx, wake })
+	}
+
+	/// Spawn a background supervisor thread that resolves the backend, prepares
+	/// the database store, starts and authenticates the Python worker, opens the
+	/// binary, and services [`DisasmOp`]s.
+	pub fn start(opts: DisasmOpenOptions, wake: Wake) -> Self {
+		let (session, DisasmPeer { cmd_rx, event_tx, wake }) = Self::pair(wake);
+		let cancel = Arc::clone(&session.cancel);
+
+		let spawn_res = Builder::new("disasm-supervisor", Qos::User).spawn(move || {
+			run_supervisor(opts, cmd_rx, event_tx, wake, cancel);
+		});
+		if let Err(err) = spawn_res {
+			tracing::error!(error = %err, "failed to spawn disasm-supervisor thread");
 		}
+		session
 	}
 
 	/// Enqueue a [`DisasmOp`] and return its monotonic ticket ID (matched on
@@ -393,10 +431,10 @@ fn run_supervisor(
 		"project": project_dir.to_string_lossy(),
 	});
 
-	let (open_val, mut dirty) = match worker.rpc("open", open_params) {
-		Ok(pair) => pair,
+	let open_val = match worker.rpc("open", open_params) {
+		Ok(val) => val,
 		Err(err) => {
-			worker.kill_and_cleanup();
+			worker.kill();
 			if !loc.is_inplace && loc.is_new {
 				remove_creation_leftovers(&loc);
 			}
@@ -412,17 +450,16 @@ fn run_supervisor(
 		.unwrap_or_else(|| loc.open_path.display().to_string());
 	let mut exec_since_save = false;
 
-	emit.send(DisasmEvent::Opened { meta, dirty });
+	emit.send(DisasmEvent::Opened { meta, dirty: worker.dirty });
 
 	// Service incoming operations FIFO with idle autosave when dirty.
 	loop {
-		let next_cmd = if dirty {
+		let next_cmd = if worker.dirty {
 			match cmd_rx.recv_timeout(AUTOSAVE_IDLE) {
 				Ok(cmd) => Some(cmd),
 				Err(RecvTimeoutError::Timeout) => {
 					match worker.rpc("save", json!({})) {
-						Ok((val, new_dirty)) => {
-							dirty = new_dirty;
+						Ok(val) => {
 							exec_since_save = false;
 							let saved_path = extract_saved_path(&val, &db_path);
 							db_path.clone_from(&saved_path);
@@ -446,21 +483,21 @@ fn run_supervisor(
 
 		let Some(cmd) = next_cmd else {
 			// Channel dropped: close gracefully saving if needed.
-			let should_save = dirty || exec_since_save;
+			let should_save = worker.dirty || exec_since_save;
 			let _ = worker.close_gracefully(should_save);
 			break;
 		};
 
 		match cmd {
 			SupervisorCmd::Shutdown { save } => {
-				let should_save = save.unwrap_or(dirty || exec_since_save);
+				let should_save = save.unwrap_or(worker.dirty || exec_since_save);
 				let _ = worker.close_gracefully(should_save);
 				break;
 			},
 			SupervisorCmd::Op { ticket, op } => {
 				if let DisasmOp::Close { save } = op {
 					let res = worker.close_gracefully(save).map(|()| DisasmReply::Closed);
-					emit.send(DisasmEvent::Reply { ticket, result: res, dirty: false });
+					emit.send(DisasmEvent::Reply { ticket, result: res, dirty: worker.dirty });
 					break;
 				}
 
@@ -469,8 +506,7 @@ fn run_supervisor(
 				let (method, params) = encode_op(&op);
 
 				match worker.rpc(method, params) {
-					Ok((val, new_dirty)) => {
-						dirty = new_dirty;
+					Ok(val) => {
 						if is_exec {
 							exec_since_save = true;
 						} else if is_save {
@@ -480,11 +516,11 @@ fn run_supervisor(
 						if let Ok(DisasmReply::Saved { ref path }) = reply {
 							db_path.clone_from(path);
 						}
-						emit.send(DisasmEvent::Reply { ticket, result: reply, dirty });
+						emit.send(DisasmEvent::Reply { ticket, result: reply, dirty: worker.dirty });
 					},
 					Err(err) => {
 						let exited = worker.has_exited();
-						emit.send(DisasmEvent::Reply { ticket, result: Err(err), dirty });
+						emit.send(DisasmEvent::Reply { ticket, result: Err(err), dirty: worker.dirty });
 						if exited {
 							emit.send(DisasmEvent::WorkerExited { message: worker.exit_message() });
 							break;
@@ -494,8 +530,6 @@ fn run_supervisor(
 			},
 		}
 	}
-
-	worker.cleanup_files();
 }
 
 /// Resolve the Python runtime for `backend`, forwarding progress notifications
@@ -552,17 +586,68 @@ fn extract_saved_path(val: &Value, fallback: &str) -> String {
 // Worker process lifecycle & NDJSON v2 RPC framing
 // ---------------------------------------------------------------------------
 
+/// One worker's files, in a randomly named directory only the user may enter:
+/// the script it runs, its IPC endpoint, its log and Ghidra's project link.
+/// Dropping it removes the directory.
+struct SessionDir(TempDir);
+
+impl SessionDir {
+	fn create() -> io::Result<Self> {
+		let mut builder = tempfile::Builder::new();
+		// Ghidra refuses project paths with a hidden component, so no leading
+		// dot.
+		builder.prefix("tern-disasm-");
+		#[cfg(unix)]
+		{
+			use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+			builder.permissions(Permissions::from_mode(0o700));
+		}
+		builder.tempdir().map(Self)
+	}
+
+	/// Write the embedded worker script of `backend` and return its path.
+	fn stage_script(&self, backend: BackendId) -> io::Result<PathBuf> {
+		let path = self.0.path().join(format!("{}_worker.py", backend.code()));
+		create_file(&path)?.write_all(worker_script(backend).as_bytes())?;
+		Ok(path)
+	}
+
+	/// The worker's Unix socket, or on Windows the file naming its TCP port.
+	fn endpoint(&self) -> PathBuf {
+		self.0.path().join(if cfg!(windows) {
+			"worker.port"
+		} else {
+			"worker.sock"
+		})
+	}
+
+	fn log(&self) -> PathBuf {
+		self.0.path().join("worker.log")
+	}
+
+	/// Link to the store directory, for backends that
+	/// [need an alias](BackendId::needs_project_alias).
+	fn project(&self) -> PathBuf {
+		self.0.path().join("project")
+	}
+}
+
+/// Create a file only the user may read, failing if anything is at `path`.
+fn create_file(path: &Path) -> io::Result<File> {
+	private_files().write(true).create_new(true).open(path)
+}
+
 struct WorkerProcess {
-	backend:   BackendId,
-	id:        String,
-	child:     Child,
-	reader:    WorkerReader,
-	cancel:    Arc<CancelState>,
-	endpoint:  PathBuf,
-	log_path:  PathBuf,
-	alias_dir: Option<PathBuf>,
-	_lock:     FileLock,
-	next_id:   u64,
+	backend: BackendId,
+	id:      String,
+	child:   Child,
+	reader:  WorkerReader,
+	cancel:  Arc<CancelState>,
+	dir:     SessionDir,
+	_lock:   FileLock,
+	next_id: u64,
+	/// Whether the database has unsaved changes, as last reported.
+	dirty:   bool,
 }
 
 impl WorkerProcess {
@@ -573,35 +658,16 @@ impl WorkerProcess {
 		lock: FileLock,
 		cancel: &Arc<CancelState>,
 	) -> Result<Self> {
-		let script_path = stage_worker_script(backend)?;
-		let token = generate_token();
-		let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-		let pid = std::process::id();
-
-		let tmp_root = std::env::temp_dir();
-		let endpoint = if cfg!(windows) {
-			tmp_root.join(format!("tern-disasm-{pid}-{seq}.port"))
-		} else {
-			tmp_root.join(format!("tern-disasm-{pid}-{seq}.sock"))
-		};
-		let _ = fs::remove_file(&endpoint);
-
-		let log_path = tmp_root.join(format!("tern-disasm-{pid}-{seq}.log"));
-		let log_file = OpenOptions::new()
-			.create(true)
-			.write(true)
-			.truncate(true)
-			.open(&log_path)?;
+		let token = generate_token()?;
+		let dir = SessionDir::create()?;
+		let script_path = dir.stage_script(backend)?;
+		let endpoint = dir.endpoint();
+		let log_path = dir.log();
+		let log_file = create_file(&log_path)?;
 		let log_err = log_file.try_clone()?;
-
-		let alias_dir = if backend.needs_project_alias() {
-			let dir = tmp_root.join(format!("tern-ghidra-proj-{pid}-{seq}"));
-			fs::create_dir_all(&dir)?;
-			create_dir_link(&loc.dir, &dir.join("project"))?;
-			Some(dir)
-		} else {
-			None
-		};
+		if backend.needs_project_alias() {
+			create_dir_link(&loc.dir, &dir.project())?;
+		}
 
 		let listen_flag = if cfg!(windows) {
 			"--port-file"
@@ -631,19 +697,13 @@ impl WorkerProcess {
 			cmd.creation_flags(CREATE_NO_WINDOW);
 		}
 
-		let mut child = match cmd.spawn() {
-			Ok(c) => c,
-			Err(err) => {
-				if let Some(ref alias) = alias_dir {
-					let _ = fs::remove_dir_all(alias);
-				}
-				return Err(DisasmError::Worker(format!(
-					"failed to spawn {} Python worker ({}): {err}",
-					backend.label(),
-					runtime.python_path.display()
-				)));
-			},
-		};
+		let mut child = cmd.spawn().map_err(|err| {
+			DisasmError::Worker(format!(
+				"failed to spawn {} Python worker ({}): {err}",
+				backend.label(),
+				runtime.python_path.display()
+			))
+		})?;
 
 		let child_pid = child.id();
 		cancel.worker_pid.store(child_pid, Ordering::Release);
@@ -657,10 +717,6 @@ impl WorkerProcess {
 			Err(err) => {
 				let _ = child.kill();
 				let _ = child.wait();
-				let _ = fs::remove_file(&endpoint);
-				if let Some(ref alias) = alias_dir {
-					let _ = fs::remove_dir_all(alias);
-				}
 				return Err(err);
 			},
 		};
@@ -670,10 +726,6 @@ impl WorkerProcess {
 		if let Err(err) = writer.write_line(&auth_frame) {
 			let _ = child.kill();
 			let _ = child.wait();
-			let _ = fs::remove_file(&endpoint);
-			if let Some(ref alias) = alias_dir {
-				let _ = fs::remove_dir_all(alias);
-			}
 			return Err(DisasmError::Worker(format!("failed to authenticate worker: {err}")));
 		}
 
@@ -685,16 +737,18 @@ impl WorkerProcess {
 			child,
 			reader,
 			cancel: Arc::clone(cancel),
-			endpoint,
-			log_path,
-			alias_dir,
+			dir,
 			_lock: lock,
 			next_id: 1,
+			dirty: false,
 		})
 	}
 
 	fn alias_project_path(&self) -> Option<PathBuf> {
-		self.alias_dir.as_ref().map(|d| d.join("project"))
+		self
+			.backend
+			.needs_project_alias()
+			.then(|| self.dir.project())
 	}
 
 	fn has_exited(&mut self) -> bool {
@@ -708,7 +762,7 @@ impl WorkerProcess {
 			.ok()
 			.flatten()
 			.map_or_else(|| String::from("exited"), |s| format!("exited ({s})"));
-		let tail = read_log_tail(&self.log_path);
+		let tail = read_log_tail(&self.dir.log());
 		if tail.is_empty() {
 			format!("{} worker for {} {status}", self.backend.label(), self.id)
 		} else {
@@ -716,7 +770,7 @@ impl WorkerProcess {
 		}
 	}
 
-	fn rpc(&mut self, method: &str, params: Value) -> Result<(Value, bool)> {
+	fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
 		let id = self.next_id;
 		self.next_id += 1;
 
@@ -774,32 +828,9 @@ impl WorkerProcess {
 					if resp_id != id {
 						continue;
 					}
-					let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
-					if ok {
-						let dirty = parsed
-							.get("dirty")
-							.and_then(Value::as_bool)
-							.unwrap_or(false);
-						let result = parsed.get("result").cloned().unwrap_or(Value::Null);
-						break Ok((result, dirty));
-					}
-					let err_obj = parsed.get("error");
-					let kind = err_obj
-						.and_then(|e| e.get("type").or_else(|| e.get("kind")))
-						.and_then(Value::as_str)
-						.unwrap_or("WorkerError")
-						.to_owned();
-					let message = err_obj
-						.and_then(|e| e.get("message"))
-						.and_then(Value::as_str)
-						.unwrap_or("worker request failed")
-						.to_owned();
-					if kind.eq_ignore_ascii_case("KeyboardInterrupt")
-						|| kind.eq_ignore_ascii_case("Cancelled")
-					{
-						break Err(DisasmError::Cancelled(message));
-					}
-					break Err(DisasmError::Rpc { kind, message });
+					let (result, dirty) = decode_response(parsed, self.dirty);
+					self.dirty = dirty;
+					break result;
 				},
 				Err(err) => {
 					break Err(DisasmError::Worker(format!(
@@ -831,20 +862,11 @@ impl WorkerProcess {
 		res.map(|_| ())
 	}
 
-	fn kill_and_cleanup(&mut self) {
+	fn kill(&mut self) {
 		*self.cancel.writer.lock() = None;
 		self.cancel.worker_pid.store(0, Ordering::Release);
 		let _ = self.child.kill();
 		let _ = self.child.wait();
-		self.cleanup_files();
-	}
-
-	fn cleanup_files(&self) {
-		let _ = fs::remove_file(&self.endpoint);
-		let _ = fs::remove_file(&self.log_path);
-		if let Some(ref alias) = self.alias_dir {
-			let _ = fs::remove_dir_all(alias);
-		}
 	}
 }
 
@@ -905,7 +927,7 @@ fn try_dial(endpoint: &Path) -> Option<(WorkerReader, WorkerWriter)> {
 	#[cfg(windows)]
 	{
 		use std::net::TcpStream;
-		let text = fs::read_to_string(endpoint).ok()?;
+		let text = std::fs::read_to_string(endpoint).ok()?;
 		let port: u16 = text.trim().parse().ok()?;
 		let stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
 		let writer = stream.try_clone().ok()?;
@@ -913,49 +935,12 @@ fn try_dial(endpoint: &Path) -> Option<(WorkerReader, WorkerWriter)> {
 	}
 }
 
-/// Write the embedded Python worker script to a content-hashed file in the temp
-/// cache directory.
-fn stage_worker_script(backend: BackendId) -> Result<PathBuf> {
-	let source = worker_script(backend);
-	let hash = stencil_hash::stable_hash(source.as_bytes());
-	let dir = std::env::temp_dir().join("tern-disasm-workers");
-	fs::create_dir_all(&dir)?;
-	let dest = dir.join(format!("{}-{hash:016x}.py", backend.code()));
-	if !dest.exists() {
-		let tmp = dir.join(format!("{}-{hash:016x}.{}.tmp", backend.code(), std::process::id()));
-		fs::write(&tmp, source.as_bytes())?;
-		if fs::rename(&tmp, &dest).is_err() {
-			let _ = fs::remove_file(&tmp);
-		}
-	}
-	Ok(dest)
-}
-
 /// Generate a 256-bit hex secret token for authenticating the worker IPC
-/// socket.
-fn generate_token() -> String {
-	let mut hasher = Sha256::new();
-	let now = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap_or_default();
-	hasher.update(now.as_nanos().to_le_bytes());
-	hasher.update(std::process::id().to_le_bytes());
-	hasher.update(SESSION_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-	#[cfg(unix)]
-	if let Ok(mut f) = File::open("/dev/urandom") {
-		let mut entropy = [0u8; 32];
-		if f.read_exact(&mut entropy).is_ok() {
-			hasher.update(entropy);
-		}
-	}
-	let digest = hasher.finalize();
-	const HEX: &[u8; 16] = b"0123456789abcdef";
-	let mut out = String::with_capacity(64);
-	for b in digest {
-		out.push(char::from(HEX[usize::from(b >> 4)]));
-		out.push(char::from(HEX[usize::from(b & 0x0f)]));
-	}
-	out
+/// connection, from the OS's randomness.
+fn generate_token() -> io::Result<String> {
+	let mut secret = [0u8; 32];
+	getrandom::fill(&mut secret).map_err(io::Error::other)?;
+	Ok(hex_encode(&secret))
 }
 
 /// Create a directory symlink (Unix) or junction (Windows) for Ghidra
@@ -1008,10 +993,32 @@ fn encode_op(op: &DisasmOp) -> (&'static str, Value) {
 		DisasmOp::Decompile { func_ea, il_level } => {
 			("decompile", json!({ "func_ea": func_ea, "il_level": il_level }))
 		},
-		DisasmOp::ListFunctions { offset, limit, filter, sort } => (
+		DisasmOp::ListFunctions { offset, limit, filter, sort, named_only, folder } => (
 			"list_functions",
-			json!({ "offset": offset, "limit": limit, "filter": filter, "sort": sort }),
+			json!({
+				"offset": offset,
+				"limit": limit,
+				"filter": filter,
+				"sort": sort,
+				"named_only": named_only,
+				"folder": folder,
+			}),
 		),
+		DisasmOp::ListFunctionFolders { named_only } => {
+			("list_function_folders", json!({ "named_only": named_only }))
+		},
+		DisasmOp::CreateFunctionFolder { path, functions } => {
+			("create_function_folder", json!({ "path": path, "functions": functions }))
+		},
+		DisasmOp::RenameFunctionFolder { path, new_path } => {
+			("rename_function_folder", json!({ "path": path, "new_path": new_path }))
+		},
+		DisasmOp::DeleteFunctionFolder { path } => {
+			("delete_function_folder", json!({ "path": path }))
+		},
+		DisasmOp::MoveFunctions { functions, folder } => {
+			("move_functions", json!({ "functions": functions, "folder": folder }))
+		},
 		DisasmOp::ListStrings { offset, limit, filter, sort } => (
 			"list_strings",
 			json!({ "offset": offset, "limit": limit, "filter": filter, "sort": sort }),
@@ -1171,6 +1178,35 @@ fn encode_op(op: &DisasmOp) -> (&'static str, Value) {
 	}
 }
 
+/// The outcome in a worker's response frame, and whether the database now has
+/// unsaved changes. Not every worker says so with an error; the database is
+/// then as dirty as it was.
+fn decode_response(mut response: Value, was_dirty: bool) -> (Result<Value>, bool) {
+	let dirty = response.get("dirty").and_then(Value::as_bool);
+	if response.get("ok").and_then(Value::as_bool) == Some(true) {
+		let result = response.get_mut("result").map_or_default(Value::take);
+		return (Ok(result), dirty.unwrap_or(false));
+	}
+	let err_obj = response.get("error");
+	let kind = err_obj
+		.and_then(|e| e.get("type").or_else(|| e.get("kind")))
+		.and_then(Value::as_str)
+		.unwrap_or("WorkerError")
+		.to_owned();
+	let message = err_obj
+		.and_then(|e| e.get("message"))
+		.and_then(Value::as_str)
+		.unwrap_or("worker request failed")
+		.to_owned();
+	let error =
+		if kind.eq_ignore_ascii_case("KeyboardInterrupt") || kind.eq_ignore_ascii_case("Cancelled") {
+			DisasmError::Cancelled(message)
+		} else {
+			DisasmError::Rpc { kind, message }
+		};
+	(Err(error), dirty.unwrap_or(was_dirty))
+}
+
 fn decode_optional_ea(val: &Value) -> Option<u64> {
 	if val.is_null() {
 		None
@@ -1211,6 +1247,9 @@ fn decode_reply(op: &DisasmOp, val: Value, fallback_db_path: &str) -> Result<Dis
 			DisasmReply::Decompile(serde_json::from_value(val)?)
 		},
 		DisasmOp::ListFunctions { .. } => DisasmReply::Functions(serde_json::from_value(val)?),
+		DisasmOp::ListFunctionFolders { .. } => {
+			DisasmReply::FunctionFolders(serde_json::from_value(val)?)
+		},
 		DisasmOp::ListStrings { .. } => DisasmReply::Strings(serde_json::from_value(val)?),
 		DisasmOp::ListImports { .. } => DisasmReply::Imports(serde_json::from_value(val)?),
 		DisasmOp::ListExports { .. } => DisasmReply::Exports(serde_json::from_value(val)?),
@@ -1254,6 +1293,10 @@ fn decode_reply(op: &DisasmOp, val: Value, fallback_db_path: &str) -> Result<Dis
 		| DisasmOp::MakeDataEx { .. }
 		| DisasmOp::SetOperandReprEx { .. }
 		| DisasmOp::DeleteFunction { .. }
+		| DisasmOp::CreateFunctionFolder { .. }
+		| DisasmOp::RenameFunctionFolder { .. }
+		| DisasmOp::DeleteFunctionFolder { .. }
+		| DisasmOp::MoveFunctions { .. }
 		| DisasmOp::EditFunction { .. }
 		| DisasmOp::SetFuncEnd { .. }
 		| DisasmOp::RenameStackVar { .. }
@@ -1287,8 +1330,53 @@ fn decode_reply(op: &DisasmOp, val: Value, fallback_db_path: &str) -> Result<Dis
 mod tests {
 	use super::*;
 	use crate::types::{
-		DataKind, DecompileOptions, ExportKind, FindNextKind, ListSort, OperandRepr, StringEncoding,
+		DataKind, DecompileOptions, ExportKind, FindNextKind, FunctionLink, ListSort, OperandRepr,
+		StringEncoding,
 	};
+
+	#[cfg(unix)]
+	#[test]
+	fn session_files_are_private_and_go_with_the_session() {
+		use std::os::unix::fs::PermissionsExt as _;
+		let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+
+		let store = tempfile::tempdir().unwrap();
+		let database = store.path().join("omp.gpr");
+		std::fs::write(&database, "db").unwrap();
+
+		let dir = SessionDir::create().unwrap();
+		let script = dir.stage_script(BackendId::Ghidra).unwrap();
+		create_dir_link(store.path(), &dir.project()).unwrap();
+		let root = dir.0.path().to_owned();
+		assert_eq!(mode(&root), 0o700);
+		assert_eq!(mode(&script), 0o600);
+		assert_eq!(std::fs::read_to_string(&script).unwrap(), worker_script(BackendId::Ghidra));
+
+		drop(dir);
+		assert!(!root.exists());
+		assert!(database.exists(), "the linked store outlives the session");
+	}
+
+	#[test]
+	fn session_files_never_reuse_what_is_already_there() {
+		let dir = SessionDir::create().unwrap();
+		let planted = dir.0.path().join("ida_worker.py");
+		std::fs::write(&planted, "planted").unwrap();
+		assert_eq!(
+			dir.stage_script(BackendId::Ida).unwrap_err().kind(),
+			io::ErrorKind::AlreadyExists
+		);
+		assert_eq!(std::fs::read_to_string(&planted).unwrap(), "planted");
+
+		#[cfg(unix)]
+		{
+			let target = dir.0.path().join("target");
+			std::fs::write(&target, "kept").unwrap();
+			std::os::unix::fs::symlink(&target, dir.log()).unwrap();
+			assert!(create_file(&dir.log()).is_err());
+			assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+		}
+	}
 
 	#[test]
 	fn encode_op_maps_all_new_methods() {
@@ -1317,6 +1405,29 @@ mod tests {
 				"set_operand_repr_ex",
 			),
 			(DisasmOp::DeleteFunction { ea: 1 }, "delete_function"),
+			(DisasmOp::ListFunctionFolders { named_only: true }, "list_function_folders"),
+			(
+				DisasmOp::CreateFunctionFolder {
+					path:      String::from("/net"),
+					functions: vec![FunctionLink { ea: 1, folder: String::from("/") }],
+				},
+				"create_function_folder",
+			),
+			(
+				DisasmOp::RenameFunctionFolder {
+					path:     String::from("/net"),
+					new_path: String::from("/http"),
+				},
+				"rename_function_folder",
+			),
+			(DisasmOp::DeleteFunctionFolder { path: String::from("/net") }, "delete_function_folder"),
+			(
+				DisasmOp::MoveFunctions {
+					functions: vec![FunctionLink { ea: 1, folder: String::from("/net") }],
+					folder:    String::from("/"),
+				},
+				"move_functions",
+			),
 			(
 				DisasmOp::EditFunction {
 					ea:       1,
@@ -1429,6 +1540,47 @@ mod tests {
 			assert_eq!(method, expected_method);
 			assert!(params.is_object());
 		}
+	}
+
+	#[test]
+	fn a_failed_request_leaves_the_dirty_state_the_worker_reports() {
+		let failed = |dirty: Value, was_dirty| {
+			let mut response = json!({
+				"id": 1,
+				"ok": false,
+				"error": { "type": "ValueError", "message": "no" },
+			});
+			if !dirty.is_null() {
+				response["dirty"] = dirty;
+			}
+			let (result, dirty) = decode_response(response, was_dirty);
+			assert!(matches!(
+				result,
+				Err(DisasmError::Rpc { kind, message }) if kind == "ValueError" && message == "no"
+			));
+			dirty
+		};
+		assert!(failed(json!(true), false));
+		assert!(!failed(json!(false), true));
+		assert!(failed(Value::Null, true), "a worker that does not say changes nothing");
+		assert!(!failed(Value::Null, false));
+
+		let (result, dirty) =
+			decode_response(json!({ "id": 1, "ok": true, "result": [1], "dirty": true }), false);
+		assert_eq!(result.unwrap(), json!([1]));
+		assert!(dirty);
+		let (result, dirty) = decode_response(json!({ "id": 1, "ok": true }), true);
+		assert_eq!(result.unwrap(), Value::Null);
+		assert!(!dirty, "success without the bit is clean");
+	}
+
+	#[test]
+	fn function_links_go_to_the_worker_with_their_folder() {
+		let (_, params) = encode_op(&DisasmOp::MoveFunctions {
+			functions: vec![FunctionLink { ea: 1, folder: String::from("/net") }],
+			folder:    String::from("/"),
+		});
+		assert_eq!(params, json!({ "functions": [{ "ea": 1, "folder": "/net" }], "folder": "/" }));
 	}
 
 	#[test]

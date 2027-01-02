@@ -13,6 +13,9 @@
 //! never moves what it shows. A view that fell behind the log (it was not
 //! shown for many edits) re-clamps instead.
 //!
+//! What comes back to the text later (a pasted image being saved) holds its
+//! place in it meanwhile ([`Document::hold`]).
+//!
 //! The document also owns the one highlighter of its text
 //! ([`stencil_highlight::Tracker`]): every change tells it which lines
 //! it replaced, so its checkpoints shift and only the edited region is
@@ -20,13 +23,21 @@
 
 #[cfg(native)]
 use std::cell::RefCell;
-use std::{collections::VecDeque, ops::Range, sync::Arc};
+use std::{
+	cell::Cell,
+	collections::VecDeque,
+	ops::Range,
+	path::Path,
+	rc::{Rc, Weak},
+	sync::Arc,
+};
 
 use smallvec::SmallVec;
 use stencil_ast::{FoldRange, Lang, OutlineSymbol, Runnable, ScopeHeader, TreeTracker};
+use stencil_filetype::{FileType, SHEBANG_HEAD_BYTES};
 use stencil_highlight::{Grammar, Lines, Tracker};
 use stencil_textbuf::{
-	ChangeSet, History, Rope, Transaction,
+	Bias, ChangeSet, History, Rope, Transaction,
 	encoding::{self, Indent},
 	lines,
 };
@@ -108,23 +119,16 @@ impl FileMeta {
 	/// `~/bin/backup`) from the interpreter line of its first bytes
 	/// (`#!/usr/bin/env bash`); whether [`Self::language`] changed.
 	pub fn detect_interpreter(&mut self, head: &[u8]) -> bool {
-		use stencil_filetype::FileType;
-		let named = FileType::from_path(std::path::Path::new(&self.path)).is_some();
-		if self.language.is_some() || named {
+		if self.language.is_some() {
 			return false;
 		}
-		let head = &head[..head.len().min(INTERPRETER_HEAD)];
-		let Some(language) = FileType::from_shebang(head).and_then(FileType::extension) else {
+		let Some(language) = FileType::shebang_language(Path::new(&self.path), head) else {
 			return false;
 		};
 		self.language = Some(language.to_owned());
 		true
 	}
 }
-
-/// The leading bytes [`Document::detect_interpreter`] reads for an
-/// interpreter line.
-const INTERPRETER_HEAD: usize = 256;
 
 /// The text of one indentation level.
 pub const fn indent_unit(indent: Indent) -> &'static str {
@@ -186,6 +190,19 @@ pub enum Since<'a> {
 	Lost,
 }
 
+/// A place in a [`Document`] that its edits move along with the text around it
+/// ([`Document::hold`]), until this is dropped.
+#[derive(Debug)]
+pub struct Spot(Rc<Cell<Option<(usize, usize)>>>);
+
+impl Spot {
+	/// Its bytes in the document's text as it is now. `None` once the whole
+	/// text was replaced ([`Document::reset`]).
+	pub fn range(&self) -> Option<Range<usize>> {
+		self.0.get().map(|(start, end)| start..end)
+	}
+}
+
 /// The window-side replica of one open file (see the module docs).
 pub struct Document {
 	/// The text.
@@ -198,6 +215,8 @@ pub struct Document {
 	pub version: u64,
 	/// The last [`LOG`] changes with the version each produced.
 	log:         VecDeque<(u64, Change)>,
+	/// The places held ([`Self::hold`]).
+	spots:       Vec<Weak<Cell<Option<(usize, usize)>>>>,
 	/// The highlighter (`None`: plain text — no grammar applies, or the
 	/// file is past the highlighting tier).
 	highlight:   Option<Tracker>,
@@ -273,6 +292,7 @@ impl Document {
 			meta,
 			version: 0,
 			log: VecDeque::with_capacity(LOG),
+			spots: Vec::new(),
 			highlight,
 			#[cfg(native)]
 			ast,
@@ -370,7 +390,9 @@ impl Document {
 	/// [`FileMeta::detect_interpreter`] over the loaded text: highlighting
 	/// and the syntax tree switch to the language its interpreter line names.
 	pub fn detect_interpreter(&mut self) {
-		let end = self.text.floor_char(self.text.len().min(INTERPRETER_HEAD));
+		let end = self
+			.text
+			.floor_char(self.text.len().min(SHEBANG_HEAD_BYTES));
 		let changed = self
 			.meta
 			.detect_interpreter(self.text.text(0..end).as_bytes());
@@ -588,7 +610,20 @@ impl Document {
 			self.ast_cache.borrow_mut().clear();
 			ast.reset(self.version + 1, &self.text);
 		}
+		for spot in self.spots.drain(..).filter_map(|spot| spot.upgrade()) {
+			spot.set(None);
+		}
 		self.push(Change::Reset);
+	}
+
+	/// Holds the place of bytes `range`, however many edits follow. It never
+	/// takes in text inserted at its end, so that text typed at a held caret
+	/// comes after what goes in there.
+	pub fn hold(&mut self, range: Range<usize>) -> Spot {
+		let spot = Rc::new(Cell::new(Some((range.start, range.end))));
+		self.spots.retain(|spot| spot.strong_count() > 0);
+		self.spots.push(Rc::downgrade(&spot));
+		Spot(spot)
 	}
 
 	/// The changes since `version` (a view's last shown version).
@@ -638,6 +673,14 @@ impl Document {
 		if let Some(ast) = &mut self.ast {
 			ast.edit(self.version + 1, before, &self.text, changes);
 		}
+		self.spots.retain(|spot| {
+			let Some(spot) = spot.upgrade() else {
+				return false;
+			};
+			let moved = |at| changes.map(at, Bias::Before);
+			spot.set(spot.get().map(|(start, end)| (moved(start), moved(end))));
+			true
+		});
 		self.push(Change::Edit(changes.clone(), splices));
 	}
 

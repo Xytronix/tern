@@ -11,8 +11,8 @@ use crate::{
 	doc::Write,
 	geom,
 	model::{
-		Arrow, Asset, AssetId, Bind, Crop, FORMAT, Geo, Image, InkPoint, Label, Shape, Stroke,
-		Swatch, Terminal, Text, ZIndex,
+		Arrow, Asset, AssetId, Bind, BoldSpans, Crop, FORMAT, Geo, Image, InkPoint, Label, Shape,
+		Stroke, Styled, Swatch, Terminal, Text, ZIndex,
 	},
 	overlay::{Guide, Instrument, TipKind},
 	render,
@@ -55,7 +55,8 @@ const ALT_CMD: Modifiers = Modifiers { alt: true, primary: true, ..NONE };
 struct Mono;
 
 impl Measure for Mono {
-	fn measure(&mut self, text: &str, style: &TextStyle, _: Look, width: Option<f64>) -> DVec2 {
+	fn measure(&mut self, text: Styled<'_>, _: Look, width: Option<f64>) -> DVec2 {
+		let Styled { text, style, .. } = text;
 		let size = f64::from(style.size);
 		let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
 		let w = longest * size * 0.6;
@@ -246,6 +247,66 @@ fn clicks_select_toggle_and_clear() {
 	assert_eq!(m.selected(), [1], "a plain click on one of several selects it alone");
 	m.click(800.0, 600.0, NONE);
 	assert!(m.selected().is_empty());
+}
+
+#[test]
+fn primary_click_toggles_shapes_and_keeps_the_selection_on_empty_canvas() {
+	let mut m = Mouse::new(vec![
+		geo(1, 100, 100, 100, 100, true),
+		geo(2, 300, 100, 100, 100, false),
+		geo(3, 500, 100, 100, 100, true),
+	]);
+	m.click(150.0, 150.0, NONE);
+	m.click(550.0, 150.0, CMD);
+	assert_eq!(m.selected(), [1, 3]);
+	m.click(250.0, 150.0, CMD);
+	m.click(800.0, 600.0, CMD);
+	assert_eq!(m.selected(), [1, 3], "empty space inside and outside the selection box");
+
+	m.click(350.0, 150.0, CMD);
+	assert_eq!(m.selected(), [1, 3, 2], "the hollow interior counts as a hit");
+	m.click(350.0, 150.0, CMD);
+	assert_eq!(m.selected(), [1, 3]);
+	m.click(150.0, 150.0, SHIFT);
+	assert_eq!(m.selected(), [3]);
+	m.click(150.0, 150.0, SHIFT_CMD);
+	assert_eq!(m.selected(), [3, 1]);
+	m.click(550.0, 150.0, NONE);
+	assert_eq!(m.selected(), [3]);
+	m.click(150.0, 150.0, Modifiers { secondary: true, ..NONE });
+	assert_eq!(m.selected(), [1], "the secondary modifier does not add");
+}
+
+#[test]
+fn primary_click_toggles_even_when_the_second_press_is_a_double_click() {
+	let mut m = Mouse::new(vec![geo(1, 100, 100, 100, 100, true)]);
+	m.click(150.0, 150.0, CMD);
+	assert_eq!(m.selected(), [1]);
+	let second = m.event(150.0, 150.0, CMD, 2, Button::Primary);
+	m.ed.pointer_down(&second);
+	m.ed.pointer_up(&second);
+	assert!(m.selected().is_empty());
+}
+
+#[test]
+fn primary_click_builds_a_movable_selection_but_primary_drag_moves_a_new_hit_alone() {
+	let mut m = Mouse::new(vec![
+		geo(1, 100, 100, 100, 100, true),
+		geo(2, 400, 300, 100, 100, true),
+		geo(3, 600, 300, 100, 100, true),
+	]);
+	m.click(450.0, 350.0, NONE);
+	m.click(650.0, 350.0, CMD);
+	m.drag(DVec2::new(450.0, 350.0), DVec2::new(480.0, 390.0), NONE);
+	assert_eq!(m.selected(), [2, 3]);
+	assert!(close(m.shape(2).x, 430.0) && close(m.shape(3).x, 630.0));
+
+	// Stop three pixels short of the neighbour, without snapping or locking an
+	// axis.
+	m.drag(DVec2::new(150.0, 150.0), DVec2::new(377.0, 167.0), CMD);
+	assert_eq!(m.selected(), [1]);
+	assert!(close(m.shape(1).x, 327.0) && close(m.shape(1).y, 117.0));
+	assert!(close(m.shape(2).x, 430.0) && close(m.shape(3).x, 630.0));
 }
 
 #[test]
@@ -454,6 +515,7 @@ fn several_shapes_scale_together_with_their_text() {
 				h:        100.0,
 				style:    TextStyle { size: 20.0, ..TextStyle::default() },
 				autosize: true,
+				bold:     BoldSpans::NONE,
 			}),
 		)
 	};
@@ -484,6 +546,7 @@ fn a_resized_text_box_refits_to_its_text_in_the_same_undo_step() {
 				h:        24.0,
 				style:    TextStyle { size: 20.0, ..TextStyle::default() },
 				autosize: true,
+				bold:     BoldSpans::NONE,
 			}),
 		)
 	};
@@ -1104,6 +1167,7 @@ fn fixed_width_text_wraps_and_grows() {
 			h:        20.0,
 			style:    TextStyle { size: 10.0, ..TextStyle::default() },
 			autosize: false,
+			bold:     BoldSpans::NONE,
 		}),
 	);
 	let mut m = Mouse::new(vec![text]);
@@ -1535,6 +1599,7 @@ fn note(id: u64, x: f64, y: f64) -> Shape {
 		h:        24.0,
 		style:    TextStyle::default(),
 		autosize: false,
+		bold:     BoldSpans::NONE,
 	};
 	let mut s = Shape::new(Id(id), ZIndex::first(), Kind::Text(text));
 	s.x = x;
@@ -1651,6 +1716,7 @@ fn autosized_text_refits_on_font_and_look_changes() {
 			h:        12.0,
 			style:    TextStyle { size: 10.0, align: Align::Center, ..TextStyle::default() },
 			autosize: true,
+			bold:     BoldSpans::NONE,
 		}),
 	);
 	let mut m = Mouse::new(vec![text]);
@@ -1666,14 +1732,8 @@ fn autosized_text_refits_on_font_and_look_changes() {
 	/// Mono, half again as wide in the Mono look.
 	struct ByLook;
 	impl Measure for ByLook {
-		fn measure(
-			&mut self,
-			text: &str,
-			style: &TextStyle,
-			look: Look,
-			width: Option<f64>,
-		) -> DVec2 {
-			let size = Mono.measure(text, style, look, width);
+		fn measure(&mut self, text: Styled<'_>, look: Look, width: Option<f64>) -> DVec2 {
+			let size = Mono.measure(text, look, width);
 			if look == Look::Mono {
 				DVec2::new(size.x * 1.5, size.y)
 			} else {

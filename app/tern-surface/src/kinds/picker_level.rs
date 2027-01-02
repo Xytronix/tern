@@ -21,6 +21,7 @@
 //! [span.sf-effort, span.pk-lv-name, span.pk-lv-note]]]`.
 
 use serde_json::{Value, json};
+use stencil_i18n::tr;
 use stencil_ui::{
 	Document, Event, EventKind, NodeId, PointerButton, Tag,
 	css::{Length, Property as P},
@@ -143,7 +144,10 @@ pub fn mount(cx: &mut Cx<'_>, sheet: NodeId, before: NodeId, picker: &str) -> Le
 				lv.show(ui, lv.value);
 				return;
 			}
-			let step = lv.steps[lv.shown].0.clone();
+			// The steps are the program's: never trust the index to fit them.
+			let Some(step) = lv.steps.get(lv.shown).map(|(id, _)| id.clone()) else {
+				return;
+			};
 			st.event(json!({ "ev": "action", "id": id, "act": "level", "value": step }));
 			st.dirty = true;
 		});
@@ -171,6 +175,20 @@ pub fn mount(cx: &mut Cx<'_>, sheet: NodeId, before: NodeId, picker: &str) -> Le
 }
 
 impl Level {
+	/// Whether the slider shows: it hides without steps.
+	pub const fn shown(&self) -> bool {
+		!self.steps.is_empty()
+	}
+
+	/// The row's height from the last layout, 0 while it hides.
+	pub fn height(&self, ui: &Document) -> f32 {
+		if self.shown() {
+			ui.box_size(self.el).h
+		} else {
+			0.0
+		}
+	}
+
 	/// The last step's index (0 for one step).
 	const fn last(&self) -> usize {
 		self.steps.len().saturating_sub(1)
@@ -245,6 +263,14 @@ pub fn draw(ui: &mut Document, lv: &mut Level, p: Option<Props<'_>>) {
 			Some((id.to_owned(), s.str("label").unwrap_or(id).to_owned()))
 		})
 		.collect();
+	// A drag picks among the steps it started on. Others (the highlight moved
+	// to another model under the held pointer) end it, so its release neither
+	// sends nor indexes a step of the old ones.
+	if lv.drag && steps != lv.steps {
+		lv.drag = false;
+		ui.remove_class(lv.el, "drag");
+		ui.release_pointer_capture();
+	}
 	let Some(p) = p.filter(|_| !steps.is_empty()) else {
 		lv.steps.clear();
 		ui.add_class(lv.el, "sf-hidden");
@@ -310,7 +336,7 @@ pub fn draw(ui: &mut Document, lv: &mut Level, p: Option<Props<'_>>) {
 	// The two directions are alternatives, not a chord (←→, not ←+→).
 	let title = match reason {
 		Some(r) if !r.is_empty() => r,
-		Some(_) => format!("{label} is unavailable"),
+		Some(_) => tr!("picker.unavailable", label = label),
 		None => {
 			let keys: String = p
 				.arr("keys")

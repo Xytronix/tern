@@ -5,7 +5,10 @@
 //! modules. Replies are framed with the terminator of the request that caused
 //! them ([`frame_reply`]) and queued in `Screen::replies`.
 
-use std::path::{Path, PathBuf};
+use std::{
+	num::NonZeroU64,
+	path::{Path, PathBuf},
+};
 
 use stencil_encoding::{base64::decode_python, percent};
 
@@ -87,6 +90,8 @@ impl Screen {
 			Some(7501) => self.program_status(payload, osc.data.len(), bell),
 			// OSC 7577: how to resume the program after a terminal restart.
 			Some(7577) => self.program_resume(payload, osc.data.len(), bell),
+			// OSC 7578: the program's next scheduled deadline.
+			Some(7578) => self.report_keep_awake_until(payload),
 			// OSC 5113: file transfers.
 			Some(5113) => self.transfer(payload),
 			// systemd's OSC 3008 context protocol: ignored, as in kitty.
@@ -222,10 +227,10 @@ impl Screen {
 		&self.host.status
 	}
 
-	/// The process attached to the terminal exited: its records go, but for
-	/// `done` and `error` ones, which wait to be seen (see
-	/// [`crate::status`]).
+	/// The attached process exited: discard its deadline and status
+	/// records except `done` and `error`, which wait to be seen.
 	pub fn program_exited(&mut self) {
+		self.host.keep_awake_until_ms = None;
 		self.change_status(Records::exited);
 	}
 
@@ -234,10 +239,9 @@ impl Screen {
 	pub(super) fn change_status(&mut self, change: impl FnOnce(&mut Records) -> status::Change) {
 		let change = change(&mut self.host.status);
 		if change.changed {
-			self.events.push(Event::Status(status::Update {
-				record:  self.host.status.current().cloned(),
-				entered: change.entered,
-			}));
+			self
+				.events
+				.push(Event::Status(self.host.status.update(change.entered)));
 		}
 	}
 
@@ -275,6 +279,23 @@ impl Screen {
 		let whole = b"\x1b]".len() + len + if bell { 1 } else { 2 };
 		if let Some(report) = self.host.resume.verify(body, whole) {
 			self.events.push(Event::Resume(report));
+		}
+	}
+
+	/// The program's reported deadline for inhibiting idle hibernation, in Unix
+	/// milliseconds.
+	#[must_use]
+	pub const fn keep_awake_until_ms(&self) -> Option<NonZeroU64> {
+		self.host.keep_awake_until_ms
+	}
+
+	/// OSC 7578: replace the deadline, or clear it with zero.
+	fn report_keep_awake_until(&mut self, body: &[u8]) {
+		if body.len() <= 20
+			&& body.first().is_some_and(u8::is_ascii_digit)
+			&& let Ok(ms) = str::from_utf8(body).unwrap_or_default().parse()
+		{
+			self.host.keep_awake_until_ms = NonZeroU64::new(ms);
 		}
 	}
 
@@ -539,7 +560,7 @@ impl Screen {
 
 	/// OSC 133: shell integration marks. The marks and their options are
 	/// ASCII and matched as bytes; only a command line is decoded as text.
-	fn shell_mark(&mut self, payload: &[u8]) {
+	pub(super) fn shell_mark(&mut self, payload: &[u8]) {
 		let _span = tracing::trace_span!("shell_integration", bytes = payload.len()).entered();
 		if payload.is_empty() || self.cursor.row >= self.rows {
 			tracing::debug!(
@@ -563,7 +584,12 @@ impl Screen {
 					// A capture the shell never ended with `D` ends here,
 					// before the prompt's row is marked (an unwrapped one
 					// moves the cursor).
+					#[cfg(native)]
+					if self.lens_defers_end(0, payload) {
+						return;
+					}
 					self.lens_finish(0);
+					self.shell.finished_lens = None;
 					self.lens_clamp_before_prompt();
 					// The previous command's output ended here. Its input
 					// modes go back only when the shell does not report ends.
@@ -601,6 +627,7 @@ impl Screen {
 			},
 			b'C' => {
 				self.shell.prompt_input = None;
+				self.shell.finished_lens = None;
 				self.shell.prompt_redraw = false;
 				// The bar stays live over the command; updates stop.
 				self.prompt_bar_command();
@@ -616,6 +643,12 @@ impl Screen {
 					);
 				self.prompt_bar_command_line(&cmdline);
 				tracing::debug!("shell command started");
+				// Without a command line it may be the running program's own
+				// mark (omp prints one per message).
+				if params.is_some_and(|params| params.starts_with(b"cmdline")) {
+					self.host.keep_awake_until_ms = None;
+					self.host.status.command();
+				}
 				self.shell.command_running = true;
 				self.shell.command_line.clone_from(&cmdline);
 				self.shell.command_drew = false;
@@ -640,6 +673,10 @@ impl Screen {
 					.and_then(|params| std::str::from_utf8(params).ok())
 					.and_then(|params| params.parse::<i32>().ok())
 					.unwrap_or(0);
+				#[cfg(native)]
+				if self.lens_defers_end(status, payload) {
+					return;
+				}
 				self.lens_finish(status);
 				self.shell.ends_reported = true;
 				self.finish_command(status, true);
@@ -1531,6 +1568,25 @@ mod tests {
 	}
 
 	#[test]
+	fn scheduled_deadline_survives_program_marks_but_not_the_next_command() {
+		let mut screen = Screen::new(20, 4);
+		osc(&mut screen, "\x1b]7578;1750000000000\x1b\\");
+		osc(&mut screen, "\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07");
+		for malformed in
+			["", "+1", "-1", "1.5", "1;2", "18446744073709551616", "000000000000000000000"]
+		{
+			osc(&mut screen, &format!("\x1b]7578;{malformed}\x07"));
+			assert_eq!(screen.keep_awake_until_ms().map(|ms| ms.get()), Some(1_750_000_000_000));
+		}
+		osc(&mut screen, "\x1b]133;C;cmdline_url=other\x07");
+		assert_eq!(screen.keep_awake_until_ms(), None, "the next job inherits no deadline");
+
+		osc(&mut screen, "\x1b]7578;1750000000000\x07");
+		screen.program_exited();
+		assert_eq!(screen.keep_awake_until_ms(), None, "the exiting job leaves no deadline");
+	}
+
+	#[test]
 	fn program_status_is_queried_reported_and_outlived() {
 		let mut screen = Screen::new(10, 2);
 		// The query gets its body back, terminated like the request.
@@ -1569,7 +1625,7 @@ mod tests {
 				.take_events()
 				.into_iter()
 				.filter_map(|e| match e {
-					Event::Status(Update { record: Some(record), entered }) => {
+					Event::Status(Update { record: Some(record), entered, .. }) => {
 						Some((record.id, record.state, record.msg, entered))
 					},
 					_ => None,
@@ -1606,6 +1662,43 @@ mod tests {
 		osc(&mut screen, "\x1b]7501;state=working:id=build/a:progress=75\x07");
 		assert_eq!(take(&mut screen), [(String::from("build/a"), State::Working, None, false)]);
 		assert_eq!(screen.status().current().and_then(|r| r.progress), Some(75));
+	}
+
+	#[test]
+	fn outcomes_outlive_a_programs_own_marks_but_not_the_next_commands_report() {
+		let mut screen = Screen::new(10, 2);
+		osc(&mut screen, "\x1b]133;A\x07\x1b]133;C;cmdline=omp\x07\x1b]7501;state=working\x07");
+		osc(&mut screen, "\x1b]7501;state=error:id=job\x07");
+		// omp marks a message as a whole command.
+		osc(&mut screen, "\x1b]133;A\x07\x1b]133;B\x07hi\x1b]133;C\x07\x1b]133;D;0\x07");
+		osc(&mut screen, "\x1b]7501;state=working\x07");
+		assert!(screen.status().get("job").is_some(), "its own marks");
+		osc(&mut screen, "\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C;cmdline_url=ls\x07");
+		assert!(screen.status().get("job").is_some(), "ls reports nothing");
+		statuses(&mut screen);
+		osc(&mut screen, "\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C;cmdline=omp\x07");
+		osc(&mut screen, "\x1b]7501;state=working\x07");
+		assert_eq!(statuses(&mut screen), [Some(State::Working)]);
+		assert!(screen.status().get("job").is_none());
+	}
+
+	#[test]
+	fn a_status_event_tells_progress_standing_in_from_a_report() {
+		let mut screen = Screen::new(10, 2);
+		let mut mapped = |output: &str| {
+			osc(&mut screen, output);
+			screen
+				.take_events()
+				.into_iter()
+				.filter_map(|e| match e {
+					Event::Status(update) => Some(update.mapped),
+					_ => None,
+				})
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(mapped("\x1b]9;4;2\x07"), [true]);
+		assert_eq!(mapped("\x1b]7501;state=error\x07"), [false], "the same state, now said");
+		assert!(mapped("\x1b]7501;state=error\x07").is_empty());
 	}
 
 	#[test]
@@ -2006,5 +2099,48 @@ mod tests {
 		feed(&mut screen, b"\x1b]133;C\x07\x1b[>3u\x1b[0m");
 		assert_eq!(screen.key_flags(), 3);
 		assert_eq!(ctrl_c(&screen), b"\x1b[99;5u");
+	}
+
+	#[test]
+	fn a_prompt_for_a_line_ends_in_a_colon_right_before_the_cursor() {
+		let after = |output: &str| {
+			let mut screen = Screen::new(20, 4);
+			osc(&mut screen, output);
+			screen.after_prompt()
+		};
+		assert!(after("Password:"));
+		assert!(after("Password: "));
+		assert!(after("パスワード："), "a wide colon");
+		assert!(after("0123456789012345678:"), "in the last column");
+		assert!(after("0123456789012345678: "), "its blank wrapped to the next row");
+		assert!(after("012345678901234567: "), "its blank in the last column");
+		assert!(after("012345678901234567:  "), "a blank on either row");
+		for output in ["", "Password", "Password:   ", "Go? ", "a:\x1b[?25l", "\x1b[?1049ha:"] {
+			assert!(!after(output), "{output:?}");
+		}
+		for output in
+			["0123456789012345678:   ", "0123456789012345678:\r\n ", "0123456789012345678? "]
+		{
+			assert!(!after(output), "{output:?}");
+		}
+	}
+
+	#[test]
+	fn only_what_changes_the_text_counts_as_printed() {
+		let mut s = Screen::new(40, 6);
+		osc(&mut s, "Reading the list\r\nPassword: ");
+		let before = s.printed();
+		s.resize(7, 4);
+		s.resize(40, 6);
+		s.select((0, 0), (1, 1));
+		s.feed(b"\x1b]2;title\x07\x1b[31m");
+		assert_eq!(s.printed(), before);
+		for output in
+			["\rPassword: ", "\x1b[b", "\x1b]66;;:\x07", "\n", "\x1b[2K", "\x1b[2J", "\x1bc"]
+		{
+			let before = s.printed();
+			s.feed(output.as_bytes());
+			assert_ne!(s.printed(), before, "{output:?}");
+		}
 	}
 }

@@ -443,6 +443,36 @@ impl Presenter {
 					Some(WebPixels::Still(still))
 				}
 			},
+			Frame::Patch(patch) => {
+				if let Some(Shown::Still(shown)) = &mut self.shown
+					&& shown.width == patch.width
+					&& shown.height == patch.height
+				{
+					let stride = shown.width as usize * 4;
+					for (rect, bytes) in &patch.regions {
+						let row_bytes = rect.width as usize * 4;
+						for r in 0..rect.height as usize {
+							let dst = (rect.y as usize + r) * stride + rect.x as usize * 4;
+							let src = r * row_bytes;
+							if let (Some(to), Some(from)) =
+								(shown.rgba.get_mut(dst..dst + row_bytes), bytes.get(src..src + row_bytes))
+							{
+								to.copy_from_slice(from);
+							}
+						}
+					}
+				}
+				if let Some(aspect) = self.grab {
+					if fits(patch.width, patch.height, aspect)
+						&& let Some(Shown::Still(shown)) = &self.shown
+					{
+						effects.grabbed = Some(shown.clone());
+					}
+					None
+				} else {
+					Some(WebPixels::Patch(patch))
+				}
+			},
 			Frame::IoSurface(frame) => {
 				// SAFETY: the engine's live surface; the presenter keeps a
 				// reference of its own.
@@ -487,8 +517,19 @@ impl Presenter {
 		CATransaction::begin();
 		CATransaction::setDisableActions(true);
 		match pixels {
+			WebPixels::Clear => unreachable!("only an embedded page retires its screen"),
 			WebPixels::Still(still) => {
 				if let Some(image) = image(&still) {
+					let contents: &AnyObject = image.as_ref();
+					// SAFETY: a layer takes a `CGImage` as its contents.
+					unsafe { layer.setContents(Some(contents)) };
+					self.kept = None;
+				}
+			},
+			WebPixels::Patch(_) => {
+				if let Some(Shown::Still(still)) = &self.shown
+					&& let Some(image) = image(still)
+				{
 					let contents: &AnyObject = image.as_ref();
 					// SAFETY: a layer takes a `CGImage` as its contents.
 					unsafe { layer.setContents(Some(contents)) };
@@ -585,10 +626,19 @@ fn give_back(web: &Weak<Web>, key: usize, n: u64) -> WebRelease {
 			let Some(mtm) = MainThreadMarker::new() else {
 				return;
 			};
-			if let Some(web) = web.get(mtm).upgrade()
-				&& web.present.borrow_mut().back(key, n)
-			{
-				web.with_page(|page| page.release(key));
+			if let Some(web) = web.get(mtm).upgrade() {
+				let mut present = web.present.borrow_mut();
+				let back = present.back(key, n);
+				let drained = present.out.is_empty();
+				drop(present);
+				web.with_page(|page| {
+					if back {
+						page.release(key);
+					}
+					if drained && let Page::Agent(page) = page {
+						page.drained();
+					}
+				});
 			}
 		});
 	})
@@ -637,6 +687,12 @@ pub struct PageIvars {
 	/// The primary button is down for a ⌃-click, which the page gets as
 	/// the secondary button's (its context click).
 	context_click: Cell<bool>,
+	/// Trackpad pinches go to the page as Ctrl+wheel instead of bubbling up
+	/// to the host view ([`WebViewLook::pinch_to_page`]).
+	pinch_to_page: Cell<bool>,
+	/// Whether the active trackpad pinch gesture is owned by the page
+	/// (latched on `NSEventPhase::Began`).
+	pinching:      Cell<bool>,
 	/// Whether its frames are read for a still instead, shared with an
 	/// `ABHost`'s frame thread.
 	screen:        Arc<Screen>,
@@ -855,6 +911,39 @@ define_class!(
 					page.input(&Input::Scroll { x, y, dx, dy, held, step });
 				}
 			});
+		}
+
+		#[unsafe(method(magnifyWithEvent:))]
+		fn magnify_with_event(&self, event: &NSEvent) {
+			let iv = self.ivars();
+			let web = self.web();
+			let mut pinching = iv.pinching.get();
+			let (at, scale) = web
+				.as_ref()
+				.map_or((DVec2::ZERO, 0.0), |w| (self.at(w, event), w.layout.get().2));
+			let outcome = pinch_input(
+				iv.pinch_to_page.get(),
+				web.is_some(),
+				&mut pinching,
+				event.phase(),
+				event.magnification(),
+				at,
+				scale,
+			);
+			iv.pinching.set(pinching);
+			match outcome {
+				PinchOutcome::Forward => {
+					// SAFETY: forwarding the same selector and argument to NSView so
+					// the gesture reaches the host view along the responder chain.
+					let () = unsafe { msg_send![super(self), magnifyWithEvent: event] };
+				},
+				PinchOutcome::Consume(Some(input)) => {
+					if let Some(web) = web {
+						web.with_page(|page| page.input(&input));
+					}
+				},
+				PinchOutcome::Consume(None) => {},
+			}
 		}
 
 		#[unsafe(method(keyDown:))]
@@ -1214,6 +1303,8 @@ impl PageView {
 			buttons: Cell::new(0),
 			cursor: Cell::new(Cursor::Default),
 			context_click: Cell::new(false),
+			pinch_to_page: Cell::new(false),
+			pinching: Cell::new(false),
 			screen: Arc::default(),
 			layer,
 			ime: Composer::new(),
@@ -1294,7 +1385,7 @@ impl PageView {
 		if let Some(web) = self.web() {
 			web.set_focused(focused);
 		}
-		self.ivars().target.report(WebViewEvent::Focus(focused));
+		self.ivars().target.focused(self, focused);
 	}
 
 	/// The pointer moved (a drag included).
@@ -2071,9 +2162,10 @@ impl Entry {
 		if width > 0 {
 			page.resize(width, height, scale);
 		}
-		page.set_visible(self.web.visible.get());
 		if self.look.borrow().offstage {
-			page.set_muted(true);
+			self.offstage(&page, true);
+		} else {
+			page.set_visible(self.web.visible.get());
 		}
 		page.set_focused(self.web.focused.get());
 		let url = self.address.borrow().clone();
@@ -2082,6 +2174,29 @@ impl Entry {
 		}
 		drop(self.web.page.replace(Some(page)));
 		Ok(())
+	}
+
+	/// An in-process engine must keep drawing for scripts. A hosted page
+	/// runs without presenting, but stopping hands *all* its buffers back
+	/// to the host. Retire the screen first and let the last GPU release
+	/// finish the stop. Never read that presentation for a later still.
+	fn offstage(&self, page: &Page, offstage: bool) {
+		page.set_muted(offstage);
+		if let Page::Agent(page) = page {
+			let mut present = self.web.present.borrow_mut();
+			let clear = offstage && present.shown.take().is_some();
+			present.forget_gone();
+			let unanswered = page.offstage(offstage, self.web.visible.get(), present.out.is_empty());
+			drop(present);
+			if clear {
+				self
+					.target
+					.report(WebViewEvent::Frame(crate::WebFrame::new(WebPixels::Clear)));
+			}
+			if unanswered {
+				self.target.report(WebViewEvent::SnapshotFailed);
+			}
+		}
 	}
 
 	/// Lays the page out for its rectangle and look at the window's scale.
@@ -2167,6 +2282,13 @@ impl Views {
 	/// Whether web view `id` is one of these.
 	pub fn has(&self, id: WebViewId) -> bool {
 		self.entry(id).is_some()
+	}
+
+	/// Whether web view `id`'s page is a block of an `ABHost`.
+	pub fn hosted(&self, id: WebViewId) -> bool {
+		self
+			.entry(id)
+			.is_some_and(|entry| matches!(&*entry.web.page.borrow(), Some(Page::Agent(_))))
 	}
 
 	/// Embeds web view `id` loading `url` at `rect` in `view`, in front of
@@ -2260,7 +2382,9 @@ impl Views {
 		if let Some(look) = look {
 			let mut old = entry.look.borrow_mut();
 			if old.offstage != look.offstage {
-				entry.web.with_page(|page| page.set_muted(look.offstage));
+				entry
+					.web
+					.with_page(|page| entry.offstage(page, look.offstage));
 			}
 			placed |= old.clip != look.clip
 				|| old.size != look.size
@@ -2268,6 +2392,7 @@ impl Views {
 				|| old.zoom != look.zoom;
 			old.clone_from(look);
 			entry.target.set_escapes(look.escapes);
+			entry.view.ivars().pinch_to_page.set(look.pinch_to_page);
 		} else if !placed {
 			return;
 		}
@@ -2384,16 +2509,23 @@ impl Views {
 		}
 	}
 
-	/// Reports a still of web view `id`'s frame ([`WebViewEvent::Snapshot`]);
-	/// nothing before its first frame.
+	/// Reports a still of web view `id`'s frame ([`WebViewEvent::Snapshot`]),
+	/// or that there is none ([`WebViewEvent::SnapshotFailed`]): before the
+	/// first frame, and until the next one after a hosted page was offstage.
+	/// Offstage a hosted page draws a fresh frame on demand instead.
 	pub fn snapshot(&self, id: WebViewId) {
 		let Some(entry) = self.entry(id) else {
 			return;
 		};
-		let still = entry.web.present.borrow().snapshot();
-		if let Some(still) = still {
-			entry.target.report(WebViewEvent::Snapshot(still));
+		if let Some(Page::Agent(page)) = entry.web.page.borrow().as_ref()
+			&& page.snapshot_offstage()
+		{
+			return;
 		}
+		let still = entry.web.present.borrow().snapshot();
+		entry
+			.target
+			.report(still.map_or(WebViewEvent::SnapshotFailed, WebViewEvent::Snapshot));
 	}
 
 	/// Opens web view `id`'s Web Inspector: a host process's page's in a
@@ -2681,11 +2813,63 @@ fn sink(web: &Rc<Web>) -> Sink {
 	}
 }
 
+/// Outcome of one `magnifyWithEvent:` step on [`PageView`].
+enum PinchOutcome {
+	/// Forward the gesture to `super` so the host view handles page/app zoom.
+	Forward,
+	/// Consume the gesture in the WPE page, optionally dispatching a Ctrl+wheel
+	/// scroll input to the page.
+	Consume(Option<Input>),
+}
+
+/// Decides whether [`PageView`] owns a trackpad pinch step and builds the
+/// page-level Ctrl+wheel [`Input::Scroll`] for WPE WebKit.
+///
+/// Ownership latches at `Began` and clears at `Ended`/`Cancelled` so toggling
+/// `pinch_to_page` mid-gesture never splits a gesture between page and host.
+fn pinch_input(
+	pinch_to_page: bool,
+	has_web: bool,
+	pinching: &mut bool,
+	phase: NSEventPhase,
+	magnification: f64,
+	at: DVec2,
+	scale: f64,
+) -> PinchOutcome {
+	let owned = if phase.contains(NSEventPhase::Began) {
+		let take = pinch_to_page && has_web;
+		*pinching = take;
+		take
+	} else if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+		std::mem::replace(pinching, false)
+	} else {
+		*pinching
+	};
+	if !owned {
+		return PinchOutcome::Forward;
+	}
+	if !phase.intersects(NSEventPhase::Began | NSEventPhase::Changed) || !has_web {
+		return PinchOutcome::Consume(None);
+	}
+	let dy = crate::conventions::magnification_wheel(magnification);
+	if dy == 0.0 || scale <= 0.0 {
+		return PinchOutcome::Consume(None);
+	}
+	PinchOutcome::Consume(Some(Input::Scroll {
+		x:    at.x,
+		y:    at.y,
+		dx:   0.0,
+		dy:   dy * scale,
+		held: Held { ctrl: true, ..Held::default() },
+		step: WheelStep::Gesture,
+	}))
+}
+
 #[cfg(test)]
 mod wheel_tests {
 	use objc2_app_kit::NSEventPhase as P;
 
-	use super::{WheelStep as W, wheel_steps};
+	use super::{DVec2, Input, PinchOutcome, WheelStep as W, pinch_input, wheel_steps};
 
 	#[test]
 	fn scroll_phases_map_to_wheel_steps() {
@@ -2697,5 +2881,84 @@ mod wheel_tests {
 		assert_eq!(wheel_steps(P::Cancelled, none, true), &[W::Gesture, W::End]);
 		assert_eq!(wheel_steps(none, P::Changed, true), &[W::Gesture]);
 		assert_eq!(wheel_steps(none, P::Ended, false), &[W::End]);
+	}
+
+	#[test]
+	fn pinch_input_forwards_when_disabled_or_detached() {
+		let mut pinching = false;
+		let at = DVec2::new(120.0, 240.0);
+		assert!(matches!(
+			pinch_input(false, true, &mut pinching, P::Began, 0.25, at, 2.0),
+			PinchOutcome::Forward
+		));
+		assert!(!pinching);
+		assert!(matches!(
+			pinch_input(false, true, &mut pinching, P::Changed, 0.25, at, 2.0),
+			PinchOutcome::Forward
+		));
+		assert!(matches!(
+			pinch_input(false, true, &mut pinching, P::Ended, 0.0, at, 2.0),
+			PinchOutcome::Forward
+		));
+
+		assert!(matches!(
+			pinch_input(true, false, &mut pinching, P::Began, 0.25, at, 2.0),
+			PinchOutcome::Forward
+		));
+		assert!(!pinching);
+	}
+
+	#[test]
+	fn pinch_input_emits_signed_ctrl_wheel_at_pointer_and_latches_phase() {
+		let mut pinching = false;
+		let at = DVec2::new(320.0, 180.0);
+
+		// Began with zero magnification latches ownership without emitting
+		// scroll.
+		assert!(matches!(
+			pinch_input(true, true, &mut pinching, P::Began, 0.0, at, 2.0),
+			PinchOutcome::Consume(None)
+		));
+		assert!(pinching);
+
+		// Positive magnification (pinch out / zoom in) -> negative dy * scale
+		// with Held::CTRL.
+		let expected_in = crate::conventions::magnification_wheel(0.25) * 2.0;
+		assert!(expected_in < 0.0);
+		match pinch_input(true, true, &mut pinching, P::Changed, 0.25, at, 2.0) {
+			PinchOutcome::Consume(Some(Input::Scroll { x, y, dx, dy, held, step })) => {
+				assert_eq!((x, y, dx), (320.0, 180.0, 0.0));
+				assert!((dy - expected_in).abs() < 1e-9);
+				assert!(held.ctrl && !held.shift && !held.alt && !held.meta);
+				assert_eq!(step, W::Gesture);
+			},
+			_ => panic!("expected signed zoom-in Ctrl+wheel input"),
+		}
+
+		// Toggling pinch_to_page off mid-gesture keeps ownership until Ended.
+		let expected_out = crate::conventions::magnification_wheel(-0.2) * 2.0;
+		assert!(expected_out > 0.0);
+		match pinch_input(false, true, &mut pinching, P::Changed, -0.2, at, 2.0) {
+			PinchOutcome::Consume(Some(Input::Scroll { x, y, dx, dy, held, step })) => {
+				assert_eq!((x, y, dx), (320.0, 180.0, 0.0));
+				assert!((dy - expected_out).abs() < 1e-9);
+				assert!(held.ctrl);
+				assert_eq!(step, W::Gesture);
+			},
+			_ => panic!("expected signed zoom-out Ctrl+wheel input while latched"),
+		}
+
+		// Ended consumes without emitting WheelStep::End and releases latch.
+		assert!(matches!(
+			pinch_input(false, true, &mut pinching, P::Ended, 0.0, at, 2.0),
+			PinchOutcome::Consume(None)
+		));
+		assert!(!pinching);
+
+		// Next gesture observes pinch_to_page == false and forwards to host view.
+		assert!(matches!(
+			pinch_input(false, true, &mut pinching, P::Began, 0.1, at, 2.0),
+			PinchOutcome::Forward
+		));
 	}
 }

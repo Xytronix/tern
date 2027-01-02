@@ -84,8 +84,8 @@ pub enum Keep {
 	Framebuffer(Arc<Framebuffer>),
 	/// A stopwatch's query pool.
 	Watch(Arc<Watch>),
-	/// A queue-to-queue signal or wait, or the wait on an image never
-	/// presented, through completion of this submission.
+	/// The wait on an image never presented, through completion of this
+	/// submission.
 	Semaphore(Arc<Semaphore>),
 	/// A swapchain whose images' semaphores it names.
 	Swapchain(Arc<Swapchain>),
@@ -114,9 +114,6 @@ pub struct Uploads {
 	/// The texture left in `TRANSFER_DST_OPTIMAL` by the last write, while
 	/// writes into it follow one another.
 	open:     Option<Texture>,
-	/// Completed worker writes (or the foreground prefix a worker imports).
-	/// Consumed only when the queue accepts the wait.
-	ready:    Vec<Arc<Semaphore>>,
 }
 
 /// One submission the GPU has yet to finish.
@@ -147,27 +144,50 @@ struct Flights {
 }
 
 /// One descriptor pool and how many live descriptor sets belong to it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct PoolEntry {
-	raw:  vk::DescriptorPool,
-	live: usize,
+	raw:     vk::DescriptorPool,
+	live:    usize,
+	/// While a thread frees sets of the pool, unlocked: those let go of
+	/// since, which it frees next.
+	freeing: Option<SmallVec<[vk::DescriptorSet; 4]>>,
+}
+
+/// What the thread freeing a pool's sets does next ([`DescriptorPools::next`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Freeing {
+	/// Free these sets, then ask again.
+	Sets(SmallVec<[vk::DescriptorSet; 4]>),
+	/// Destroy the pool, which was drained and taken out.
+	Pool,
+	/// Nothing: the pool serves allocations again.
+	Done,
 }
 
 /// Descriptor pools; newer pools are tried first and drained non-last pools are
 /// reclaimed.
+///
+/// A pool is used by one thread at a time: under the lock to allocate, and
+/// unlocked to free, when allocations pass it over instead of waiting for the
+/// driver.
 #[derive(Debug, Default)]
 pub struct DescriptorPools {
 	pools: Vec<PoolEntry>,
 }
 
 impl DescriptorPools {
-	/// Tries allocating from existing pools in reverse order (newest first),
-	/// incrementing `live` on the pool that succeeds.
+	/// Tries allocating from the pools no thread frees sets of in reverse
+	/// order (newest first), incrementing `live` on the pool that succeeds.
 	fn try_allocate<T>(
 		&mut self,
 		mut alloc: impl FnMut(vk::DescriptorPool) -> Result<T, vk::Result>,
 	) -> Result<Option<(vk::DescriptorPool, T)>, vk::Result> {
-		for entry in self.pools.iter_mut().rev() {
+		for entry in self
+			.pools
+			.iter_mut()
+			.rev()
+			.filter(|entry| entry.freeing.is_none())
+		{
 			match alloc(entry.raw) {
 				Ok(set) => {
 					entry.live += 1;
@@ -182,22 +202,39 @@ impl DescriptorPools {
 
 	/// Records a newly created pool with one live set already allocated from it.
 	fn push_allocated(&mut self, raw: vk::DescriptorPool) {
-		self.pools.push(PoolEntry { raw, live: 1 });
+		self.pools.push(PoolEntry { raw, live: 1, freeing: None });
 	}
 
-	/// Decrements `pool`'s live count and removes it when drained and not the
-	/// sole remaining pool. Returns `true` when the caller must destroy `pool`.
-	fn release(&mut self, pool: vk::DescriptorPool) -> bool {
-		let Some(at) = self.pools.iter().position(|entry| entry.raw == pool) else {
+	/// Lets go of `set` of `pool`. Returns whether the caller frees the
+	/// pool's sets now, as [`Self::next`] says until it is done; otherwise
+	/// the thread already doing so frees this one too.
+	fn release(&mut self, pool: vk::DescriptorPool, set: vk::DescriptorSet) -> bool {
+		let Some(entry) = self.pools.iter_mut().find(|entry| entry.raw == pool) else {
 			return false;
 		};
+		let first = entry.freeing.is_none();
+		entry.freeing.get_or_insert_default().push(set);
+		first
+	}
+
+	/// What the thread freeing `pool`'s sets does next. Once none is left, a
+	/// drained pool goes unless it is the sole remaining one.
+	fn next(&mut self, pool: vk::DescriptorPool) -> Freeing {
+		let Some(at) = self.pools.iter().position(|entry| entry.raw == pool) else {
+			return Freeing::Done;
+		};
 		let entry = &mut self.pools[at];
-		entry.live = entry.live.saturating_sub(1);
+		let sets = entry.freeing.take().unwrap_or_default();
+		if !sets.is_empty() {
+			entry.live = entry.live.saturating_sub(sets.len());
+			entry.freeing = Some(SmallVec::new());
+			return Freeing::Sets(sets);
+		}
 		if entry.live == 0 && self.pools.len() > 1 {
 			self.pools.remove(at);
-			return true;
+			return Freeing::Pool;
 		}
-		false
+		Freeing::Done
 	}
 }
 
@@ -247,6 +284,9 @@ pub struct Shared {
 	pub depth_format:    vk::Format,
 	/// The PCI vendor.
 	pub vendor:          u32,
+	/// Hardware `robustBufferAccess` enabled on the device (currently only on
+	/// Qualcomm's proprietary Adreno driver).
+	pub robust:          bool,
 	/// A layout has a texture the vertex stage reads: passes then make
 	/// earlier attachment writes visible to vertex shaders too.
 	pub vertex_textures: AtomicBool,
@@ -263,14 +303,14 @@ pub struct Shared {
 	pub faults:          Arc<Faults>,
 	descriptors:         Mutex<DescriptorPools>,
 	fault:               Option<ext::device_fault::Device>,
-	background_queue:    Option<Arc<Mutex<vk::Queue>>>,
 	ids:                 AtomicU64,
 	lost:                AtomicBool,
 	failures:            AtomicU64,
 	reason:              Mutex<Option<String>>,
 }
 
-/// One binary signal. Both flights using it hold it until their fences land.
+/// One binary signal, held by the flight that waits on it until its fence
+/// lands.
 pub struct Semaphore {
 	raw:    vk::Semaphore,
 	shared: Arc<Shared>,
@@ -287,13 +327,6 @@ impl Drop for Semaphore {
 		// SAFETY: no pending submission signals or waits on it any more.
 		unsafe { self.shared.raw.destroy_semaphore(self.raw, None) };
 	}
-}
-
-struct Worker {
-	foreground: Arc<Core>,
-	/// Signal from the last private submission, exported only after its fence.
-	/// Serializes submission/publication on this worker, never the foreground.
-	export:     Mutex<Option<Arc<Semaphore>>>,
 }
 
 /// How a `vkQueueSubmit` result affects pending/in-use lifetime accounting.
@@ -338,6 +371,9 @@ struct TestFaults {
 	submits:            VecDeque<(bool, Result<(), vk::Result>)>,
 	/// When `true`, every `vkGetFenceStatus` call reports `VK_NOT_READY`.
 	hold_polls:         bool,
+	/// While `true`, the GPU finishes nothing: no fence polls as signaled and
+	/// every `vkWaitForFences` call times out.
+	stalled:            bool,
 	/// Scripted `vkGetFenceStatus` overrides consumed in FIFO order.
 	fence_status:       VecDeque<Result<bool, vk::Result>>,
 	/// Next `vkWaitForFences` overrides: `(wait_real_first, result)`.
@@ -351,14 +387,18 @@ struct TestFaults {
 	queue_idle_results: VecDeque<Result<(), vk::Result>>,
 	/// Count of `vkQueueWaitIdle` calls made for drain/recovery paths.
 	queue_idles:        usize,
+	/// The next `vkFreeDescriptorSets` call waits until its sender drops.
+	free_gate:          Option<flume::Receiver<()>>,
 }
 
 /// One submission lane. Uploads, stream reuse, and flight retirement all use
-/// this lane's own prefix, even on a device with only one hardware queue.
+/// this lane's own prefix; every lane submits to the device's one queue (a
+/// second one costs each launch on NVIDIA 17 ms of `vkCreateDevice`).
 pub struct Core {
 	shared:      Arc<Shared>,
 	queue:       Arc<Mutex<vk::Queue>>,
-	worker:      Option<Worker>,
+	/// The foreground lane, on a background one.
+	foreground:  Option<Arc<Self>>,
 	flights:     Mutex<Flights>,
 	recorders:   Mutex<Vec<Recorder>>,
 	uploads:     Mutex<Uploads>,
@@ -464,11 +504,15 @@ pub mod sync {
 }
 
 impl Core {
-	fn new(shared: Arc<Shared>, queue: Arc<Mutex<vk::Queue>>, worker: Option<Worker>) -> Arc<Self> {
+	fn new(
+		shared: Arc<Shared>,
+		queue: Arc<Mutex<vk::Queue>>,
+		foreground: Option<Arc<Self>>,
+	) -> Arc<Self> {
 		Arc::new(Self {
 			shared,
 			queue,
-			worker,
+			foreground,
 			flights: Mutex::default(),
 			recorders: Mutex::default(),
 			uploads: Mutex::default(),
@@ -495,7 +539,7 @@ impl Core {
 	}
 
 	/// The serial of the last submission the GPU ran, all before it
-	/// included, as of the last [`Self::poll`].
+	/// included, as of the last [`Self::finished`].
 	pub fn completed(&self) -> u64 {
 		self.completed.load(Ordering::Acquire)
 	}
@@ -685,21 +729,46 @@ impl Core {
 		Ok((pool, sets[0]))
 	}
 
-	/// Frees a descriptor set no work reads any more.
+	/// Frees a descriptor set no work reads any more. The driver may take its
+	/// time: no lock is held meanwhile.
 	pub fn free_set(&self, pool: vk::DescriptorPool, set: vk::DescriptorSet) {
-		let destroy = {
-			let mut pools = self.descriptors.lock();
-			// SAFETY: the pool allows freeing sets and is used under the lock.
-			let _ = unsafe { self.raw.free_descriptor_sets(pool, &[set]) };
-			pools.release(pool)
-		};
-		if destroy {
-			// SAFETY: `live` reached 0 and `pool` was removed under the lock, so
-			// no live descriptor set belongs to it, no thread can allocate from
-			// it, and `free_set` only runs after GPU work reading its sets has
-			// completed.
-			unsafe { self.raw.destroy_descriptor_pool(pool, None) };
+		if !self.descriptors.lock().release(pool, set) {
+			return;
 		}
+		loop {
+			let next = self.descriptors.lock().next(pool);
+			match next {
+				// SAFETY: the pool allows freeing sets, each was let go of once,
+				// and until `next` is done no other thread uses the pool.
+				Freeing::Sets(sets) => unsafe { self.free_descriptor_sets(pool, &sets) },
+				Freeing::Pool => {
+					// SAFETY: `live` reached 0 and `pool` was removed under the
+					// lock, so no live descriptor set belongs to it, no thread can
+					// allocate from it, and `free_set` only runs after GPU work
+					// reading its sets has completed.
+					unsafe { self.raw.destroy_descriptor_pool(pool, None) };
+					return;
+				},
+				Freeing::Done => return,
+			}
+		}
+	}
+
+	/// Calls `vkFreeDescriptorSets`, held up by tests where configured.
+	///
+	/// # Safety
+	/// No work reads `sets`, which came from `pool` and are freed once, and
+	/// nothing else uses `pool` during the call.
+	unsafe fn free_descriptor_sets(&self, pool: vk::DescriptorPool, sets: &[vk::DescriptorSet]) {
+		#[cfg(test)]
+		{
+			let gate = self.test_faults.lock().free_gate.take();
+			if let Some(gate) = gate {
+				let _ = gate.recv();
+			}
+		}
+		// SAFETY: the caller upholds it. The call only ever succeeds.
+		let _ = unsafe { self.raw.free_descriptor_sets(pool, sets) };
 	}
 
 	/// The render pass of `key`, made once.
@@ -752,7 +821,7 @@ impl Core {
 			if let Some(result) = faults.fence_status.pop_front() {
 				return result;
 			}
-			if faults.hold_polls {
+			if faults.hold_polls || faults.stalled {
 				return Ok(false);
 			}
 		}
@@ -769,11 +838,15 @@ impl Core {
 	unsafe fn wait_fences(&self, fences: &[vk::Fence], timeout: u64) -> Result<(), vk::Result> {
 		#[cfg(test)]
 		{
-			let scripted = {
+			let (stalled, scripted) = {
 				let mut faults = self.test_faults.lock();
 				faults.wait_calls.push(fences.to_vec());
-				faults.waits.pop_front()
+				(faults.stalled, faults.waits.pop_front())
 			};
+			if stalled {
+				std::thread::sleep(std::time::Duration::from_millis(1));
+				return Err(vk::Result::TIMEOUT);
+			}
 			if let Some((wait_real, result)) = scripted {
 				if wait_real {
 					// SAFETY: caller keeps every fence in `fences` live.
@@ -806,17 +879,11 @@ impl Core {
 		unsafe { self.raw.queue_wait_idle(queue) }
 	}
 
-	/// Blocks until every queue of the device is idle, for a lane whose own
-	/// queue cannot be drained.
+	/// Blocks until the device is idle, for when its queue cannot be drained.
 	fn device_idle(&self) -> Result<(), vk::Result> {
-		let foreground = self
-			.worker
-			.as_ref()
-			.map_or(&self.queue, |worker| &worker.foreground.queue);
-		let _foreground = foreground.lock();
-		let _background = self.background_queue.as_ref().map(|queue| queue.lock());
-		// SAFETY: the device's only two queues are both locked, so no lane
-		// uses either during the wait.
+		let _queue = self.queue.lock();
+		// SAFETY: the device's only queue is locked, so no lane uses it during
+		// the wait.
 		unsafe { self.raw.device_wait_idle() }
 	}
 
@@ -853,43 +920,39 @@ impl Core {
 		self.land(done);
 	}
 
-	/// Polls the fences of submissions in flight and frees what those that
-	/// ran held. Never blocks on the GPU, and device loss alone retires
-	/// nothing: only a signaled fence does.
+	/// Frees what the submissions the GPU ran held. Never blocks on the GPU,
+	/// and device loss alone retires nothing: only a signaled fence does.
 	pub fn poll(&self) {
-		let mut done = Vec::new();
-		{
-			let mut flights = self.flights.lock();
-			while let Some(flight) = flights.queue.front() {
-				// SAFETY: the fence is the device's and was submitted.
-				let ran = match unsafe { self.fence_status(*flight.fence) } {
-					Ok(signaled) => signaled,
-					Err(e) => {
-						let _ = self.error("polling a fence", e);
-						false
-					},
-				};
-				if !ran {
-					break;
-				}
-				let Some(flight) = flights.queue.pop_front() else {
-					break;
-				};
-				if self.lost() {
-					self.failures.fetch_add(1, Ordering::Relaxed);
-				}
-				flights.fences.push(Arc::clone(&flight.fence));
-				done.push(flight);
-			}
-			if let Some(last) = done.last() {
-				self.completed.fetch_max(last.serial, Ordering::AcqRel);
-			}
-		}
-		self.land(done);
+		self.land_through(self.finished());
 	}
 
-	/// Frees the flights through `serial` whose fences a wait has retired;
-	/// no lock is held while they are dropped.
+	/// The serial of the last submission the GPU ran, all before it included,
+	/// from the fences of those in flight. Never blocks on the GPU, and frees
+	/// nothing ([`Self::poll`] does), which could sit in the driver.
+	pub fn finished(&self) -> u64 {
+		let flights = self.flights.lock();
+		let mut finished = self.completed();
+		for flight in &flights.queue {
+			if flight.serial <= finished {
+				continue;
+			}
+			// SAFETY: the fence is the device's and was submitted; it is reset
+			// only once its flight left the queue, which is locked.
+			match unsafe { self.fence_status(*flight.fence) } {
+				Ok(true) => finished = flight.serial,
+				Ok(false) => break,
+				Err(e) => {
+					let _ = self.error("polling a fence", e);
+					break;
+				},
+			}
+		}
+		self.completed.fetch_max(finished, Ordering::AcqRel);
+		finished
+	}
+
+	/// Frees the flights through `serial`, whose fences signaled or a wait
+	/// retired; no lock is held while they are dropped.
 	fn land_through(&self, serial: u64) {
 		let mut done = Vec::new();
 		{
@@ -1092,60 +1155,29 @@ impl Core {
 		stamps: Vec<(Arc<Watch>, u32)>,
 		present: Option<Drawable>,
 	) -> Result<u64, Error> {
-		let Some(worker) = &self.worker else {
-			return self.submit_local(recorders, keep, stamps, present, None);
-		};
-		let mut export = worker.export.lock();
-		if recorders.is_empty() && present.is_none() && self.uploads.lock().recorder.is_none() {
-			return Ok(self.submitted());
-		}
-		// Only the private renderer writes its resources. Import the primary
-		// prefix (including any pending uploads to shared immutable inputs).
-		// The worker's *own* first layouts and uploads use its own queue.
-		let primary = &worker.foreground;
-		let edges = (|| {
-			if Arc::ptr_eq(&self.queue, &primary.queue) {
-				primary.submit_local(Vec::new(), Vec::new(), Vec::new(), None, None)?;
-				return Ok(None);
+		if let Some(foreground) = &self.foreground {
+			if recorders.is_empty() && present.is_none() && self.uploads.lock().recorder.is_none() {
+				return Ok(self.submitted());
 			}
-			let start = self.semaphore()?;
-			let done = self.semaphore()?;
-			primary.submit_local(Vec::new(), Vec::new(), Vec::new(), None, Some(&start))?;
-			self.uploads.lock().ready.push(start);
-			Ok(Some(done))
-		})();
-		let done = match edges {
-			Ok(done) => done,
-			Err(e) => {
+			// Only the private renderer writes its resources. What it reads of
+			// the foreground's may still wait in pending uploads: they go first.
+			if let Err(e) = foreground.submit_local(Vec::new(), Vec::new(), Vec::new(), None) {
 				for recorder in recorders {
 					self.recycle(recorder);
 				}
 				return Err(e);
-			},
-		};
-		let serial = self.submit_local(recorders, keep, stamps, present, done.as_ref())?;
-		*export = done;
-		Ok(serial)
-	}
-
-	fn semaphore(&self) -> Result<Arc<Semaphore>, Error> {
-		// SAFETY: a default binary semaphore, initially unsignaled.
-		let raw = unsafe {
-			self
-				.raw
-				.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+			}
 		}
-		.map_err(|e| self.error("creating a queue handoff", e))?;
-		Ok(Arc::new(Semaphore { raw, shared: Arc::clone(&self.shared) }))
+		self.submit_local(recorders, keep, stamps, present)
 	}
 
-	/// Waits only this lane's prefix. The primary's next submit acquires the
-	/// finished writes; no interactive submission can wait on unfinished work.
+	/// Waits only this lane's prefix. The foreground's CPU never blocks on
+	/// this fence, but its GPU work may queue behind the one tile in flight.
 	fn finish_background(&self) {
-		let Some(worker) = &self.worker else {
+		if self.foreground.is_none() {
 			self.wait_idle();
 			return;
-		};
+		}
 		// Even a canceled encode may have staged private initial layouts or
 		// uploads without a draw. Flush just this lane's work before retirement.
 		if !self.lost()
@@ -1153,19 +1185,8 @@ impl Core {
 		{
 			self.faults.raise(error);
 		}
-		let mut export = worker.export.lock();
-		let waited = match self.wait_for(self.submitted()) {
-			Ok(()) => true,
-			Err(error) => {
-				self.faults.raise(error);
-				false
-			},
-		};
-		if let Some(done) = export.take()
-			&& waited
-			&& !self.lost()
-		{
-			worker.foreground.uploads.lock().ready.push(done);
+		if let Err(error) = self.wait_for(self.submitted()) {
+			self.faults.raise(error);
 		}
 	}
 
@@ -1175,7 +1196,6 @@ impl Core {
 		mut keep: Vec<Keep>,
 		stamps: Vec<(Arc<Watch>, u32)>,
 		present: Option<Drawable>,
-		signal: Option<&Arc<Semaphore>>,
 	) -> Result<u64, Error> {
 		// The drawable keeps its acquisition until the queue accepts the
 		// submission: an early return drops it, which gives the image and its
@@ -1227,7 +1247,7 @@ impl Core {
 			},
 		};
 		all.extend(recorders);
-		if all.is_empty() && present.is_none() && signal.is_none() && uploads.ready.is_empty() {
+		if all.is_empty() && present.is_none() {
 			return Ok(self.submitted());
 		}
 		let queue = self.queue.lock();
@@ -1236,7 +1256,7 @@ impl Core {
 		// (`Caps::parallel_recording`), its work has the shared queue to
 		// itself: the queue drains before and after it, and the lock keeps
 		// the foreground from submitting in between.
-		let alone = self.worker.is_some() && !self.caps.parallel_recording;
+		let alone = self.foreground.is_some() && !self.caps.parallel_recording;
 		if alone {
 			// SAFETY: the queue is used under its lock.
 			if let Err(e) = unsafe { self.wait_queue_idle(*queue) } {
@@ -1257,28 +1277,14 @@ impl Core {
 			},
 		};
 		let buffers: Vec<vk::CommandBuffer> = all.iter().map(|recorder| recorder.cb).collect();
-		let mut waits = SmallVec::<[vk::Semaphore; 2]>::new();
-		let mut stages = SmallVec::<[vk::PipelineStageFlags; 2]>::new();
-		let mut signals = SmallVec::<[vk::Semaphore; 2]>::new();
-		if let Some((swapchain, index, acquire)) = image {
-			waits.push(acquire);
-			stages.push(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
-			signals.push(swapchain.present_semaphore(index));
-		}
-		if let Some(signal) = signal {
-			signals.push(signal.raw);
-		}
-		// ALL_COMMANDS makes imported writes visible to every consumer,
-		// including transfers and vertex input, in this and later batches.
-		for edge in &uploads.ready {
-			waits.push(edge.raw);
-			stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
-		}
+		let wait = image.map(|(_, _, acquire)| acquire);
+		let stage = image.map(|_| vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+		let signal = image.map(|(swapchain, index, _)| swapchain.present_semaphore(index));
 		let info = vk::SubmitInfo::default()
-			.wait_semaphores(&waits)
-			.wait_dst_stage_mask(&stages)
+			.wait_semaphores(wait.as_slice())
+			.wait_dst_stage_mask(stage.as_slice())
 			.command_buffers(&buffers)
-			.signal_semaphores(&signals);
+			.signal_semaphores(signal.as_slice());
 		// SAFETY: every buffer finished recording and names live objects
 		// (`keep` holds them); the queue is used under its lock.
 		let outcome = classify_submit(unsafe { self.submit_queue(*queue, &[info], *fence) });
@@ -1305,17 +1311,12 @@ impl Core {
 				// SAFETY: the queue is used under its lock.
 				let idle = unsafe { self.wait_queue_idle(*queue) };
 				if matches!(idle, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
-					uploads.ready.clear();
 					self.flights.lock().fences.push(fence);
 					drop(queue);
 					drop(uploads);
 					drop(presented);
 					self.give_back(all, staging);
 				} else {
-					keep.extend(uploads.ready.drain(..).map(Keep::Semaphore));
-					if let Some(signal) = signal {
-						keep.push(Keep::Semaphore(Arc::clone(signal)));
-					}
 					if let Some(image) = presented {
 						keep.push(Keep::Texture(image.texture));
 						keep.push(Keep::Swapchain(image.swapchain));
@@ -1340,10 +1341,6 @@ impl Core {
 		}
 		for (watch, query) in &stamps {
 			watch.stamped(*query, serial);
-		}
-		keep.extend(uploads.ready.drain(..).map(Keep::Semaphore));
-		if let Some(signal) = signal {
-			keep.push(Keep::Semaphore(Arc::clone(signal)));
 		}
 		// Accepted (or lost, which counts as submitted for pending/in-use
 		// accounting): the submission owns the acquire semaphore until its
@@ -1787,7 +1784,7 @@ impl Drop for Primary {
 
 impl Drop for Device {
 	fn drop(&mut self) {
-		if self.core.worker.is_some() {
+		if self.core.foreground.is_some() {
 			self.core.shutdown();
 		}
 	}
@@ -1895,6 +1892,21 @@ impl Device {
 		&self.core
 	}
 
+	/// Has the driver sit in the next `vkFreeDescriptorSets` until the
+	/// returned sender drops.
+	#[cfg(all(test, target_os = "linux"))]
+	pub(crate) fn stall_frees(&self) -> flume::Sender<()> {
+		let (open, gate) = flume::bounded(0);
+		self.core.test_faults.lock().free_gate = Some(gate);
+		open
+	}
+
+	/// Has the GPU finish nothing more, or go on.
+	#[cfg(all(test, target_os = "linux"))]
+	pub(crate) fn stall(&self, stalled: bool) {
+		self.core.test_faults.lock().stalled = stalled;
+	}
+
 	/// Opens `adapter`'s device.
 	pub fn open(adapter: &Adapter, faults: Arc<Faults>) -> Result<Self, Error> {
 		let instance = &adapter.instance;
@@ -1951,17 +1963,15 @@ impl Device {
 		}
 		let sample_shading = supported.sample_rate_shading == vk::TRUE;
 		let anisotropy = supported.sampler_anisotropy == vk::TRUE;
+		let robust = resources::is_qualcomm_proprietary(properties.vendor_id, adapter.driver_id)
+			&& supported.robust_buffer_access == vk::TRUE;
 		let enabled = vk::PhysicalDeviceFeatures::default()
 			.sample_rate_shading(sample_shading)
-			.sampler_anisotropy(anisotropy);
-		// Without parallel recording the background lane takes turns with the
-		// foreground on one queue (`Core::submit_local`).
-		let second_queue =
-			adapter.parallel_recording && families[adapter.family as usize].queue_count >= 2;
-		let priorities = [1.0, 0.0];
+			.sampler_anisotropy(anisotropy)
+			.robust_buffer_access(robust);
 		let queues = [vk::DeviceQueueCreateInfo::default()
 			.queue_family_index(adapter.family)
-			.queue_priorities(&priorities[..=usize::from(second_queue)])];
+			.queue_priorities(&[1.0])];
 		let mut enable_dynamic =
 			vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
 		let mut enable_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
@@ -1979,7 +1989,7 @@ impl Device {
 		// commands may look records up.
 		let records = LOADER_RECORDS.write();
 		// SAFETY: `info` names extensions and features the device offers and
-		// no more queues than the selected family offers.
+		// one queue of a family it has.
 		let device = unsafe { raw.create_device(physical, &info, None) }
 			.map_err(|e| Error::Device(format!("vkCreateDevice: {e}")))?;
 		let rendering = use_dynamic.then(|| {
@@ -1995,12 +2005,8 @@ impl Device {
 			.then(|| ext::debug_utils::Device::new(raw, &device));
 		let fault = use_fault.then(|| ext::device_fault::Device::new(raw, &device));
 		drop(records);
-		// SAFETY: queue zero was requested; queue one only on a family with room.
+		// SAFETY: queue zero was requested.
 		let queue = unsafe { device.get_device_queue(adapter.family, 0) };
-		let background_queue = second_queue.then(|| {
-			// SAFETY: queue one was requested in this family.
-			Arc::new(Mutex::new(unsafe { device.get_device_queue(adapter.family, 1) }))
-		});
 		let limits = &properties.limits;
 		let depth_format = depth_format(raw, physical);
 		let attachment = vk::ImageUsageFlags::COLOR_ATTACHMENT;
@@ -2082,6 +2088,7 @@ impl Device {
 			caps,
 			depth_format,
 			vendor: properties.vendor_id,
+			robust,
 			vertex_textures: AtomicBool::new(false),
 			pipeline_cache,
 			cache: saver,
@@ -2089,7 +2096,6 @@ impl Device {
 			render_passes: Mutex::default(),
 			faults,
 			descriptors: Mutex::default(),
-			background_queue,
 			ids: AtomicU64::new(0),
 			lost: AtomicBool::new(false),
 			failures: AtomicU64::new(0),
@@ -2104,6 +2110,7 @@ impl Device {
 		tracing::info!(
 			dynamic_rendering = core.rendering.is_some(),
 			lazy_memory = core.memory.has_lazy(),
+			robust_buffer_access = core.robust,
 			depth = ?core.depth_format,
 			"vulkan device open"
 		);
@@ -2116,13 +2123,12 @@ impl backend::Device<Vulkan> for Device {
 
 	fn background(&self) -> Option<Self> {
 		let foreground = &self.primary.0;
-		let queue = foreground
-			.background_queue
-			.as_ref()
-			.unwrap_or(&foreground.queue);
-		let worker = Worker { foreground: Arc::clone(foreground), export: Mutex::default() };
 		Some(Self {
-			core:    Core::new(Arc::clone(&foreground.shared), Arc::clone(queue), Some(worker)),
+			core:    Core::new(
+				Arc::clone(&foreground.shared),
+				Arc::clone(&foreground.queue),
+				Some(Arc::clone(foreground)),
+			),
 			primary: Arc::clone(&self.primary),
 		})
 	}
@@ -2236,6 +2242,14 @@ impl backend::Device<Vulkan> for Device {
 		self.core.poll();
 	}
 
+	fn committed(&self) -> u64 {
+		self.core.submitted()
+	}
+
+	fn completed(&self) -> u64 {
+		self.core.finished()
+	}
+
 	fn wait(&self) {
 		self.core.finish_background();
 	}
@@ -2269,8 +2283,9 @@ impl backend::Device<Vulkan> for Device {
 #[cfg(test)]
 mod tests {
 	use ash::vk::{self, Handle as _};
+	use smallvec::smallvec;
 
-	use super::DescriptorPools;
+	use super::{DescriptorPools, Freeing};
 
 	#[test]
 	fn worker_copy_imports_pending_uploads_and_exports_visible_texels() {
@@ -3126,6 +3141,10 @@ mod tests {
 		vk::DescriptorPool::from_raw(id)
 	}
 
+	fn set(id: u64) -> vk::DescriptorSet {
+		vk::DescriptorSet::from_raw(id)
+	}
+
 	#[test]
 	fn descriptor_pools_retry_earlier_pools_before_growing() {
 		let mut pools = DescriptorPools::default();
@@ -3169,14 +3188,18 @@ mod tests {
 		pools.push_allocated(pool(2));
 
 		// Draining pool 1 while pool 2 exists destroys pool 1.
-		assert!(pools.release(pool(1)));
+		assert!(pools.release(pool(1), set(1)));
+		assert_eq!(pools.next(pool(1)), Freeing::Sets(smallvec![set(1)]));
+		assert_eq!(pools.next(pool(1)), Freeing::Pool);
 		assert_eq!(pools.pools.len(), 1);
 		assert_eq!(pools.pools[0].raw, pool(2));
 		assert_eq!(pools.pools[0].live, 1);
 
 		// Draining the sole remaining pool keeps it warm instead of destroying
 		// it.
-		assert!(!pools.release(pool(2)));
+		assert!(pools.release(pool(2), set(2)));
+		assert_eq!(pools.next(pool(2)), Freeing::Sets(smallvec![set(2)]));
+		assert_eq!(pools.next(pool(2)), Freeing::Done);
 		assert_eq!(pools.pools.len(), 1);
 		assert_eq!(pools.pools[0].live, 0);
 
@@ -3185,6 +3208,25 @@ mod tests {
 		assert_eq!(pools.pools[0].live, 1);
 
 		// Unknown pool handle is a no-op.
-		assert!(!pools.release(pool(99)));
+		assert!(!pools.release(pool(99), set(3)));
+	}
+
+	#[test]
+	fn a_pool_being_freed_from_takes_no_other_call_until_it_is_done() {
+		let mut pools = DescriptorPools::default();
+		pools.push_allocated(pool(1));
+		assert_eq!(pools.try_allocate(|_| Ok(())), Ok(Some((pool(1), ()))));
+		assert!(pools.release(pool(1), set(1)));
+		assert_eq!(pools.next(pool(1)), Freeing::Sets(smallvec![set(1)]));
+
+		// Another thread meanwhile: its set is left to the first, and it
+		// allocates elsewhere.
+		assert!(!pools.release(pool(1), set(2)));
+		assert_eq!(pools.try_allocate(|_| Ok(())), Ok(None));
+		pools.push_allocated(pool(2));
+
+		assert_eq!(pools.next(pool(1)), Freeing::Sets(smallvec![set(2)]));
+		assert_eq!(pools.next(pool(1)), Freeing::Pool);
+		assert_eq!(pools.try_allocate(|_| Ok(())), Ok(Some((pool(2), ()))));
 	}
 }

@@ -1,10 +1,10 @@
 //! This host's network interfaces, as `getifaddrs` (Windows:
-//! `GetAdaptersAddresses`) lists them, and (macOS) the HTTPS proxy its
+//! `GetAdaptersAddresses`) lists them, and (macOS) the HTTP(S) proxies its
 //! network settings name.
 //!
 //! [`addresses`] reads every IPv4 and IPv6 address of every interface, in the
 //! system's order, with the interface's name and whether it is up.
-//! `system_https_proxy` reads System Settings' "Secure web proxy (HTTPS)".
+//! `system_http_proxy` resolves the manual proxy for a URL.
 //! [`primary`] names the interface the default route goes through, its kind
 //! and its router.
 
@@ -15,6 +15,8 @@ use std::{
 	net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
+#[cfg(target_os = "macos")]
+use objc2_core_foundation::CFDictionary;
 #[cfg(windows)]
 use windows_sys::Win32::{
 	NetworkManagement::{
@@ -39,6 +41,24 @@ pub struct Address {
 	/// Whether the interface is up (`IFF_UP`; on Windows, its operational
 	/// status is up).
 	pub up:        bool,
+	/// What kind of link the system says it is.
+	pub link:      Link,
+}
+
+/// What the system says an interface is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+	/// Nothing told apart below: hardware, and virtual adapters the system
+	/// shows as hardware (`ZeroTier`'s, a VM host's).
+	#[default]
+	Other,
+	/// A tunnel: point-to-point (`IFF_POINTOPOINT`, as `WireGuard`, `utun`
+	/// and `tun` are); on Windows a tunnel, PPP or proprietary virtual
+	/// adapter.
+	Tunnel,
+	/// (Linux) a bridge with no hardware behind any port: Docker's,
+	/// Podman's, libvirt's.
+	VirtualBridge,
 }
 
 /// Every IPv4 and IPv6 address of this host's interfaces, in the system's
@@ -85,7 +105,12 @@ pub fn addresses() -> io::Result<Vec<Address>> {
 			.to_string_lossy()
 			.into_owned();
 		let up = ifa.ifa_flags & libc::IFF_UP as libc::c_uint != 0;
-		out.push(Address { interface, ip, up });
+		let link = if ifa.ifa_flags & libc::IFF_POINTOPOINT as libc::c_uint != 0 {
+			Link::Tunnel
+		} else {
+			bridge_link(&interface)
+		};
+		out.push(Address { interface, ip, up, link });
 	}
 	// SAFETY: `list` came from getifaddrs and is freed once; no reference into
 	// it survives.
@@ -102,12 +127,19 @@ pub fn addresses() -> io::Result<Vec<Address>> {
 /// When `GetAdaptersAddresses` fails.
 #[cfg(windows)]
 pub fn addresses() -> io::Result<Vec<Address>> {
+	use windows_sys::Win32::NetworkManagement::IpHelper::{
+		IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_TUNNEL,
+	};
 	let adapters = WindowsAdapters::read(0)?;
 	let mut out = Vec::new();
 	for record in adapters.records() {
 		// SAFETY: the name belongs to `adapters` and is valid until it drops.
 		let interface = unsafe { windows_friendly_name(record.FriendlyName) };
 		let up = record.OperStatus == IfOperStatusUp;
+		let link = match record.IfType {
+			IF_TYPE_TUNNEL | IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL => Link::Tunnel,
+			_ => Link::Other,
+		};
 		let mut unicast = record.FirstUnicastAddress;
 		while !unicast.is_null() {
 			// SAFETY: `unicast` is a node of the adapter's list, in `adapters`.
@@ -115,11 +147,43 @@ pub fn addresses() -> io::Result<Vec<Address>> {
 			unicast = entry.Next;
 			// SAFETY: this socket address is from the adapter's unicast list.
 			if let Some(ip) = unsafe { windows_ip(entry.Address.lpSockaddr) } {
-				out.push(Address { interface: interface.clone(), ip, up });
+				out.push(Address { interface: interface.clone(), ip, up, link });
 			}
 		}
 	}
 	Ok(out)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+const fn bridge_link(_interface: &str) -> Link {
+	Link::Other
+}
+
+#[cfg(target_os = "linux")]
+fn bridge_link(interface: &str) -> Link {
+	bridge_link_in(std::path::Path::new("/sys/class/net"), interface)
+}
+
+/// [`Link::VirtualBridge`] when `sys` (`/sys/class/net`) shows `interface` as
+/// a bridge none of whose ports is hardware or a bond of it. A LAN bridge
+/// (`br0`, Proxmox's) holds such a port.
+#[cfg(any(target_os = "linux", test))]
+fn bridge_link_in(sys: &std::path::Path, interface: &str) -> Link {
+	let bridge = sys.join(interface);
+	if !bridge.join("bridge").is_dir() {
+		return Link::Other;
+	}
+	let hardware = |port: std::ffi::OsString| {
+		let port = sys.join(port);
+		port.join("device").exists() || port.join("bonding").exists()
+	};
+	let wired = std::fs::read_dir(bridge.join("brif"))
+		.is_ok_and(|ports| ports.flatten().any(|port| hardware(port.file_name())));
+	if wired {
+		Link::Other
+	} else {
+		Link::VirtualBridge
+	}
 }
 
 #[cfg(windows)]
@@ -221,61 +285,120 @@ unsafe fn windows_friendly_name(name: *const u16) -> String {
 	String::from_utf16_lossy(units)
 }
 
-/// The HTTPS proxy that macOS network settings turn on.
+/// The manual macOS HTTP(S) proxy for `target`, after the system's bypass
+/// rules.
 ///
-/// The HTTPS proxy the macOS network settings turn on (System Settings ›
-/// Network › Details › Proxies › Secure web proxy (HTTPS)), which a process
-/// launchd or the Dock started finds in no environment variable: its
-/// `http://host:port`, and the hosts it bypasses ("Bypass proxy settings
-/// for these hosts & domains") as a `NO_PROXY` list (`*.corp` as `corp`,
-/// which takes its subdomains too).
-/// `None` when none is on, or only an automatic configuration (a PAC file,
-/// WPAD) is, which takes a JavaScript engine to evaluate.
+/// Returns an `http://` CONNECT endpoint. Does not evaluate PAC or use SOCKS.
 #[cfg(target_os = "macos")]
 #[must_use]
-pub fn system_https_proxy() -> Option<(String, String)> {
-	use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+pub fn system_http_proxy(target: &str) -> Option<String> {
 	use objc2_system_configuration::SCDynamicStore;
-	let proxies = SCDynamicStore::proxies(None)?;
-	// SAFETY: the proxy settings map `CFString` keys (`kSCPropNetProxies…`)
-	// to CF values.
-	let proxies = unsafe { CFRetained::cast_unchecked::<CFDictionary<CFString, CFType>>(proxies) };
-	let get = |key: &'static str| proxies.get(&CFString::from_static_str(key));
-	let number = |key: &'static str| {
-		get(key)
-			.and_then(|value| value.downcast::<CFNumber>().ok())
-			.and_then(|n| n.as_i64())
+
+	let settings = SCDynamicStore::proxies(None)?;
+	http_proxy(target, &settings)
+}
+
+/// Applies `CFNetwork`'s per-URL routing to a `SystemConfiguration` proxy
+/// dictionary.
+#[cfg(target_os = "macos")]
+fn http_proxy(target: &str, settings: &CFDictionary) -> Option<String> {
+	use objc2_cf_network::{
+		CFNetworkCopyProxiesForURL, kCFProxyHostNameKey, kCFProxyPortNumberKey, kCFProxyTypeHTTP,
+		kCFProxyTypeHTTPS, kCFProxyTypeKey, kCFProxyTypeNone,
 	};
-	if number("HTTPSEnable").is_none_or(|on| on == 0) {
-		return None;
-	}
-	let host = get("HTTPSProxy")?.downcast::<CFString>().ok()?.to_string();
-	let host = host.trim();
-	if host.is_empty() {
-		return None;
-	}
-	let proxy = match number("HTTPSPort").filter(|&port| port > 0) {
-		Some(port) => format!("http://{host}:{port}"),
-		None => format!("http://{host}"),
+	use objc2_core_foundation::{CFArray, CFNumber, CFRetained, CFString, CFType, CFURL};
+
+	let url = CFURL::from_string(None, &CFString::from_str(target), None)?;
+	// SAFETY: `settings` is a SystemConfiguration proxy dictionary. CFNetwork
+	// returns an array of proxy dictionaries keyed by CFStrings.
+	let proxies = unsafe {
+		CFRetained::cast_unchecked::<CFArray<CFDictionary<CFString, CFType>>>(
+			CFNetworkCopyProxiesForURL(&url, settings),
+		)
 	};
-	let bypass = get("ExceptionsList")
-		.and_then(|value| value.downcast::<CFArray>().ok())
-		.map_or_default(|list| {
-			// SAFETY: the exceptions are an array of CF values (strings).
-			let list = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(list) };
-			list
-				.iter()
-				.filter_map(|entry| entry.downcast::<CFString>().ok())
-				.map(|entry| {
-					let entry = entry.to_string();
-					entry
-						.strip_prefix("*.")
-						.map_or_else(|| entry.clone(), str::to_owned)
-				})
-				.collect::<Vec<_>>()
-				.join(",")
-		});
-	Some((proxy, bypass))
+	// SAFETY: CFNetwork exports these keys and type values as live CFStrings.
+	let (kind, direct, http, https, hostname, port) = unsafe {
+		(
+			kCFProxyTypeKey,
+			kCFProxyTypeNone,
+			kCFProxyTypeHTTP,
+			kCFProxyTypeHTTPS,
+			kCFProxyHostNameKey,
+			kCFProxyPortNumberKey,
+		)
+	};
+	for proxy in proxies.iter() {
+		let kind = proxy.get(kind)?.downcast::<CFString>().ok()?;
+		if &*kind == direct {
+			return None;
+		}
+		if &*kind == http || &*kind == https {
+			let host = proxy
+				.get(hostname)?
+				.downcast::<CFString>()
+				.ok()?
+				.to_string();
+			let port = proxy.get(port)?.downcast::<CFNumber>().ok()?.as_i32()?;
+			// Secure Web Proxy is the proxy for HTTPS destinations, not
+			// a TLS connection to the proxy itself.
+			return Some(if host.parse::<Ipv6Addr>().is_ok() {
+				format!("http://[{host}]:{port}")
+			} else {
+				format!("http://{host}:{port}")
+			});
+		}
+	}
+	None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod proxy_tests {
+	use objc2_core_foundation::{CFArray, CFNumber, CFString, CFType};
+
+	use super::*;
+
+	#[test]
+	fn system_proxy_selects_the_url_scheme_and_respects_exceptions() {
+		let on = CFNumber::new_i32(1);
+		let http = CFNumber::new_i32(8080);
+		let https = CFNumber::new_i32(8443);
+		let socks = CFNumber::new_i32(1080);
+		let host = CFString::from_static_str("127.0.0.1");
+		let exceptions = CFArray::from_objects(&[&*CFString::from_static_str("*.internal.test")]);
+		let keys = [
+			"HTTPEnable",
+			"HTTPProxy",
+			"HTTPPort",
+			"HTTPSEnable",
+			"HTTPSProxy",
+			"HTTPSPort",
+			"SOCKSEnable",
+			"SOCKSProxy",
+			"SOCKSPort",
+			"ExceptionsList",
+			"ExcludeSimpleHostnames",
+		]
+		.map(CFString::from_static_str);
+		let settings =
+			CFDictionary::<CFString, CFType>::from_slices(&keys.each_ref().map(|key| &**key), &[
+				&on,
+				&host,
+				&http,
+				&on,
+				&host,
+				&https,
+				&on,
+				&host,
+				&socks,
+				&exceptions,
+				&on,
+			]);
+		let proxy = |url| http_proxy(url, settings.as_opaque());
+		assert_eq!(proxy("http://build.example.test"), Some(String::from("http://127.0.0.1:8080")));
+		assert_eq!(proxy("https://build.example.test"), Some(String::from("http://127.0.0.1:8443")));
+		assert_eq!(proxy("https://build.internal.test"), None);
+		assert_eq!(proxy("https://intranet"), None);
+	}
 }
 
 /// What kind of link an interface is.
@@ -493,5 +616,34 @@ mod route_tests {
 			default_route(table),
 			Some((String::from("wlan0"), Some(Ipv4Addr::new(10, 0, 0, 1))))
 		);
+	}
+}
+
+#[cfg(test)]
+mod link_tests {
+	use super::*;
+
+	/// A bridge over hardware is a LAN's; one over virtual ports alone, or
+	/// none, is a host's own.
+	#[test]
+	fn a_bridge_with_no_hardware_behind_it_is_virtual() {
+		let sys = tempfile::tempdir().expect("sys");
+		for path in [
+			"enp3s0/device",
+			"veth1",
+			"br0/bridge",
+			"br0/brif/enp3s0",
+			"br0/brif/veth1",
+			"docker0/bridge",
+			"docker0/brif/veth1",
+			"virbr0/bridge",
+		] {
+			std::fs::create_dir_all(sys.path().join(path)).expect("made");
+		}
+		let link = |name| bridge_link_in(sys.path(), name);
+		assert_eq!(link("br0"), Link::Other);
+		assert_eq!(link("enp3s0"), Link::Other);
+		assert_eq!(link("docker0"), Link::VirtualBridge);
+		assert_eq!(link("virbr0"), Link::VirtualBridge);
 	}
 }
