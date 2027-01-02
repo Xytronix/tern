@@ -286,6 +286,7 @@ versions (`src/changelog.rs`).
 
 #### omp & agent chats
 
+- An ACP chat could disappear and stop taking input while its agent was still running; the conversation and draft now come back without restarting the agent
 - `/clear` did not start a new chat in Claude and Codex chats
 - A prompt typed after an agent exited is no longer lost: it waits and is sent once the agent is restarted
 - An omp chat keeps your place in the conversation when it sleeps or wakes, and text typed while it wakes no longer disappears briefly
