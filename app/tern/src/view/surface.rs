@@ -90,8 +90,8 @@ use stencil_termview::{Align, Cover, Fit, Grid, GridHandle, Target};
 use stencil_ui::{Document, EventKind, Key, KeyPress, Modifiers, NodeId, ui};
 use stencil_window::grammar::{Arg, Grammar};
 use tern_surface::{
-	Caption, CaptionState, Chat, ChatWidth, EditOp, Edited, Env, Hosts, Intro, Output, Ran, RunId,
-	Shell, View,
+	Caption, CaptionState, Chat, ChatWidth, EditOp, Edited, Env, Hosts, Intro, MessageTimes, Output,
+	Ran, RunId, Shell, View,
 	find::{Hit, Query},
 	view::DoubleLeft,
 };
@@ -302,6 +302,8 @@ struct Look {
 	pub chat:              Chat,
 	/// How wide Spine's column runs.
 	pub chat_width:        ChatWidth,
+	/// Which messages show their footer unhovered.
+	pub times:             MessageTimes,
 	/// How an empty Reader chat opens; `None` (Random): each chat draws its
 	/// own ([`crate::settings::random_intro`]).
 	pub intro:             Option<Intro>,
@@ -382,6 +384,7 @@ impl Look {
 				== crate::settings::ComposerText::Markdown,
 			chat: app.session.settings.surface_chat,
 			chat_width: app.session.settings.chat_width,
+			times: app.session.settings.message_times,
 			intro: app
 				.session
 				.settings
@@ -1055,6 +1058,7 @@ fn env<'a>(
 		wrap_code: cx.wrap_code,
 		chat: cx.chat,
 		chat_width: cx.chat_width,
+		times: cx.times,
 		intro: cx.intro.unwrap_or_else(|| random_intro(pane.id)),
 		settings_window: cx.settings_window,
 		focused: pane.focused,

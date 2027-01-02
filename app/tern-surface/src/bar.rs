@@ -958,6 +958,7 @@ mod tests {
 				dir:               if self.place { "/work/tern" } else { "" },
 				tags:              crate::view::Tags::default(),
 				chat_width:        crate::view::ChatWidth::default(),
+				times:             crate::MessageTimes::default(),
 				intro:             crate::view::Intro::default(),
 				settings_window:   false,
 				native_editing:    true,

@@ -28,6 +28,7 @@
 //!     intro: Intro::Shockwave,
 //!     settings_window: false, native_editing: true, markdown_composer: false,
 //!     plain_links: false, run_code: true, native_output: true,
+//!     times: MessageTimes::OnDemand,
 //!     images: Some(images.clone()), images_version: images.revision(), web: None };
 //! let synced = view.sync(ui, surface, &env);
 //! ui.update(now); // the frame's style and layout
@@ -119,6 +120,7 @@ mod swipe;
 pub mod tape;
 pub mod text;
 pub mod thoughts;
+mod times;
 pub mod tokens;
 mod transition;
 pub mod tray;
@@ -137,6 +139,7 @@ pub use self::{
 		meter::Wave,
 		run::{Ran, RunId, Shell},
 	},
+	times::MessageTimes,
 	view::{
 		Attachment, AttachmentKind, Caption, CaptionState, Chat, ChatWidth, Checkout, CommitCard,
 		CopiedTable, Draft, Env, FileKind, Hosts, Intro, LocalDraft, MarkdownAt, MenuItem, Output,

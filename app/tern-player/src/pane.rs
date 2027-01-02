@@ -21,7 +21,7 @@ use stencil_term::{
 use stencil_termview::{Align, Cover, Grid, GridHandle, Options, Target, TermSource};
 use stencil_ui::{Document, ItemsRevision, NodeId, Tag, css::Length, text::LineHeight};
 use tern_surface::{
-	Chat, ChatWidth, Env, Hosts, Intro, Output, Place, Tags, View, view::TAB_WIDTH,
+	Chat, ChatWidth, Env, Hosts, Intro, MessageTimes, Output, Place, Tags, View, view::TAB_WIDTH,
 };
 /// Tern's default terminal and interface font size (px).
 const FONT: u16 = 13;
@@ -365,6 +365,7 @@ fn env(
 		dir: "",
 		tags: Tags::default(),
 		chat_width: ChatWidth::default(),
+		times: MessageTimes::default(),
 		intro: Intro::default(),
 		settings_window: false,
 		native_editing: true,

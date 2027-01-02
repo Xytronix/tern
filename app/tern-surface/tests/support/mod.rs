@@ -14,7 +14,7 @@ use stencil_ui::{
 };
 use tern_icons::Icon;
 use tern_surface::{
-	Chat, ChatWidth, Checkout, Env, Hosts, Intro, Output, Place, Pull, Tags, View,
+	Chat, ChatWidth, Checkout, Env, Hosts, Intro, MessageTimes, Output, Place, Pull, Tags, View,
 	view::{DESIGN_FONT, TAB_WIDTH},
 };
 
@@ -48,6 +48,8 @@ pub struct Pane {
 	pub seq:             u64,
 	/// The chat style synced with.
 	pub chat:            Chat,
+	/// Which messages show their footer unhovered (Tern's "Message times").
+	pub times:           MessageTimes,
 	/// The interface font size synced with (px; drives region CSS `zoom`).
 	pub ui_font:         f32,
 	/// The terminal's font size synced with (px).
@@ -159,6 +161,7 @@ impl Pane {
 			beside: None,
 			seq: 0,
 			chat: Chat::Reader,
+			times: MessageTimes::OnDemand,
 			// The sheets' own size: no zoom by default, so their px are window px.
 			ui_font: DESIGN_FONT,
 			font: DESIGN_FONT,
@@ -357,6 +360,7 @@ impl Pane {
 				git:     self.git.as_ref(),
 			},
 			chat_width:        ChatWidth::Standard,
+			times:             self.times,
 			intro:             Intro::default(),
 			settings_window:   self.window_settings,
 			native_editing:    true,
