@@ -279,6 +279,8 @@ struct Look {
 	pub theme_markdown:    bool,
 	/// Diffs without a program `mode` go side by side when wide.
 	pub split_diffs:       bool,
+	/// omp's swipe decks use plain answer controls.
+	pub plain_ask:         bool,
 	/// Columns per tab stop in code and diffs.
 	pub tab_width:         u8,
 	/// Runs of tool calls and thoughts fold under one head.
@@ -368,6 +370,7 @@ impl Look {
 			sized_headings: app.session.settings.headings() == crate::settings::Headings::Sized,
 			theme_markdown: app.session.settings.md_colors() == crate::settings::MarkdownColors::Theme,
 			split_diffs: app.session.settings.surface_diffs == DiffLayout::Split,
+			plain_ask: !app.session.settings.agents.ask_swipe_cards,
 			tab_width: app.session.settings.surface_tab_width,
 			fold_work: app.session.settings.surface_fold_work,
 			fold_finished: app.session.settings.surface_fold_finished,
@@ -1043,6 +1046,7 @@ fn env<'a>(
 		sized_headings: cx.sized_headings,
 		theme_markdown: cx.theme_markdown,
 		split_diffs: cx.split_diffs,
+		plain_ask: cx.plain_ask,
 		tab_width: cx.tab_width,
 		fold_work: cx.fold_work,
 		fold_finished: cx.fold_finished,

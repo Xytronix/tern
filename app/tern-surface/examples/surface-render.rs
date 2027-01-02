@@ -428,6 +428,7 @@ fn draw(
 		sized_headings: false,
 		theme_markdown: false,
 		split_diffs: split,
+		plain_ask: false,
 		tab_width: TAB_WIDTH,
 		fold_work: fold,
 		fold_finished: finished,

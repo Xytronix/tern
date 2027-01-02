@@ -116,6 +116,7 @@ fn main() {
 				sized_headings: false,
 				theme_markdown: false,
 				split_diffs: false,
+				plain_ask: false,
 				tab_width: TAB_WIDTH,
 				fold_work: false,
 				fold_finished: false,

@@ -58,6 +58,8 @@ pub struct Pane {
 	pub tab_width:       u8,
 	/// Tern's Edits setting on Split ([`tern_surface::Env::split_diffs`]).
 	pub split_diffs:     bool,
+	/// Draw swipe-card asks as plain forms.
+	pub plain_ask:       bool,
 	/// Animation clock in milliseconds.
 	pub now:             f64,
 	/// Thoughts stay open (Tern's thinking "Inline"): with [`Self::work`],
@@ -163,6 +165,7 @@ impl Pane {
 			cell: Size::new(7.2, 17.0),
 			tab_width: TAB_WIDTH,
 			split_diffs: false,
+			plain_ask: false,
 			now: 0.0,
 			thoughts: false,
 			thought_lines: 1,
@@ -324,6 +327,7 @@ impl Pane {
 			sized_headings:    false,
 			theme_markdown:    false,
 			split_diffs:       self.split_diffs,
+			plain_ask:         self.plain_ask,
 			tab_width:         self.tab_width,
 			fold_work:         self.work,
 			fold_finished:     self.finished,

@@ -2543,6 +2543,48 @@
 		}
 	}
 
+	/* Swipe cards off: the same open question, media and actions in the ordinary ask layout. */
+	.sf-col[data-role='omp.ask.deck'] > .sf-col[data-role='omp.ask.open'] {
+		margin-bottom: 0;
+		> [data-role='omp.ask.deck.media'] {
+			order: 1;
+			.sf-md .md .mfig:is([data-m], .sfig):not(.source, :has(> .failed)) {
+				justify-self: start;
+				margin: 0;
+				> .mfig-body {
+					padding: 0;
+					background: none;
+					box-shadow: none;
+				}
+			}
+		}
+	}
+	.sf-col[data-role='omp.ask.deck.done'] {
+		align-items: start;
+	}
+	.sf-row[data-role='omp.ask.deck.buttons'] {
+		gap: 6px;
+		flex-wrap: wrap;
+		> .sf-button[data-role='omp.btn'] {
+			max-width: 100%;
+			height: auto;
+			min-height: 28px;
+			padding-block: 6px;
+			> .sf-btn-label {
+				white-space: normal;
+				overflow-wrap: anywhere;
+			}
+		}
+	}
+
+	.sf-col[data-role='omp.ask.card.body']:has(
+			> [data-role='omp.ask.deck'] > [data-role='omp.ask.deck.done']
+		)
+		> [data-role='omp.ask.deck.buttons']
+		> .sf-button.disabled {
+		display: none;
+	}
+
 	/* ---------- the swipe deck: a yes/no question per card (omp's `<booldeck>` in the ask card), one
 	   card on top of the stack (`omp.swipe.card`, thrown by the pointer: `actions.swipe`, drag.css)
 	   over the next (`omp.swipe.next`), peeking under it smaller; a card decided by a key or button
