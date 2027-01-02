@@ -23,6 +23,10 @@ versions (`src/changelog.rs`).
 - An approval or question answered from its Needs You card or notification while the host was disconnected could answer a later request; it is no longer sent
 - A notification, banner, toast or tray row of a program waiting for you could hide or reorder characters; they now show as markers such as `<U+200B>`
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 #### iOS & Android
 
 - Open in Tern on a phone's notification did not open Tern

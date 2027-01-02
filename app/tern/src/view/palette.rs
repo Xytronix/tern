@@ -4318,6 +4318,8 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let root = dir.path().join("work");
 		std::fs::create_dir(&root).unwrap();
+		let file = FileRef::local(root.join("task11.txt"));
+		std::fs::write(&file.path, "").unwrap();
 		let mut app = Tern::new(Session::new(Settings::default(), root.clone(), true));
 		app.ui.set_viewport(1280.0, 800.0, 1.0);
 		let outside = FileRef::local(dir.path().join("work-other/task.txt"));
@@ -4339,11 +4341,12 @@ mod tests {
 		);
 
 		super::open_scope(&mut app, Scope::Files);
-		let file = FileRef::local(root.join("task11.txt"));
-		std::fs::write(&file.path, "").unwrap();
-		app.palette
-			.entries
-			.push(crate::browse::Entry { rel: "task11.txt".into(), dir: false });
+		let start = std::time::Instant::now();
+		while app.palette.entries.is_empty() {
+			assert!(start.elapsed().as_secs() < 20, "the walk never listed the file");
+			std::thread::sleep(std::time::Duration::from_millis(1));
+			super::poll(&mut app);
+		}
 		super::set_query(&mut app, "task11");
 		stencil_window::update(&mut app, 500.0);
 		let remove = app.ui.query_all(".tn-pl-forget-recent").unwrap()[0];
