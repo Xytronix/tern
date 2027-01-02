@@ -17,6 +17,10 @@ versions (`src/changelog.rs`).
 
 - Don't Save, and Discard on a phone, could delete unsaved changes typed in another window that still had the file open
 
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
