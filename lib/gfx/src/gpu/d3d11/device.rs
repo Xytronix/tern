@@ -113,6 +113,9 @@ pub(super) struct Shared {
 	loss: Mutex<Loss>,
 	/// When [`Self::check_later`] may ask again; `None` while it is asking.
 	next_check: Mutex<Option<Instant>>,
+	/// Answers for the system in [`Self::removal_reason`].
+	#[cfg(test)]
+	test_reason: std::sync::OnceLock<fn() -> HRESULT>,
 }
 
 impl Shared {
@@ -147,6 +150,8 @@ impl Shared {
 			lost: AtomicBool::new(false),
 			loss: Mutex::default(),
 			next_check: Mutex::new(Some(Instant::now())),
+			#[cfg(test)]
+			test_reason: std::sync::OnceLock::new(),
 		}
 	}
 
@@ -247,11 +252,21 @@ impl Shared {
 		}
 	}
 
-	/// Asks the system whether it removed the device. The call can block for
-	/// as long as the driver resets: never make it on the UI thread.
-	fn check(&self) -> bool {
+	/// Why the system removed the device, if it did. The call can block for as
+	/// long as the driver resets: never make it on the UI thread.
+	fn removal_reason(&self) -> windows::core::Result<()> {
+		#[cfg(test)]
+		if let Some(reason) = self.test_reason.get() {
+			return reason().ok();
+		}
 		// SAFETY: a device method, free-threaded.
-		if !self.gone() && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+		unsafe { self.device.GetDeviceRemovedReason() }
+	}
+
+	/// Asks the system whether it removed the device, which can block
+	/// ([`Self::removal_reason`]).
+	fn check(&self) -> bool {
+		if !self.gone() && self.removal_reason().is_err() {
 			self.lose();
 		}
 		self.gone()
@@ -294,8 +309,7 @@ impl Shared {
 		if self.lost.swap(true, Ordering::AcqRel) {
 			return;
 		}
-		// SAFETY: a device method, free-threaded.
-		let reason = match unsafe { self.device.GetDeviceRemovedReason() } {
+		let reason = match self.removal_reason() {
 			Ok(()) => "no reason given".to_owned(),
 			Err(error) => {
 				let meaning = REMOVALS
@@ -1122,7 +1136,6 @@ impl crate::gpu::Device {
 #[cfg(test)]
 mod tests {
 	use std::{
-		ffi::c_void,
 		sync::{
 			Arc,
 			atomic::{AtomicU32, Ordering},
@@ -1132,10 +1145,7 @@ mod tests {
 
 	use parking_lot::Mutex;
 	use stencil_color::PremulRgba;
-	use windows::{
-		Win32::Graphics::Direct3D11::{ID3D11Device5, ID3D11Device5_Vtbl},
-		core::{HRESULT, Interface},
-	};
+	use windows::core::HRESULT;
 
 	use crate::gpu::{
 		Adapter, Bind, BufferDesc, BufferUses, Cull, Device, Entry, EntryKind, Format, InstanceDesc,
@@ -1181,56 +1191,6 @@ mod tests {
 		assert_eq!(wakes.try_recv(), Ok(4));
 	}
 
-	/// The device's vtable with its `GetDeviceRemovedReason` replaced, until
-	/// dropped.
-	struct Patched<'a> {
-		shared: &'a super::Shared,
-		vtable: *const c_void,
-		_copy:  Box<ID3D11Device5_Vtbl>,
-	}
-
-	impl<'a> Patched<'a> {
-		fn new(
-			shared: &'a super::Shared,
-			reason: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-		) -> Self {
-			let newest = shared.device.cast::<ID3D11Device5>().unwrap();
-			let object = shared.device.as_raw();
-			assert_eq!(object, newest.as_raw(), "one vtable serves every device interface");
-			// SAFETY: a live COM object starts with its vtable pointer, and this
-			// one's vtable holds all of `ID3D11Device5`'s methods. The copy
-			// outlives its use: `drop` puts the original back.
-			unsafe {
-				let slot = object.cast::<*const c_void>();
-				let vtable = slot.read();
-				let mut copy = Box::new(vtable.cast::<ID3D11Device5_Vtbl>().read());
-				copy
-					.base__
-					.base__
-					.base__
-					.base__
-					.base__
-					.GetDeviceRemovedReason = reason;
-				slot.write((&raw const *copy).cast());
-				Self { shared, vtable, _copy: copy }
-			}
-		}
-	}
-
-	impl Drop for Patched<'_> {
-		fn drop(&mut self) {
-			// SAFETY: the object's own vtable, read in `new`.
-			unsafe {
-				self
-					.shared
-					.device
-					.as_raw()
-					.cast::<*const c_void>()
-					.write(self.vtable);
-			}
-		}
-	}
-
 	/// The system answers `GetDeviceRemovedReason` only once the driver lets
 	/// go, which takes seconds while it resets. The UI thread asks every frame
 	/// whether the device is lost: it must not wait for that answer, and must
@@ -1243,7 +1203,7 @@ mod tests {
 		static ASKED: AtomicU32 = AtomicU32::new(0);
 		static DRIVER: Mutex<()> = Mutex::new(());
 
-		unsafe extern "system" fn reason(_: *mut c_void) -> HRESULT {
+		fn reason() -> HRESULT {
 			ASKED.fetch_add(1, Ordering::Relaxed);
 			drop(DRIVER.try_lock_for(STUCK));
 			super::DXGI_ERROR_DEVICE_HUNG
@@ -1254,7 +1214,7 @@ mod tests {
 		let (sent, wakes) = flume::unbounded();
 		let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || sent.send(()).unwrap());
 		shared.on_loss(&wake);
-		let patched = Patched::new(shared, reason);
+		shared.test_reason.set(reason).unwrap();
 		let stuck = DRIVER.lock();
 		let start = Instant::now();
 		for _ in 0..3 {
@@ -1270,7 +1230,6 @@ mod tests {
 		assert!(device.lost_reason().is_some());
 		// One check, however many frames asked, then one for the reason.
 		assert_eq!(ASKED.load(Ordering::Relaxed), 2);
-		drop(patched);
 	}
 
 	#[test]
