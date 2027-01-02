@@ -13,6 +13,8 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+## 1.1.0
+
 ### Added
 
 - **Comments on documents**: mark up rendered Markdown and PDFs, then send all your comments to an agent at once
