@@ -416,6 +416,7 @@ versions (`src/changelog.rs`).
 - On Android 13 and later, the screen jumped when the keyboard opened or closed instead of moving with it
 - The button for returning to the latest message on a phone was missing when you scrolled back less than a screen; it is now a small round arrow, without the turn number
 - On Android, a key tapped on the key row while the keyboard was composing a word was lost
+- With Samsung Keyboard on Android, Korean typed in a terminal after a space or symbol could go in twice
 - In Needs you, notifications no longer cover the Ask Carly bar or open when you tap it, and Carly's answer no longer covers Back, Chat and Done when the sheet is half open
 - Programs' messages and finished commands in the phone's Needs You list, and Carly's Run in button, could hide or reorder characters; these now show as markers such as `<U+200B>`
 - With Command blocks on, a tap in a terminal on a tablet could press a copy or fold button that wasn't showing
